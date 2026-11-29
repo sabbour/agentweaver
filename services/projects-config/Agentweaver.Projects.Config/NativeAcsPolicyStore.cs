@@ -248,6 +248,300 @@ internal sealed partial class NativeAcsPolicyStore(
         }
     }
 
+    internal async Task<NativeAcsPolicyWriteReceipt> WriteGuardedPlatformAsync(
+        ProjectAuthorizationContext caller,
+        NativeAcsPolicyWriteRequest request,
+        Guid preparationId,
+        long registryRevision,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.ScopeType != NativeAcsPolicyScopeType.Platform ||
+            request.ScopeId != ProjectAuthorizationOwner.PlatformResourceId ||
+            preparationId == Guid.Empty ||
+            registryRevision <= 0)
+            throw ProjectConfigException.Invalid("native_acs_policy_invalid", "The guarded Platform Policy write parameters are invalid.");
+
+        ValidateRequest(request);
+        var roleGrants = EnsureWriteAuthorized(caller, request);
+        var requestDigest = RequestDigest(request);
+        var scopeDigest = ScopeDigest(caller, request);
+
+        await using var db = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await db.Database
+            .BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
+            .ConfigureAwait(false);
+
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                "SET LOCAL ROLE \"agentweaver-id-projects-config-migration\"",
+                cancellationToken).ConfigureAwait(false);
+            await using var roleCommand = new NpgsqlCommand(
+                "SELECT current_user::text",
+                (NpgsqlConnection)db.Database.GetDbConnection(),
+                (NpgsqlTransaction)transaction.GetDbTransaction());
+            var databaseRole = (string?)await roleCommand.ExecuteScalarAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.Equals(
+                    databaseRole, "agentweaver-id-projects-config-migration", StringComparison.Ordinal))
+                throw ProjectConfigException.Conflict(
+                    "The guarded Platform Policy database identity is unavailable.");
+            var skillAdmissionFence = request.Artifact.Files.Any(file =>
+                string.Equals(file.RelativePath, SkillAdmissionService.SkillsPolicyDataPath,
+                    StringComparison.Ordinal))
+                ? await new SkillAdmissionService(db, timeProvider)
+                    .LockFenceAsync(cancellationToken).ConfigureAwait(false)
+                : null;
+            var authorizingGrant = await LockAndCheckAuthorityAsync(
+                db, caller, request, roleGrants, cancellationToken).ConfigureAwait(false);
+
+            var replay = await FindReceiptAsync(db, caller, request, scopeDigest, requestDigest, cancellationToken)
+                .ConfigureAwait(false);
+            if (replay is not null)
+            {
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return replay;
+            }
+
+            await SkillAdmissionService.LockPolicyScopeAnchorAsync(
+                    db, request.ScopeType, request.ScopeId, cancellationToken)
+                .ConfigureAwait(false);
+            var currentRevision = await LockHeadAsync(db, request, cancellationToken).ConfigureAwait(false);
+            if (currentRevision != request.ExpectedRevision)
+                throw ProjectConfigException.Conflict("The native ACS policy head has changed.");
+
+            var preparation = await db.NativeAcsPolicyPreparations.AsNoTracking()
+                .SingleOrDefaultAsync(item =>
+                    item.PreparationId == preparationId &&
+                    item.ScopeType == NativeAcsPolicyScopeType.Platform &&
+                    item.ScopeId == ProjectAuthorizationOwner.PlatformResourceId,
+                    cancellationToken)
+                .ConfigureAwait(false)
+                ?? throw ProjectConfigException.Conflict("The saved Platform Policy preparation was not found.");
+
+            string? currentContentSha256 = currentRevision is null
+                ? null
+                : await db.NativeAcsPolicyRevisions.AsNoTracking()
+                    .Where(item => item.ScopeType == request.ScopeType &&
+                        item.ScopeId == request.ScopeId &&
+                        item.PolicyId == request.PolicyId &&
+                        item.Revision == currentRevision)
+                    .Select(item => item.ContentSha256)
+                    .SingleAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+            if (currentRevision is null)
+            {
+                if (preparation.ExpectedHeadPolicyId is not null ||
+                    preparation.ExpectedHeadRevision is not null ||
+                    preparation.ExpectedHeadContentSha256 is not null)
+                    throw ProjectConfigException.Conflict("The preparation expected head does not match the empty Platform head.");
+            }
+            else
+            {
+                if (!string.Equals(preparation.ExpectedHeadPolicyId, request.PolicyId, StringComparison.Ordinal) ||
+                    preparation.ExpectedHeadRevision != currentRevision ||
+                    !string.Equals(preparation.ExpectedHeadContentSha256, currentContentSha256, StringComparison.Ordinal))
+                    throw ProjectConfigException.Conflict("The preparation expected head does not match the locked Platform head.");
+            }
+
+            if (!string.Equals(preparation.PolicyId, request.PolicyId, StringComparison.Ordinal) ||
+                !string.Equals(preparation.ProposedContentSha256, request.Artifact.ContentSha256, StringComparison.Ordinal))
+                throw ProjectConfigException.Conflict("The preparation artifact or policy ID does not match the commit request.");
+
+            var revision = checked((currentRevision ?? 0) + 1);
+            var npgsqlConnection = (NpgsqlConnection)db.Database.GetDbConnection();
+            var npgsqlTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
+
+            Guid freezeId;
+            long sourceEpoch;
+            long coordGen;
+            await using (var fenceCmd = new NpgsqlCommand(
+                "SELECT freeze_id, source_epoch, coordination_generation FROM environment.require_current_platform_policy_receipts(@prep_id, @reg_rev, @policy_id, @next_rev, @artifact_hash)",
+                npgsqlConnection, npgsqlTransaction))
+            {
+                fenceCmd.Parameters.AddWithValue("prep_id", NpgsqlDbType.Uuid, preparationId);
+                fenceCmd.Parameters.AddWithValue("reg_rev", NpgsqlDbType.Bigint, registryRevision);
+                fenceCmd.Parameters.AddWithValue("policy_id", NpgsqlDbType.Text, request.PolicyId);
+                fenceCmd.Parameters.AddWithValue("next_rev", NpgsqlDbType.Bigint, revision);
+                fenceCmd.Parameters.AddWithValue("artifact_hash", NpgsqlDbType.Text, request.Artifact.ContentSha256);
+                await using var reader = await fenceCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    throw ProjectConfigException.Conflict("The Platform Policy proof fence is unavailable.");
+                freezeId = reader.GetGuid(0);
+                sourceEpoch = reader.GetInt64(1);
+                coordGen = reader.GetInt64(2);
+            }
+
+            var now = timeProvider.GetUtcNow();
+            var auditId = Guid.NewGuid();
+            var outboxId = Guid.NewGuid();
+            var receipt = new NativeAcsPolicyWriteReceipt(
+                request.ScopeType,
+                request.ScopeId,
+                request.PolicyId,
+                revision,
+                request.Artifact.ContentSha256,
+                auditId,
+                outboxId,
+                Replayed: false);
+
+            db.NativeAcsPolicyRevisions.Add(new NativeAcsPolicyRevisionRecord
+            {
+                ScopeType = request.ScopeType,
+                ScopeId = request.ScopeId,
+                PolicyId = request.PolicyId,
+                Revision = revision,
+                ContentSha256 = request.Artifact.ContentSha256,
+                ManifestBytes = request.Artifact.ManifestBytes.ToArray(),
+                CreatedByIssuer = caller.Issuer,
+                CreatedByActorId = caller.ActorId,
+                MembershipId = caller.MembershipId,
+                MembershipRevision = caller.MembershipRevision,
+                RoleAssignmentId = authorizingGrant.AssignmentId,
+                RoleAssignmentRevision = authorizingGrant.Revision,
+                Reason = request.Reason,
+                CorrelationId = request.CorrelationId,
+                CreatedAt = now,
+            });
+            foreach (var file in request.Artifact.Files)
+            {
+                db.NativeAcsPolicyArtifactFiles.Add(new NativeAcsPolicyArtifactFileRecord
+                {
+                    ScopeType = request.ScopeType,
+                    ScopeId = request.ScopeId,
+                    PolicyId = request.PolicyId,
+                    Revision = revision,
+                    RelativePath = file.RelativePath,
+                    Bytes = file.Bytes.ToArray(),
+                });
+            }
+
+            if (currentRevision is null)
+            {
+                db.NativeAcsPolicyHeads.Add(new NativeAcsPolicyHeadRecord
+                {
+                    ScopeType = request.ScopeType,
+                    ScopeId = request.ScopeId,
+                    PolicyId = request.PolicyId,
+                    CurrentRevision = revision,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                });
+            }
+            else
+            {
+                var head = await db.NativeAcsPolicyHeads.SingleAsync(
+                    item => item.ScopeType == request.ScopeType &&
+                        item.ScopeId == request.ScopeId &&
+                        item.PolicyId == request.PolicyId,
+                    cancellationToken).ConfigureAwait(false);
+                head.CurrentRevision = revision;
+                head.UpdatedAt = now;
+            }
+
+            db.NativeAcsPolicyIdempotency.Add(new NativeAcsPolicyIdempotencyRecord
+            {
+                ScopeDigest = scopeDigest,
+                ScopeType = request.ScopeType,
+                ScopeId = request.ScopeId,
+                PolicyId = request.PolicyId,
+                ActorIssuer = caller.Issuer,
+                ActorId = caller.ActorId,
+                IdempotencyKey = request.IdempotencyKey,
+                RequestDigest = requestDigest,
+                ReceiptJson = JsonSerializer.Serialize(receipt, JsonOptions),
+                CreatedAt = now,
+            });
+            db.NativeAcsPolicyChangeAudit.Add(new NativeAcsPolicyChangeAuditRecord
+            {
+                AuditId = auditId,
+                ScopeType = request.ScopeType,
+                ScopeId = request.ScopeId,
+                PolicyId = request.PolicyId,
+                Revision = revision,
+                PreviousRevision = currentRevision,
+                ChangeType = currentRevision is null ? "created" : "updated",
+                ActorIssuer = caller.Issuer,
+                ActorId = caller.ActorId,
+                MembershipId = caller.MembershipId,
+                MembershipRevision = caller.MembershipRevision,
+                RoleAssignmentId = authorizingGrant.AssignmentId,
+                RoleAssignmentRevision = authorizingGrant.Revision,
+                PreviousContentSha256 = currentContentSha256,
+                ContentSha256 = request.Artifact.ContentSha256,
+                Reason = request.Reason,
+                CorrelationId = request.CorrelationId,
+                CreatedAt = now,
+            });
+            if (skillAdmissionFence is not null)
+                skillAdmissionFence.Generation = checked(skillAdmissionFence.Generation + 1);
+            db.NativeAcsPolicyOutbox.Add(new NativeAcsPolicyOutboxRecord
+            {
+                OutboxId = outboxId,
+                EventType = PolicyRevisionEventType,
+                PayloadJson = JsonSerializer.Serialize(new
+                {
+                    schemaVersion = 1,
+                    scopeType = request.ScopeType.ToString(),
+                    scopeId = request.ScopeId,
+                    policyId = request.PolicyId,
+                    revision,
+                    request.Artifact.ContentSha256,
+                    actorIssuer = caller.Issuer,
+                    actorId = caller.ActorId,
+                    createdAt = now,
+                }, JsonOptions),
+                CreatedAt = now,
+            });
+
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            var rechecked = await LockAndCheckAuthorityAsync(
+                db, caller, request, roleGrants, cancellationToken).ConfigureAwait(false);
+            if (rechecked.AssignmentId != authorizingGrant.AssignmentId ||
+                rechecked.Revision != authorizingGrant.Revision)
+                throw ProjectConfigException.Forbidden();
+
+            await using (var retireCmd = new NpgsqlCommand(
+                "SELECT environment.retire_platform_policy_claims_on_commit(@freeze_id, @prep_id, @reg_rev, @source_epoch, @coord_gen, @policy_id, @next_rev, @artifact_hash, @audit_id)",
+                npgsqlConnection, npgsqlTransaction))
+            {
+                retireCmd.Parameters.AddWithValue("freeze_id", NpgsqlDbType.Uuid, freezeId);
+                retireCmd.Parameters.AddWithValue("prep_id", NpgsqlDbType.Uuid, preparationId);
+                retireCmd.Parameters.AddWithValue("reg_rev", NpgsqlDbType.Bigint, registryRevision);
+                retireCmd.Parameters.AddWithValue("source_epoch", NpgsqlDbType.Bigint, sourceEpoch);
+                retireCmd.Parameters.AddWithValue("coord_gen", NpgsqlDbType.Bigint, coordGen);
+                retireCmd.Parameters.AddWithValue("policy_id", NpgsqlDbType.Text, request.PolicyId);
+                retireCmd.Parameters.AddWithValue("next_rev", NpgsqlDbType.Bigint, revision);
+                retireCmd.Parameters.AddWithValue("artifact_hash", NpgsqlDbType.Text, request.Artifact.ContentSha256);
+                retireCmd.Parameters.AddWithValue("audit_id", NpgsqlDbType.Uuid, auditId);
+                await retireCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return receipt;
+        }
+        catch (PostgresException exception) when (
+            exception.SqlState is PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.UniqueViolation ||
+            (exception.SqlState?.StartsWith("PF", StringComparison.Ordinal) ?? false))
+        {
+            throw ProjectConfigException.Conflict("The Platform Policy proof fence or head conflicted.");
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            throw ProjectConfigException.Conflict("The native ACS policy head changed during the write.");
+        }
+        catch (DbUpdateException exception) when (exception.InnerException is PostgresException
+        {
+            SqlState: PostgresErrorCodes.UniqueViolation or PostgresErrorCodes.SerializationFailure,
+        })
+        {
+            throw ProjectConfigException.Conflict("The native ACS policy write conflicted with another request.");
+        }
+    }
+
     /// <summary>
     /// Returns the durable receipt for an identical earlier request after a fresh authority check.
     /// It does not validate the artifact again, so a lost response can be recovered while the validator is down.
@@ -670,7 +964,8 @@ internal sealed partial class NativeAcsPolicyStore(
 
         var metadata = await db.Database
             .SqlQuery<PlatformPolicyPreparationMetadataRow>($"""
-                SELECT expected_head_policy_id AS "ExpectedHeadPolicyId",
+                SELECT policy_id AS "PolicyId",
+                       expected_head_policy_id AS "ExpectedHeadPolicyId",
                        expected_head_revision AS "ExpectedHeadRevision",
                        expected_head_content_sha256 AS "ExpectedHeadContentSha256",
                        proposed_content_sha256 AS "ProposedContentSha256",
@@ -687,6 +982,9 @@ internal sealed partial class NativeAcsPolicyStore(
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return null;
         }
+
+        if (string.IsNullOrWhiteSpace(metadata.PolicyId))
+            throw Corrupt("The stored native ACS policy preparation policy ID is invalid.");
 
         if (metadata.ArtifactJsonBytes is < 2 or > MaximumPreparationStorageJsonBytes)
             throw Corrupt("The stored native ACS policy preparation artifact exceeds its storage limits.");
@@ -720,10 +1018,22 @@ internal sealed partial class NativeAcsPolicyStore(
         }
         else
         {
+            if (!string.Equals(metadata.PolicyId, metadata.ExpectedHeadPolicyId, StringComparison.Ordinal))
+                throw Corrupt("The stored native ACS policy preparation policy ID does not match its expected head.");
             expectedHead = new NativeAcsPlatformPolicyExpectedHead(
                 metadata.ExpectedHeadPolicyId,
                 metadata.ExpectedHeadRevision.Value,
                 metadata.ExpectedHeadContentSha256);
+        }
+
+        long nextRevision;
+        try
+        {
+            nextRevision = expectedHead is null ? 1L : checked(expectedHead.Revision + 1L);
+        }
+        catch (OverflowException)
+        {
+            throw Corrupt("The stored native ACS policy preparation revision overflowed.");
         }
 
         NativeAcsArtifact? artifact;
@@ -775,6 +1085,9 @@ internal sealed partial class NativeAcsPolicyStore(
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return new NativeAcsPlatformPolicyPreparationReadResult(
+            preparationId,
+            metadata.PolicyId,
+            nextRevision,
             artifact,
             metadata.ProposedContentSha256,
             expectedHead);
@@ -1339,6 +1652,7 @@ internal sealed partial class NativeAcsPolicyStore(
             $"The {scope} Policy read request is invalid.");
 
     private sealed record PlatformPolicyPreparationMetadataRow(
+        string PolicyId,
         string? ExpectedHeadPolicyId,
         long? ExpectedHeadRevision,
         string? ExpectedHeadContentSha256,

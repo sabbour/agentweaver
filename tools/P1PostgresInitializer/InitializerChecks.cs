@@ -76,7 +76,21 @@ internal static class InitializerChecks
                 RAISE EXCEPTION 'policy fence requires read committed isolation' USING ERRCODE = 'PF001';
             END IF;
             PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(NEW.target_id, 0));
-            IF EXISTS (SELECT 1 FROM environment.platform_policy_proof_holds h WHERE h.target_id = NEW.target_id) THEN
+            IF EXISTS (
+                SELECT 1 FROM environment.platform_policy_active_claims c
+                WHERE c.target_id = NEW.target_id AND c.hold_id IS NOT NULL
+            ) OR EXISTS (
+                SELECT 1 FROM environment.platform_policy_abort_handoffs ah
+                WHERE ah.target_id = NEW.target_id AND ah.state = 'Pending'
+            ) OR EXISTS (
+                SELECT 1 FROM environment.platform_policy_proof_holds h
+                WHERE h.target_id = NEW.target_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM environment.platform_policy_freezes f
+                      WHERE f.preparation_id::text = h.preparation_id
+                        AND f.state IN ('Committed', 'Aborted')
+                  )
+            ) THEN
                 RAISE EXCEPTION 'target has a policy hold'
                     USING ERRCODE = '23514', CONSTRAINT = 'ck_platform_policy_reservation_held';
             END IF;
@@ -97,6 +111,13 @@ internal static class InitializerChecks
                 LIMIT 1
             ) THEN
                 RAISE EXCEPTION 'policy hold does not match the latest reservation'
+                    USING ERRCODE = '23514', CONSTRAINT = 'ck_platform_policy_hold_current_reservation';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM environment.platform_policy_active_claims c
+                WHERE c.target_id = NEW.target_id AND c.reservation_id IS DISTINCT FROM NEW.reservation_id
+            ) THEN
+                RAISE EXCEPTION 'policy hold does not match the active claim reservation'
                     USING ERRCODE = '23514', CONSTRAINT = 'ck_platform_policy_hold_current_reservation';
             END IF;
             RETURN NEW;
@@ -1042,22 +1063,30 @@ internal static class InitializerChecks
 
     /// <summary>Requires a service schema to be owned by the expected owner with only owner CREATE/USAGE and runtime USAGE.</summary>
     internal static void AssertServiceSchemaAcl(ServicePlan service, SchemaAclState? state, uint operatorOid, uint runtimeOid,
-        bool allowMissingRuntimeUsage = false)
+        bool allowMissingRuntimeUsage = false, uint[]? crossSchemaGranteeOids = null)
     {
-        // The only allowed schema grants: the operator's own owner privileges, and USAGE for the runtime role.
+        // The only allowed schema grants: the operator's own owner privileges, USAGE for the runtime role,
+        // and USAGE for any planned cross-schema function grantees.
         // Grant options are never allowed, so the runtime role cannot pass privileges on.
-        AclGrant[] expected =
-        [
+        var baseGrants = new AclGrant[]
+        {
             new(operatorOid, operatorOid, "CREATE", false),
             new(operatorOid, operatorOid, "USAGE", false),
             new(operatorOid, runtimeOid, "USAGE", false),
-        ];
+        };
+        var extraUsage = (crossSchemaGranteeOids ?? [])
+            .Where(oid => oid != 0 && oid != operatorOid && oid != runtimeOid)
+            .Distinct()
+            .Select(oid => new AclGrant(operatorOid, oid, "USAGE", false))
+            .ToArray();
+        AclGrant[] expected = [.. baseGrants, .. extraUsage];
         // The grant step may run before the runtime role ever received USAGE. It then accepts the owner grants
         // alone, because it adds USAGE itself. Any other grant still fails.
-        var withoutRuntimeUsage = expected[..2];
+        var withoutRuntimeUsage = baseGrants[..2];
         // A missing schema, an unresolved role id, a different owner, or any extra grant fails closed.
         if (state is null || operatorOid == 0 || runtimeOid == 0 || state.OwnerOid != operatorOid ||
             !(SameGrants(expected, state.Grants) ||
+                (extraUsage.Length > 0 && SameGrants(baseGrants, state.Grants)) ||
                 (allowMissingRuntimeUsage && SameGrants(withoutRuntimeUsage, state.Grants))))
             throw new InvalidOperationException(
                 $"The {service.Schema} schema is missing or has unexpected ownership or privileges. Refusing incremental continuation.");
@@ -1324,7 +1353,8 @@ internal static class InitializerChecks
         FunctionState[] functions,
         uint ownerOid,
         uint runtimeOid,
-        bool beforeRuntimeGrants = false)
+        bool beforeRuntimeGrants = false,
+        IReadOnlyDictionary<string, uint>? crossSchemaRoleOids = null)
     {
         if (ownerOid == 0 || runtimeOid == 0 || functions.Length != service.Functions.Length ||
             functions.Select(item => item.Oid).Distinct().Count() != functions.Length)
@@ -1359,9 +1389,25 @@ internal static class InitializerChecks
                 continue;
             }
 
+            var crossSchemaPlan = service.CrossSchemaFunctions.SingleOrDefault(
+                item => item.Signature == planned.Signature);
+            if (crossSchemaPlan is not null &&
+                (function.SecurityDefiner != crossSchemaPlan.SecurityDefiner ||
+                 function.Config is null ||
+                 !function.Config.SequenceEqual([$"search_path={crossSchemaPlan.SearchPath}"], StringComparer.Ordinal)))
+            {
+                throw new InvalidOperationException(
+                    $"Unexpected securityDefiner or search_path on cross-schema function {service.Schema}.{planned.Signature}.");
+            }
+            var crossSchemaGrants = crossSchemaPlan is not null && crossSchemaRoleOids is not null
+                ? crossSchemaPlan.Grantees
+                    .Where(role => crossSchemaRoleOids.TryGetValue(role, out var oid) && oid != 0)
+                    .Select(role => new AclGrant(ownerOid, crossSchemaRoleOids[role], "EXECUTE", false))
+                    .ToArray()
+                : [];
             AclGrant[] expected = planned.Execute
-                ? [new(ownerOid, ownerOid, "EXECUTE", false), new(ownerOid, runtimeOid, "EXECUTE", false)]
-                : [new(ownerOid, ownerOid, "EXECUTE", false)];
+                ? [new(ownerOid, ownerOid, "EXECUTE", false), new(ownerOid, runtimeOid, "EXECUTE", false), .. crossSchemaGrants]
+                : [new(ownerOid, ownerOid, "EXECUTE", false), .. crossSchemaGrants];
             if (function.Oid == 0 || function.OwnerOid != ownerOid ||
                 function.RuntimeCanExecute != planned.Execute || !SameGrants(expected, function.Grants))
                 throw new InvalidOperationException($"Unexpected owner or EXECUTE privileges on {service.Schema}.{planned.Signature}.");
@@ -1471,7 +1517,9 @@ internal sealed record FunctionState(
     [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)] uint Oid,
     string Signature,
     [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)] uint OwnerOid,
-    AclGrant[] Grants, bool RuntimeCanExecute);
+    AclGrant[] Grants, bool RuntimeCanExecute,
+    bool? SecurityDefiner = null,
+    string[]? Config = null);
 /// <summary>Source-bound target, service grants, and exact Core, Events, and Environment migration versions.</summary>
 internal sealed record PostgresPlan(
     int FormatVersion, TargetPlan Target, ServicePlan[] Services, int[] CoreVersions, int[] EventsVersions,
@@ -1480,11 +1528,14 @@ internal sealed record PostgresPlan(
 internal sealed record TargetPlan(string ResourceGroup, string TenantId, string PostgresHost, string Database,
     string OperatorName, string OperatorObjectId, string ConnectionHost, int ConnectionPort);
 /// <summary>Exact schema, runtime principal, relation, and function contract for one service.</summary>
+internal sealed record CrossSchemaFunctionPlan(string Signature, string Owner, bool SecurityDefiner, string SearchPath,
+    string[] Grantees);
 internal sealed record ServicePlan(string Service, string Schema, string Role, string PrincipalObjectId,
     TablePlan[] Tables, FunctionPlan[] Functions)
 {
     public string[] OwnerOnlyTables { get; init; } = [];
     public string[] OwnerOnlySequences { get; init; } = [];
+    public CrossSchemaFunctionPlan[] CrossSchemaFunctions { get; init; } = [];
 }
 /// <summary>One column-level grant that reaches the runtime role directly or, when Public is true, through PUBLIC.</summary>
 internal sealed record ColumnGrant(string Relation, string Column, string Privilege, bool Public);

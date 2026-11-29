@@ -99,7 +99,7 @@ public sealed class PlatformEgressApplyReservationPostgresTests(EnvironmentPostg
         var immutableError = await Assert.ThrowsAsync<PostgresException>(() => update.ExecuteNonQueryAsync());
         Assert.Equal("55000", immutableError.SqlState);
         await using var truncate = fixture.DataSource.CreateCommand(
-            "TRUNCATE environment.platform_policy_apply_reservations");
+            "TRUNCATE environment.platform_policy_apply_reservations CASCADE");
         var truncateError = await Assert.ThrowsAsync<PostgresException>(() => truncate.ExecuteNonQueryAsync());
         Assert.Equal("55000", truncateError.SqlState);
     }

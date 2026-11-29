@@ -613,6 +613,7 @@ internal sealed class FakeCiliumPolicyStore : ICiliumPolicyResourceStore
     };
 
     private int _version = 1;
+    private int _generation = 1;
 
     public FakeCiliumPolicyStore() => Current = Seed();
 
@@ -656,9 +657,14 @@ internal sealed class FakeCiliumPolicyStore : ICiliumPolicyResourceStore
             throw new CiliumPolicyException("kubernetes_conflict", "conflict");
         }
         Writes++;
+        var specChanged = !CiliumEgressPolicyAdapter.SameSpec(Current.Spec, policy.Spec);
         Current = RoundTrip(policy with
         {
-            Metadata = policy.Metadata with { ResourceVersion = (++_version).ToString(System.Globalization.CultureInfo.InvariantCulture) },
+            Metadata = policy.Metadata with
+            {
+                ResourceVersion = (++_version).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Generation = specChanged ? ++_generation : _generation,
+            },
         });
         return Task.FromResult(RoundTrip(Current));
     }

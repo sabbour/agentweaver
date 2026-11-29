@@ -85,6 +85,13 @@ var serviceAccountToken = builder.Configuration["Kubernetes:ServiceAccountTokenF
 var serviceAccountCa = builder.Configuration["Kubernetes:CertificateAuthorityFile"] ??
     "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
 var ciliumOptions = ReadCiliumOptions(builder.Configuration);
+var platformPolicyTopology = PlatformPolicyPeerComposition.Configure(
+    builder,
+    kubernetesBaseAddress,
+    serviceAccountToken,
+    serviceAccountCa,
+    ciliumOptions,
+    new CiliumPlatformEgressOptions(ciliumOptions.Namespace, false, []));
 var azureFilesOptions = ReadAzureFilesOptions(builder.Configuration);
 var sandboxOptions = ReadSandboxOptions(builder.Configuration);
 
@@ -273,14 +280,20 @@ if (runtimeBootstrapEnabled)
     app.MapEnvironmentRuntimeBootstrap();
 var dataSource = app.Services.GetRequiredService<NpgsqlDataSource>();
 var dbOptions = app.Services.GetRequiredService<DbContextOptions<EnvironmentDbContext>>();
-await EnvironmentMigrator.VerifyMigrationsAppliedAsync(dataSource, dbOptions);
-await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(dataSource);
+var requiresDatabase = platformPolicyTopology?.Role != "Reader";
+if (requiresDatabase)
+{
+    await EnvironmentMigrator.VerifyMigrationsAppliedAsync(dataSource, dbOptions);
+    await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(dataSource);
+}
 app.UseRunEgressNoStore();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
 app.MapGet("/health/ready", async (CancellationToken cancellationToken) =>
 {
+    if (!requiresDatabase)
+        return Results.Ok(new { status = "ready" });
     try
     {
         await EnvironmentMigrator.VerifyMigrationsAppliedAsync(
@@ -300,14 +313,19 @@ app.MapGet("/health/ready", async (CancellationToken cancellationToken) =>
     }
 });
 app.MapEnvironmentEndpoints();
+if (platformPolicyTopology is not null)
+    PlatformPolicyPeerComposition.Map(app, platformPolicyTopology);
 // Snapshots have no selected implementation, and Application Hosting has none in this release.
 app.MapPlatformComponentOwner(platformComponentAuthentication, (services, ct) =>
     PlatformComponentCatalogReporter.CreateOwnerReportAsync(
         PlatformComponentOwners.Environment,
         async token =>
         {
-            await EnvironmentMigrator.VerifyMigrationsAppliedAsync(dataSource, dbOptions, token);
-            await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(dataSource, token);
+            if (requiresDatabase)
+            {
+                await EnvironmentMigrator.VerifyMigrationsAppliedAsync(dataSource, dbOptions, token);
+                await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(dataSource, token);
+            }
             return true;
         },
         (readiness, observedAt) =>

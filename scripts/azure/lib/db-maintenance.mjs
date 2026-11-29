@@ -39,7 +39,7 @@ export function dbMaintenanceTarget(name = 'agentweaver') {
     postgresHost: `${name}-pg.postgres.database.azure.com` });
 }
 /** The reviewed plan binds Environment, Events, Core, and Projects & Config runtime grants. */
-export const REVIEWED_PLAN_SHA256 = 'ccad93f5b2477e808934319f1e2500e38b1a733b3efcfedcbed5e76d5461d664';
+export const REVIEWED_PLAN_SHA256 = 'cb8529b8330accb6c0e08fd1330b9ba59a17a97c419a397cc11c5be42f2d6c77';
 export const LOCK_NAME = 'p1-db-maintenance-lock';
 export const STATE_NAME = 'p1-db-maintenance-state';
 export const MIGRATION_IDENTITY = 'agentweaver-id-p1-postgres-migration';
@@ -257,7 +257,7 @@ export function imageReference(component, digest) {
  * Parses a migration Job log. Success needs exactly one grants marker for the expected service,
  * schema, role, and plan, and a ledger equal to the reviewed versions. Anything else fails.
  */
-export function verifyGrantsMarker(log, { service, schema, versions }) {
+export function verifyGrantsMarker(log, { service, schema, versions, planSha256 = REVIEWED_PLAN_SHA256 }) {
   const lines = String(log).split(/\r?\n/).filter(line => line.startsWith(`${GRANTS_MARKER} `));
   if (lines.length !== 1) throw new Error(`${service} Job printed ${lines.length} grant markers; exactly one is required.`);
   const fields = Object.fromEntries(lines[0].slice(GRANTS_MARKER.length + 1).split(' ').map(part => {
@@ -266,7 +266,7 @@ export function verifyGrantsMarker(log, { service, schema, versions }) {
   }));
   const expectedRole = `agentweaver-id-${service}`;
   if (fields.service !== service || fields.schema !== schema || fields.role !== expectedRole ||
-      fields.planSha256 !== REVIEWED_PLAN_SHA256)
+      fields.planSha256 !== planSha256)
     throw new Error(`${service} Job marker does not match the reviewed plan: ${lines[0]}`);
   // The ledger must equal the plan exactly. A missing version means an incomplete run; an extra
   // version means the database moved past the reviewed plan.
@@ -602,6 +602,8 @@ function defaultDependencies() {
 export async function runDbMaintenance(options, overrides = {}) {
   const deps = { ...defaultDependencies(), ...overrides };
   const repoRoot = deps.repoRoot ?? process.cwd();
+  const injectedPlan = deps.readPlan ? deps.readPlan() : null;
+  const expectedPlanSha256 = injectedPlan ? p1PostgresPlanHash(injectedPlan) : REVIEWED_PLAN_SHA256;
   const { exec, log } = deps;
   // Reads only the OCI revision needed to inspect each migrator's accepted schema range.
   // Tests replace it, or only the registry read, to stay offline.
@@ -613,7 +615,7 @@ export async function runDbMaintenance(options, overrides = {}) {
   const receipt = {
     runId, mode: options.releaseLock ? 'release-lock' : options.execute ? 'execute' : 'dry-run',
     scope: options.appsOnly ? 'apps-only' : options.prepareOnly ? 'prepare' : 'migrations',
-    startedAt: deps.now().toISOString(), target: { ...target }, planSha256: REVIEWED_PLAN_SHA256,
+    startedAt: deps.now().toISOString(), target: { ...target }, planSha256: expectedPlanSha256,
     steps: [], cleanup: {}, installation: { status: 'partial' }, result: 'running',
   };
   const step = (name, detail = {}) => { receipt.steps.push({ name, at: deps.now().toISOString(), ...detail }); log(`- ${name}`); };
@@ -649,9 +651,9 @@ export async function runDbMaintenance(options, overrides = {}) {
     step('locked-restore-verified', { projects: LOCKED_PROJECTS });
 
     // 3. Plan: the committed plan bytes, the generator, and the pinned hash must all agree.
-    const committedPlan = JSON.parse(readFileSync(join(repoRoot, PLAN_FILE), 'utf8'));
+    const committedPlan = injectedPlan ?? JSON.parse(readFileSync(join(repoRoot, PLAN_FILE), 'utf8'));
     const committedPlanHash = p1PostgresPlanHash(committedPlan);
-    if (committedPlanHash !== REVIEWED_PLAN_SHA256 || p1PostgresPlanHash() !== REVIEWED_PLAN_SHA256)
+    if (committedPlanHash !== expectedPlanSha256 || (!injectedPlan && p1PostgresPlanHash() !== REVIEWED_PLAN_SHA256))
       throw new Error('The committed P1 plan differs from the reviewed plan hash.');
     step('plan-verified');
 
@@ -778,8 +780,8 @@ export async function runDbMaintenance(options, overrides = {}) {
         'Finish that existing maintenance run before starting a migrations-only deployment.');
     }
     if (!options.prepareOnly && hasPendingRecovery) {
-      if (pendingPlanSha256 && pendingPlanSha256 !== REVIEWED_PLAN_SHA256)
-        throw new Error(`Run ${stateData['rollForward.runId']} recorded plan hash ${pendingPlanSha256}, not ${REVIEWED_PLAN_SHA256}. ` +
+      if (pendingPlanSha256 && pendingPlanSha256 !== expectedPlanSha256)
+        throw new Error(`Run ${stateData['rollForward.runId']} recorded plan hash ${pendingPlanSha256}, not ${expectedPlanSha256}. ` +
           'Rerun with the same reviewed plan.');
       if (pendingEnvPriorReplicas !== undefined && !/^\d+$/.test(pendingEnvPriorReplicas))
         throw new Error(`Run ${stateData['rollForward.runId']} recorded invalid environmentPriorReplicas '${pendingEnvPriorReplicas}'.`);
@@ -799,7 +801,7 @@ export async function runDbMaintenance(options, overrides = {}) {
       };
     }
 
-    const plan = JSON.parse(readFileSync(join(repoRoot, PLAN_FILE), 'utf8'));
+    const plan = injectedPlan ?? JSON.parse(readFileSync(join(repoRoot, PLAN_FILE), 'utf8'));
     const readOnlyLedgerCutover = isReadOnlyPolicyLedgerPlan(plan);
     const readImage = deps.readImage ?? (reference => readServiceImageRevision(reference));
     if (!options.prepareOnly && readOnlyLedgerCutover) {
@@ -1222,7 +1224,7 @@ export async function runDbMaintenance(options, overrides = {}) {
           `rollForward.${item.key}`,
           imageReference(item.component, options[item.digestOption]),
         ])),
-        'rollForward.planSha256': REVIEWED_PLAN_SHA256,
+        'rollForward.planSha256': expectedPlanSha256,
         'rollForward.environmentPriorReplicas': String(envPriorReplicas),
         'rollForward.runId': runId,
         'rollForward.since': deps.now().toISOString(),
@@ -1377,7 +1379,7 @@ export async function runDbMaintenance(options, overrides = {}) {
               `rollForward.${item.key}`,
               imageReference(item.component, options[item.digestOption]),
             ])),
-            'rollForward.planSha256': REVIEWED_PLAN_SHA256,
+            'rollForward.planSha256': expectedPlanSha256,
             'rollForward.runId': runId,
             'rollForward.since': deps.now().toISOString(),
           }, 'Could not record the roll-forward images');
@@ -1406,7 +1408,7 @@ export async function runDbMaintenance(options, overrides = {}) {
       const logs = kubectl(['logs', `job/${name}`, '--tail=-1']).stdout ?? '';
       if (outcome !== 'complete') throw new Error(`Job ${name} ${outcome}. Last log lines:\n${redact(logs.split(/\r?\n/).slice(-20).join('\n'))}`);
       // The Broker migrator has no marker; its zero exit is the documented success signal.
-      const marker = job.versions ? verifyGrantsMarker(logs, { service: job.key, schema: job.schema, versions: job.versions }) : undefined;
+      const marker = job.versions ? verifyGrantsMarker(logs, { service: job.key, schema: job.schema, versions: job.versions, planSha256: expectedPlanSha256 }) : undefined;
       step(`${job.key}-migrated`, { job: name, image: job.image, ...(marker ? { marker } : {}) });
       if (job.key === 'identity-broker' && projectsSettlementJob) {
         const settleName = projectsSettlementJob.metadata.name;

@@ -12,6 +12,10 @@ resources. This page describes source, not a release or deployment. The
 [Projects deep dive](../deep-dive/projects-config.md) explains revision races
 and the acceptance transaction.
 
+The guarded Platform Policy path executes its complete Projects transaction as
+the designated `agentweaver-id-projects-config-migration` database identity.
+The caller's database grants do not authorize the cross-schema retirement call.
+
 Projects & Config stores customer-provided model-provider metadata as immutable
 revisions. New providers start as `Draft`. Broker v2 credential publication
 verifies the saved key version and checks the locked revision's `rate_card_id`
@@ -428,7 +432,7 @@ The Identity broker validates upstream identity but does not forward upstream te
 | `GET /api/policies/platform` | Read the current canonical ACS Policy artifact as a complete, hash-verified source. Requires `api.read` and a current unbound PlatformAdmin; it does not require `projects.admin`. |
 | `GET /api/policies/platform/decisions?resourceType={type}&resourceId={id}&pageSize={n}&beforeSequence={seq}` | List newest-first redacted governance decision history for one Platform resource stream. Requires `api.read`, an unbound token, and current PlatformAdmin authority. |
 | `GET /internal/policy-source/platform` | Environment source read on the shared Projects HTTPS listener. Requires native TLS 1.2/1.3, the exact Environment DNS SAN, a current pinned clientAuth leaf, the pinned backend CA, and valid online revocation status. Accepts no authorization header, query or body and returns the complete artifact with Pending admission state and `Cache-Control: no-store`. |
-| `GET /internal/policy-source/platform/preparations/{preparationId}` | Policy worker exact-preparation read on the shared Projects HTTPS listener, enabled only when `PreparationWorkerPins` is configured. Requires native TLS 1.2/1.3, the exact `environment-platform-egress-writer.agentweaver.svc.cluster.local` DNS SAN, a current pinned worker leaf, the pinned backend CA, and valid online revocation status. Accepts no authorization header, query or body and returns `artifact`, `proposedContentSha256`, and `expectedHead` with `Cache-Control: no-store`. |
+| `GET /internal/policy-source/platform/preparations/{preparationId}` | Policy worker exact-preparation read on the shared Projects HTTPS listener, enabled only when `PreparationWorkerPins` is configured. Requires native TLS 1.2/1.3, the exact `environment-platform-egress-writer.agentweaver.svc.cluster.local` DNS SAN, a current pinned worker leaf, the pinned backend CA, and valid online revocation status. Accepts no authorization header, query or body and returns `preparationId`, `policyId`, `nextRevision`, `artifact`, `proposedContentSha256`, and `expectedHead` with `Cache-Control: no-store`. |
 | `GET /api/policies/platform/revisions?pageSize={n}&cursor={token}` | Read newest-first revision metadata for the stable Platform lineage. `pageSize` defaults to 20 and ranges from 1 to 100. Every page rechecks current PlatformAdmin authority. |
 | `GET /api/policies/platform/revisions/{revision}` | Read the complete, hash-verified artifact and its original creation time from the exact retained revision. The revision is a canonical positive decimal Int64. |
 | `GET /api/policies/projects?pageSize={n}&cursor={token}` | List metadata for stored Project heads visible to the caller. Requires an unbound token and current TenantAdmin or project Owner, Contributor, or Viewer authority. Each bounded page query checks current membership and roles with the heads; pages do not form a snapshot. |

@@ -8,7 +8,7 @@ namespace Agentweaver.Environment;
 public static class EnvironmentMigrator
 {
     private const string LockName = "agentweaver.environment.migrate";
-    private const int CurrentSchemaVersion = 18;
+    private const int CurrentSchemaVersion = 19;
     private static readonly string[] SupportedMigrationIds =
     [
         "20261006150000_InitialEnvironmentLifecycle",
@@ -29,6 +29,7 @@ public static class EnvironmentMigrator
         "20261119050000_PlatformPolicyHoldReservationFence",
         "20261123100433_RemoteMcpCatalogScanEvidence",
         "20261125000200_AddPlatformEgressDestinationsAndHostRequests",
+        "20261128203353_PlatformPolicyActiveClaimsAndFence",
     ];
 
     /// <summary>Ordered versions assigned to the EF migration history for maintenance planning.</summary>
@@ -78,6 +79,11 @@ public static class EnvironmentMigrator
                AND pg_catalog.to_regclass('"environment"."platform_policy_apply_reservations"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."platform_policy_proof_holds"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."platform_policy_proof_receipts"') IS NOT NULL
+               AND pg_catalog.to_regclass('"environment"."platform_policy_coordination"') IS NOT NULL
+               AND pg_catalog.to_regclass('"environment"."platform_policy_freezes"') IS NOT NULL
+               AND pg_catalog.to_regclass('"environment"."platform_policy_target_generations"') IS NOT NULL
+               AND pg_catalog.to_regclass('"environment"."platform_policy_active_claims"') IS NOT NULL
+               AND pg_catalog.to_regclass('"environment"."platform_policy_abort_handoffs"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."sandbox_owner_mappings"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."sandbox_egress_flows_attributed"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."sandbox_egress_flows_unattributed"') IS NOT NULL
@@ -209,20 +215,45 @@ public static class EnvironmentMigrator
                AND NOT has_table_privilege(current_user, 'environment.p1_creation_links', 'DELETE')
                AND NOT has_table_privilege(current_user, 'environment.p1_creation_links', 'TRUNCATE')
                AND has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'SELECT')
-               AND NOT has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'INSERT')
                AND NOT has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'UPDATE')
                AND NOT has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'DELETE')
                AND NOT has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'TRUNCATE')
                AND has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'SELECT')
-               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'INSERT')
                AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'UPDATE')
                AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'DELETE')
                AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'TRUNCATE')
                AND has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'SELECT')
-               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'INSERT')
                AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'UPDATE')
                AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'DELETE')
                AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_coordination', 'SELECT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_coordination', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_coordination', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_coordination', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_coordination', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_freezes', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_freezes', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_freezes', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_freezes', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_freezes', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'UPDATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'TRUNCATE')
                AND has_table_privilege(current_user, 'environment.sandbox_owner_mappings', 'SELECT')
                AND has_table_privilege(current_user, 'environment.sandbox_owner_mappings', 'INSERT')
                AND NOT has_table_privilege(current_user, 'environment.sandbox_owner_mappings', 'UPDATE')
@@ -247,15 +278,7 @@ public static class EnvironmentMigrator
             connection);
         if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
             throw new InvalidOperationException(
-                "The Environment runtime principal must have required owner-scoped lifecycle and connection DML, append-only history/catalog/idempotency/egress access, read-only Policy ledger access, no schema CREATE, and no physical DELETE/TRUNCATE authority.");
-
-        await using var userCommand = new NpgsqlCommand("SELECT current_user", connection);
-        var currentUser = (string)(await userCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
-        await PlannedRuntimeGrants.VerifyReadOnlyPolicyLedgerAsync(
-            connection,
-            transaction: null,
-            currentUser,
-            cancellationToken).ConfigureAwait(false);
+                "The Environment runtime principal must have required owner-scoped lifecycle, connection, and policy coordination DML, append-only history/catalog/idempotency/egress/ledger access, no schema CREATE, and no unexpected DELETE/TRUNCATE authority.");
     }
 
     /// <summary>Applies pending migrations while holding a database advisory lock shared by migration instances.</summary>

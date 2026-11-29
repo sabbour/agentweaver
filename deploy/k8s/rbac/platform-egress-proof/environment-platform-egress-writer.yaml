@@ -3,6 +3,11 @@ kind: ServiceAccount
 metadata:
   name: environment-platform-egress-writer
   namespace: agentweaver
+  labels:
+    azure.workload.identity/use: "true"
+  annotations:
+    azure.workload.identity/client-id: CHANGEME-environment-client-id
+    azure.workload.identity/tenant-id: 72f988bf-86f1-41af-91ab-2d7cd011db47
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

@@ -70,9 +70,11 @@ const GROUPS = {
     'SELECT,INSERT': 'project_configuration_revisions platform_runtime_revisions project_run_selections project_skill_content_revisions project_skill_import_idempotency project_skill_content_revocations project_skill_trust_evidence project_skill_admissions project_skill_refresh_receipts project_skill_refresh_audit_intents project_role_assignments authority_audit model_provider_revisions model_provider_reference_reservations model_provider_credential_operations model_provider_credential_preflights model_provider_host_requests native_acs_policy_heads native_acs_policy_preparations native_acs_policy_revisions native_acs_policy_artifact_files native_acs_policy_idempotency native_acs_policy_change_audit native_acs_policy_outbox native_acs_project_policy_baselines project_governance_decision_stream_heads project_governance_decisions project_governance_decision_outbox project_governance_decision_checkpoints',
   },
   environment: {
-    SELECT: '__ef_migrations_history platform_policy_apply_reservations platform_policy_proof_holds platform_policy_proof_receipts',
-    'SELECT,INSERT,UPDATE': 'owners owner_effects workspace_volume_cleanup sandbox_leases sandbox_provider_attempts sandbox_late_resource_cleanups remote_mcp_connections p1_creation_links',
-    'SELECT,INSERT': 'lifecycle_operations remote_mcp_connection_configurations remote_mcp_catalog_snapshots remote_mcp_connection_idempotency provider_lifecycle_reports runtime_bootstrap_profile_replacements sandbox_owner_mappings sandbox_egress_flows_attributed sandbox_egress_flows_unattributed provider_host_request_receipts',
+    SELECT: '__ef_migrations_history',
+    'SELECT,UPDATE': 'platform_policy_coordination',
+    'SELECT,INSERT,UPDATE': 'owners owner_effects workspace_volume_cleanup sandbox_leases sandbox_provider_attempts sandbox_late_resource_cleanups remote_mcp_connections p1_creation_links platform_policy_freezes platform_policy_target_generations platform_policy_abort_handoffs',
+    'SELECT,INSERT,UPDATE,DELETE': 'platform_policy_active_claims',
+    'SELECT,INSERT': 'lifecycle_operations remote_mcp_connection_configurations remote_mcp_catalog_snapshots remote_mcp_connection_idempotency provider_lifecycle_reports runtime_bootstrap_profile_replacements sandbox_owner_mappings sandbox_egress_flows_attributed sandbox_egress_flows_unattributed provider_host_request_receipts platform_policy_apply_reservations platform_policy_proof_holds platform_policy_proof_receipts',
   },
   knowledge: {
     SELECT: 'knowledge_schema_migrations outbox_schema_migrations',
@@ -975,7 +977,21 @@ END;`,
               RAISE EXCEPTION 'policy fence requires read committed isolation' USING ERRCODE = 'PF001';
           END IF;
           PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(NEW.target_id, 0));
-          IF EXISTS (SELECT 1 FROM environment.platform_policy_proof_holds h WHERE h.target_id = NEW.target_id) THEN
+          IF EXISTS (
+              SELECT 1 FROM environment.platform_policy_active_claims c
+              WHERE c.target_id = NEW.target_id AND c.hold_id IS NOT NULL
+          ) OR EXISTS (
+              SELECT 1 FROM environment.platform_policy_abort_handoffs ah
+              WHERE ah.target_id = NEW.target_id AND ah.state = 'Pending'
+          ) OR EXISTS (
+              SELECT 1 FROM environment.platform_policy_proof_holds h
+              WHERE h.target_id = NEW.target_id
+                AND NOT EXISTS (
+                    SELECT 1 FROM environment.platform_policy_freezes f
+                    WHERE f.preparation_id::text = h.preparation_id
+                      AND f.state IN ('Committed', 'Aborted')
+                )
+          ) THEN
               RAISE EXCEPTION 'target has a policy hold'
                   USING ERRCODE = '23514', CONSTRAINT = 'ck_platform_policy_reservation_held';
           END IF;
@@ -1011,6 +1027,13 @@ END;`,
               LIMIT 1
           ) THEN
               RAISE EXCEPTION 'policy hold does not match the latest reservation'
+                  USING ERRCODE = '23514', CONSTRAINT = 'ck_platform_policy_hold_current_reservation';
+          END IF;
+          IF EXISTS (
+              SELECT 1 FROM environment.platform_policy_active_claims c
+              WHERE c.target_id = NEW.target_id AND c.reservation_id IS DISTINCT FROM NEW.reservation_id
+          ) THEN
+              RAISE EXCEPTION 'policy hold does not match the active claim reservation'
                   USING ERRCODE = '23514', CONSTRAINT = 'ck_platform_policy_hold_current_reservation';
           END IF;
           RETURN NEW;
@@ -1140,6 +1163,8 @@ const FUNCTIONS = {
     'reject_platform_policy_apply_reservation_mutation()',
     'reject_platform_policy_proof_mutation()',
     'reject_provider_host_request_receipt_mutation()',
+    'require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)',
+    'retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)',
   ],
   knowledge: [
     'reject_knowledge_revision_mutation()',
@@ -1215,6 +1240,25 @@ const OWNER_ONLY_OBJECTS = {
   },
 };
 
+const CROSS_SCHEMA_FUNCTIONS = {
+  environment: [
+    {
+      signature: 'require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)',
+      owner: 'agentweaver-id-p1-postgres-migration',
+      securityDefiner: true,
+      searchPath: 'pg_catalog, pg_temp',
+      grantees: ['agentweaver-id-projects-config', 'agentweaver-id-projects-config-migration'],
+    },
+    {
+      signature: 'retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)',
+      owner: 'agentweaver-id-p1-postgres-migration',
+      securityDefiner: true,
+      searchPath: 'pg_catalog, pg_temp',
+      grantees: ['agentweaver-id-projects-config-migration'],
+    },
+  ],
+};
+
 /** Builds the complete ordered role, schema, table, and sequence grant description. */
 export function buildP1PostgresPlan(targetName = 'agentweaver') {
   const target = p1PostgresTarget(targetName);
@@ -1260,6 +1304,7 @@ export function buildP1PostgresPlan(targetName = 'agentweaver') {
         signature.startsWith('issue_p1_project(') ||
         signature.startsWith('read_p1_project('),
     })),
+    ...(CROSS_SCHEMA_FUNCTIONS[schema] ? { crossSchemaFunctions: CROSS_SCHEMA_FUNCTIONS[schema] } : {}),
   }));
   return {
     formatVersion: 1,
@@ -1282,7 +1327,7 @@ export function buildP1PostgresPlan(targetName = 'agentweaver') {
     // 051 adds immutable native-child rebind receipts; 052 indexes accepted_runs(tenant_id, run_id, project_id).
     coreVersions: [...Array.from({ length: 16 }, (_, index) => index + 1), 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53],
     // Bind each owner migration catalog into the reviewed plan hash.
-    environmentVersions: Array.from({ length: 18 }, (_, index) => index + 1),
+    environmentVersions: Array.from({ length: 19 }, (_, index) => index + 1),
     eventsVersions: Array.from({ length: 13 }, (_, index) => index + 1),
     executionRequirements: [
       'Exact reviewed source and actual Core merge are present in the current base.',

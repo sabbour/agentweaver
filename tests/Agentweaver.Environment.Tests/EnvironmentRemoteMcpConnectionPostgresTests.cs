@@ -121,9 +121,14 @@ public sealed class EnvironmentRemoteMcpConnectionPostgresTests(EnvironmentPostg
             GRANT SELECT, INSERT ON environment.remote_mcp_connection_configurations TO {RuntimeRole};
             GRANT SELECT, INSERT ON environment.remote_mcp_catalog_snapshots TO {RuntimeRole};
             GRANT SELECT, INSERT ON environment.remote_mcp_connection_idempotency TO {RuntimeRole};
-            GRANT SELECT ON environment.platform_policy_apply_reservations TO {RuntimeRole};
-            GRANT SELECT ON environment.platform_policy_proof_holds TO {RuntimeRole};
-            GRANT SELECT ON environment.platform_policy_proof_receipts TO {RuntimeRole};
+            GRANT SELECT, INSERT ON environment.platform_policy_apply_reservations TO {RuntimeRole};
+            GRANT SELECT, INSERT ON environment.platform_policy_proof_holds TO {RuntimeRole};
+            GRANT SELECT, INSERT ON environment.platform_policy_proof_receipts TO {RuntimeRole};
+            GRANT SELECT, UPDATE ON environment.platform_policy_coordination TO {RuntimeRole};
+            GRANT SELECT, INSERT, UPDATE ON environment.platform_policy_freezes TO {RuntimeRole};
+            GRANT SELECT, INSERT, UPDATE ON environment.platform_policy_target_generations TO {RuntimeRole};
+            GRANT SELECT, INSERT, UPDATE, DELETE ON environment.platform_policy_active_claims TO {RuntimeRole};
+            GRANT SELECT, INSERT, UPDATE ON environment.platform_policy_abort_handoffs TO {RuntimeRole};
             GRANT SELECT, INSERT ON environment.provider_host_request_receipts TO {RuntimeRole};
             GRANT SELECT, INSERT ON environment.sandbox_owner_mappings TO {RuntimeRole};
             GRANT SELECT, INSERT ON environment.sandbox_egress_flows_attributed TO {RuntimeRole};
@@ -152,21 +157,14 @@ public sealed class EnvironmentRemoteMcpConnectionPostgresTests(EnvironmentPostg
                 "runtime-object-uid",
                 "1",
                 reservationPolicy);
-            var deniedReservationInsert = await Assert.ThrowsAsync<PlatformEgressApplyReservationException>(() =>
-                reservationStore.ReserveAsync(reservationRequest, CancellationToken.None));
-            Assert.Equal("policy_fence_unavailable", deniedReservationInsert.Code);
-            var directInsertDenied = await Assert.ThrowsAsync<PostgresException>(() =>
+            var insertedReservation = await reservationStore.ReserveAsync(reservationRequest, CancellationToken.None);
+            Assert.False(insertedReservation.Replayed);
+            Assert.Equal(reservationRequest.TargetId, insertedReservation.TargetId);
+            var updateDenied = await Assert.ThrowsAsync<PostgresException>(() =>
                 ExecuteSqlAsync(
                     runtimeDataSource,
-                    """
-                    INSERT INTO environment.platform_policy_apply_reservations
-                    (reservation_id, target_id, idempotency_key, request_fingerprint, source_epoch, generation,
-                     source_id, source_revision, source_hash, intent_hash, object_uid, resource_version,
-                     provider_request_json, created_at)
-                    VALUES ('00000000-0000-0000-0000-000000000001', 't', 'k', repeat('a', 64), 1, 1,
-                            's', 1, repeat('b', 64), repeat('c', 64), 'u', '1', '{}'::jsonb, NOW())
-                    """));
-            Assert.Equal("42501", directInsertDenied.SqlState);
+                    "UPDATE environment.platform_policy_apply_reservations SET resource_version = '2'"));
+            Assert.Equal("42501", updateDenied.SqlState);
             await using (var selectCmd = runtimeDataSource.CreateCommand(
                 "SELECT count(*) FROM environment.platform_policy_apply_reservations"))
             {
@@ -263,23 +261,17 @@ public sealed class EnvironmentRemoteMcpConnectionPostgresTests(EnvironmentPostg
 
             await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(runtimeDataSource);
 
-            var setRole = "env_set_" + Guid.NewGuid().ToString("N");
-            await ExecuteSqlAsync(fixture.DataSource, $"""
-                CREATE ROLE {setRole} NOLOGIN;
-                GRANT INSERT ON environment.platform_policy_proof_holds TO {setRole};
-                GRANT {setRole} TO {RuntimeRole} WITH INHERIT FALSE, SET TRUE;
-                """);
+            await ExecuteSqlAsync(fixture.DataSource,
+                $"GRANT DELETE ON environment.platform_policy_proof_holds TO {RuntimeRole}");
             try
             {
-                var hiddenInsertError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
                     EnvironmentMigrator.VerifyRuntimeAuthorityAsync(runtimeDataSource));
-                Assert.Contains("platform_policy_proof_holds", hiddenInsertError.Message);
             }
             finally
             {
-                await ExecuteSqlAsync(fixture.DataSource, $"REVOKE {setRole} FROM {RuntimeRole}");
-                await ExecuteSqlAsync(fixture.DataSource, $"REVOKE ALL ON environment.platform_policy_proof_holds FROM {setRole}");
-                await ExecuteSqlAsync(fixture.DataSource, $"DROP ROLE {setRole}");
+                await ExecuteSqlAsync(fixture.DataSource,
+                    $"REVOKE DELETE ON environment.platform_policy_proof_holds FROM {RuntimeRole}");
             }
         }
         finally

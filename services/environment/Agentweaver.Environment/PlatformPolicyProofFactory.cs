@@ -16,7 +16,10 @@ public sealed class PlatformPolicyProofFactory : IDisposable
         NpgsqlDataSource dataSource,
         CiliumEgressProviderOptions providerOptions,
         CiliumPlatformEgressOptions options,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        PlatformPolicyRoleIdentity? readerIdentity = null,
+        PlatformPolicyRoleIdentity? writerIdentity = null,
+        KubernetesSelfSubjectReviewClient? workerIdentityCheck = null)
     {
         reader = new HttpClient(KubernetesServiceAccountHandler.Create(readerTokenFile, ca))
         {
@@ -32,11 +35,26 @@ public sealed class PlatformPolicyProofFactory : IDisposable
             writer = createdWriter;
             resourceStore = new KubernetesCiliumPolicyResourceStore(writer);
             var reservations = new PlatformEgressApplyReservationStore(dataSource, timeProvider);
+            var inventoryReader = new KubernetesPlatformPolicyInventoryReader(reader);
+            var egressProvider = new CiliumPlatformEgressProvider(
+                resourceStore, providerOptions, options, timeProvider, reservations);
+            var proofStore = new PlatformPolicyProofStore(dataSource, timeProvider);
+            var readerPeer = new LocalPlatformPolicyReaderPeer(
+                inventoryReader,
+                readerIdentity is null ? null : new KubernetesSelfSubjectReviewClient(reader, readerIdentity));
+            var writerPeer = new LocalPlatformPolicyWriterPeer(
+                egressProvider,
+                resourceStore,
+                writerIdentity is null ? null : new KubernetesSelfSubjectReviewClient(writer, writerIdentity),
+                proofStore);
             Coordinator = new PlatformPolicyProofCoordinator(
-                new KubernetesPlatformPolicyInventoryReader(reader),
-                new CiliumPlatformEgressProvider(resourceStore, providerOptions, options, timeProvider, reservations),
-                new PlatformPolicyProofStore(dataSource, timeProvider),
-                timeProvider);
+                inventoryReader,
+                egressProvider,
+                proofStore,
+                timeProvider,
+                readerPeer,
+                writerPeer,
+                workerIdentityCheck);
         }
         catch
         {
@@ -56,7 +74,32 @@ public sealed class PlatformPolicyProofFactory : IDisposable
         NpgsqlDataSource dataSource,
         CiliumEgressProviderOptions providerOptions,
         CiliumPlatformEgressOptions options,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider) =>
+        CreateWithIdentities(
+            apiAddress,
+            clusterCaCertificate,
+            readerTokenFile,
+            writerTokenFile,
+            dataSource,
+            providerOptions,
+            options,
+            timeProvider,
+            readerIdentity: null,
+            writerIdentity: null,
+            workerIdentityCheck: null);
+
+    internal static PlatformPolicyProofFactory CreateWithIdentities(
+        string apiAddress,
+        byte[] clusterCaCertificate,
+        string readerTokenFile,
+        string writerTokenFile,
+        NpgsqlDataSource dataSource,
+        CiliumEgressProviderOptions providerOptions,
+        CiliumPlatformEgressOptions options,
+        TimeProvider timeProvider,
+        PlatformPolicyRoleIdentity? readerIdentity,
+        PlatformPolicyRoleIdentity? writerIdentity,
+        KubernetesSelfSubjectReviewClient? workerIdentityCheck)
     {
         var origin = PlatformPolicyProofCoordinator.RequireProofOrigin(
             Uri.TryCreate(apiAddress, UriKind.Absolute, out var address) ? address : null);
@@ -74,9 +117,16 @@ public sealed class PlatformPolicyProofFactory : IDisposable
             throw new PlatformPolicyProofException(
                 "policy_fence_unavailable", "The policy reader and writer token file paths are invalid.");
         }
+        if (readerIdentity is not null && writerIdentity is not null &&
+            string.Equals(readerIdentity.ExpectedUsername, writerIdentity.ExpectedUsername, StringComparison.Ordinal))
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_conflict", "The policy reader and writer must use distinct service accounts.");
+        }
         return new PlatformPolicyProofFactory(
             origin, clusterCaCertificate.ToArray(), readerTokenFile, writerTokenFile,
-            dataSource, providerOptions, options, timeProvider);
+            dataSource, providerOptions, options, timeProvider,
+            readerIdentity, writerIdentity, workerIdentityCheck);
     }
 
     internal Task<CiliumNetworkPolicyDocument?> ReadWriterAsync(

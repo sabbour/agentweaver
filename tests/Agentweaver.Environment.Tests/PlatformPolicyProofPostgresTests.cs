@@ -54,7 +54,7 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
 
         var first = await store.PersistReceiptAsync(receipt, CancellationToken.None);
         var replay = await store.PersistReceiptAsync(receipt, CancellationToken.None);
-        var read = await store.ReadCurrentReceiptAsync(hold.TargetId, hold.HoldId, CancellationToken.None);
+        var read = await store.ReadHistoricalReceiptAsync(hold.TargetId, hold.HoldId, CancellationToken.None);
 
         Assert.False(first.Replayed);
         Assert.True(replay.Replayed);
@@ -122,11 +122,13 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
 
         var second = await store.AcquireHoldAsync(secondHold, CancellationToken.None);
         await store.PersistReceiptAsync(Receipt(second), CancellationToken.None);
-        await store.RequireAllTargetsAsync(
-            firstHold.RegistryRevision,
-            firstHold.PreparationId,
-            [firstHold.TargetId, secondHold.TargetId],
-            CancellationToken.None);
+        var migrated = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            store.RequireAllTargetsAsync(
+                firstHold.RegistryRevision,
+                firstHold.PreparationId,
+                [firstHold.TargetId, secondHold.TargetId],
+                CancellationToken.None));
+        Assert.Equal("policy_fence_unavailable", migrated.Code);
 
         var stale = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             store.RequireAllTargetsAsync(
@@ -335,9 +337,10 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
             SourceId = preparation.SourceId,
             SourceHash = preparation.SourceHash,
             IntentHash = reservation.Policy.IntentHash,
+            CompilerId = preparation.CompilerId,
             PolicyGeneration = reservation.Generation,
         }, CancellationToken.None);
-        var saved = await proof.ReadCurrentReceiptAsync(target, frozen.HoldId, CancellationToken.None);
+        var saved = await proof.ReadHistoricalReceiptAsync(target, frozen.HoldId, CancellationToken.None);
         foreach (var changed in mutations)
             await RejectAsync(changed);
         var equal = reservation with
@@ -348,11 +351,12 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
                 Destinations = reservation.Policy.Destinations.ToArray().ToImmutableArray(),
             },
         };
-        var replay = await coordinator.ProveAsync(preparation, frozen, equal, CancellationToken.None);
-        Assert.True(replay.Replayed);
-        Assert.Equal(receipt.ReceiptId, replay.ReceiptId);
-        Assert.Equal(saved?.SnapshotJson, (await proof.ReadCurrentReceiptAsync(target, frozen.HoldId, CancellationToken.None))?.SnapshotJson);
-        Assert.Equal(0, api.Calls);
+        var noCurrentReplay = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            coordinator.ProveAsync(preparation, frozen, equal, CancellationToken.None));
+        Assert.Equal("policy_inventory_unavailable", noCurrentReplay.Code);
+        Assert.Equal(saved?.SnapshotJson, (await proof.ReadHistoricalReceiptAsync(
+            target, frozen.HoldId, CancellationToken.None))?.SnapshotJson);
+        Assert.True(api.Calls > 0);
         Assert.True((await proof.AcquireHoldAsync(request, CancellationToken.None)).Replayed);
     }
 
@@ -466,7 +470,7 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
             PostWriteResourceVersion = "42",
             SnapshotJson = HistoricalSnapshotJson,
         }, CancellationToken.None);
-        var saved = await proof.ReadCurrentReceiptAsync(target, frozen.HoldId, CancellationToken.None);
+        var saved = await proof.ReadHistoricalReceiptAsync(target, frozen.HoldId, CancellationToken.None);
         Assert.NotNull(saved);
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse(HistoricalSnapshotJson), JsonNode.Parse(saved.SnapshotJson)));
         foreach (var address in new[] { "https://legacy.test/base", "https://legacy.test/base/" })
@@ -491,7 +495,7 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
         var conflict = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             rootCoordinator.ProveAsync(preparation, frozen, reservation, CancellationToken.None));
         Assert.Equal("policy_fence_conflict", conflict.Code);
-        Assert.Equal(saved, await proof.ReadCurrentReceiptAsync(target, frozen.HoldId, CancellationToken.None));
+        Assert.Equal(saved, await proof.ReadHistoricalReceiptAsync(target, frozen.HoldId, CancellationToken.None));
         Assert.True((await proof.AcquireHoldAsync(request, CancellationToken.None)).Replayed);
         Assert.Equal(0, api.Calls);
     }
@@ -551,7 +555,9 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
         var bound = await proof.AcquireHoldAsync(
             firstHold with { ReservationId = second.ReservationId }, CancellationToken.None);
         await proof.PersistReceiptAsync(Receipt(bound), CancellationToken.None);
-        await proof.RequireAllTargetsAsync(bound.RegistryRevision, bound.PreparationId, [target], CancellationToken.None);
+        var legacy = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            proof.RequireAllTargetsAsync(bound.RegistryRevision, bound.PreparationId, [target], CancellationToken.None));
+        Assert.Equal("policy_fence_unavailable", legacy.Code);
         Assert.Equal(second.ReservationId, (await reservations.ReserveAsync(newer, CancellationToken.None)).ReservationId);
         var oldReplay = await Assert.ThrowsAsync<PlatformEgressApplyReservationException>(() =>
             reservations.ReserveAsync(Request(target, "initial", 1), CancellationToken.None));
@@ -584,6 +590,9 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
             GRANT USAGE ON SCHEMA environment TO "{role}";
             GRANT SELECT, INSERT ON environment.platform_policy_apply_reservations,
                 environment.platform_policy_proof_holds TO "{role}";
+            GRANT SELECT ON environment.platform_policy_active_claims,
+                environment.platform_policy_abort_handoffs,
+                environment.platform_policy_freezes TO "{role}";
             REVOKE EXECUTE ON FUNCTION environment.enforce_platform_policy_reservation_hold_fence(),
                 environment.enforce_platform_policy_hold_reservation_fence(),
                 environment.enforce_platform_policy_apply_reservation_identity() FROM PUBLIC;
@@ -693,6 +702,9 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
             GRANT USAGE ON SCHEMA environment TO "{role}";
             GRANT SELECT, INSERT ON environment.platform_policy_apply_reservations,
                 environment.platform_policy_proof_holds TO "{role}";
+            GRANT SELECT ON environment.platform_policy_active_claims,
+                environment.platform_policy_abort_handoffs,
+                environment.platform_policy_freezes TO "{role}";
             """))
             await setup.ExecuteNonQueryAsync();
         await using var waitingDataSource = fixture.CreateDataSource(application);
@@ -747,6 +759,9 @@ public sealed partial class PlatformPolicyProofPostgresTests(EnvironmentPostgres
             GRANT USAGE ON SCHEMA environment TO "{role}";
             GRANT SELECT, INSERT ON environment.platform_policy_apply_reservations,
                 environment.platform_policy_proof_holds TO "{role}";
+            GRANT SELECT ON environment.platform_policy_active_claims,
+                environment.platform_policy_abort_handoffs,
+                environment.platform_policy_freezes TO "{role}";
             """))
             await setup.ExecuteNonQueryAsync();
         await using var winnerConnection = await fixture.DataSource.OpenConnectionAsync();

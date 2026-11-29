@@ -153,37 +153,63 @@ An extra exact grant in an ordinary input such as `agenthost-model-egress`
 blocks the proof.
 
 The optional proof RBAC is under
-`deploy/k8s/rbac/platform-egress-proof/`. It gives the Environment reader only
-the three policy list operations and `get` on namespace `agentweaver`. It gives
-a separate writer service account only `get` and `update` on
+`deploy/k8s/rbac/platform-egress-proof/`. It creates the
+`environment-platform-policy-reader` ServiceAccount with only the three policy
+list operations, `get` on namespace `agentweaver`, and named `get` on
+`CiliumNetworkPolicy/agenthost-platform-egress`. It gives the separate
+`environment-platform-egress-writer` ServiceAccount only `get` and `update` on
 `CiliumNetworkPolicy/agenthost-platform-egress`. The validating admission
-policy denies other policy mutations during a sealed epoch. The bundle is not
-part of the default Kustomize apply set.
+policy protects relevant namespaces, Pod and `CiliumEndpoint` labels, policy
+resources, custom resource definitions, and the admission policy and binding
+during a sealed epoch. The bundle is not part of the default Kustomize apply set.
+
+The reader, writer, and isolated preparation worker run in three separate Pods,
+each with its own ServiceAccount, short-lived projected token, and Kubernetes
+`SelfSubjectReview` check before proof work and after token rotation. The
+worker calls the reader and writer over mutual TLS using two private calls
+(`Read evidence` and `Apply saved operation`). At the receipt boundary,
+`EvaluateForReceipt` requires a universal Kubernetes `NetworkPolicy` egress
+default-deny witness (`podSelector: {}`, explicit `Egress` in `policyTypes`, and
+no egress allow rules) without subtracting unaccepted Cilium denies. Reserved
+writes and abort-handoff markers use `PlatformPolicyDocumentGuard` to preserve
+metadata outside the render, and cross-schema `SECURITY DEFINER` routines
+(`environment.require_current_platform_policy_receipts` and
+`environment.retire_platform_policy_claims_on_commit`) fence and retire active
+claims atomically with a guarded Projects commit.
 
 ```mermaid
 sequenceDiagram
-    participant E as Environment proof coordinator
+    participant E as Preparation worker
     participant DB as Environment PostgreSQL
+    participant R as Policy reader Pod
+    participant W as Policy writer Pod
     participant K as Kubernetes API
     participant V as Full policy-set evaluator
     E->>DB: Persist provider reservation
     DB-->>E: Current reservation
-    E->>E: Check one HTTPS root origin for reader and writer
+    E->>E: Verify worker, reader, and writer projected identities
     E->>DB: Compare complete reservation and acquire hold under target lock
     DB-->>E: Saved current reservation and durable hold
-    E->>K: List all namespaced and cluster policies
-    K-->>E: Paged raw inventories and list resourceVersions
+    E->>R: Read evidence through the one private read call
+    R->>K: Paged raw inventory and independent named GET
+    K-->>R: Namespace UID, inventories, and named object
+    R-->>E: Exact bounded evidence
     E->>V: Substitute the exact System-only render
     V-->>E: Safe candidate or coded failure
     E->>E: Check serialized current and candidate snapshot sizes
-    E->>K: Reserved UID and resourceVersion PUT
-    K-->>E: Reserved write result
-    E->>K: Independent named GET and full inventory
-    K-->>E: Observed object and complete snapshot
+    E->>DB: Pin pre-write, request, and expected readback digests
+    E->>W: Apply the saved operation through the one private apply call
+    W->>K: Validate and send the reserved UID and resourceVersion PUT
+    K-->>W: Reserved write result or conflict
+    W-->>E: Bounded saved-operation result
+    E->>R: Independent readback through the same read call
+    R->>K: Named GET and complete fresh inventory
+    K-->>R: Observed object and complete snapshot
+    R-->>E: Exact observed evidence
     E->>V: Evaluate the observed combined set
     V-->>E: Safe observed set or coded failure
     E->>E: Check serialized observed snapshot size
-    E->>DB: Insert immutable per-target receipt and snapshot
+    E->>DB: Insert immutable per-target receipt and snapshot only for active freeze evidence
     DB-->>E: Durable current receipt
     Note over E,K: An inventory, readback, or epoch conflict creates no successful receipt
 ```

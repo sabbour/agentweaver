@@ -135,8 +135,22 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
     }
 
     /// <summary>Applies only the immutable request and Kubernetes object fence saved in a reservation.</summary>
-    public async Task<PlatformEgressStatus> ApplyReservedAsync(
+    public Task<PlatformEgressStatus> ApplyReservedAsync(
         PlatformEgressApplyReservation reservation,
+        CancellationToken cancellationToken) =>
+        ApplyReservedCoreAsync(reservation, validatedBytes: null, rawStore: null, cancellationToken);
+
+    internal Task<PlatformEgressStatus> ApplyReservedBytesAsync(
+        PlatformEgressApplyReservation reservation,
+        byte[] validatedBytes,
+        KubernetesCiliumPolicyResourceStore rawStore,
+        CancellationToken cancellationToken) =>
+        ApplyReservedCoreAsync(reservation, validatedBytes, rawStore, cancellationToken);
+
+    private async Task<PlatformEgressStatus> ApplyReservedCoreAsync(
+        PlatformEgressApplyReservation reservation,
+        byte[]? validatedBytes,
+        KubernetesCiliumPolicyResourceStore? rawStore,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(reservation);
@@ -243,11 +257,17 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
                     ResourceVersion = reservation.ResourceVersion,
                 },
             };
-            var replaced = Normalize(await _store.ReplaceAsync(
-                desired,
-                reservation.ObjectUid,
-                reservation.ResourceVersion,
-                cancellationToken).ConfigureAwait(false))!;
+            var replaced = Normalize(validatedBytes is not null && rawStore is not null
+                ? await rawStore.ReplaceRawBytesAsync(
+                    _options.Namespace,
+                    PolicyName,
+                    validatedBytes,
+                    cancellationToken).ConfigureAwait(false)
+                : await _store.ReplaceAsync(
+                    desired,
+                    reservation.ObjectUid,
+                    reservation.ResourceVersion,
+                    cancellationToken).ConfigureAwait(false))!;
             var status = Observe(replaced);
             return status.Matches(policy.IntentHash, policy.SourceHash) &&
                 ReadSourceEpoch(replaced) == reservation.SourceEpoch &&
@@ -323,12 +343,13 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
     internal CiliumNetworkPolicyDocument RenderForProof(
         CiliumNetworkPolicyDocument current,
         PlatformEgressPolicy policy,
-        long sourceEpoch)
+        long sourceEpoch,
+        string? clearAbortMarker = null)
     {
         if (!IsValidPolicy(policy))
             throw new CiliumPolicyException(
                 "invalid_apply_reservation", "The proof candidate policy is invalid.");
-        var rendered = Render(current, policy, sourceEpoch);
+        var rendered = Render(current, policy, sourceEpoch, clearAbortMarker);
         if (string.IsNullOrWhiteSpace(current.Metadata.Uid) ||
             string.IsNullOrWhiteSpace(current.Metadata.ResourceVersion))
             throw new CiliumPolicyException(
@@ -402,7 +423,8 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
     private CiliumNetworkPolicyDocument Render(
         CiliumNetworkPolicyDocument current,
         PlatformEgressPolicy policy,
-        long? sourceEpoch = null)
+        long? sourceEpoch = null,
+        string? clearAbortMarker = null)
     {
         var https = ImmutableArray.Create(new CiliumPortRules([new CiliumPort("443", "TCP")]));
         var hosts = policy.Destinations.Select(destination => destination.Host).ToImmutableArray();
@@ -434,6 +456,12 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
         ]);
         if (sourceEpoch is { } epoch)
             annotations = annotations.SetItem(SourceEpochAnnotation, epoch.ToString(CultureInfo.InvariantCulture));
+        if (clearAbortMarker is not null &&
+            annotations.TryGetValue(PlatformPolicyDocumentGuard.AbortHandoffAnnotation, out var existingMarker) &&
+            string.Equals(existingMarker, clearAbortMarker, StringComparison.Ordinal))
+        {
+            annotations = annotations.Remove(PlatformPolicyDocumentGuard.AbortHandoffAnnotation);
+        }
         return current with
         {
             Metadata = current.Metadata with

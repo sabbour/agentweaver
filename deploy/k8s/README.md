@@ -525,18 +525,22 @@ For rollback after a separately approved installation:
 `rbac/platform-egress-proof/` is a source artifact for the reviewed sealed-epoch
 design. The default workload Kustomization does not install it.
 
-The bundle separates three authority paths:
+The bundle separates three projected Kubernetes identities:
 
-1. `environment` can list Kubernetes NetworkPolicy and namespaced and
-   cluster-wide Cilium policy collections. It can get only namespace
-   `agentweaver`.
+1. `environment-platform-policy-reader` can list Kubernetes NetworkPolicy and
+   namespaced and cluster-wide Cilium policy collections. It can get only
+   namespace `agentweaver` and the one named Cilium policy.
 2. `environment-platform-egress-writer` can get and update only
    `CiliumNetworkPolicy/agenthost-platform-egress`. It has no list, patch,
    create, or delete permission.
-3. `environment-platform-policy-sealed-epoch` denies in-scope policy mutation,
+3. `environment-platform-policy-worker` has no policy-read or policy-write
+   grant. It coordinates the two private mutual-TLS operations: one bounded
+   read operation and one saved-operation apply operation.
+
+`environment-platform-policy-sealed-epoch` denies in-scope policy mutation,
    collection deletion, namespace deletion, and policy CRD changes. Its only
    update exception is the dedicated writer's compare-and-swap update of the
-   named policy.
+   named policy or its exact abort-marker handoff.
 
 The source bundle is not an enrollment profile and does not establish that a
 cluster uses or enforces it. Do not add it to an active overlay as part of this
