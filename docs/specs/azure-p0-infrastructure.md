@@ -178,11 +178,12 @@ Neither the template nor the deployment scripts grant a person AKS Cluster
 Admin or another replacement role. They do not enable local accounts or grant
 Azure permissions at resource-group or subscription scope.
 
-AKS enables ACNS security and leaves ACNS observability disabled. This
-security-only setting supports the foundation probe's FQDN-based egress filtering; it does not
-establish a deployed FQDN policy or prove enforcement. Runtime Kubernetes must
-be 1.29 or later. The template leaves `kubernetesVersion` empty so AKS selects
-its currently supported default instead of pinning an older release.
+AKS enables Advanced Container Networking Services (ACNS) security to support
+the foundation probe's filtering by fully qualified domain name (FQDN).
+The security-only setting does not establish that an FQDN policy is deployed
+or prove that it enforces traffic rules. ACNS observability defaults to `off`.
+Runtime Kubernetes must be 1.29 or later. The template leaves
+`kubernetesVersion` empty so AKS selects its supported default.
 
 ACNS has per-node/hour charges with a cluster-wide effect, and security-only is
 not documented as free. This is a source-only setting: no cluster was changed
@@ -227,6 +228,47 @@ client ID.
 These definitions support private Logs queries and authenticated telemetry ingestion.
 They do not prove actual role propagation, token exchange, private connectivity, or complete executable permission coverage.
 No live grant occurred.
+
+### Per-run AgentHost egress audit
+
+Platform installation enables or adopts the AKS Azure Monitor add-on
+(Container Insights) with managed identity and the install Log Analytics
+workspace, subject to the [canary-region exception](../../infra/bicep/README.md#canary-region-clusters).
+The add-on stays enabled when flow collection is `off`.
+With collection enabled, ACNS forwards AgentHost flow logs to
+`ContainerNetworkLogs` in that workspace. Environment has Log Analytics
+Reader access at that workspace scope. The
+[collector](../../deploy/k8s/README.md#agenthost-egress-audit) selects
+`agentweaver.io/workload=agenthost` in the `agentweaver` namespace and
+aggregates by source labels. `denied` collects dropped flows; `allowed`
+collects dropped and forwarded flows. Collection needs Cilium and AKS
+Kubernetes 1.36 or later.
+
+The AgentSandbox provider sets the workload label and
+`agentweaver.dev/sandbox-owner` on the AgentHost pod template. The owner
+label contains the same fingerprint that
+[Environment stores](../architecture/environment-egress.md#sandbox-egress-audit-persistence)
+with the tenant, project, run, and Environment IDs before provisioning.
+The exact-source acceptance commit includes the Environment reader that passes
+the source owner fingerprint as `WorkloadRef` to `AppendFlowAsync`. The store
+attributes the observation by exact match. A missing or unmatched fingerprint
+leaves the observation unattributed and out of run results.
+
+The collector requests `source.labels`. Attribution still needs evidence
+from real AgentHost `ContainerNetworkLogs` rows: where the owner label
+appears and whether aggregation keeps different owners separate. The
+deployment smoke pod tests connection denial with a synthetic owner label.
+The current Environment source has no reader that converts these rows into
+observations.
+
+For live acceptance, use the same enabled audit mode for foundation forwarding
+and for the [exact-source workload deployment](../../releases/README.md#deploy-an-exact-v1-source-commit)
+with `npm run azure:deploy-from-commit` on an approved AKS target. Use the native CLI
+[`agentweaver run egress RUN_ID`](../guide/manage-agenthost-egress.md#read-one-page)
+to confirm that an observed Log Analytics flow appears under its own run and
+not under another run. For the other run, follow `nextCursor` until it is
+`null` before concluding the flow is absent. Do not use k3s diagnostics
+for acceptance.
 
 ## Application Routing
 
