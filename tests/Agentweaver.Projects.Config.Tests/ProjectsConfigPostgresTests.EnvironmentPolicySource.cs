@@ -86,11 +86,21 @@ public sealed partial class ProjectsConfigPostgresTests
             await ExecuteOwnerSqlAsync(
                 $"GRANT SELECT, INSERT, UPDATE ON environment.p1_creation_links TO \"{runtimeRole}\"");
             await ExecuteOwnerSqlAsync(
-                $"GRANT SELECT ON environment.platform_policy_apply_reservations TO \"{runtimeRole}\"");
+                $"GRANT SELECT, INSERT ON environment.platform_policy_apply_reservations TO \"{runtimeRole}\"");
             await ExecuteOwnerSqlAsync(
-                $"GRANT SELECT ON environment.platform_policy_proof_holds TO \"{runtimeRole}\"");
+                $"GRANT SELECT, INSERT ON environment.platform_policy_proof_holds TO \"{runtimeRole}\"");
             await ExecuteOwnerSqlAsync(
-                $"GRANT SELECT ON environment.platform_policy_proof_receipts TO \"{runtimeRole}\"");
+                $"GRANT SELECT, INSERT ON environment.platform_policy_proof_receipts TO \"{runtimeRole}\"");
+            await ExecuteOwnerSqlAsync(
+                $"GRANT SELECT, UPDATE ON environment.platform_policy_coordination TO \"{runtimeRole}\"");
+            await ExecuteOwnerSqlAsync(
+                $"GRANT SELECT, INSERT, UPDATE ON environment.platform_policy_freezes TO \"{runtimeRole}\"");
+            await ExecuteOwnerSqlAsync(
+                $"GRANT SELECT, INSERT, UPDATE ON environment.platform_policy_target_generations TO \"{runtimeRole}\"");
+            await ExecuteOwnerSqlAsync(
+                $"GRANT SELECT, INSERT, UPDATE, DELETE ON environment.platform_policy_active_claims TO \"{runtimeRole}\"");
+            await ExecuteOwnerSqlAsync(
+                $"GRANT SELECT, INSERT, UPDATE ON environment.platform_policy_abort_handoffs TO \"{runtimeRole}\"");
             await ExecuteOwnerSqlAsync(
                 $"GRANT SELECT, INSERT ON environment.provider_host_request_receipts TO \"{runtimeRole}\"");
             await ExecuteOwnerSqlAsync(
