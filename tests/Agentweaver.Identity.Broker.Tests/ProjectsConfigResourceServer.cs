@@ -444,6 +444,7 @@ internal sealed class ProjectsConfigResourceServer : IAsyncDisposable
             $"GRANT SELECT, INSERT, UPDATE ON projects_config.hosted_model_reasoning_catalog TO \"{runtimeRole}\"",
             $"GRANT SELECT, INSERT, UPDATE ON projects_config.model_providers TO \"{runtimeRole}\"",
             $"GRANT SELECT, INSERT ON projects_config.model_provider_revisions TO \"{runtimeRole}\"",
+            $"GRANT SELECT, INSERT, UPDATE ON projects_config.model_provider_removals TO \"{runtimeRole}\"",
             $"GRANT SELECT, INSERT ON projects_config.model_provider_reference_reservations TO \"{runtimeRole}\"",
             $"GRANT SELECT, INSERT ON projects_config.model_provider_credential_operations TO \"{runtimeRole}\"",
             $"GRANT SELECT, INSERT ON projects_config.model_provider_credential_preflights TO \"{runtimeRole}\"",

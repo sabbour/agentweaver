@@ -32,6 +32,7 @@ public sealed partial class ProjectsConfigPostgresTests(ProjectsConfigPostgresFi
         {
             base.Customize(modelBuilder, context);
             modelBuilder.Entity<ModelProviderDraftHeadRecord>().Ignore("WriteTransactionId");
+            modelBuilder.Entity<ModelProviderDraftHeadRecord>().Ignore("RemovalFence");
             modelBuilder.Entity<ModelProviderDraftRevisionRecord>().Ignore("WriteTransactionId");
         }
     }
@@ -680,6 +681,7 @@ public sealed partial class ProjectsConfigPostgresTests(ProjectsConfigPostgresFi
             .UseNpgsql(fixture.MigrationDataSource, npgsql => npgsql.MigrationsHistoryTable(
                 "__ef_migrations_history", ProjectsConfigDbContext.Schema)).Options;
         await RemoveLegacySkillAdmissionFenceAsync();
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE IF EXISTS projects_config.model_provider_removals;");
         await ProjectsConfigMigrator.MigrateAsync(fixture.MigrationDataSource, migrationOptions);
         await using var reopened = CreateDbContext();
         var persisted = await reopened.RunSelections.AsNoTracking()
@@ -4716,6 +4718,27 @@ public sealed class ProjectsConfigPostgresFixture : IAsyncLifetime
                          platform_skills_policy_sha256, updated_at)
                     VALUES (1, 'Open', 1, 1, NULL, NULL, now())
                     ON CONFLICT (id) DO NOTHING;
+                    CREATE TABLE IF NOT EXISTS projects_config.model_provider_removals (
+                        operation_id uuid NOT NULL,
+                        provider_id character varying(128) NOT NULL,
+                        scope character varying(16) NOT NULL,
+                        project_id character varying(32),
+                        expected_revision bigint NOT NULL,
+                        tenant_id character varying(256) NOT NULL,
+                        issuer character varying(2048) NOT NULL,
+                        actor_id character varying(256) NOT NULL,
+                        request_fingerprint character varying(64) NOT NULL,
+                        intent_fingerprint character varying(64) NOT NULL,
+                        configuration_hash character varying(64) NOT NULL,
+                        credential_slot_id uuid,
+                        state character varying(16) NOT NULL,
+                        accepted_at timestamp with time zone NOT NULL,
+                        completed_at timestamp with time zone,
+                        receipt_outcome character varying(16),
+                        receipt_credential_slot_id uuid,
+                        receipt_credential_revision bigint,
+                        CONSTRAINT PK_model_provider_removals PRIMARY KEY (operation_id)
+                    );
                     """,
                     connection);
                 await ensureFence.ExecuteNonQueryAsync();
