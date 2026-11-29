@@ -448,10 +448,18 @@ try
         {
             // P1 schemas remain operator-owned until handover; the inventory rejects unplanned tables, views, and sequences.
             var runtimeOid = principals.Single(item => item.Role == service.Role).Oid;
+            uint[]? crossSchemaGranteeOids = null;
+            if (service.CrossSchemaFunctions.Length > 0)
+            {
+                var granteeNames = service.CrossSchemaFunctions.SelectMany(fn => fn.Grantees).Distinct(StringComparer.Ordinal).ToArray();
+                crossSchemaGranteeOids = await ReadJsonAsync<uint[]>(connection, null,
+                    "SELECT COALESCE(jsonb_agg(oid::bigint), '[]'::jsonb)::text FROM pg_catalog.pg_roles WHERE rolname = ANY(@roles)",
+                    cancellationToken, new NpgsqlParameter("roles", granteeNames));
+            }
             InitializerChecks.AssertServiceSchemaAcl(service,
                 await ReadJsonAsync<SchemaAclState>(connection, null, InitializerChecks.SchemaAclQuery, cancellationToken,
                     new NpgsqlParameter("schema", service.Schema)),
-                operatorOid, runtimeOid);
+                operatorOid, runtimeOid, crossSchemaGranteeOids: crossSchemaGranteeOids);
             InitializerChecks.AssertRelationsWithinPlan(service,
                 await ReadRelationsAsync(connection, null, service, true, cancellationToken), plan.Target.OperatorName);
             var planned = PlannedVersions(service);
@@ -979,6 +987,7 @@ static async Task AssertFunctionGrantsAsync(NpgsqlConnection connection, NpgsqlT
         SELECT coalesce(jsonb_agg(jsonb_build_object(
           'oid', p.oid, 'signature', required.signature, 'ownerOid', p.proowner,
           'runtimeCanExecute', pg_catalog.has_function_privilege(@role, p.oid, 'EXECUTE'),
+          'securityDefiner', p.prosecdef, 'config', p.proconfig,
           'grants', (SELECT coalesce(jsonb_agg(jsonb_build_object(
             'grantor', a.grantor, 'grantee', a.grantee,
             'privilege', a.privilege_type, 'grantable', a.is_grantable)
@@ -990,7 +999,16 @@ static async Task AssertFunctionGrantsAsync(NpgsqlConnection connection, NpgsqlT
         """, cancellationToken, new NpgsqlParameter("role", service.Role),
         new NpgsqlParameter("schema", service.Schema),
         new NpgsqlParameter("signatures", service.Functions.Select(item => item.Signature).ToArray()));
-    InitializerChecks.AssertFunctions(service, functions, ownerOid, runtimeOid);
+    Dictionary<string, uint>? crossSchemaRoleOids = null;
+    if (service.CrossSchemaFunctions.Length > 0)
+    {
+        var granteeNames = service.CrossSchemaFunctions.SelectMany(fn => fn.Grantees).Distinct(StringComparer.Ordinal).ToArray();
+        var pairs = await ReadJsonAsync<RuntimePrincipal[]>(connection, null,
+            "SELECT COALESCE(jsonb_agg(jsonb_build_object('role', rolname, 'oid', oid::bigint, 'canLogin', rolcanlogin, 'superUser', rolsuper, 'createDb', rolcreatedb, 'createRole', rolcreaterole, 'bypassRls', rolbypassrls, 'replication', rolreplication, 'inherit', rolinherit, 'memberOf', '[]'::jsonb)), '[]'::jsonb)::text FROM pg_catalog.pg_roles WHERE rolname = ANY(@roles)",
+            cancellationToken, new NpgsqlParameter("roles", granteeNames));
+        crossSchemaRoleOids = pairs.ToDictionary(p => p.Role, p => p.Oid, StringComparer.Ordinal);
+    }
+    InitializerChecks.AssertFunctions(service, functions, ownerOid, runtimeOid, crossSchemaRoleOids: crossSchemaRoleOids);
 }
 
 // Converts one source query result to a typed contract, rejecting missing or invalid readbacks.

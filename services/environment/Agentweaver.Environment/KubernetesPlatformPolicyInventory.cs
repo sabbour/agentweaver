@@ -123,6 +123,15 @@ public sealed class KubernetesPlatformPolicyInventoryReader(HttpClient httpClien
             snapshotId);
     }
 
+    public async Task<string> GetNamespaceUidAsync(
+        string @namespace,
+        CancellationToken cancellationToken)
+    {
+        var namespacePath = $"api/v1/namespaces/{Uri.EscapeDataString(@namespace)}";
+        using var namespaceDocument = await ReadDocumentAsync(namespacePath, cancellationToken).ConfigureAwait(false);
+        return RequiredString(namespaceDocument.RootElement, "metadata", "uid");
+    }
+
     public async Task<KubernetesPlatformPolicyRecord> GetNamedAsync(
         string @namespace,
         string name,
@@ -133,6 +142,40 @@ public sealed class KubernetesPlatformPolicyInventoryReader(HttpClient httpClien
             Uri.EscapeDataString(name),
             cancellationToken).ConfigureAwait(false);
         return ReadPolicy(document.RootElement, expectedKind: "CiliumNetworkPolicy");
+    }
+
+    public async Task<KubernetesPlatformPolicyRecord?> TryGetNamedAsync(
+        string @namespace,
+        string name,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(
+            HttpMethod.Get,
+            $"apis/cilium.io/v2/namespaces/{Uri.EscapeDataString(@namespace)}/ciliumnetworkpolicies/" +
+            Uri.EscapeDataString(name));
+        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        if (response.StatusCode is HttpStatusCode.Gone or
+            HttpStatusCode.Forbidden or
+            HttpStatusCode.Unauthorized)
+            throw Failure("policy_inventory_unavailable", "Kubernetes policy inventory access is unavailable.");
+        if (response.StatusCode is >= HttpStatusCode.MultipleChoices and < HttpStatusCode.BadRequest ||
+            !response.IsSuccessStatusCode)
+            throw Failure("policy_inventory_unavailable", "Kubernetes policy inventory access failed.");
+        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        if (bytes.Length > MaxBytes)
+            throw Failure("policy_inventory_unavailable", "A Kubernetes policy response exceeds the supported bound.");
+        try
+        {
+            using var document = JsonDocument.Parse(bytes);
+            ValidateNoDuplicateProperties(document.RootElement);
+            return ReadPolicy(document.RootElement, expectedKind: "CiliumNetworkPolicy");
+        }
+        catch (JsonException)
+        {
+            throw Failure("policy_inventory_unavailable", "Kubernetes returned malformed JSON.");
+        }
     }
 
     private async Task<ListCapture> ListAsync(

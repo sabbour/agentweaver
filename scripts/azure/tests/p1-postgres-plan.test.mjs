@@ -186,9 +186,14 @@ test('DELETE grants cover source-owned rollback, cursor expiry, backlog deletion
   const deletes = buildP1PostgresPlan().services.flatMap(service =>
     service.tables.filter(table => table.privileges.includes('DELETE'))
       .map(table => `${service.schema}.${table.table}`)).sort();
-  assert.deepEqual(deletes, ['events_sessions.addressed_message_threads', 'orchestrator.backlog_dependencies',
-    'orchestrator.backlog_tasks', 'orchestrator.chief_of_staff_priority_links',
-    'orchestrator.runtime_observation_v2_cursors']);
+  assert.deepEqual(deletes, [
+    'environment.platform_policy_active_claims',
+    'events_sessions.addressed_message_threads',
+    'orchestrator.backlog_dependencies',
+    'orchestrator.backlog_tasks',
+    'orchestrator.chief_of_staff_priority_links',
+    'orchestrator.runtime_observation_v2_cursors',
+  ]);
 });
 
 test('Row locks use one column and append-only ledgers grant no UPDATE', () => {
@@ -249,7 +254,7 @@ test('Row locks use one column and append-only ledgers grant no UPDATE', () => {
   ])
     assert.deepEqual(environment.tables.find(item => item.table === table).privileges, ['SELECT', 'INSERT']);
   const reservations = environment.tables.find(table => table.table === 'platform_policy_apply_reservations');
-  assert.deepEqual(reservations.privileges, ['SELECT']);
+  assert.deepEqual(reservations.privileges, ['SELECT', 'INSERT']);
   assert.equal(reservations.mutationDenialRequired, true);
   assert.deepEqual(reservations.mutationDenialGuards.map(guard =>
     [guard.trigger, guard.function, guard.triggerType]), [
@@ -263,7 +268,7 @@ test('Row locks use one column and append-only ledgers grant no UPDATE', () => {
       item.signature === guard.function && !item.execute));
   for (const name of ['platform_policy_proof_holds', 'platform_policy_proof_receipts']) {
     const proofTable = environment.tables.find(table => table.table === name);
-    assert.deepEqual(proofTable.privileges, ['SELECT']);
+    assert.deepEqual(proofTable.privileges, ['SELECT', 'INSERT']);
     assert.equal(proofTable.mutationDenialRequired, true);
     assert.deepEqual(proofTable.mutationDenialGuards.map(guard =>
       [guard.trigger, guard.function, guard.triggerType]), [
@@ -544,7 +549,7 @@ test('Environment EF migrations map to the reviewed ordered schema versions', ()
 
   assert.deepEqual(catalog, migrationIds);
   assert.deepEqual(plan.environmentVersions, Array.from({ length: catalog.length }, (_, index) => index + 1));
-  assert.match(source, /private const int CurrentSchemaVersion = 18;/);
+  assert.match(source, /private const int CurrentSchemaVersion = 19;/);
   assert.match(source, /context\.Database\.GetMigrations\(\)/);
 });
 
@@ -560,7 +565,7 @@ test('Initializer binds exact plan versions to compiled migrator catalogs and ap
 test('Catalog inventory includes exact source functions, tables, and lock grants without setup-table grants', () => {
   // Check exact grants as well as counts; a new table must not gain broader default privileges.
   const plan = buildP1PostgresPlan();
-  assert.equal(plan.services.flatMap(service => service.tables).length, 159);
+  assert.equal(plan.services.flatMap(service => service.tables).length, 164);
   const projectsConfig = plan.services.find(service => service.schema === 'projects_config');
   const projectPolicyBaselines = projectsConfig.tables.find(table =>
     table.table === 'native_acs_project_policy_baselines');
@@ -609,8 +614,8 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
     ['chief_of_staff_priority_links', ['SELECT', 'INSERT', 'DELETE']],
   ])
     assert.deepEqual(orchestrator.tables.find(item => item.table === table).privileges, privileges);
-  assert.deepEqual(plan.services.map(service => service.functions.length), [26, 8, 4, 4, 26]);
-  assert.equal(plan.services.flatMap(service => service.functions).length, 68);
+  assert.deepEqual(plan.services.map(service => service.functions.length), [26, 10, 4, 4, 26]);
+  assert.equal(plan.services.flatMap(service => service.functions).length, 70);
   assert.deepEqual(
     orchestrator.functions.find(item => item.signature === 'guard_terminal_cleanup_recovery()'),
     { signature: 'guard_terminal_cleanup_recovery()', execute: false });
@@ -645,6 +650,14 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
     },
     {
       signature: 'reject_provider_host_request_receipt_mutation()',
+      execute: false,
+    },
+    {
+      signature: 'require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)',
+      execute: false,
+    },
+    {
+      signature: 'retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)',
       execute: false,
     },
   ]);
@@ -711,7 +724,12 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
           ]
         : owner.startsWith('orchestrator/')
           ? ['close_workflow_generation_jobs_on_cancel()']
-          : []);
+          : owner.startsWith('environment/')
+            ? [
+                'enforce_platform_policy_reservation_hold_fence()',
+                'enforce_platform_policy_hold_reservation_fence()',
+              ]
+            : []);
     assert.deepEqual([...new Set(functions)].sort(),
       plan.services[index].functions.map(item => item.signature).sort());
   }

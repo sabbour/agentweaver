@@ -19,6 +19,14 @@ public sealed record PlannedFunctionGrant(
     [property: JsonPropertyName("signature")] string Signature,
     [property: JsonPropertyName("execute")] bool Execute);
 
+/// <summary>One planned cross-schema SECURITY DEFINER function grant.</summary>
+public sealed record PlannedCrossSchemaFunctionGrant(
+    [property: JsonPropertyName("signature")] string Signature,
+    [property: JsonPropertyName("owner")] string Owner,
+    [property: JsonPropertyName("securityDefiner")] bool SecurityDefiner,
+    [property: JsonPropertyName("searchPath")] string SearchPath,
+    [property: JsonPropertyName("grantees")] string[] Grantees);
+
 /// <summary>The reviewed runtime grants and migration versions for one service schema.</summary>
 public sealed record PlannedServiceGrants(
     string PlanSha256,
@@ -29,7 +37,8 @@ public sealed record PlannedServiceGrants(
     IReadOnlyList<PlannedTableGrant> Tables,
     IReadOnlyList<PlannedFunctionGrant> Functions,
     IReadOnlyList<string> OwnerOnlyTables,
-    IReadOnlyList<string> OwnerOnlySequences);
+    IReadOnlyList<string> OwnerOnlySequences,
+    IReadOnlyList<PlannedCrossSchemaFunctionGrant>? CrossSchemaFunctions = null);
 
 /// <summary>
 /// Applies and reads back the reviewed runtime grants for a migrated P1 service schema.
@@ -135,6 +144,9 @@ public static class PlannedRuntimeGrants
         if (tables.Any(table => table.UpdateColumns is { Length: > 0 }))
             throw new InvalidOperationException(
                 $"The reviewed {service} plan has column-scoped UPDATE grants, which migration Jobs do not apply.");
+        var crossSchemaFunctions = entry.TryGetProperty("crossSchemaFunctions", out var crossSchemaElement)
+            ? crossSchemaElement.Deserialize<PlannedCrossSchemaFunctionGrant[]>(options) ?? []
+            : [];
         return new PlannedServiceGrants(
             actual,
             service,
@@ -144,7 +156,8 @@ public static class PlannedRuntimeGrants
             tables,
             entry.GetProperty("functions").Deserialize<PlannedFunctionGrant[]>(options) ?? [],
             entry.GetProperty("ownerOnlyTables").Deserialize<string[]>(options) ?? [],
-            entry.GetProperty("ownerOnlySequences").Deserialize<string[]>(options) ?? []);
+            entry.GetProperty("ownerOnlySequences").Deserialize<string[]>(options) ?? [],
+            crossSchemaFunctions);
     }
 
     /// <summary>
@@ -179,7 +192,8 @@ public static class PlannedRuntimeGrants
                 if (!TablePrivileges.Contains(privilege, StringComparer.Ordinal))
                     throw new InvalidOperationException($"The plan names an unsupported privilege on {relation}.");
             if (plan.Service == "environment" &&
-                EnvironmentReadOnlyPolicyLedgerTables.Contains(table.Table, StringComparer.Ordinal))
+                EnvironmentReadOnlyPolicyLedgerTables.Contains(table.Table, StringComparer.Ordinal) &&
+                !table.Privileges.Contains("INSERT", StringComparer.Ordinal))
             {
                 var isOwner = await ScalarAsync(connection, transaction, """
                     SELECT pg_catalog.pg_get_userbyid(c.relowner) = current_user
@@ -220,8 +234,123 @@ public static class PlannedRuntimeGrants
                 await ExecuteAsync(connection, transaction, $"GRANT EXECUTE ON FUNCTION {signature} TO {role}", cancellationToken);
         }
 
+        if (plan.CrossSchemaFunctions is { Count: > 0 } crossSchema)
+            await ApplyAndVerifyCrossSchemaFunctionsAsync(connection, transaction, plan, crossSchema, cancellationToken).ConfigureAwait(false);
+
         await VerifyAsync(connection, transaction, plan, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ApplyAndVerifyCrossSchemaFunctionsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        PlannedServiceGrants plan,
+        IReadOnlyList<PlannedCrossSchemaFunctionGrant> crossSchemaFunctions,
+        CancellationToken cancellationToken)
+    {
+        var schema = Quote(plan.Schema);
+        var allGrantees = crossSchemaFunctions
+            .SelectMany(fn => fn.Grantees)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(r => r, StringComparer.Ordinal)
+            .ToArray();
+
+        foreach (var grantee in allGrantees)
+        {
+            if (await ScalarAsync(connection, transaction,
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = @role)",
+                    cancellationToken, ("role", grantee)) is not true)
+                throw new InvalidOperationException($"The planned cross-schema grantee role '{grantee}' does not exist.");
+
+            await ExecuteAsync(connection, transaction, $"GRANT USAGE ON SCHEMA {schema} TO {Quote(grantee)}", cancellationToken);
+            if (await ScalarAsync(connection, transaction,
+                    "SELECT has_schema_privilege(@role, @schema, 'USAGE') AND NOT has_schema_privilege(@role, @schema, 'CREATE')",
+                    cancellationToken, ("role", grantee), ("schema", plan.Schema)) is not true)
+                throw new InvalidOperationException($"The cross-schema role '{grantee}' does not have exact USAGE on {plan.Schema}.");
+        }
+
+        foreach (var fn in crossSchemaFunctions)
+        {
+            var oid = await ScalarAsync(connection, transaction,
+                "SELECT pg_catalog.to_regprocedure(@signature)::oid", cancellationToken,
+                ("signature", $"{plan.Schema}.{fn.Signature}"));
+            if (oid is not uint)
+                throw new InvalidOperationException($"The planned cross-schema function {plan.Schema}.{fn.Signature} does not exist.");
+
+            var metadataOk = await ScalarAsync(connection, transaction, """
+                SELECT p.prosecdef = @prosecdef
+                  AND pg_catalog.pg_get_userbyid(p.proowner) = current_user
+                  AND p.proconfig = ARRAY['search_path=' || @search_path]::text[]
+                FROM pg_catalog.pg_proc p
+                WHERE p.oid = pg_catalog.to_regprocedure(@signature)
+                """, cancellationToken,
+                ("signature", $"{plan.Schema}.{fn.Signature}"),
+                ("prosecdef", fn.SecurityDefiner),
+                ("search_path", fn.SearchPath));
+            if (metadataOk is not true)
+                throw new InvalidOperationException($"The cross-schema function {plan.Schema}.{fn.Signature} failed owner/security/search_path verification.");
+
+            await using var resolve = new NpgsqlCommand("SELECT @oid::oid::regprocedure::text", connection, transaction);
+            resolve.Parameters.AddWithValue("oid", NpgsqlDbType.Oid, oid);
+            var canonicalSignature = (string)(await resolve.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+
+            await ExecuteAsync(connection, transaction, $"REVOKE ALL ON FUNCTION {canonicalSignature} FROM PUBLIC", cancellationToken);
+            foreach (var grantee in allGrantees)
+            {
+                await ExecuteAsync(connection, transaction, $"REVOKE ALL ON FUNCTION {canonicalSignature} FROM {Quote(grantee)}", cancellationToken);
+            }
+            foreach (var grantee in fn.Grantees)
+            {
+                await ExecuteAsync(connection, transaction, $"GRANT EXECUTE ON FUNCTION {canonicalSignature} TO {Quote(grantee)}", cancellationToken);
+            }
+
+            var aclOk = await ScalarAsync(connection, transaction, """
+                SELECT NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+                    WHERE a.grantee = 0 OR a.is_grantable
+                )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+                    JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+                    WHERE a.grantee <> p.proowner
+                      AND NOT (r.rolname = ANY(@grantees))
+                )
+                  AND pg_catalog.has_function_privilege(@runtime_role, p.oid, 'EXECUTE') = false
+                FROM pg_catalog.pg_proc p
+                WHERE p.oid = pg_catalog.to_regprocedure(@signature)
+                """, cancellationToken,
+                ("signature", $"{plan.Schema}.{fn.Signature}"),
+                ("grantees", fn.Grantees),
+                ("runtime_role", plan.RuntimeRole));
+            if (aclOk is not true)
+                throw new InvalidOperationException($"Unexpected ACL on cross-schema function {plan.Schema}.{fn.Signature}.");
+
+            foreach (var grantee in allGrantees)
+            {
+                var expectedExec = fn.Grantees.Contains(grantee, StringComparer.Ordinal);
+                var actualExec = await ScalarAsync(connection, transaction,
+                    "SELECT pg_catalog.has_function_privilege(@role, pg_catalog.to_regprocedure(@signature), 'EXECUTE')",
+                    cancellationToken, ("role", grantee), ("signature", $"{plan.Schema}.{fn.Signature}"));
+                if (!Equals(actualExec, expectedExec))
+                    throw new InvalidOperationException($"Cross-schema EXECUTE mismatch for '{grantee}' on {plan.Schema}.{fn.Signature}.");
+            }
+        }
+
+        foreach (var grantee in allGrantees)
+        {
+            var hasTablePriv = await ScalarAsync(connection, transaction, """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = @schema
+                      AND c.relkind IN ('r', 'p', 'v', 'm')
+                      AND pg_catalog.has_table_privilege(@role, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                )
+                """, cancellationToken, ("schema", plan.Schema), ("role", grantee));
+            if (hasTablePriv is true)
+                throw new InvalidOperationException($"Cross-schema role '{grantee}' must not have table privileges in {plan.Schema}.");
+        }
     }
 
     /// <summary>
@@ -293,7 +422,10 @@ public static class PlannedRuntimeGrants
             if (state is not true)
                 throw new InvalidOperationException($"Unexpected EXECUTE authority on {plan.Schema}.{function.Signature}.");
         }
-        if (plan.Service == "environment")
+        if (plan.Service == "environment" &&
+            !plan.Tables.Any(table =>
+                EnvironmentReadOnlyPolicyLedgerTables.Contains(table.Table, StringComparer.Ordinal) &&
+                table.Privileges.Contains("INSERT", StringComparer.Ordinal)))
             await VerifyReadOnlyPolicyLedgerAsync(connection, transaction, plan.RuntimeRole, cancellationToken)
                 .ConfigureAwait(false);
     }

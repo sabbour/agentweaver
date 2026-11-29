@@ -867,6 +867,90 @@ public sealed class KubernetesCiliumPolicyResourceStore(HttpClient httpClient) :
         await ReplaceAsync(policy, policy.Metadata.Uid ?? string.Empty, expectedResourceVersion, cancellationToken)
             .ConfigureAwait(false);
 
+    internal static JsonSerializerOptions WireJsonOptions => JsonOptions;
+
+    /// <summary>Sends pre-validated raw UTF-8 JSON bytes for a guarded reserved replacement without reserializing.</summary>
+    internal async Task<CiliumNetworkPolicyDocument> ReplaceRawBytesAsync(
+        string @namespace,
+        string name,
+        byte[] validatedJsonBytes,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Put, ItemPath(@namespace, name))
+        {
+            Content = new ByteArrayContent(validatedJsonBytes),
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        RejectRedirect(response);
+        if (!response.IsSuccessStatusCode)
+            ThrowForStatus(response.StatusCode);
+        try
+        {
+            return await response.Content.ReadFromJsonAsync<CiliumNetworkPolicyDocument>(
+                    JsonOptions,
+                    cancellationToken).ConfigureAwait(false) ??
+                throw new CiliumPolicyException(
+                    "kubernetes_api_invalid_response",
+                    "Kubernetes returned an empty Cilium policy response.");
+        }
+        catch (JsonException)
+        {
+            throw new CiliumPolicyException(
+                "kubernetes_api_invalid_response",
+                "Kubernetes returned malformed Cilium policy JSON.");
+        }
+    }
+
+    /// <summary>Sends a pre-validated raw JSON abort handoff marker PUT without typed deserialization.</summary>
+    internal async Task PutRawMarkerAsync(
+        string @namespace,
+        string name,
+        byte[] validatedMarkerJsonBytes,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Put, ItemPath(@namespace, name))
+        {
+            Content = new ByteArrayContent(validatedMarkerJsonBytes),
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        RejectRedirect(response);
+        if (!response.IsSuccessStatusCode)
+            ThrowForStatus(response.StatusCode);
+    }
+
+    /// <summary>Reads the named Cilium policy as bounded raw JSON without typed projection.</summary>
+    internal async Task<JsonElement?> GetRawAsync(
+        string @namespace,
+        string name,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, ItemPath(@namespace, name));
+        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        RejectRedirect(response);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        if (!response.IsSuccessStatusCode)
+            ThrowForStatus(response.StatusCode);
+        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        if (bytes.Length > KubernetesPlatformPolicyInventoryReader.MaxBytes)
+            throw new CiliumPolicyException(
+                "kubernetes_api_invalid_response",
+                "Kubernetes returned an oversized Cilium policy response.");
+        try
+        {
+            using var doc = PlatformPolicyDocumentGuard.ParseStrict(bytes, "kubernetes_api_invalid_response");
+            return doc.RootElement.Clone();
+        }
+        catch (PlatformPolicyProofException)
+        {
+            throw new CiliumPolicyException(
+                "kubernetes_api_invalid_response",
+                "Kubernetes returned malformed Cilium policy JSON.");
+        }
+    }
+
     /// <summary>Replaces a policy only when both Kubernetes object identity fields match the observed object.</summary>
     public async Task<CiliumNetworkPolicyDocument> ReplaceAsync(
         CiliumNetworkPolicyDocument policy,

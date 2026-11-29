@@ -738,6 +738,7 @@ internal static class P1PostgresContinuation
             SELECT coalesce(jsonb_agg(jsonb_build_object(
               'oid', p.oid, 'signature', required.signature, 'ownerOid', p.proowner,
               'runtimeCanExecute', pg_catalog.has_function_privilege(@role, p.oid, 'EXECUTE'),
+              'securityDefiner', p.prosecdef, 'config', p.proconfig,
               'grants', (SELECT coalesce(jsonb_agg(jsonb_build_object(
                 'grantor', a.grantor, 'grantee', a.grantee,
                 'privilege', a.privilege_type, 'grantable', a.is_grantable)

@@ -10,10 +10,10 @@ namespace Agentweaver.Persistence.Postgres.Tests;
 // Pure tests of plan validation; no database is needed.
 public sealed class PlannedRuntimeGrantsTests
 {
-    private const string ReviewedPlanSha256 = "ccad93f5b2477e808934319f1e2500e38b1a733b3efcfedcbed5e76d5461d664";
+    private const string ReviewedPlanSha256 = "cb8529b8330accb6c0e08fd1330b9ba59a17a97c419a397cc11c5be42f2d6c77";
     private static readonly int[] CoreVersions = [.. Enumerable.Range(1, 16), .. Enumerable.Range(18, 16), 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53];
     private static readonly int[] EventsVersions = [.. Enumerable.Range(1, 13)];
-    private static readonly int[] EnvironmentVersions = [.. Enumerable.Range(1, 18)];
+    private static readonly int[] EnvironmentVersions = [.. Enumerable.Range(1, 19)];
 
     [Fact]
     public void EmbeddedPlanIsTheReviewedPlan()
@@ -104,11 +104,19 @@ public sealed class PlannedRuntimeGrantsTests
         Assert.Equal(["SELECT", "INSERT", "UPDATE"], creationLinks.Privileges);
         var reservations = Assert.Single(
             environment.Tables, table => table.Table == "platform_policy_apply_reservations");
-        Assert.Equal(["SELECT"], reservations.Privileges);
+        Assert.Equal(["SELECT", "INSERT"], reservations.Privileges);
         foreach (var tableName in new[]
                  { "platform_policy_proof_holds", "platform_policy_proof_receipts" })
-            Assert.Equal(["SELECT"],
+            Assert.Equal(["SELECT", "INSERT"],
                 Assert.Single(environment.Tables, table => table.Table == tableName).Privileges);
+        Assert.Equal(["SELECT", "UPDATE"],
+            Assert.Single(environment.Tables, table => table.Table == "platform_policy_coordination").Privileges);
+        foreach (var tableName in new[]
+                 { "platform_policy_freezes", "platform_policy_target_generations", "platform_policy_abort_handoffs" })
+            Assert.Equal(["SELECT", "INSERT", "UPDATE"],
+                Assert.Single(environment.Tables, table => table.Table == tableName).Privileges);
+        Assert.Equal(["SELECT", "INSERT", "UPDATE", "DELETE"],
+            Assert.Single(environment.Tables, table => table.Table == "platform_policy_active_claims").Privileges);
         foreach (var tableName in new[]
         {
             "sandbox_owner_mappings",

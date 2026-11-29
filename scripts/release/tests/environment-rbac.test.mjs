@@ -147,6 +147,7 @@ test('policy proof RBAC and fence contain only the reviewed reads and named writ
   assert.deepEqual(ruleEntries(readerRole, 'namespaced').sort(), expectedEntries('namespaced', [
     ['networking.k8s.io', ['networkpolicies'], ['list']],
     ['cilium.io', ['ciliumnetworkpolicies'], ['list']],
+    ['cilium.io', ['ciliumnetworkpolicies'], ['get'], 'agenthost-platform-egress'],
   ]).sort());
   assert.deepEqual(ruleEntries(readerClusterRole, 'cluster').sort(), expectedEntries('cluster', [
     ['cilium.io', ['ciliumclusterwidenetworkpolicies'], ['list']],
@@ -155,7 +156,33 @@ test('policy proof RBAC and fence contain only the reviewed reads and named writ
   assert.deepEqual(ruleEntries(writerRole, 'namespaced'), expectedEntries('namespaced', [
     ['cilium.io', ['ciliumnetworkpolicies'], ['get', 'update'], 'agenthost-platform-egress'],
   ]));
-  assert.equal(rendered.filter(resource => resource.kind === 'ServiceAccount').length, 1);
+  assert.deepEqual(
+    rendered.filter(resource => resource.kind === 'ServiceAccount').map(sa => sa.metadata.name).sort(),
+    [
+      'environment-platform-egress-writer',
+      'environment-platform-policy-reader',
+      'environment-platform-policy-worker',
+    ]);
+  const peerDeployments = rendered.filter(resource =>
+    resource.kind === 'Deployment' && resource.metadata.name.startsWith('environment-platform-policy-'));
+  assert.deepEqual(peerDeployments.map(item => item.metadata.name).sort(), [
+    'environment-platform-policy-reader',
+    'environment-platform-policy-worker',
+    'environment-platform-policy-writer',
+  ]);
+  assert.deepEqual(peerDeployments.map(item => item.spec.template.spec.serviceAccountName).sort(), [
+    'environment-platform-egress-writer',
+    'environment-platform-policy-reader',
+    'environment-platform-policy-worker',
+  ]);
+  assert.equal(rendered.find(resource =>
+    resource.kind === 'RoleBinding' &&
+    resource.metadata.name === readerRole.metadata.name).subjects[0].name,
+  'environment-platform-policy-reader');
+  assert.equal(rendered.find(resource =>
+    resource.kind === 'ClusterRoleBinding' &&
+    resource.metadata.name === readerClusterRole.metadata.name).subjects[0].name,
+  'environment-platform-policy-reader');
   assert.equal(rendered.find(resource =>
     resource.kind === 'RoleBinding' &&
     resource.metadata.name === writerRole.metadata.name).subjects[0].name,
@@ -165,8 +192,14 @@ test('policy proof RBAC and fence contain only the reviewed reads and named writ
   assert.deepEqual(binding.spec.validationActions, ['Deny']);
   assert.match(fence.spec.validations[0].expression, /resourceVersion == oldObject\.metadata\.resourceVersion/);
   assert.match(fence.spec.validations[0].expression, /environment-platform-egress-writer/);
+  assert.match(fence.spec.validations[0].expression, /object\.metadata\.\?annotations != oldObject\.metadata\.\?annotations/);
+  const podRule = fence.spec.matchConstraints.resourceRules.find(rule =>
+    rule.apiGroups[0] === '' && rule.resources.includes('pods'));
+  assert.deepEqual(podRule?.operations, ['UPDATE']);
   assert.match(JSON.stringify(fence), /ciliumclusterwidenetworkpolicies/);
   assert.match(JSON.stringify(fence), /customresourcedefinitions/);
+  assert.match(JSON.stringify(fence), /ciliumendpoints/);
+  assert.match(JSON.stringify(fence), /validatingadmissionpolicies/);
   assert.doesNotMatch(JSON.stringify(fence), /"namespaceSelector"/);
 
   const text = readFileSync(path.join(proofDir, 'environment-platform-policy-reader.yaml'), 'utf8') +
@@ -178,6 +211,269 @@ test('policy proof RBAC and fence contain only the reviewed reads and named writ
   assert.equal(workload.some(resource =>
     resource.kind === 'ValidatingAdmissionPolicy' &&
     resource.metadata.name === 'environment-platform-policy-sealed-epoch'), false);
+
+  const workerSa = rendered.find(resource =>
+    resource.kind === 'ServiceAccount' && resource.metadata.name === 'environment-platform-policy-worker');
+  const writerSa = rendered.find(resource =>
+    resource.kind === 'ServiceAccount' && resource.metadata.name === 'environment-platform-egress-writer');
+  const readerSa = rendered.find(resource =>
+    resource.kind === 'ServiceAccount' && resource.metadata.name === 'environment-platform-policy-reader');
+  for (const sa of [workerSa, writerSa]) {
+    assert.equal(sa.metadata.labels?.['azure.workload.identity/use'], 'true');
+    assert.ok(sa.metadata.annotations?.['azure.workload.identity/client-id']);
+    assert.ok(sa.metadata.annotations?.['azure.workload.identity/tenant-id']);
+  }
+  assert.equal(readerSa.metadata.labels?.['azure.workload.identity/use'], undefined);
+  for (const name of ['environment-platform-policy-worker', 'environment-platform-policy-writer']) {
+    const dep = peerDeployments.find(item => item.metadata.name === name);
+    assert.equal(dep.spec.template.metadata.labels?.['azure.workload.identity/use'], 'true');
+  }
+  const readerDep = peerDeployments.find(item => item.metadata.name === 'environment-platform-policy-reader');
+  assert.equal(readerDep.spec.template.metadata.labels?.['azure.workload.identity/use'], undefined);
+});
+
+function evaluateFenceCel(expression, env) {
+  let pos = 0;
+  const skipWs = () => { while (pos < expression.length && /\s/.test(expression[pos])) pos++; };
+  const peek = str => { skipWs(); return expression.startsWith(str, pos); };
+  const consume = str => {
+    skipWs();
+    if (!expression.startsWith(str, pos))
+      throw new Error(`Expected '${str}' at ${pos}: ${expression.slice(pos, pos + 40)}`);
+    pos += str.length;
+  };
+  const parseIdent = () => {
+    skipWs();
+    const m = expression.slice(pos).match(/^[A-Za-z_][A-Za-z0-9_]*/);
+    if (!m) throw new Error(`Expected identifier at ${pos}: ${expression.slice(pos, pos + 40)}`);
+    pos += m[0].length;
+    return m[0];
+  };
+  const parseString = () => {
+    consume("'");
+    let out = '';
+    while (pos < expression.length && expression[pos] !== "'") {
+      if (expression[pos] === '\\') pos++;
+      out += expression[pos++];
+    }
+    consume("'");
+    return out;
+  };
+  const deepEq = (a, b) => {
+    if (a === b) return true;
+    if (a == null || b == null || typeof a !== typeof b) return false;
+    if (Array.isArray(a) || Array.isArray(b))
+      return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => deepEq(v, b[i]));
+    if (typeof a === 'object') {
+      const ka = Object.keys(a), kb = Object.keys(b);
+      return ka.length === kb.length && ka.every(k => Object.hasOwn(b, k) && deepEq(a[k], b[k]));
+    }
+    return false;
+  };
+  const parseOr = scope => {
+    let left = parseAnd(scope);
+    while (peek('||')) { consume('||'); const right = parseAnd(scope); left = Boolean(left || right); }
+    return left;
+  };
+  const parseAnd = scope => {
+    let left = parseCmp(scope);
+    while (peek('&&')) { consume('&&'); const right = parseCmp(scope); left = Boolean(left && right); }
+    return left;
+  };
+  const parseCmp = scope => {
+    let left = parseUnary(scope);
+    if (peek('==')) { consume('=='); return deepEq(left, parseUnary(scope)); }
+    if (peek('!=')) { consume('!='); return !deepEq(left, parseUnary(scope)); }
+    if (peek('in') && /\s/.test(expression[expression.indexOf('in', pos) + 2] ?? '')) {
+      consume('in');
+      const right = parseUnary(scope);
+      return Array.isArray(right) ? right.includes(left) : Object.hasOwn(right ?? {}, left);
+    }
+    return left;
+  };
+  const parseUnary = scope => {
+    if (peek('!')) { consume('!'); return !parseUnary(scope); }
+    return parsePostfix(scope);
+  };
+  const parsePrimary = scope => {
+    if (peek('(')) { consume('('); const v = parseOr(scope); consume(')'); return v; }
+    if (peek('[')) {
+      consume('[');
+      const arr = [];
+      if (!peek(']')) {
+        arr.push(parseOr(scope));
+        while (peek(',')) { consume(','); arr.push(parseOr(scope)); }
+      }
+      consume(']');
+      return arr;
+    }
+    if (peek('{')) { consume('{'); consume('}'); return {}; }
+    if (peek("'")) return parseString();
+    const id = parseIdent();
+    if (id === 'null') return null;
+    if (id === 'true') return true;
+    if (id === 'false') return false;
+    return scope[id];
+  };
+  const parsePostfix = scope => {
+    let val = parsePrimary(scope);
+    while (true) {
+      if (peek('.?')) {
+        consume('.?');
+        const field = parseIdent();
+        val = val != null && Object.hasOwn(val, field) ? val[field] : undefined;
+      } else if (peek('.')) {
+        consume('.');
+        const field = parseIdent();
+        if (peek('(')) {
+          consume('(');
+          if (field === 'orValue') {
+            const def = parseOr(scope);
+            consume(')');
+            val = val === undefined || val === null ? def : val;
+          } else if (field === 'exists' || field === 'all') {
+            const varName = parseIdent();
+            consume(',');
+            const bodyStart = pos;
+            const keys = val && typeof val === 'object' ? Object.keys(val) : [];
+            let result = field === 'all';
+            for (const k of keys) {
+              pos = bodyStart;
+              const iter = parseOr({ ...scope, [varName]: k });
+              if (field === 'exists' && iter) { result = true; break; }
+              if (field === 'all' && !iter) { result = false; break; }
+            }
+            if (keys.length === 0 || (field === 'exists' && result) || (field === 'all' && !result)) {
+              // Advance pos past the closing ')' of the lambda if short-circuited or empty.
+              pos = bodyStart;
+              let depth = 1;
+              while (pos < expression.length && depth > 0) {
+                if (expression[pos] === "'") { parseString(); continue; }
+                if (expression[pos] === '(') depth++;
+                else if (expression[pos] === ')') depth--;
+                pos++;
+              }
+            } else {
+              consume(')');
+            }
+            val = result;
+          } else {
+            throw new Error(`Unsupported CEL method ${field}`);
+          }
+        } else {
+          val = val?.[field];
+        }
+      } else if (peek('[')) {
+        consume('[');
+        const key = parseOr(scope);
+        consume(']');
+        val = val != null ? val[key] : undefined;
+      } else {
+        break;
+      }
+    }
+    return val;
+  };
+  return Boolean(parseOr(env));
+}
+
+test('sealed-epoch admission fence enforces CiliumEndpoint and exact annotation invariants', () => {
+  const rendered = renderKustomization(proofDir);
+  const fence = rendered.find(resource => resource.kind === 'ValidatingAdmissionPolicy');
+  const matchExpr = fence.spec.matchConditions[0].expression;
+  const valExpr = fence.spec.validations[0].expression;
+  const admit = (request, object = null, oldObject = null) =>
+    !evaluateFenceCel(matchExpr, { request, object, oldObject }) ||
+    evaluateFenceCel(valExpr, { request, object, oldObject });
+
+  const basePolicy = (annotations = { 'existing.io/tag': 'v1' }, specRules = []) => ({
+    metadata: {
+      name: 'agenthost-platform-egress',
+      namespace: 'agentweaver',
+      uid: 'uid-1',
+      resourceVersion: '10',
+      generation: 1,
+      labels: { 'agentweaver.io/workload': 'agenthost' },
+      annotations,
+    },
+    spec: { egress: specRules },
+  });
+  const writerReq = {
+    operation: 'UPDATE',
+    namespace: 'agentweaver',
+    name: 'agenthost-platform-egress',
+    subResource: '',
+    resource: { group: 'cilium.io', resource: 'ciliumnetworkpolicies' },
+    userInfo: { username: 'system:serviceaccount:agentweaver:environment-platform-egress-writer' },
+  };
+  const reservedAnnotations = {
+    'existing.io/tag': 'v1',
+    'agentweaver.io/egress-generation': '2',
+    'agentweaver.io/egress-source-epoch': '1',
+    'agentweaver.io/egress-intent-hash': 'ih',
+    'agentweaver.io/egress-source-hash': 'sh',
+  };
+
+  // Reserved-render: allowed when only the 4 egress-* keys change (and optional abort marker cleared).
+  assert.equal(admit(
+    writerReq,
+    basePolicy(reservedAnnotations, [{ toFQDNs: [] }]),
+    basePolicy({ 'existing.io/tag': 'v1', 'agentweaver.io/egress-abort-handoff': 'prior' }, [])), true);
+  // Reserved-render: denied when an unrelated annotation is added, modified, or removed.
+  assert.equal(admit(
+    writerReq,
+    basePolicy({ ...reservedAnnotations, 'extra.io/injected': 'x' }, [{ toFQDNs: [] }]),
+    basePolicy({ 'existing.io/tag': 'v1' }, [])), false);
+  assert.equal(admit(
+    writerReq,
+    basePolicy({ ...reservedAnnotations, 'existing.io/tag': 'tampered' }, [{ toFQDNs: [] }]),
+    basePolicy({ 'existing.io/tag': 'v1' }, [])), false);
+  assert.equal(admit(
+    writerReq,
+    basePolicy({
+      'agentweaver.io/egress-generation': '2',
+      'agentweaver.io/egress-source-epoch': '1',
+      'agentweaver.io/egress-intent-hash': 'ih',
+      'agentweaver.io/egress-source-hash': 'sh',
+    }, [{ toFQDNs: [] }]),
+    basePolicy({ 'existing.io/tag': 'v1' }, [])), false);
+
+  // Abort marker: allowed when only egress-abort-handoff changes and spec is unchanged.
+  assert.equal(admit(
+    writerReq,
+    basePolicy({ 'existing.io/tag': 'v1', 'agentweaver.io/egress-abort-handoff': 'm1' }),
+    basePolicy({ 'existing.io/tag': 'v1' })), true);
+  // Abort marker: denied when any other annotation is added, modified, or removed.
+  assert.equal(admit(
+    writerReq,
+    basePolicy({ 'existing.io/tag': 'v1', 'extra.io/injected': 'x', 'agentweaver.io/egress-abort-handoff': 'm1' }),
+    basePolicy({ 'existing.io/tag': 'v1' })), false);
+  assert.equal(admit(
+    writerReq,
+    basePolicy({ 'existing.io/tag': 'tampered', 'agentweaver.io/egress-abort-handoff': 'm1' }),
+    basePolicy({ 'existing.io/tag': 'v1' })), false);
+  assert.equal(admit(
+    writerReq,
+    basePolicy({ 'agentweaver.io/egress-abort-handoff': 'm1' }),
+    basePolicy({ 'existing.io/tag': 'v1' })), false);
+
+  // CiliumEndpoint CREATE and DELETE are allowed; UPDATE preserves protected labels.
+  const cepCreateReq = {
+    operation: 'CREATE',
+    namespace: 'agentweaver',
+    name: 'pod-cep',
+    resource: { group: 'cilium.io', resource: 'ciliumendpoints' },
+  };
+  const cepDeleteReq = { ...cepCreateReq, operation: 'DELETE' };
+  const cepUpdateReq = { ...cepCreateReq, operation: 'UPDATE' };
+  const cepObj = { metadata: { labels: { 'agentweaver.io/workload': 'agenthost' } } };
+  assert.equal(admit(cepCreateReq, cepObj, null), true);
+  assert.equal(admit(cepDeleteReq, null, cepObj), true);
+  assert.equal(admit(cepUpdateReq, cepObj, cepObj), true);
+  assert.equal(admit(
+    cepUpdateReq,
+    { metadata: { labels: { 'agentweaver.io/workload': 'other' } } },
+    cepObj), false);
 });
 
 test('named platform-egress bundle contains exactly the reviewed Role and RoleBinding', () => {

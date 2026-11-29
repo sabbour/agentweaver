@@ -35,7 +35,7 @@ const goodLogs = {
 const defaultSchemaRanges = {
   [digest('a')]: coreRange(),
   [digest('b')]: range(13, 13),
-  [digest('d')]: range(18, 18),
+  [digest('d')]: range(19, 19),
   [digest('f')]: range(10, 10),
 };
 
@@ -265,7 +265,7 @@ test('the reviewed plan includes 035 through 053, skips reserved Core 034, and m
   assert.ok(plan.coreVersions.includes(42));
   assert.equal(Math.max(...plan.coreVersions), 53);
   assert.deepEqual(plan.eventsVersions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
-  assert.deepEqual(plan.environmentVersions, Array.from({ length: 18 }, (_, index) => index + 1));
+  assert.deepEqual(plan.environmentVersions, Array.from({ length: 19 }, (_, index) => index + 1));
 });
 
 test('P1 migration manifests render one identity, one egress, and three fail-closed Jobs', () => {
@@ -381,7 +381,7 @@ test('execute applies the identity, egress, handover, and Jobs in order, then cl
     assert.equal(receipt.result, 'succeeded');
     assert.deepEqual(receipt.steps.map(step => step.name), [
       'source-verified', 'locked-restore-verified', 'plan-verified', 'cluster-access-verified', 'broker-egress-checked',
-      'migration-identity-checked', 'p1-images-verified', 'app-images-checked', 'lock-acquired', 'migration-identity-ready', 'serviceaccount-and-egress-applied',
+      'migration-identity-checked', 'app-images-checked', 'lock-acquired', 'migration-identity-ready', 'serviceaccount-and-egress-applied',
       'ownership-handover-verified', 'connectivity-verified', 'connectivity-verified', 'terminal-cleanup-owners-checked',
       'identity-broker-migrated', 'environment-migrated', 'orchestrator-migrated', 'events-and-sessions-migrated',
     ]);
@@ -893,9 +893,9 @@ test('the schema range comes from the readiness check in the migrator source', (
     'Agentweaver.EventsAndSessions'), range(Math.max(...plan.eventsVersions), Math.max(...plan.eventsVersions)));
   const environmentSource = readFileSync(
     'services/environment/Agentweaver.Environment/EnvironmentMigrator.cs', 'utf8');
-  assert.deepEqual(schemaRangeFromSource(environmentSource, 'Agentweaver.Environment'), range(18, 18));
-  assert.deepEqual(schemaRangeFromSource(environmentSource.replace('CurrentSchemaVersion = 18', 'CurrentSchemaVersion = 17'),
-    'Agentweaver.Environment'), range(17, 17));
+  assert.deepEqual(schemaRangeFromSource(environmentSource, 'Agentweaver.Environment'), range(19, 19));
+  assert.deepEqual(schemaRangeFromSource(environmentSource.replace('CurrentSchemaVersion = 19', 'CurrentSchemaVersion = 18'),
+    'Agentweaver.Environment'), range(18, 18));
   assert.equal(schemaRangeFromSource(environmentSource.replace('pending.Length > 0', 'pending.Length > 1'),
     'Agentweaver.Environment'), undefined);
   // An older image with no optional version accepts exactly its own highest version.
@@ -1406,7 +1406,38 @@ test('--broker-digest fails closed before scaling when Projects image lacks sett
   }
 });
 
+function schema18ReadOnlyLedgerPlan() {
+  const cloned = structuredClone(plan);
+  cloned.environmentVersions = Array.from({ length: 18 }, (_, index) => index + 1);
+  const env = cloned.services.find(service => service.service === 'environment');
+  const ledgerTables = new Set([
+    'platform_policy_apply_reservations',
+    'platform_policy_proof_holds',
+    'platform_policy_proof_receipts',
+  ]);
+  const removedTables = new Set([
+    'platform_policy_coordination',
+    'platform_policy_freezes',
+    'platform_policy_target_generations',
+    'platform_policy_active_claims',
+    'platform_policy_abort_handoffs',
+  ]);
+  env.tables = env.tables
+    .filter(table => !removedTables.has(table.table))
+    .map(table => ledgerTables.has(table.table) ? { ...table, privileges: ['SELECT'] } : table);
+  return cloned;
+}
+
 test('Environment Policy ledger cutover forces a same-schema planned readiness gap and blocks migrations-only', async () => {
+  const schema18Plan = schema18ReadOnlyLedgerPlan();
+  const schema18PlanSha = p1PostgresPlanHash(schema18Plan);
+  const schema18Logs = {
+    ...goodLogs,
+    environment: `P1_POSTGRES_RUNTIME_GRANTS_VERIFIED service=environment schema=environment role=agentweaver-id-environment planSha256=${schema18PlanSha} versions=${schema18Plan.environmentVersions.join(',')}\n`,
+    orchestrator: `P1_POSTGRES_RUNTIME_GRANTS_VERIFIED service=orchestrator schema=orchestrator role=agentweaver-id-orchestrator planSha256=${schema18PlanSha} versions=${schema18Plan.coreVersions.join(',')}\n`,
+    'events-and-sessions': `P1_POSTGRES_RUNTIME_GRANTS_VERIFIED service=events-and-sessions schema=events_sessions role=agentweaver-id-events-and-sessions planSha256=${schema18PlanSha} versions=${schema18Plan.eventsVersions.join(',')}\n`,
+  };
+  const readPlan = () => schema18Plan;
   const oldEnv = imageReference('Agentweaver.Environment', digest('e'));
   const schema18 = {
     'environment.schema': '18',
@@ -1420,15 +1451,15 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
       orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
-    schemaRanges: { [digest('e')]: range(18, 18) },
+    schemaRanges: { [digest('e')]: range(18, 18), [digest('d')]: range(18, 18) },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { ...schema18 } },
   });
   try {
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute']), receiptDir: fakeNoDeploy.receiptDir }, fakeNoDeploy.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute']), receiptDir: fakeNoDeploy.receiptDir }, { ...fakeNoDeploy.deps, readPlan }),
       /requires --deploy-apps on an existing Environment deployment/);
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--migrations-only', '--execute']), receiptDir: fakeNoDeploy.receiptDir }, fakeNoDeploy.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--migrations-only', '--execute']), receiptDir: fakeNoDeploy.receiptDir }, { ...fakeNoDeploy.deps, readPlan }),
       /Environment Policy ledger cutover changes grants at schema 18 and requires --deploy-apps/);
   } finally { fakeNoDeploy.done(); }
 
@@ -1439,11 +1470,12 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
       orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
+    schemaRanges: { [digest('d')]: range(18, 18) },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { ...schema18 } },
   });
   try {
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--migrations-only', '--execute']), receiptDir: fakeMatchMigOnly.receiptDir }, fakeMatchMigOnly.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--migrations-only', '--execute']), receiptDir: fakeMatchMigOnly.receiptDir }, { ...fakeMatchMigOnly.deps, readPlan }),
       /Environment Policy ledger cutover changes grants at schema 18 and requires --deploy-apps/);
   } finally { fakeMatchMigOnly.done(); }
 
@@ -1467,7 +1499,7 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
     await assert.rejects(
       runDbMaintenance(
         { ...parseDbMaintenanceArgs([...baseArgs, '--migrations-only', '--execute']), receiptDir: fakeAppeared.receiptDir },
-        { ...fakeAppeared.deps, exec: appearedExec }),
+        { ...fakeAppeared.deps, readPlan, exec: appearedExec }),
       /Environment Policy ledger cutover changes grants at schema 18 and requires --deploy-apps/);
   } finally { fakeAppeared.done(); }
 
@@ -1479,7 +1511,7 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
   });
   try {
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--migrations-only', '--execute']), receiptDir: fakeOrphanPod.receiptDir }, fakeOrphanPod.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--migrations-only', '--execute']), receiptDir: fakeOrphanPod.receiptDir }, { ...fakeOrphanPod.deps, readPlan }),
       /requires zero non-terminal environment pods/);
   } finally { fakeOrphanPod.done(); }
 
@@ -1491,12 +1523,12 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
     appReplicas: { environment: 2 },
-    schemaRanges: { [digest('e')]: range(18, 18), [digest('f')]: coreRange() },
+    schemaRanges: { [digest('e')]: range(18, 18), [digest('d')]: range(18, 18), [digest('f')]: coreRange() },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
   });
   try {
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--deploy-apps']), receiptDir: fakeOldOrch.receiptDir }, fakeOldOrch.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--deploy-apps']), receiptDir: fakeOldOrch.receiptDir }, { ...fakeOldOrch.deps, readPlan }),
       /Update the orchestrator Deployment to the reviewed image before Core 047/);
     assert.equal(fakeOldOrch.calls.some(call => call.command === 'kubectl' && call.args[4] === 'patch' && call.args[5] === 'deployment'), false);
   } finally { fakeOldOrch.done(); }
@@ -1507,12 +1539,12 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
     appReplicas: { environment: 2 },
-    schemaRanges: { [digest('e')]: range(18, 18) },
+    schemaRanges: { [digest('e')]: range(18, 18), [digest('d')]: range(18, 18) },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
   });
   try {
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--deploy-apps']), receiptDir: fakeAbsentOrch.receiptDir }, fakeAbsentOrch.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--deploy-apps']), receiptDir: fakeAbsentOrch.receiptDir }, { ...fakeAbsentOrch.deps, readPlan }),
       /Update the orchestrator Deployment to the reviewed image before Core 047/);
     assert.equal(fakeAbsentOrch.calls.some(call => call.command === 'kubectl' && call.args[4] === 'patch' && call.args[5] === 'deployment'), false);
   } finally { fakeAbsentOrch.done(); }
@@ -1524,15 +1556,16 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
       orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
+    schemaRanges: { [digest('d')]: range(18, 18) },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
   });
   try {
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute']), receiptDir: fakeMatchNoDeploy.receiptDir }, fakeMatchNoDeploy.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute']), receiptDir: fakeMatchNoDeploy.receiptDir }, { ...fakeMatchNoDeploy.deps, readPlan }),
       /requires --deploy-apps on an existing Environment deployment/);
     const dryRun = await runDbMaintenance(
       { ...parseDbMaintenanceArgs([...baseArgs, '--deploy-apps']), receiptDir: fakeMatchNoDeploy.receiptDir },
-      fakeMatchNoDeploy.deps);
+      { ...fakeMatchNoDeploy.deps, readPlan });
     assert.equal(dryRun.result, 'dry-run-passed');
     assert.ok(dryRun.plannedSteps.includes('environment-drain'));
     assert.ok(dryRun.plannedSteps.includes('environment-restore'));
@@ -1555,13 +1588,14 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
         spec: { containers: [{ name: 'environment', image: oldEnv }] },
       }],
     },
-    schemaRanges: { [digest('e')]: range(18, 18) },
+    logs: schema18Logs,
+    schemaRanges: { [digest('e')]: range(18, 18), [digest('d')]: range(18, 18) },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
   });
   try {
     const receipt = await runDbMaintenance(
       { ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--deploy-apps']), receiptDir: fakeDeploy.receiptDir },
-      fakeDeploy.deps);
+      { ...fakeDeploy.deps, readPlan });
     assert.equal(receipt.result, 'succeeded');
     assert.equal(receipt.serviceOrder.order, 'planned-readiness-gap');
     const stepNames = receipt.steps.map(step => step.name);
@@ -1584,7 +1618,7 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
     appReplicas: { environment: 1 },
-    schemaRanges: { [digest('e')]: range(18, 18) },
+    schemaRanges: { [digest('e')]: range(18, 18), [digest('d')]: range(18, 18) },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
   });
   let envReplicaReads = 0;
@@ -1600,7 +1634,7 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
     await assert.rejects(
       runDbMaintenance(
         { ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--deploy-apps']), receiptDir: fakeScaleRace.receiptDir },
-        { ...fakeScaleRace.deps, exec: raceExec }),
+        { ...fakeScaleRace.deps, readPlan, exec: raceExec }),
       /scaled or has active pods immediately before environment-migration/);
     assert.equal(fakeScaleRace.calls.some(call => call.command === 'kubectl' && call.args[4] === 'create' &&
       call.settings?.input?.includes('environment-migration-')), false);
@@ -1614,13 +1648,14 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
     appReplicas: { environment: 0 },
-    schemaRanges: { [digest('e')]: range(18, 18) },
+    logs: schema18Logs,
+    schemaRanges: { [digest('e')]: range(18, 18), [digest('d')]: range(18, 18) },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
   });
   try {
     const receipt = await runDbMaintenance(
       { ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--deploy-apps']), receiptDir: fakeZeroReplicas.receiptDir },
-      fakeZeroReplicas.deps);
+      { ...fakeZeroReplicas.deps, readPlan });
     assert.equal(receipt.result, 'succeeded');
     assert.equal(receipt.steps.find(step => step.name === 'environment-drained')?.priorReplicas, 0);
     assert.equal(fakeZeroReplicas.calls.some(call => call.command === 'kubectl' && call.args[4] === 'patch' &&
@@ -1636,7 +1671,7 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
       orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
-    schemaRanges: { [digest('e')]: range(18, 18) },
+    schemaRanges: { [digest('e')]: range(18, 18), [digest('d')]: range(18, 18) },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { ...schema18 } },
   });
   let envReads = 0;
@@ -1653,12 +1688,15 @@ test('Environment Policy ledger cutover forces a same-schema planned readiness g
     await assert.rejects(
       runDbMaintenance(
         { ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--deploy-apps']), receiptDir: fakeStale.receiptDir },
-        { ...fakeStale.deps, exec: staleExec }),
+        { ...fakeStale.deps, readPlan, exec: staleExec }),
       /Deployment environment image changed before acquiring the maintenance lock/);
   } finally { fakeStale.done(); }
 });
 
 test('Environment Policy ledger cutover rejects --apps-only image changes and allows exact-digest roll-forward', async () => {
+  const schema18Plan = schema18ReadOnlyLedgerPlan();
+  const schema18PlanSha = p1PostgresPlanHash(schema18Plan);
+  const readPlan = () => schema18Plan;
   const oldEnv = imageReference('Agentweaver.Environment', digest('e'));
   const fakeOld = world({
     appImages: {
@@ -1666,10 +1704,11 @@ test('Environment Policy ledger cutover rejects --apps-only image changes and al
       orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
+    schemaRanges: { [digest('d')]: range(18, 18) },
   });
   try {
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--apps-only']), receiptDir: fakeOld.receiptDir }, fakeOld.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--apps-only']), receiptDir: fakeOld.receiptDir }, { ...fakeOld.deps, readPlan }),
       /--apps-only cannot change the Environment image for the Policy ledger cutover/);
     assert.equal(fakeOld.calls.some(call => call.command === 'kubectl' && call.args[4] === 'set'), false);
   } finally { fakeOld.done(); }
@@ -1680,10 +1719,11 @@ test('Environment Policy ledger cutover rejects --apps-only image changes and al
       orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
+    schemaRanges: { [digest('d')]: range(18, 18) },
   });
   try {
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--apps-only']), receiptDir: fakeUnknown.receiptDir }, fakeUnknown.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--apps-only']), receiptDir: fakeUnknown.receiptDir }, { ...fakeUnknown.deps, readPlan }),
       /--apps-only cannot change the Environment image for the Policy ledger cutover/);
     assert.equal(fakeUnknown.calls.some(call => call.command === 'kubectl' && call.args[4] === 'set'), false);
   } finally { fakeUnknown.done(); }
@@ -1698,13 +1738,19 @@ test('Environment Policy ledger cutover rejects --apps-only image changes and al
       orchestrator: targetOrch,
       'events-and-sessions': targetEvents,
     },
+    schemaRanges: { [digest('d')]: range(18, 18) },
+    logs: {
+      environment: `P1_POSTGRES_RUNTIME_GRANTS_VERIFIED service=environment schema=environment role=agentweaver-id-environment planSha256=${schema18PlanSha} versions=${schema18Plan.environmentVersions.join(',')}\n`,
+      orchestrator: `P1_POSTGRES_RUNTIME_GRANTS_VERIFIED service=orchestrator schema=orchestrator role=agentweaver-id-orchestrator planSha256=${schema18PlanSha} versions=${schema18Plan.coreVersions.join(',')}\n`,
+      'events-and-sessions': `P1_POSTGRES_RUNTIME_GRANTS_VERIFIED service=events-and-sessions schema=events_sessions role=agentweaver-id-events-and-sessions planSha256=${schema18PlanSha} versions=${schema18Plan.eventsVersions.join(',')}\n`,
+    },
     appReplicas: { environment: 0 },
     state: {
       kind: 'ConfigMap',
       metadata: { name: STATE_NAME },
       data: {
         handoverPrincipalObjectId: PRINCIPAL_ID,
-        'rollForward.planSha256': REVIEWED_PLAN_SHA256,
+        'rollForward.planSha256': schema18PlanSha,
         'rollForward.environmentPriorReplicas': '2',
         'rollForward.environment': targetEnv,
         'rollForward.orchestrator': targetOrch,
@@ -1718,11 +1764,11 @@ test('Environment Policy ledger cutover rejects --apps-only image changes and al
       runDbMaintenance({
         ...parseDbMaintenanceArgs(['--environment-digest', digest('e'), '--orchestrator-digest', digest('a'), '--events-digest', digest('b'), '--execute', '--deploy-apps']),
         receiptDir: fakeResume.receiptDir,
-      }, fakeResume.deps),
+      }, { ...fakeResume.deps, readPlan }),
       /must roll forward\. Rerun with the same digests: environment=/);
     const receipt = await runDbMaintenance(
       { ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--deploy-apps']), receiptDir: fakeResume.receiptDir },
-      fakeResume.deps);
+      { ...fakeResume.deps, readPlan });
     assert.equal(receipt.result, 'succeeded');
     assert.equal(receipt.rollForward.pendingFromRun, 'prior-run');
     assert.equal(receipt.rollForward.environmentPriorReplicas, 2);
@@ -1740,12 +1786,13 @@ test('Environment Policy ledger cutover rejects --apps-only image changes and al
       orchestrator: targetOrch,
       'events-and-sessions': targetEvents,
     },
+    schemaRanges: { [digest('d')]: range(18, 18) },
     state: {
       kind: 'ConfigMap',
       metadata: { name: STATE_NAME },
       data: {
         handoverPrincipalObjectId: PRINCIPAL_ID,
-        'rollForward.planSha256': REVIEWED_PLAN_SHA256,
+        'rollForward.planSha256': schema18PlanSha,
         'rollForward.environment': targetEnv,
         'rollForward.runId': 'prior-run',
       },
@@ -1753,39 +1800,42 @@ test('Environment Policy ledger cutover rejects --apps-only image changes and al
   });
   try {
     await assert.rejects(
-      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--apps-only']), receiptDir: fakeAppsOnlyRecovery.receiptDir }, fakeAppsOnlyRecovery.deps),
+      runDbMaintenance({ ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--apps-only']), receiptDir: fakeAppsOnlyRecovery.receiptDir }, { ...fakeAppsOnlyRecovery.deps, readPlan }),
       /--apps-only cannot clear a pending Policy ledger recovery record/);
     assert.ok(fakeAppsOnlyRecovery.cluster.get(`configmap/${STATE_NAME}`).data['rollForward.environment']);
   } finally { fakeAppsOnlyRecovery.done(); }
 });
 
 test('Environment Policy ledger cutover rejects mixed image source revisions or platform digest mismatches', async () => {
+  const schema18Plan = schema18ReadOnlyLedgerPlan();
+  const readPlan = () => schema18Plan;
   const fakeWrongSha = world({
     appImages: {
       environment: imageReference('Agentweaver.Environment', digest('d')),
       orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
       'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
     },
+    schemaRanges: { [digest('d')]: range(18, 18) },
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
   });
   try {
     await assert.rejects(
       runDbMaintenance(
         { ...parseDbMaintenanceArgs([...baseArgs, '--execute']), receiptDir: fakeWrongSha.receiptDir },
-        { ...fakeWrongSha.deps, readImage: async image => ({ digest: image.slice(image.indexOf('@') + 1), sourceSha: 'b'.repeat(40) }) }),
+        { ...fakeWrongSha.deps, readPlan, readImage: async image => ({ digest: image.slice(image.indexOf('@') + 1), sourceSha: 'b'.repeat(40) }) }),
       /revision .* does not match reviewed checkout/);
 
     await assert.rejects(
       runDbMaintenance(
         { ...parseDbMaintenanceArgs([...baseArgs, '--execute']), receiptDir: fakeWrongSha.receiptDir },
-        { ...fakeWrongSha.deps, readImage: async () => ({ digest: digest('9'), sourceSha: 'a'.repeat(40) }) }),
+        { ...fakeWrongSha.deps, readPlan, readImage: async () => ({ digest: digest('9'), sourceSha: 'a'.repeat(40) }) }),
       /platform digest .* does not match approved digest/);
 
     // --apps-only also verifies all three P1 image source revisions before any write.
     await assert.rejects(
       runDbMaintenance(
         { ...parseDbMaintenanceArgs([...baseArgs, '--execute', '--apps-only']), receiptDir: fakeWrongSha.receiptDir },
-        { ...fakeWrongSha.deps, readImage: async image => ({
+        { ...fakeWrongSha.deps, readPlan, readImage: async image => ({
           digest: image.slice(image.indexOf('@') + 1),
           sourceSha: image.includes('agentweaver.orchestrator') ? 'b'.repeat(40) : 'a'.repeat(40),
         }) }),

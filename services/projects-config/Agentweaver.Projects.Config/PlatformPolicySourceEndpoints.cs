@@ -213,6 +213,9 @@ internal static class PlatformPolicySourceEndpoints
                     result.ExpectedHead.Revision,
                     result.ExpectedHead.ContentSha256);
             return new PlatformPolicyPreparationResponse(
+                result.PreparationId,
+                result.PolicyId,
+                result.NextRevision,
                 result.Artifact,
                 result.ProposedContentSha256,
                 expectedHead);
@@ -368,6 +371,9 @@ internal static class PlatformPolicySourceEndpoints
     private sealed record PlatformPolicyAdmission(string State, long? Checkpoint);
 
     private sealed record PlatformPolicyPreparationResponse(
+        Guid PreparationId,
+        string PolicyId,
+        long NextRevision,
         Agentweaver.Abstractions.NativeAcsArtifact Artifact,
         string ProposedContentSha256,
         PlatformPolicyExpectedHead? ExpectedHead);

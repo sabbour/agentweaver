@@ -172,6 +172,26 @@ public sealed class PlatformEgressApplyReservationStore(
             await acquire.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        var reservation = await ReserveInTransactionAsync(
+            connection, transaction, request, timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return reservation;
+    }
+
+    internal static async Task<PlatformEgressApplyReservation> ReserveInTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        PlatformEgressApplyReservationRequest request,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        Validate(request);
+        var policyJson = JsonSerializer.Serialize(request.Policy, JsonOptions);
+        if (Encoding.UTF8.GetByteCount(policyJson) > MaxRequestBytes)
+            throw Invalid("The provider request exceeds the supported size.");
+        var fingerprint = Fingerprint(request);
+
         var replay = await ReadByIdempotencyAsync(
             connection, transaction, request.TargetId, request.IdempotencyKey, cancellationToken)
             .ConfigureAwait(false);
@@ -181,8 +201,48 @@ public sealed class PlatformEgressApplyReservationStore(
                 throw Conflict("idempotency_conflict", "The idempotency key was already used for a different provider request.");
         }
 
+        var hasV6Fence = await new NpgsqlCommand(
+            "SELECT pg_catalog.to_regclass('environment.platform_policy_abort_handoffs') IS NOT NULL",
+            connection, transaction).ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+
+        if (hasV6Fence)
+        {
+            await using var pendingHandoffQuery = new NpgsqlCommand(
+                "SELECT 1 FROM environment.platform_policy_abort_handoffs WHERE target_id = @target_id AND state = 'Pending' LIMIT 1",
+                connection, transaction);
+            pendingHandoffQuery.Parameters.AddWithValue("target_id", NpgsqlDbType.Text, request.TargetId);
+            if (await pendingHandoffQuery.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
+                throw Conflict("policy_fence_conflict", "A pending abort handoff blocks reservation for this target.");
+        }
+
         await using var heldQuery = new NpgsqlCommand(
-            "SELECT reservation_id FROM environment.platform_policy_proof_holds WHERE target_id = @target_id",
+            hasV6Fence
+                ? """
+                  SELECT COALESCE(
+                      (SELECT c.reservation_id
+                       FROM environment.platform_policy_active_claims c
+                       JOIN environment.platform_policy_freezes f ON f.freeze_id = c.freeze_id
+                       WHERE c.target_id = @target_id
+                         AND c.hold_id IS NOT NULL
+                         AND f.state = 'Active'
+                       LIMIT 1),
+                      (SELECT h.reservation_id
+                       FROM environment.platform_policy_proof_holds h
+                       WHERE h.target_id = @target_id
+                         AND NOT EXISTS (
+                             SELECT 1 FROM environment.platform_policy_freezes f
+                             WHERE f.preparation_id::text = h.preparation_id
+                               AND f.state IN ('Committed', 'Aborted')
+                         )
+                       LIMIT 1)
+                  )
+                  """
+                : """
+                  SELECT reservation_id
+                  FROM environment.platform_policy_proof_holds
+                  WHERE target_id = @target_id
+                  LIMIT 1
+                  """,
             connection, transaction);
         heldQuery.Parameters.AddWithValue("target_id", NpgsqlDbType.Text, request.TargetId);
         var held = await heldQuery.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
@@ -193,15 +253,12 @@ public sealed class PlatformEgressApplyReservationStore(
         if (held is Guid heldId && latest?.ReservationId != heldId)
             throw Conflict("policy_fence_conflict", "The hold does not match the latest reservation.");
         if (replay is not null)
-        {
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return replay with { Replayed = true };
-        }
 
         if (latest is not null)
             EnsureNextReservation(request, latest);
 
-        var createdAt = timeProvider.GetUtcNow();
+        var createdAt = now;
         if (latest is not null && createdAt <= latest.CreatedAt)
             createdAt = latest.CreatedAt.AddTicks(10);
 
@@ -248,8 +305,6 @@ public sealed class PlatformEgressApplyReservationStore(
         insert.Parameters.AddWithValue("provider_request_json", NpgsqlDbType.Jsonb, policyJson);
         insert.Parameters.AddWithValue("created_at", NpgsqlDbType.TimestampTz, reservation.CreatedAt);
         await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return reservation;
     }
 

@@ -596,6 +596,90 @@ public sealed class P1PostgresInitializerTests
     }
 
     [Fact]
+    public void CrossSchemaFunctionAndSchemaAclReadbacksAcceptPlannedGranteesOnly()
+    {
+        const uint projectsRt = 301;
+        const uint projectsMig = 302;
+        const uint rogue = 399;
+        var envService = new ServicePlan(
+            "environment",
+            "environment",
+            "agentweaver-id-environment",
+            "00000000-0000-0000-0000-000000000002",
+            [],
+            [
+                new("require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)", false),
+                new("retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)", false),
+            ])
+        {
+            CrossSchemaFunctions =
+            [
+                new("require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)",
+                    "agentweaver-id-p1-postgres-migration", true, "pg_catalog, pg_temp",
+                    ["agentweaver-id-projects-config", "agentweaver-id-projects-config-migration"]),
+                new("retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)",
+                    "agentweaver-id-p1-postgres-migration", true, "pg_catalog, pg_temp",
+                    ["agentweaver-id-projects-config-migration"]),
+            ],
+        };
+
+        var roleOids = new Dictionary<string, uint>(StringComparer.Ordinal)
+        {
+            ["agentweaver-id-projects-config"] = projectsRt,
+            ["agentweaver-id-projects-config-migration"] = projectsMig,
+        };
+
+        AclGrant[] schemaGrants =
+        [
+            new(Owner, Owner, "CREATE", false),
+            new(Owner, Owner, "USAGE", false),
+            new(Owner, Runtime, "USAGE", false),
+            new(Owner, projectsRt, "USAGE", false),
+            new(Owner, projectsMig, "USAGE", false),
+        ];
+        InitializerChecks.AssertServiceSchemaAcl(
+            envService, new SchemaAclState(Owner, schemaGrants), Owner, Runtime,
+            crossSchemaGranteeOids: [projectsRt, projectsMig]);
+        Assert.Throws<InvalidOperationException>(() =>
+            InitializerChecks.AssertServiceSchemaAcl(
+                envService, new SchemaAclState(Owner, [.. schemaGrants, new(Owner, rogue, "USAGE", false)]),
+                Owner, Runtime, crossSchemaGranteeOids: [projectsRt, projectsMig]));
+
+        FunctionState[] fnStates =
+        [
+            new(101, "require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)", Owner,
+                [new(Owner, Owner, "EXECUTE", false), new(Owner, projectsRt, "EXECUTE", false), new(Owner, projectsMig, "EXECUTE", false)],
+                false, true, ["search_path=pg_catalog, pg_temp"]),
+            new(102, "retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)", Owner,
+                [new(Owner, Owner, "EXECUTE", false), new(Owner, projectsMig, "EXECUTE", false)],
+                false, true, ["search_path=pg_catalog, pg_temp"]),
+        ];
+        InitializerChecks.AssertFunctions(envService, fnStates, Owner, Runtime, crossSchemaRoleOids: roleOids);
+        Assert.Throws<InvalidOperationException>(() =>
+            InitializerChecks.AssertFunctions(
+                envService,
+                [
+                    fnStates[0],
+                    fnStates[1] with { Grants = [.. fnStates[1].Grants, new(Owner, projectsRt, "EXECUTE", false)] },
+                ],
+                Owner, Runtime, crossSchemaRoleOids: roleOids));
+        foreach (var badFn in new[]
+        {
+            fnStates[0] with { SecurityDefiner = false },
+            fnStates[0] with { SecurityDefiner = null },
+            fnStates[0] with { Config = null },
+            fnStates[0] with { Config = ["search_path=public"] },
+        })
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                InitializerChecks.AssertFunctions(
+                    envService,
+                    [badFn, fnStates[1]],
+                    Owner, Runtime, crossSchemaRoleOids: roleOids));
+        }
+    }
+
+    [Fact]
     public void FunctionOwnersAclAndEffectiveExecuteMatchOnlyTheApprovedProjectsFunctions()
     {
         var service = Services()[0] with
@@ -1183,6 +1267,12 @@ public sealed class P1PostgresInitializerTests
                 },
             ],
         };
+        services[1] = services[1] with
+        {
+            Service = "environment",
+            Schema = "environment",
+            OwnerOnlyTables = [],
+        };
         return services;
     }
 
@@ -1202,6 +1292,12 @@ public sealed class P1PostgresInitializerTests
                 new("issue_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)", false),
                 new("read_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)", false),
             ],
+        };
+        services[1] = services[1] with
+        {
+            Service = "environment",
+            Schema = "environment",
+            OwnerOnlyTables = [],
         };
         return services;
     }
@@ -1672,7 +1768,21 @@ public sealed class P1PostgresInitializerTests
                 RAISE EXCEPTION 'policy fence requires read committed isolation' USING ERRCODE = 'PF001';
             END IF;
             PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(NEW.target_id, 0));
-            IF EXISTS (SELECT 1 FROM environment.platform_policy_proof_holds h WHERE h.target_id = NEW.target_id) THEN
+            IF EXISTS (
+                SELECT 1 FROM environment.platform_policy_active_claims c
+                WHERE c.target_id = NEW.target_id AND c.hold_id IS NOT NULL
+            ) OR EXISTS (
+                SELECT 1 FROM environment.platform_policy_abort_handoffs ah
+                WHERE ah.target_id = NEW.target_id AND ah.state = 'Pending'
+            ) OR EXISTS (
+                SELECT 1 FROM environment.platform_policy_proof_holds h
+                WHERE h.target_id = NEW.target_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM environment.platform_policy_freezes f
+                      WHERE f.preparation_id::text = h.preparation_id
+                        AND f.state IN ('Committed', 'Aborted')
+                  )
+            ) THEN
                 RAISE EXCEPTION 'target has a policy hold'
                     USING ERRCODE = '23514', CONSTRAINT = 'ck_platform_policy_reservation_held';
             END IF;
@@ -1693,6 +1803,13 @@ public sealed class P1PostgresInitializerTests
                 LIMIT 1
             ) THEN
                 RAISE EXCEPTION 'policy hold does not match the latest reservation'
+                    USING ERRCODE = '23514', CONSTRAINT = 'ck_platform_policy_hold_current_reservation';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM environment.platform_policy_active_claims c
+                WHERE c.target_id = NEW.target_id AND c.reservation_id IS DISTINCT FROM NEW.reservation_id
+            ) THEN
+                RAISE EXCEPTION 'policy hold does not match the active claim reservation'
                     USING ERRCODE = '23514', CONSTRAINT = 'ck_platform_policy_hold_current_reservation';
             END IF;
             RETURN NEW;

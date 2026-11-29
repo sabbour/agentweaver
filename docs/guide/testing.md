@@ -119,6 +119,25 @@ rekey lock ordering, and owner restart without singleton read access. The S1
 compatibility test runs the historical Projects owner through the production
 Gateway and checks reference creation and replay.
 
+## Test Platform Policy full-set proof and cross-schema fence
+
+Run the Environment, Projects, Persistence, and RBAC/plan tests from the
+repository root:
+
+```powershell
+dotnet test tests\Agentweaver.Environment.Tests\Agentweaver.Environment.Tests.csproj --configuration Release --filter "FullyQualifiedName~KubernetesPlatformPolicyProofTests|FullyQualifiedName~PlatformPolicyProofPostgresTests|FullyQualifiedName~PlatformPolicyProofV6Tests|FullyQualifiedName~PlatformEgressApplyReservationPostgresTests|FullyQualifiedName~CiliumPlatformEgressReservationTests"
+dotnet test tests\Agentweaver.Projects.Config.Tests\Agentweaver.Projects.Config.Tests.csproj --configuration Release --filter "FullyQualifiedName~ExactPreparationReadReturnsPolicyIdAndCheckedNextRevision|FullyQualifiedName~GuardedPlatformWriteCommitsAndRetiresClaimsAtomicallyAndRollsBackOnFenceFailure"
+dotnet test tests\Agentweaver.Persistence.Postgres.Tests\Agentweaver.Persistence.Postgres.Tests.csproj --configuration Release --filter FullyQualifiedName~PlannedRuntimeGrants
+node --test scripts\release\tests\environment-rbac.test.mjs scripts\azure\tests\p1-postgres-plan.test.mjs scripts\azure\tests\db-maintenance.test.mjs
+```
+
+These tests use disposable PostgreSQL databases and local Kestrel TLS fixtures.
+They verify three-role `SelfSubjectReview` identity checks, two-call mutual-TLS
+peer separation, universal Kubernetes `NetworkPolicy` receipt witnesses,
+metadata-preserving reserved PUT and abort-handoff convergence, exact
+preparation reads, and atomic cross-schema commit and rollback. They do not
+deploy to or activate a live cluster.
+
 The local database-free tests do not prove owner persistence or current
 authorization against PostgreSQL.
 

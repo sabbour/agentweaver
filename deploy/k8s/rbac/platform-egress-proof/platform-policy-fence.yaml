@@ -47,9 +47,45 @@ spec:
         apiVersions:
           - "*"
         operations:
+          - CREATE
+          - UPDATE
           - DELETE
         resources:
           - namespaces
+        scope: Cluster
+      - apiGroups:
+          - ""
+        apiVersions:
+          - "*"
+        operations:
+          - UPDATE
+        resources:
+          - pods
+          - pods/status
+        scope: Namespaced
+      - apiGroups:
+          - cilium.io
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - ciliumendpoints
+          - ciliumendpoints/status
+        scope: Namespaced
+      - apiGroups:
+          - admissionregistration.k8s.io
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - validatingadmissionpolicies
+          - validatingadmissionpolicybindings
         scope: Cluster
       - apiGroups:
           - apiextensions.k8s.io
@@ -65,45 +101,119 @@ spec:
   matchConditions:
     - name: target-policy-boundary
       expression: >-
-        request.namespace == 'agentweaver' ||
+        request.namespace in ['agentweaver', 'agentweaver-gateway', 'kube-system'] ||
         (request.resource.group == 'cilium.io' &&
          request.resource.resource == 'ciliumclusterwidenetworkpolicies') ||
         (request.resource.group == '' &&
          request.resource.resource == 'namespaces' &&
-         (request.name == 'agentweaver' ||
-          (object != null && object.metadata.name == 'agentweaver') ||
-          (oldObject != null && oldObject.metadata.name == 'agentweaver'))) ||
+         (request.name in ['agentweaver', 'agentweaver-gateway', 'kube-system'] ||
+          (object != null && object.metadata.name in ['agentweaver', 'agentweaver-gateway', 'kube-system']) ||
+          (oldObject != null && oldObject.metadata.name in ['agentweaver', 'agentweaver-gateway', 'kube-system']))) ||
+        (request.resource.group == 'admissionregistration.k8s.io' &&
+         request.resource.resource in ['validatingadmissionpolicies', 'validatingadmissionpolicybindings'] &&
+         (request.name == 'environment-platform-policy-sealed-epoch' ||
+          (object != null && object.metadata.name == 'environment-platform-policy-sealed-epoch') ||
+          (oldObject != null && oldObject.metadata.name == 'environment-platform-policy-sealed-epoch'))) ||
         (request.resource.group == 'apiextensions.k8s.io' &&
          request.resource.resource == 'customresourcedefinitions' &&
          (request.name in [
            'networkpolicies.networking.k8s.io',
            'ciliumnetworkpolicies.cilium.io',
-           'ciliumclusterwidenetworkpolicies.cilium.io'] ||
+           'ciliumclusterwidenetworkpolicies.cilium.io',
+           'ciliumendpoints.cilium.io'] ||
           (object != null && object.metadata.name in [
             'networkpolicies.networking.k8s.io',
             'ciliumnetworkpolicies.cilium.io',
-            'ciliumclusterwidenetworkpolicies.cilium.io']) ||
+            'ciliumclusterwidenetworkpolicies.cilium.io',
+            'ciliumendpoints.cilium.io']) ||
           (oldObject != null && oldObject.metadata.name in [
             'networkpolicies.networking.k8s.io',
             'ciliumnetworkpolicies.cilium.io',
-            'ciliumclusterwidenetworkpolicies.cilium.io'])))
+            'ciliumclusterwidenetworkpolicies.cilium.io',
+            'ciliumendpoints.cilium.io'])))
   validations:
     - expression: >-
-        request.operation == 'UPDATE' &&
-        request.namespace == 'agentweaver' &&
-        request.resource.group == 'cilium.io' &&
-        request.resource.resource == 'ciliumnetworkpolicies' &&
-        request.subResource == '' &&
-        request.name == 'agenthost-platform-egress' &&
-        request.userInfo.username ==
-          'system:serviceaccount:agentweaver:environment-platform-egress-writer' &&
-        object != null &&
-        oldObject != null &&
-        object.metadata.uid == oldObject.metadata.uid &&
-        object.metadata.resourceVersion == oldObject.metadata.resourceVersion
+        (request.operation == 'UPDATE' &&
+         request.namespace == 'agentweaver' &&
+         request.resource.group == 'cilium.io' &&
+         request.resource.resource == 'ciliumnetworkpolicies' &&
+         request.subResource == '' &&
+         request.name == 'agenthost-platform-egress' &&
+         request.userInfo.username ==
+           'system:serviceaccount:agentweaver:environment-platform-egress-writer' &&
+         object != null &&
+         oldObject != null &&
+         object.metadata.uid == oldObject.metadata.uid &&
+           object.metadata.resourceVersion == oldObject.metadata.resourceVersion &&
+           object.metadata.generation == oldObject.metadata.generation &&
+           object.metadata.name == oldObject.metadata.name &&
+           object.metadata.namespace == oldObject.metadata.namespace &&
+           object.metadata.?labels == oldObject.metadata.?labels &&
+           object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
+           object.metadata.?finalizers == oldObject.metadata.?finalizers &&
+           object.metadata.?deletionTimestamp == oldObject.metadata.?deletionTimestamp &&
+           (
+             ((object.spec != oldObject.spec ||
+               object.metadata.?annotations != oldObject.metadata.?annotations) &&
+              !object.metadata.?annotations.exists(k, k ==
+                'agentweaver.io/egress-abort-handoff') &&
+              object.metadata.?annotations['agentweaver.io/egress-generation'].orValue('') != '' &&
+              object.metadata.?annotations['agentweaver.io/egress-source-epoch'].orValue('') != '' &&
+              object.metadata.?annotations['agentweaver.io/egress-intent-hash'].orValue('') != '' &&
+              object.metadata.?annotations['agentweaver.io/egress-source-hash'].orValue('') != '' &&
+              object.metadata.?annotations.orValue({}).all(k,
+                k in ['agentweaver.io/egress-generation', 'agentweaver.io/egress-source-epoch',
+                      'agentweaver.io/egress-intent-hash', 'agentweaver.io/egress-source-hash',
+                      'agentweaver.io/egress-abort-handoff'] ||
+                (k in oldObject.metadata.?annotations.orValue({}) &&
+                 object.metadata.?annotations.orValue({})[k] ==
+                   oldObject.metadata.?annotations.orValue({})[k])) &&
+              oldObject.metadata.?annotations.orValue({}).all(k,
+                k in ['agentweaver.io/egress-generation', 'agentweaver.io/egress-source-epoch',
+                      'agentweaver.io/egress-intent-hash', 'agentweaver.io/egress-source-hash',
+                      'agentweaver.io/egress-abort-handoff'] ||
+                k in object.metadata.?annotations.orValue({}))) ||
+             (object.spec == oldObject.spec &&
+              object.metadata.?annotations.exists(k, k ==
+                'agentweaver.io/egress-abort-handoff') &&
+              object.metadata.?annotations['agentweaver.io/egress-abort-handoff'].orValue('') != '' &&
+              object.metadata.?annotations.orValue({}).all(k,
+                k == 'agentweaver.io/egress-abort-handoff' ||
+                (k in oldObject.metadata.?annotations.orValue({}) &&
+                 object.metadata.?annotations.orValue({})[k] ==
+                   oldObject.metadata.?annotations.orValue({})[k])) &&
+              oldObject.metadata.?annotations.orValue({}).all(k,
+                k == 'agentweaver.io/egress-abort-handoff' ||
+                k in object.metadata.?annotations.orValue({})))
+           )) ||
+        (request.resource.group == '' &&
+         request.resource.resource in ['pods', 'pods/status'] &&
+         request.operation == 'UPDATE' &&
+         object != null &&
+         oldObject != null &&
+         object.metadata.?labels['agentweaver.io/workload'].orValue('') ==
+           oldObject.metadata.?labels['agentweaver.io/workload'].orValue('') &&
+         object.metadata.?labels['k8s-app'].orValue('') ==
+           oldObject.metadata.?labels['k8s-app'].orValue('') &&
+         object.metadata.?labels['gateway.networking.k8s.io/gateway-name'].orValue('') ==
+           oldObject.metadata.?labels['gateway.networking.k8s.io/gateway-name'].orValue('')) ||
+        (request.resource.group == 'cilium.io' &&
+         request.resource.resource in ['ciliumendpoints', 'ciliumendpoints/status'] &&
+         (request.operation in ['CREATE', 'DELETE'] ||
+          (request.operation == 'UPDATE' &&
+           object != null &&
+           oldObject != null &&
+           object.metadata.?labels['agentweaver.io/workload'].orValue('') ==
+             oldObject.metadata.?labels['agentweaver.io/workload'].orValue('') &&
+           object.metadata.?labels['k8s-app'].orValue('') ==
+             oldObject.metadata.?labels['k8s-app'].orValue('') &&
+           object.metadata.?labels['gateway.networking.k8s.io/gateway-name'].orValue('') ==
+             oldObject.metadata.?labels['gateway.networking.k8s.io/gateway-name'].orValue(''))))
       message: >-
-        The sealed policy epoch denies policy mutation. The sole allowed update is the named
-        platform egress object by the dedicated writer with UID and resourceVersion preconditions.
+        The sealed policy epoch denies policy, namespace, protected workload/endpoint label,
+        or admission guard mutation. The sole allowed policy update is the named platform egress
+        object by the dedicated writer with UID and resourceVersion preconditions and only the
+        guarded reserved render or the abort handoff annotation.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

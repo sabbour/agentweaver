@@ -861,7 +861,10 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.True(nullHeadResponse.Headers.CacheControl?.NoStore);
             using var nullHeadJson = JsonDocument.Parse(await nullHeadResponse.Content.ReadAsStringAsync());
             Assert.Equal(
-                ["artifact", "expectedHead", "proposedContentSha256"],
+                [
+                    "artifact", "expectedHead", "nextRevision", "policyId",
+                    "preparationId", "proposedContentSha256",
+                ],
                 nullHeadJson.RootElement.EnumerateObject().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
             Assert.Equal(JsonValueKind.Null, nullHeadJson.RootElement.GetProperty("expectedHead").ValueKind);
             Assert.Equal(prep0Artifact.ContentSha256, nullHeadJson.RootElement.GetProperty("proposedContentSha256").GetString());
@@ -878,7 +881,10 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.True(prep1Response.Headers.CacheControl?.NoStore);
             using var prep1Json = JsonDocument.Parse(await prep1Response.Content.ReadAsStringAsync());
             Assert.Equal(
-                ["artifact", "expectedHead", "proposedContentSha256"],
+                [
+                    "artifact", "expectedHead", "nextRevision", "policyId",
+                    "preparationId", "proposedContentSha256",
+                ],
                 prep1Json.RootElement.EnumerateObject().Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
             AssertArtifactEquals(prep1Artifact, prep1Json.RootElement.GetProperty("artifact"));
             var expectedHead = prep1Json.RootElement.GetProperty("expectedHead");

@@ -5,3 +5,4 @@ resources:
   - environment-platform-policy-reader.yaml
   - environment-platform-egress-writer.yaml
   - platform-policy-fence.yaml
+  - platform-policy-peers.yaml

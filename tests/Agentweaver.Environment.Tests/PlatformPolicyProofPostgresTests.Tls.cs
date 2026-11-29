@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -40,35 +41,73 @@ public sealed partial class PlatformPolicyProofPostgresTests
             using var identityClient = new HttpClient { BaseAddress = api.Address };
             var targetId = new KubernetesCiliumPolicyResourceStore(identityClient)
                 .GetTargetId("agentweaver", CiliumPlatformEgressProvider.PolicyName);
-            var request = Request(targetId, Guid.NewGuid().ToString("N"), 1) with
+            var store = new PlatformPolicyProofStore(fixture.DataSource, TimeProvider.System);
+            var physical = "cluster-" + Guid.NewGuid().ToString("N");
+            var (attestation, publicKey) = CreateAttestation(
+                physical, "agentweaver", "namespace-uid-1", 1, Hash("guard"), Hash("profile"));
+            var templateRequest = Request(targetId, Guid.NewGuid().ToString("N"), 1);
+            var freeze = await store.FreezeOperationAsync(
+                new PlatformPolicyFreezeRequest(
+                    Guid.NewGuid(),
+                    Guid.NewGuid(),
+                    1,
+                    templateRequest.SourceId,
+                    templateRequest.SourceRevision,
+                    templateRequest.Policy.SourceHash,
+                    [
+                        new PlatformPolicyFreezeTargetInput(
+                            targetId,
+                            physical,
+                            "agentweaver",
+                            "namespace-uid-1",
+                            1,
+                            Hash("guard"),
+                            Hash("profile"),
+                            api.Policy.Current!.Metadata.Uid!,
+                            api.Policy.Current.Metadata.ResourceVersion!,
+                            1,
+                            0,
+                            Guid.NewGuid().ToString("N"),
+                            templateRequest.Policy,
+                            attestation,
+                            publicKey),
+                    ]),
+                CancellationToken.None);
+            try
             {
-                ObjectUid = api.Policy.Current!.Metadata.Uid!,
-                ResourceVersion = api.Policy.Current.Metadata.ResourceVersion!,
-            };
-            var reservation = await new PlatformEgressApplyReservationStore(fixture.DataSource, TimeProvider.System)
-                .ReserveAsync(request, CancellationToken.None);
-            var frozen = new PlatformPolicyProofFrozenTarget(
-                Guid.NewGuid(), targetId, "cluster-" + Guid.NewGuid().ToString("N"), "agentweaver", "namespace-uid-1",
-                1, Hash("guard"), Hash("profile"));
-            var preparation = new PlatformPolicyProofPreparation(
-                "preparation", 1, reservation.SourceId, reservation.SourceRevision, reservation.Policy.SourceHash,
-                PlatformEgressAcsCompiler.CompilerVersion, reservation.Policy.Destinations);
-            var receipt = await factory.Coordinator.ProveAsync(
-                preparation, frozen, reservation, CancellationToken.None);
-            Assert.NotNull(await factory.Coordinator.ReadCurrentReceiptAsync(targetId, frozen.HoldId, CancellationToken.None));
-            Assert.Equal(reservation.ReservationId, receipt.ReservationId);
-            Assert.Contains(api.Requests, call => call.Method == "PUT" && call.Token == "Bearer writer-token");
-            const string namedPath = "/apis/cilium.io/v2/namespaces/agentweaver/ciliumnetworkpolicies/agenthost-platform-egress";
-            Assert.Contains(api.Requests, call => call.Method == "GET" && call.Path == namedPath && call.Token == "Bearer reader-token");
-            Assert.Contains(api.Requests, call => call.Method == "GET" && call.Path == namedPath && call.Token == "Bearer writer-token");
-            Assert.All(api.Requests.Where(call => !call.Path.EndsWith("/agenthost-platform-egress")),
-                call => Assert.Equal("Bearer reader-token", call.Token));
-            Assert.Equal(2, api.Requests.Count(call => call.Path == "/api/v1/namespaces/agentweaver"));
-            Assert.Equal(2, api.Requests.Count(call => call.Path.EndsWith("/networkpolicies")));
-            Assert.Equal(2, api.Requests.Count(call => call.Path.EndsWith("/ciliumnetworkpolicies")));
-            Assert.Equal(2, api.Requests.Count(call => call.Path.EndsWith("/ciliumclusterwidenetworkpolicies")));
-            Assert.Equal(2, api.Requests.Count(call =>
-                call.Path.EndsWith("/agenthost-platform-egress") && call.Token == "Bearer reader-token"));
+                var claim = Assert.Single(freeze.Claims);
+                var reservation = claim.Reservation;
+                var frozen = new PlatformPolicyProofFrozenTarget(
+                    Guid.NewGuid(), targetId, physical, "agentweaver", "namespace-uid-1",
+                    1, Hash("guard"), Hash("profile"));
+                var preparation = new PlatformPolicyProofPreparation(
+                    freeze.PreparationId.ToString("D"), 1, reservation.SourceId, reservation.SourceRevision,
+                    reservation.Policy.SourceHash, PlatformEgressAcsCompiler.CompilerVersion,
+                    reservation.Policy.Destinations);
+                api.DropNextPutResponse = true;
+                var receipt = await factory.Coordinator.ProveAsync(
+                    preparation, frozen, reservation, CancellationToken.None);
+                Assert.NotNull(await factory.Coordinator.ReadHistoricalReceiptAsync(
+                    targetId, frozen.HoldId, CancellationToken.None));
+                Assert.Equal(reservation.ReservationId, receipt.ReservationId);
+                Assert.Contains(api.Requests, call => call.Method == "PUT" && call.Token == "Bearer writer-token");
+                Assert.Equal(1, api.Requests.Count(call => call.Method == "PUT"));
+                const string namedPath = "/apis/cilium.io/v2/namespaces/agentweaver/ciliumnetworkpolicies/agenthost-platform-egress";
+                Assert.Contains(api.Requests, call => call.Method == "GET" && call.Path == namedPath && call.Token == "Bearer reader-token");
+                Assert.Contains(api.Requests, call => call.Method == "GET" && call.Path == namedPath && call.Token == "Bearer writer-token");
+                Assert.All(api.Requests.Where(call => !call.Path.EndsWith("/agenthost-platform-egress")),
+                    call => Assert.Equal("Bearer reader-token", call.Token));
+                Assert.Equal(2, api.Requests.Count(call => call.Path == "/api/v1/namespaces/agentweaver"));
+                Assert.Equal(2, api.Requests.Count(call => call.Path.EndsWith("/networkpolicies")));
+                Assert.Equal(2, api.Requests.Count(call => call.Path.EndsWith("/ciliumnetworkpolicies")));
+                Assert.Equal(2, api.Requests.Count(call => call.Path.EndsWith("/ciliumclusterwidenetworkpolicies")));
+                Assert.Equal(2, api.Requests.Count(call =>
+                    call.Path.EndsWith("/agenthost-platform-egress") && call.Token == "Bearer reader-token"));
+            }
+            finally
+            {
+                await CleanupFreezeAsync(store, freeze.FreezeId);
+            }
         }
         finally
         {
@@ -212,31 +251,68 @@ public sealed partial class PlatformPolicyProofPostgresTests
             using var identityClient = new HttpClient { BaseAddress = api.Address };
             var targetId = new KubernetesCiliumPolicyResourceStore(identityClient)
                 .GetTargetId("agentweaver", CiliumPlatformEgressProvider.PolicyName);
-            var request = Request(targetId, Guid.NewGuid().ToString("N"), 1) with
+            var store = new PlatformPolicyProofStore(fixture.DataSource, TimeProvider.System);
+            var physical = "cluster-" + Guid.NewGuid().ToString("N");
+            var (attestation, publicKey) = CreateAttestation(
+                physical, "agentweaver", "namespace-uid-1", 1, Hash("guard"), Hash("profile"));
+            var templateRequest = Request(targetId, Guid.NewGuid().ToString("N"), 1);
+            var freeze = await store.FreezeOperationAsync(
+                new PlatformPolicyFreezeRequest(
+                    Guid.NewGuid(),
+                    Guid.NewGuid(),
+                    1,
+                    templateRequest.SourceId,
+                    templateRequest.SourceRevision,
+                    templateRequest.Policy.SourceHash,
+                    [
+                        new PlatformPolicyFreezeTargetInput(
+                            targetId,
+                            physical,
+                            "agentweaver",
+                            "namespace-uid-1",
+                            1,
+                            Hash("guard"),
+                            Hash("profile"),
+                            api.Policy.Current!.Metadata.Uid!,
+                            api.Policy.Current.Metadata.ResourceVersion!,
+                            1,
+                            0,
+                            Guid.NewGuid().ToString("N"),
+                            templateRequest.Policy,
+                            attestation,
+                            publicKey),
+                    ]),
+                CancellationToken.None);
+            try
             {
-                ObjectUid = api.Policy.Current!.Metadata.Uid!,
-                ResourceVersion = api.Policy.Current.Metadata.ResourceVersion!,
-            };
-            var reservation = await new PlatformEgressApplyReservationStore(fixture.DataSource, TimeProvider.System)
-                .ReserveAsync(request, CancellationToken.None);
-            var frozen = new PlatformPolicyProofFrozenTarget(
-                Guid.NewGuid(), targetId, "cluster-" + Guid.NewGuid().ToString("N"), "agentweaver", "namespace-uid-1",
-                1, Hash("guard"), Hash("profile"));
-            var preparation = new PlatformPolicyProofPreparation(
-                "preparation", 1, reservation.SourceId, reservation.SourceRevision, reservation.Policy.SourceHash,
-                PlatformEgressAcsCompiler.CompilerVersion, reservation.Policy.Destinations);
-            for (var i = 0; i < 2; i++)
-            {
-                var error = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
-                    factory.Coordinator.ProveAsync(preparation, frozen, reservation, CancellationToken.None));
-                Assert.Equal("policy_semantics_unsupported", error.Code);
-                Assert.Equal(growAfterPut ? 1 : 0, api.Requests.Count(call => call.Method == "PUT"));
-                Assert.Null(await factory.Coordinator.ReadCurrentReceiptAsync(targetId, frozen.HoldId, CancellationToken.None));
+                var claim = Assert.Single(freeze.Claims);
+                var reservation = claim.Reservation;
+                var frozen = new PlatformPolicyProofFrozenTarget(
+                    Guid.NewGuid(), targetId, physical, "agentweaver", "namespace-uid-1",
+                    1, Hash("guard"), Hash("profile"));
+                var preparation = new PlatformPolicyProofPreparation(
+                    freeze.PreparationId.ToString("D"), 1, reservation.SourceId, reservation.SourceRevision,
+                    reservation.Policy.SourceHash, PlatformEgressAcsCompiler.CompilerVersion,
+                    reservation.Policy.Destinations);
+                for (var i = 0; i < 2; i++)
+                {
+                    var error = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+                        factory.Coordinator.ProveAsync(preparation, frozen, reservation, CancellationToken.None));
+                    Assert.True(
+                        error.Code == "policy_semantics_unsupported" ||
+                        (growAfterPut && error.Code == "policy_readback_mismatch"));
+                    Assert.Equal(growAfterPut ? 1 : 0, api.Requests.Count(call => call.Method == "PUT"));
+                    Assert.Null(await factory.Coordinator.ReadCurrentReceiptAsync(targetId, frozen.HoldId, CancellationToken.None));
+                }
+                await using var query = fixture.DataSource.CreateCommand(
+                    "SELECT count(*) FROM environment.platform_policy_proof_holds WHERE hold_id=@hold");
+                query.Parameters.AddWithValue("hold", frozen.HoldId);
+                Assert.Equal(1L, await query.ExecuteScalarAsync());
             }
-            await using var query = fixture.DataSource.CreateCommand(
-                "SELECT count(*) FROM environment.platform_policy_proof_holds WHERE hold_id=@hold");
-            query.Parameters.AddWithValue("hold", frozen.HoldId);
-            Assert.Equal(1L, await query.ExecuteScalarAsync());
+            finally
+            {
+                await CleanupFreezeAsync(store, freeze.FreezeId);
+            }
         }
         finally
         {
@@ -370,7 +446,7 @@ public sealed partial class PlatformPolicyProofPostgresTests
             api.PaddingPolicies[^1]["metadata"]!["annotations"]!["test-padding"] =
                 new string('x', 1 + PlatformPolicyProofSnapshot.MaxBytes - typedBytes - 1);
             var current = await CaptureAsync();
-            Assert.Equal(6, current.Inventory.Policies.Length);
+            Assert.Equal(7, current.Inventory.Policies.Length);
             Assert.All(current.Inventory.Policies, policy =>
             {
                 var metadata = policy.Content.GetProperty("metadata");
@@ -388,7 +464,7 @@ public sealed partial class PlatformPolicyProofPostgresTests
                 Encoding.UTF8.GetByteCount(PlatformPolicyProofSnapshot.Serialize(current.Inventory.Replace(current.Candidate))));
             var evaluation = SystemOnlyPolicySetEvaluator.Evaluate(current.Inventory.Replace(current.Candidate), ceiling);
             Assert.True(evaluation.IsSafe);
-            Assert.Equal(6, evaluation.SelectedPolicyCount);
+            Assert.Equal(7, evaluation.SelectedPolicyCount);
             var retainedCandidate = current.Candidate with
             {
                 CanonicalContent = current.Candidate.CanonicalContent.Replace(
@@ -416,6 +492,38 @@ public sealed partial class PlatformPolicyProofPostgresTests
         }
     }
 
+    private static (PlatformPolicyClusterAttestation Attestation, string PublicKey) CreateAttestation(
+        string physicalTarget, string @namespace, string namespaceUid, long sealEpoch,
+        string guardDigest, string profileDigest)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var clusterId = "aks-" + physicalTarget;
+        var payload = Encoding.UTF8.GetBytes(
+            $"{clusterId}\n{physicalTarget}\n{@namespace}\n{namespaceUid}\n" +
+            $"{guardDigest}\n{sealEpoch}\n{profileDigest}");
+        return (
+            new PlatformPolicyClusterAttestation(
+                clusterId, physicalTarget, @namespace, namespaceUid, guardDigest, sealEpoch,
+                profileDigest, Convert.ToBase64String(key.SignData(payload, HashAlgorithmName.SHA256))),
+            key.ExportSubjectPublicKeyInfoPem());
+    }
+
+    private static async Task CleanupFreezeAsync(PlatformPolicyProofStore store, Guid freezeId)
+    {
+        var handoffs = await store.AbortFreezeAsync(freezeId, CancellationToken.None);
+        foreach (var handoff in handoffs)
+        {
+            await store.RecordHandoffConvergenceAsync(
+                handoff.HandoffId,
+                handoff.AbortGeneration,
+                handoff.ReservationId,
+                handoff.SealEpoch,
+                handoff.SavedResourceVersion,
+                "MarkerApplied",
+                CancellationToken.None);
+        }
+    }
+
     private sealed class ProofTlsApi : IAsyncDisposable
     {
         private readonly WebApplication app;
@@ -428,6 +536,7 @@ public sealed partial class PlatformPolicyProofPostgresTests
         internal Uri Address { get; private set; } = null!;
         internal Uri? RedirectTo { get; set; }
         internal bool GrowAfterPut { get; set; }
+        internal bool DropNextPutResponse { get; set; }
         internal string? CreationTimestamp { get; set; }
         internal List<JsonNode> PaddingPolicies { get; } = [];
 
@@ -460,6 +569,7 @@ public sealed partial class PlatformPolicyProofPostgresTests
         private JsonNode PolicyJson()
         {
             var policy = JsonSerializer.SerializeToNode(Policy.Current, JsonOptions)!;
+            policy["metadata"]!["generation"] ??= 1;
             if (CreationTimestamp is not null)
                 policy["metadata"]!["creationTimestamp"] = CreationTimestamp;
             return policy;
@@ -519,6 +629,12 @@ public sealed partial class PlatformPolicyProofPostgresTests
                         context.RequestAborted);
                     if (GrowAfterPut)
                         AddPadding();
+                    if (DropNextPutResponse)
+                    {
+                        DropNextPutResponse = false;
+                        context.Abort();
+                        return;
+                    }
                 }
                 await JsonSerializer.SerializeAsync(context.Response.Body, PolicyJson(), JsonOptions);
                 return;
@@ -528,10 +644,12 @@ public sealed partial class PlatformPolicyProofPostgresTests
                 : path.Contains("ciliumnetworkpolicies", StringComparison.Ordinal)
                     ? "CiliumNetworkPolicyList"
                     : "NetworkPolicyList";
+            var defaultDenyWitness = JsonNode.Parse(
+                """{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"default-deny-egress","namespace":"agentweaver","uid":"witness-uid","resourceVersion":"1"},"spec":{"podSelector":{},"policyTypes":["Egress"],"egress":[]}}""")!;
             var items = kind switch
             {
-                "CiliumNetworkPolicyList" => new[] { PolicyJson() },
-                "NetworkPolicyList" => PaddingPolicies.ToArray(),
+                "CiliumNetworkPolicyList" => new object[] { PolicyJson() },
+                "NetworkPolicyList" => new object[] { defaultDenyWitness }.Concat(PaddingPolicies).ToArray(),
                 _ => [],
             };
             await JsonSerializer.SerializeAsync(context.Response.Body, new

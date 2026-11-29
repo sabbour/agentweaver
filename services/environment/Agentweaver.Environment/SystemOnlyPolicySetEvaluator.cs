@@ -62,13 +62,26 @@ public sealed record SystemOnlyPolicySetEvaluation(
     string EvaluatorVersion)
 {
     public const string Version = "policy-set-evaluator-v1";
+    public const string ReceiptEligibilityVersion = "policy-receipt-eligibility-v1";
 }
 
 public static class SystemOnlyPolicySetEvaluator
 {
     public static SystemOnlyPolicySetEvaluation Evaluate(
         KubernetesPlatformPolicyInventory inventory,
-        SystemOnlyPolicyCeiling ceiling)
+        SystemOnlyPolicyCeiling ceiling) =>
+        EvaluateCore(inventory, ceiling, subtractDenies: true, requireKubernetesWitness: false);
+
+    public static SystemOnlyPolicySetEvaluation EvaluateForReceipt(
+        KubernetesPlatformPolicyInventory inventory,
+        SystemOnlyPolicyCeiling ceiling) =>
+        EvaluateCore(inventory, ceiling, subtractDenies: false, requireKubernetesWitness: true);
+
+    private static SystemOnlyPolicySetEvaluation EvaluateCore(
+        KubernetesPlatformPolicyInventory inventory,
+        SystemOnlyPolicyCeiling ceiling,
+        bool subtractDenies,
+        bool requireKubernetesWitness)
     {
         ArgumentNullException.ThrowIfNull(inventory);
         ArgumentNullException.ThrowIfNull(ceiling);
@@ -76,6 +89,7 @@ public static class SystemOnlyPolicySetEvaluator
         var denies = new List<AllowedTraffic>(capacity: 64);
         var selected = 0;
         var hasDefaultDeny = false;
+        var hasKubernetesWitness = false;
         foreach (var policy in inventory.Policies)
         {
             JsonElement spec;
@@ -100,7 +114,14 @@ public static class SystemOnlyPolicySetEvaluator
                         continue;
                     if (source.Coverage == SourceSelectorCoverage.FullPopulation)
                         hasDefaultDeny = true;
-                    foreach (var rule in RequiredArrayOrEmpty(spec, "egress"))
+                    var egressRules = RequiredArrayOrEmpty(spec, "egress");
+                    if (IsEmptyPodSelector(selector) &&
+                        spec.TryGetProperty("policyTypes", out var explicitTypes) &&
+                        explicitTypes.ValueKind == JsonValueKind.Array &&
+                        ReadStringArray(explicitTypes).Contains("Egress", StringComparer.Ordinal) &&
+                        egressRules.Length == 0)
+                        hasKubernetesWitness = true;
+                    foreach (var rule in egressRules)
                         AddKubernetesRule(rule, inventory, source, allows);
                     break;
                 }
@@ -146,12 +167,32 @@ public static class SystemOnlyPolicySetEvaluator
 
         if (!hasDefaultDeny)
             throw Exceeds("No selected policy establishes default-deny egress.");
-        foreach (var denied in denies)
-            RemoveSameTraffic(allows, denied);
+        if (requireKubernetesWitness && !hasKubernetesWitness)
+            throw Exceeds("Receipt eligibility requires a universal Kubernetes NetworkPolicy egress default-deny witness.");
+        if (subtractDenies)
+            foreach (var denied in denies)
+                RemoveSameTraffic(allows, denied);
         foreach (var allow in allows)
             if (!IsWithinCeiling(allow, ceiling))
                 throw Exceeds($"The combined policy set grants {allow.Describe()} outside the System-only ceiling.");
         return new(true, selected, SystemOnlyPolicySetEvaluation.Version);
+    }
+
+    private static bool IsEmptyPodSelector(JsonElement selector)
+    {
+        if (selector.ValueKind != JsonValueKind.Object)
+            return false;
+        if (selector.TryGetProperty("matchLabels", out var labels))
+        {
+            if (labels.ValueKind != JsonValueKind.Object || labels.EnumerateObject().Any())
+                return false;
+        }
+        if (selector.TryGetProperty("matchExpressions", out var expressions))
+        {
+            if (expressions.ValueKind != JsonValueKind.Array || expressions.GetArrayLength() > 0)
+                return false;
+        }
+        return true;
     }
 
     private static void AddKubernetesRule(

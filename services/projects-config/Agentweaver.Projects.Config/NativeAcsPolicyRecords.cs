@@ -60,6 +60,9 @@ public sealed record NativeAcsPlatformPolicyExpectedHead(
     string ContentSha256);
 
 public sealed record NativeAcsPlatformPolicyPreparationReadResult(
+    Guid PreparationId,
+    string PolicyId,
+    long NextRevision,
     NativeAcsArtifact Artifact,
     string ProposedContentSha256,
     NativeAcsPlatformPolicyExpectedHead? ExpectedHead);
