@@ -275,7 +275,7 @@ export function PlatformPoliciesPage() {
         title={`${scopeName} Policies`}
         description={policy.scope === 'platform'
           ? 'Read saved source and revisions, then import, edit, validate, and download a local Platform Policy draft.'
-          : 'Import, edit, validate, and download a local Project Policy draft.'}
+          : 'Read the selected Project’s current saved Policy source. Draft controls appear only with Project author access.'}
         breadcrumb={false}
       />
       <section aria-label={`${scopeName} Policy access`}>
@@ -354,7 +354,50 @@ export function PlatformPoliciesPage() {
           <p role="status">No writable Projects are available in this tenant.</p>
         )}
 
-      {policy.authorized && (policy.scope === 'project' || page) && (
+      {policy.scope === 'project' && policy.authorized && policy.status === 'ready' && (
+        <section aria-label="Saved Project Policy" aria-live="polite">
+          {policy.projectPolicyRows.length === 0 ? (
+            <p>No saved Project Policy is available for the selected Project.</p>
+          ) : (
+            <div className="v1-table-wrap">
+              <table className="v1-table">
+                <caption>Saved Project Policy</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Policy ID</th>
+                    <th scope="col">Revision</th>
+                    <th scope="col">Updated</th>
+                    <th scope="col">Content hash</th>
+                    <th scope="col">Source</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {policy.projectPolicyRows.map((row) => (
+                    <tr key={`${row.policyId}:${row.revision}`}>
+                      <td><code>{row.policyId}</code></td>
+                      <th scope="row">{row.revision}</th>
+                      <td>{createdAtLabel(row.updatedAt)}</td>
+                      <td><code>{row.contentSha256}</code></td>
+                      <td>
+                        <Button
+                          appearance="subtle"
+                          disabled={policy.detailLoading}
+                          onClick={() => policy.viewProjectPolicy(row)}
+                        >
+                          View
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {policy.authorized &&
+        ((policy.scope === 'project' && policy.canAuthor) || (policy.scope === 'platform' && page)) && (
         <>
         <section aria-label={`${scopeName} Policy draft`}>
           <h2>Draft editor</h2>
@@ -379,6 +422,7 @@ export function PlatformPoliciesPage() {
               Load viewed revision into draft
             </Button>
           )}
+
           {policy.scope === 'platform' && (
             policy.detail ? (
               <PlatformPolicyComparisonControls
@@ -591,6 +635,22 @@ export function PlatformPoliciesPage() {
           <h3>Manifest</h3>
           <pre className="v1-policy-source">{policy.detail.artifact.manifest}</pre>
           {policy.detail.artifact.files.map((file) => (
+            <div key={file.relativePath}>
+              <h3>{file.relativePath}</h3>
+              <pre className="v1-policy-source">{file.content}</pre>
+            </div>
+          ))}
+        </section>
+      )}
+      {policy.projectDetail && (
+        <section aria-label={`Saved Project Policy revision ${policy.projectDetail.revision}`}>
+          <h2>Revision {policy.projectDetail.revision}</h2>
+          <p><strong>Policy ID:</strong> <code>{policy.projectDetail.policyId}</code></p>
+          <p><strong>Updated:</strong> {createdAtLabel(policy.projectDetail.updatedAt)}</p>
+          <p><strong>Content hash:</strong> <code>{policy.projectDetail.contentSha256}</code></p>
+          <h3>Manifest</h3>
+          <pre className="v1-policy-source">{policy.projectDetail.artifact.manifest}</pre>
+          {policy.projectDetail.artifact.files.map((file) => (
             <div key={file.relativePath}>
               <h3>{file.relativePath}</h3>
               <pre className="v1-policy-source">{file.content}</pre>

@@ -107,6 +107,105 @@ describe('Platform Policy API reads', () => {
     expect(JSON.parse(String(init?.body))).toEqual({ artifact });
   });
 
+  it('follows Project policy list pages and parses current Project source', async () => {
+    const hash = 'b'.repeat(64);
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        items: [{
+          scopeType: 'project',
+          scopeId: 'project/one',
+          policyId: 'policy-1',
+          revision: 2,
+          contentSha256: hash,
+          updatedAt: '2026-01-02T03:04:05Z',
+        }],
+        nextCursor: 'next-1',
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        scopeType: 'project',
+        scopeId: 'project/one',
+        policyId: 'policy-1',
+        revision: 3,
+        contentSha256: hash,
+        updatedAt: '2026-01-03T03:04:05Z',
+        artifact: {
+          manifestBytes: [110, 97, 109, 101],
+          files: [{ relativePath: 'rules/main.yaml', bytes: [111, 107] }],
+          contentSha256: hash,
+        },
+      }), { status: 200 }));
+    const client = new AgentweaverGatewayClient('/api/v1', fetcher);
+
+    await expect(client.listProjectNativeAcsPolicies(
+      'policy-token',
+      'tenant-1',
+      { cursor: 'next-1' },
+    )).resolves.toMatchObject({
+      items: [{ scopeId: 'project/one', revision: 2 }],
+      nextCursor: 'next-1',
+    });
+
+    await expect(client.readProjectNativeAcsPolicy(
+      'policy-token',
+      'tenant-1',
+      'project/one',
+    )).resolves.toMatchObject({
+      scopeType: 'project',
+      scopeId: 'project/one',
+      revision: 3,
+      updatedAt: '2026-01-03T03:04:05Z',
+      artifact: {
+        manifest: 'name',
+        files: [{ relativePath: 'rules/main.yaml', content: 'ok' }],
+      },
+    });
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      '/api/v1/policies/projects?pageSize=20&cursor=next-1',
+      '/api/v1/policies/projects/project%2Fone',
+    ]);
+  });
+
+  it('forwards Project cursors through the public 4 KiB limit', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ items: [], nextCursor: null }), { status: 200 }),
+    );
+    const client = new AgentweaverGatewayClient('/api/v1', fetcher);
+    const cursor = 'c'.repeat(3_000);
+    await client.listProjectNativeAcsPolicies('token', 'tenant-1', { cursor });
+    expect(new URL(String(fetcher.mock.calls[0][0]), 'https://app.test')
+      .searchParams.get('cursor')).toBe(cursor);
+  });
+
+  it('preserves Project cursor errors and rejects cross-scope source', async () => {
+    const cursorError = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ code: 'native_acs_policy_scope_list_request_invalid' }), {
+        status: 400,
+      }),
+    );
+    const cursorClient = new AgentweaverGatewayClient('/api/v1', cursorError);
+    await expect(cursorClient.listProjectNativeAcsPolicies(
+      'token',
+      'tenant-1',
+      { cursor: 'stale' },
+    )).rejects.toMatchObject({
+      status: 400,
+      code: 'native_acs_policy_scope_list_request_invalid',
+    });
+
+    const scopeMismatch = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+      scopeType: 'platform',
+      scopeId: 'default',
+      policyId: 'policy-1',
+      revision: 1,
+      contentSha256: 'c'.repeat(64),
+      updatedAt: '2026-01-01T00:00:00Z',
+      artifact: { manifestBytes: [], files: [], contentSha256: 'c'.repeat(64) },
+    }), { status: 200 }));
+    const scopeClient = new AgentweaverGatewayClient('/api/v1', scopeMismatch);
+    await expect(scopeClient.readProjectNativeAcsPolicy('token', 'tenant-1', 'project-1'))
+      .rejects.toMatchObject({ status: 502, code: 'project_policy_response_invalid' });
+  });
+
   it('rejects oversized and forbidden responses without exposing server details', async () => {
     const exactLimitFetcher = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify(emptyHistory), {

@@ -49,6 +49,8 @@ import type {
   PlatformPolicyRevisionPage,
   PlatformPolicyRevisionReadResult,
   PlatformPolicyValidationResult,
+  ProjectPolicyReadResult,
+  ProjectPolicyScopePage,
 } from './platformPolicyContracts';
 
 /** In-memory bearer session bound to the project scope that initiated authorization. */
@@ -77,6 +79,7 @@ export interface ProjectPolicyAccess {
   identity: PlatformPolicyIdentity;
   projects: ProjectSummary[];
   projectId: string | null;
+  canAuthor: boolean;
 }
 
 export interface PlatformPolicyRefreshResult {
@@ -150,6 +153,15 @@ interface AuthContextValue {
     projectId: string | null,
     signal?: AbortSignal,
   ) => Promise<ProjectPolicyAccess>;
+  listProjectNativeAcsPolicies: (
+    tenantSelector: string,
+    options?: { cursor?: string | null; signal?: AbortSignal },
+  ) => Promise<ProjectPolicyScopePage>;
+  readProjectNativeAcsPolicy: (
+    tenantSelector: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ) => Promise<ProjectPolicyReadResult>;
   validateProjectPolicyArtifact: (
     tenantSelector: string,
     projectId: string,
@@ -1465,20 +1477,68 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           role.role === 'tenantAdmin'));
     const eligible = projects.filter(canAuthor);
     if (selectedProjectId) {
-      const visible = projects.find((project) => project.projectId === selectedProjectId);
-      if (!visible)
-        throw new GatewayError(404, { code: 'project_policy_not_found' },
-          'The selected Project is unavailable.');
-      if (!canAuthor(visible))
-        throw new GatewayError(403, { code: 'project_policy_access_denied' },
-          'Project Policy access was denied.');
+      const visible = await gatewayClient.getProject(
+        access.unboundSession.accessToken,
+        selectedProjectId,
+        tenantSelector,
+        signal,
+      );
+      if (!isCurrentPlatformPolicyAccess(access, tenantSelector))
+        throw new GatewayError(401, { code: 'policy_access_expired' },
+          'Project Policy access must be checked again.');
+      if (!visible || visible.projectId !== selectedProjectId ||
+          !Array.isArray(visible.effectiveRoles))
+        throw new GatewayError(502, { code: 'project_policy_response_invalid' },
+          'Project Policy access could not be checked.');
+      const listed = projects.find((project) => project.projectId === selectedProjectId);
+      if (!listed) projects.push(visible);
+      return {
+        identity,
+        projects,
+        projectId: selectedProjectId,
+        canAuthor: canAuthor(visible),
+      };
     }
-    return { identity, projects: eligible, projectId: selectedProjectId };
+    return { identity, projects: eligible, projectId: null, canAuthor: false };
   }, [
     establishPlatformPolicyAccess,
     isCurrentPlatformPolicyAccess,
     requirePlatformPolicyAccess,
   ]);
+
+  const listProjectNativeAcsPolicies = useCallback(async (
+    tenantSelector: string,
+    options: { cursor?: string | null; signal?: AbortSignal } = {},
+  ): Promise<ProjectPolicyScopePage> => {
+    const access = requirePlatformPolicyAccess(tenantSelector);
+    const page = await gatewayClient.listProjectNativeAcsPolicies(
+      access.unboundSession.accessToken,
+      tenantSelector,
+      options,
+    );
+    if (!isCurrentPlatformPolicyAccess(access, tenantSelector))
+      throw new GatewayError(401, { code: 'policy_access_expired' },
+        'Project Policy access must be checked again.');
+    return page;
+  }, [isCurrentPlatformPolicyAccess, requirePlatformPolicyAccess]);
+
+  const readProjectNativeAcsPolicy = useCallback(async (
+    tenantSelector: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ): Promise<ProjectPolicyReadResult> => {
+    const access = requirePlatformPolicyAccess(tenantSelector);
+    const result = await gatewayClient.readProjectNativeAcsPolicy(
+      access.unboundSession.accessToken,
+      tenantSelector,
+      projectId,
+      signal,
+    );
+    if (!isCurrentPlatformPolicyAccess(access, tenantSelector))
+      throw new GatewayError(401, { code: 'policy_access_expired' },
+        'Project Policy access must be checked again.');
+    return result;
+  }, [isCurrentPlatformPolicyAccess, requirePlatformPolicyAccess]);
 
   const validatePlatformPolicyArtifact = useCallback(async (
     tenantSelector: string,
@@ -1589,6 +1649,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     readPlatformPolicyRevision,
     validatePlatformPolicyArtifact,
     establishProjectPolicyAccess,
+    listProjectNativeAcsPolicies,
+    readProjectNativeAcsPolicy,
     validateProjectPolicyArtifact,
     refreshPlatformPolicySession,
     authorizationContext,
@@ -1620,6 +1682,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     readPlatformPolicyRevision,
     validatePlatformPolicyArtifact,
     establishProjectPolicyAccess,
+    listProjectNativeAcsPolicies,
+    readProjectNativeAcsPolicy,
     validateProjectPolicyArtifact,
     resolveAuthorizationContext,
     refreshPlatformPolicySession,

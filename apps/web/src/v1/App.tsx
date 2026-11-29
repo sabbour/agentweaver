@@ -351,7 +351,15 @@ function ProjectsPage() {
                   secondary={project.projectId}
                   badges={<Badge appearance="tint" size="small" color={project.state === 'active' ? 'success' : 'subtle'}>{project.state}</Badge>}
                   meta={<><Badge appearance="outline" size="small">Revision {project.revision}</Badge><ProjectRoleBadge roles={project.effectiveRoles} /></>}
-                  actions={<Button appearance="primary" size="small" onClick={() => navigate(`/projects/${encodeURIComponent(project.projectId)}`)}>Open</Button>}
+                  actions={<>
+                    <Button appearance="subtle" size="small" onClick={(event) => {
+                      event.stopPropagation();
+                      navigate(`/policies?scope=project&projectId=${encodeURIComponent(project.projectId)}`);
+                    }}>
+                      Saved policies
+                    </Button>
+                    <Button appearance="primary" size="small" onClick={() => navigate(`/projects/${encodeURIComponent(project.projectId)}`)}>Open</Button>
+                  </>}
                   actionsAlwaysVisible
                   onClick={() => navigate(`/projects/${encodeURIComponent(project.projectId)}`)}
                 />

@@ -1,18 +1,19 @@
 # Read and validate Policies
 
-Use the Policies page to read saved Platform Policy source, compare it with a
-local draft, or download, reopen, and validate a local Platform or Project
-Policy draft. The page does not save, apply, preview, or report runtime
-enforcement.
+Use the Policies page to read saved Platform or Project Policy source. You can
+also compare, download, reopen, and validate a local draft when you have the
+required author access. The page does not save, apply, preview, or report
+runtime enforcement.
 
 ## Before you begin
 
 - Sign in through the Identity Broker.
 - Know the tenant ID.
 - For Platform Policy reads, have current Platform Policy read access.
-- For Project Policy validation, have `writeProjects` as the Project Owner for
-  the exact Project or as a TenantAdmin in the tenant. PlatformAdmin access
-  alone does not grant Project Policy validation.
+- For a saved Project Policy read, have current Project read access.
+- For Project Policy draft controls, also have `writeProjects` as the Project
+  Owner for the exact Project or as a TenantAdmin in the tenant. PlatformAdmin
+  access alone does not grant Project Policy validation.
 
 ## Read saved source
 
@@ -30,6 +31,24 @@ enforcement.
 
 An empty history means you have read access and no Platform Policy is saved
 for that tenant.
+
+## Read saved Project source
+
+1. On **Projects**, select **Saved policies** on the Project card.
+2. Confirm the Project and tenant. The direct route is
+   `/policies?scope=project&projectId=<project-id>`.
+3. Select **View** on the selected Project's saved Policy row.
+4. Read the current Policy ID, revision, update time, content hash, manifest,
+   and files.
+
+Only the selected Project's current source appears. The page follows list
+cursors until it finds that Project. It does not read Project history or
+Platform source while Project mode is open. If no saved Project Policy exists,
+the page shows an empty state.
+
+If Project author access ends but reader access remains, the saved source stays
+visible and the draft editor is hidden. If reader access ends, the page clears
+the row, selection, and source.
 
 **Download saved revision** appears only in authorized, ready **Platform**
 scope when a revision is loaded. It rereads that exact revision from the
@@ -97,8 +116,7 @@ comparison results but keeps the selected viewed Platform revision.
 
 ## Validate a Project Policy draft
 
-1. Open `/policies`.
-2. Select **Project** in **Policy scope** and choose a Project.
+1. Open a Project with author access in **Project** scope.
 3. Select a local JSON file under **Validation request**, then edit the
    manifest, file paths, and file content in the draft editor.
 4. Select **Validate draft**. Review the result and any diagnostics.
@@ -150,10 +168,10 @@ measures UTF-8 bytes.
 
 ## Verify access
 
-The navigation item appears after the Gateway allows the Platform Policy
-history read. The `/policies` route runs the same check. The Gateway checks
-Project access against the selected tenant and exact Project. If the Gateway
-denies access, the page clears the current draft and blocks validation. Select
+The Platform navigation item appears after the Gateway allows the Platform
+Policy history read. That check runs outside Project mode. Project mode checks
+reader access separately from draft author access. If the Gateway denies access,
+the page clears protected Project source and blocks draft controls. Select
 **Retry** after your access changes.
 
 If Platform access expires, the page refreshes the unbound session, checks the
@@ -162,8 +180,12 @@ before the check. The page hides saved source and the comparison during the
 check. After the source opens, select **Compare draft** again. A newer
 snapshot head does not replace the selected revision.
 
-If Project validation returns `401`, the page refreshes the unbound session,
-checks the same tenant and exact Project, and retries the unchanged draft once.
+If Project validation returns local `policy_access_expired`, the page checks
+the same tenant and exact Project again without refreshing the token. For a
+Gateway `unauthenticated` response, it refreshes the unbound session, checks
+the same tenant and exact Project, and retries the unchanged draft once only
+while current author access remains. If author access ends but reader access
+remains, the page hides the editor and retains saved source.
 If a Project request is aborted while that scope is still active, the page
 rechecks access but does not resend the artifact. After an edit, the page
 clears old diagnostics and never retries the old draft.
