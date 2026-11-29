@@ -180,3 +180,30 @@ included.
 This slice supports only one committed OpenPullRequest effect at the existing
 child-join boundary. Other effect owners need their own reviewed recovery
 contract before they can be added.
+
+## Recovery at pending gates, child joins, and committed effects
+
+The existing slice above is limited to recovering a committed pull request. The broader design requires three separate cases: pending gate, pending child join, and committed effect before acknowledgment. A source comparison or read-only observer records state, not the live interruption or the physical effect count. Ordinary replacement starts from a completed coordinator-root turn without successful or failed tools. Keep that guard unless the recovery path supplies the required checks.
+
+### Acceptance and validation
+
+- [ ] Provide the smallest normal owner-authorized recovery capability for a Host lost at a pending gate, pending child join, or committed-effect-before-ack checkpoint. Extend existing recovery/replacement where safe; document actual eligibility instead of weakening the completed-turn guard without replacement checks.
+- [ ] Preserve the logical run, accepted plan, pending gate/question, outstanding child set and stable effect identity. A restart must not answer/reset a gate or complete a join early.
+- [ ] Reconcile the original durable external-effect operation after lost acknowledgment. Exact retry and concurrent callbacks must reuse its result without a second physical effect or duplicate terminal transition. Changed payload/result hashes are rejected.
+- [ ] The retired Host/registration/placement cannot authorize new work. Apply the real owner/registration/provider fence transitions; do not assume recovery and ordinary replacement have identical fence rules.
+- [ ] Reuse supported native cache or authenticated journal recovery. Missing/incompatible required material and unresolved effects remain explicit failures or blocked recovery, not fabricated successful reconstruction.
+- [ ] Expose normal recovery status and evidence through public API discovery, ordinary CLI commands and `agentweaver rest`. Pending/uncertain operations are not reported as complete. Exact retry uses the same durable operation.
+- [ ] Add focused controlled regressions for all three interruption states, stale-owner rejection, retry/concurrency, and physical-effect duplication. Write live acceptance as normal CLI/`rest` scripts with the separately approved one-run interruption (D4), before/after observations and verified owned cleanup. If a deterministic effect/ack boundary is not available, retain that case as Blocked.
+- [ ] Update affected runtime/API/CLI documentation and diagrams, add a component changeset, and run focused regressions and required checks. Keep source/controlled results separate from later live acceptance.
+
+### Recovery contracts
+
+The read-only execution-plan endpoint is separate from the recovery-proof comparison. Use a separate response schema with required, nullable `buildTestCommand`. Keep `buildTestCommand` absent from the shared workflow-selection request schema. Test that a request without the field still passes and a response without the field fails validation.
+
+The D4 test-only interruption seam defaults to off. An operator can enable any of the three named boundaries on a target. Before interrupting, require a one-use, expiring permit for one named test run and persist an audit record. See the [interruption decision](https://github.com/sabbour/agentweaver/issues/2748#issuecomment-6961765680) and [execution-plan schema decision](https://github.com/sabbour/agentweaver/issues/2748#issuecomment-6968867173).
+
+### Exclusions and related work
+
+No acceptance-only recovery recipe routes, general fault-control API, SQL edits, fake receipts, P2 snapshot/suspend/resume (#1410), new storage/cache format, or expansion of the full-flow delivery requirements in #2604. #2351 delivered narrower native material recovery and must be reused, not repeated. The one-run fault approval does not grant broad cluster mutation, pods/exec, production access, deployment or model spend.
+
+Use the [checkpoint recovery observation guide](../guide/checkpoint-recovery-observation-acceptance.md) for read-only evidence. Keep all three proof cases distinct. Reuse one restart observation for #2716 when it proves the same no-duplicate condition. Keep numeric and credit-boundary results in the [numeric acceptance design](./native-release-acceptance-cases.md#numeric-and-credit-boundaries).
