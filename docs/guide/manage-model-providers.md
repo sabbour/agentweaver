@@ -264,6 +264,30 @@ If `list` or `show` reports `model_provider_draft_metadata_requires_update`,
 use the provider ID and revision from the error with `update`. Supply complete
 corrected metadata. The API does not return the rejected metadata.
 
+## Remove a provider through the API
+
+Provider removal is an API operation. The native CLI does not expose a remove
+command. Send `DELETE` to the platform or project provider item route with a
+new UUID and the provider's current revision:
+
+```json
+{
+  "operationId": "11111111-1111-4111-8111-111111111111",
+  "expectedRevision": 7
+}
+```
+
+Projects commits the exact request before Broker starts work. A `202` response
+means the removal is pending. Repeat the same request with the same operation
+ID and expected revision after an uncertain result. After Broker disables the
+slot and Projects records the terminal revision, the exact replay returns
+`204`.
+
+If the removed provider is the active platform default, acceptance restores
+hosted Copilot for new runs in the same transaction. Project defaults and task
+overrides do not change. Runs accepted before removal retain their exact
+provider, key, and price pins.
+
 ## Import model bindings as drafts
 
 Import a model bindings file created by `models byok plan --overlay-output`.

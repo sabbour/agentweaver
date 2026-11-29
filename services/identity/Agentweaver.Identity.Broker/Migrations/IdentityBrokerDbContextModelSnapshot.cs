@@ -608,7 +608,7 @@ namespace Agentweaver.Identity.Broker.Migrations
 
                             t.HasCheckConstraint("ck_model_provider_credential_write_claims_fingerprint", "request_fingerprint ~ '^[0-9a-f]{64}$'");
 
-                            t.HasCheckConstraint("ck_model_provider_credential_write_claims_outcome", "((state = 'Claimed' AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NULL AND completed_revision IS NULL AND completed_at IS NULL) OR (state = 'Quarantined' AND quarantined_at IS NOT NULL AND cancelled_at IS NULL AND pending_secret_version IS NULL AND completed_revision IS NULL AND completed_at IS NULL) OR (state = 'Cancelled' AND cancelled_at IS NOT NULL) OR (state = 'PublicationPending' AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND completed_revision IS NULL AND completed_at IS NULL AND expected_provider_revision IS NOT NULL) OR (state IN ('Completed', 'Published') AND quarantined_at IS NULL AND cancelled_at IS NULL AND completed_revision IS NOT NULL AND completed_at IS NOT NULL AND CASE WHEN expected_revision < 9223372036854775807 THEN completed_revision = expected_revision + 1 ELSE FALSE END AND ((state = 'Completed' AND pending_secret_version IS NULL AND expected_provider_revision IS NULL) OR (state = 'Published' AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND expected_provider_revision IS NOT NULL))) OR (state = 'DisablePending' AND purpose = 'credential-disable' AND tenant IS NULL AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND completed_revision IS NULL AND completed_at IS NULL) OR (state = 'Disabled' AND purpose = 'credential-disable' AND tenant IS NOT NULL AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND completed_revision IS NOT NULL AND completed_at IS NOT NULL AND CASE WHEN expected_revision < 9223372036854775807 THEN completed_revision = expected_revision + 1 ELSE FALSE END)) AND ((state NOT IN ('Published', 'Disabled') AND published_provider_revision IS NULL AND published_configuration_hash IS NULL AND published_at IS NULL) OR (state = 'Published' AND published_provider_revision IS NOT NULL AND published_configuration_hash IS NOT NULL AND published_at IS NOT NULL AND CASE WHEN expected_provider_revision IS NOT NULL AND expected_provider_revision < 9223372036854775807 THEN published_provider_revision = expected_provider_revision + 1 ELSE FALSE END AND published_configuration_hash COLLATE \"C\" ~ '^[0-9A-Fa-f]{64}$') OR (state = 'Disabled' AND published_provider_revision IS NOT NULL AND published_configuration_hash IS NOT NULL AND published_at IS NOT NULL AND (expected_provider_revision IS NULL OR (expected_provider_revision < 9223372036854775807 AND published_provider_revision = expected_provider_revision + 1)) AND published_configuration_hash COLLATE \"C\" ~ '^[0-9A-Fa-f]{64}$'))");
+                            t.HasCheckConstraint("ck_model_provider_credential_write_claims_outcome", "((state = 'Claimed' AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NULL AND completed_revision IS NULL AND completed_at IS NULL) OR (state = 'Quarantined' AND quarantined_at IS NOT NULL AND cancelled_at IS NULL AND pending_secret_version IS NULL AND completed_revision IS NULL AND completed_at IS NULL) OR (state = 'Cancelled' AND cancelled_at IS NOT NULL) OR (state = 'PublicationPending' AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND completed_revision IS NULL AND completed_at IS NULL AND expected_provider_revision IS NOT NULL) OR (state IN ('Completed', 'Published') AND quarantined_at IS NULL AND cancelled_at IS NULL AND completed_revision IS NOT NULL AND completed_at IS NOT NULL AND CASE WHEN expected_revision < 9223372036854775807 THEN completed_revision = expected_revision + 1 ELSE FALSE END AND ((state = 'Completed' AND pending_secret_version IS NULL AND expected_provider_revision IS NULL) OR (state = 'Published' AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND expected_provider_revision IS NOT NULL))) OR (state = 'DisablePending' AND purpose = 'credential-disable' AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND completed_revision IS NULL AND completed_at IS NULL) OR (state = 'Disabled' AND purpose = 'credential-disable' AND tenant IS NOT NULL AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND completed_revision IS NOT NULL AND completed_at IS NOT NULL AND CASE WHEN expected_revision < 9223372036854775807 THEN completed_revision = expected_revision + 1 ELSE FALSE END)) AND ((state NOT IN ('Published', 'Disabled') AND published_provider_revision IS NULL AND published_configuration_hash IS NULL AND published_at IS NULL) OR (state = 'Published' AND published_provider_revision IS NOT NULL AND published_configuration_hash IS NOT NULL AND published_at IS NOT NULL AND CASE WHEN expected_provider_revision IS NOT NULL AND expected_provider_revision < 9223372036854775807 THEN published_provider_revision = expected_provider_revision + 1 ELSE FALSE END AND published_configuration_hash COLLATE \"C\" ~ '^[0-9A-Fa-f]{64}$') OR (state = 'Disabled' AND published_provider_revision IS NOT NULL AND published_configuration_hash IS NOT NULL AND published_at IS NOT NULL AND (expected_provider_revision IS NULL OR (expected_provider_revision < 9223372036854775807 AND published_provider_revision = expected_provider_revision + 1)) AND published_configuration_hash COLLATE \"C\" ~ '^[0-9A-Fa-f]{64}$'))");
 
                             t.HasCheckConstraint("ck_model_provider_credential_write_claims_publication_identity", "(expected_provider_revision IS NULL AND purpose IS NULL AND issuer IS NULL AND tenant IS NULL) OR (expected_provider_revision IS NOT NULL AND expected_provider_revision > 0 AND expected_provider_revision < 9223372036854775807 AND purpose IS NOT NULL AND purpose = 'credential-publication' AND issuer IS NOT NULL AND octet_length(issuer) = length(issuer) AND issuer COLLATE \"C\" ~ '^[!-~]+$' AND tenant IS NOT NULL AND octet_length(tenant) = length(tenant) AND tenant COLLATE \"C\" ~ '^[A-Za-z0-9._:-]+$') OR ((expected_provider_revision IS NULL OR (expected_provider_revision > 0 AND expected_provider_revision < 9223372036854775807)) AND purpose IS NOT NULL AND purpose = 'credential-disable' AND issuer IS NOT NULL AND octet_length(issuer) = length(issuer) AND issuer COLLATE \"C\" ~ '^[!-~]+$' AND (tenant IS NULL OR (octet_length(tenant) = length(tenant) AND tenant COLLATE \"C\" ~ '^[A-Za-z0-9._:-]+$')))");
 
@@ -621,6 +621,88 @@ namespace Agentweaver.Identity.Broker.Migrations
                             t.HasCheckConstraint("ck_model_provider_credential_write_claims_state", "state IN ('Claimed', 'Quarantined', 'Completed', 'PublicationPending', 'Published', 'Cancelled', 'DisablePending', 'Disabled')");
 
                             t.HasCheckConstraint("ck_model_provider_credential_write_claims_vault_source", "vault_source IN ('Existing', 'Byok')");
+                        });
+                });
+
+            modelBuilder.Entity("Agentweaver.Identity.Broker.ModelProviderRemovalClaim", b =>
+                {
+                    b.Property<Guid>("OperationId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("operation_id");
+
+                    b.Property<DateTimeOffset>("ClaimedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("claimed_at");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<long?>("CredentialRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("credential_revision");
+
+                    b.Property<Guid?>("CredentialSlotId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("credential_slot_id");
+
+                    b.Property<long>("ExpectedProviderRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("expected_provider_revision");
+
+                    b.Property<string>("IntentFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("intent_fingerprint");
+
+                    b.Property<string>("ProjectId")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("project_id");
+
+                    b.Property<string>("ProviderId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("provider_id");
+
+                    b.Property<string>("ReceiptOutcome")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("receipt_outcome");
+
+                    b.Property<string>("Scope")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("scope");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("state");
+
+                    b.Property<string>("TenantId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)")
+                        .HasColumnName("tenant_id");
+
+                    b.HasKey("OperationId");
+
+                    b.HasIndex("ProviderId")
+                        .IsUnique();
+
+                    b.ToTable("model_provider_removal_claims", "identity_broker", t =>
+                        {
+                            t.HasCheckConstraint("ck_model_provider_removal_claims_outcome", "(state = 'Pending' AND completed_at IS NULL AND receipt_outcome IS NULL AND credential_slot_id IS NULL AND credential_revision IS NULL) OR (state = 'Completed' AND completed_at IS NOT NULL AND ((receipt_outcome = 'NoSlot' AND credential_slot_id IS NULL AND credential_revision IS NULL) OR (receipt_outcome = 'SlotDisabled' AND credential_slot_id IS NOT NULL AND credential_revision > 0)))");
+
+                            t.HasCheckConstraint("ck_model_provider_removal_claims_scope_project", "(scope = 'Platform' AND project_id IS NULL) OR (scope = 'Project' AND project_id IS NOT NULL)");
+
+                            t.HasCheckConstraint("ck_model_provider_removal_claims_state", "state IN ('Pending', 'Completed')");
                         });
                 });
 

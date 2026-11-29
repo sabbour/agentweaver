@@ -22,6 +22,29 @@ public enum ModelProviderDraftState
 {
     Draft,
     Available,
+    Disabled,
+}
+
+public sealed class ModelProviderRemovalRecord
+{
+    public Guid OperationId { get; set; }
+    public required string ProviderId { get; set; }
+    public ModelProviderBindingScope Scope { get; set; }
+    public string? ProjectId { get; set; }
+    public long ExpectedRevision { get; set; }
+    public required string TenantId { get; set; }
+    public required string Issuer { get; set; }
+    public required string ActorId { get; set; }
+    public required string RequestFingerprint { get; set; }
+    public required string IntentFingerprint { get; set; }
+    public required string ConfigurationHash { get; set; }
+    public Guid? CredentialSlotId { get; set; }
+    public ModelProviderRemovalState State { get; set; }
+    public DateTimeOffset AcceptedAt { get; set; }
+    public DateTimeOffset? CompletedAt { get; set; }
+    public ModelProviderRemovalReceiptOutcome? ReceiptOutcome { get; set; }
+    public Guid? ReceiptCredentialSlotId { get; set; }
+    public long? ReceiptCredentialRevision { get; set; }
 }
 
 public sealed class ModelProviderDraftHeadRecord
@@ -39,6 +62,7 @@ public sealed class ModelProviderDraftHeadRecord
     public int? PromptCapacityTokens { get; set; }
     public ModelProviderDraftState State { get; set; }
     public long CurrentRevision { get; set; }
+    public long RemovalFence { get; set; }
     public required string CreatedByActorId { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public required string UpdatedByActorId { get; set; }
@@ -130,8 +154,8 @@ public sealed class ModelProviderDraftException(string code, string message) : E
     public static ModelProviderDraftException InvalidRequest(string message) =>
         new("model_provider_draft_invalid_request", message);
 
-    public static ModelProviderDraftException Conflict() =>
-        new("model_provider_draft_conflict", "The provider draft changed or the operation ID was reused.");
+    public static ModelProviderDraftException Conflict(string code = "model_provider_draft_conflict") =>
+        new(code, "The provider draft changed or the operation ID was reused.");
 
     public static ModelProviderDraftException ReferenceConflict() =>
         new("reference_conflict", "The provider reference is already in use.");

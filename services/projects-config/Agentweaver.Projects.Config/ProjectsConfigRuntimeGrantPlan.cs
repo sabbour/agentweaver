@@ -245,7 +245,8 @@ internal static partial class ProjectsConfigRuntimeGrantPlan
                         ('model_provider_revisions', 'model_provider_revisions_write_marker', 7, 'mark_model_provider_write', false),
                         ('model_provider_revisions', 'model_provider_revisions_write_pair', 5, 'check_model_provider_pair', true),
                         ('model_provider_revisions', 'model_provider_revisions_immutable', 27, 'reject_immutable_record_mutation', false),
-                        ('model_provider_revisions', 'model_provider_revisions_no_truncate', 34, 'reject_immutable_record_mutation', false)
+                        ('model_provider_revisions', 'model_provider_revisions_no_truncate', 34, 'reject_immutable_record_mutation', false),
+                        ('model_provider_revisions', 'model_provider_revisions_operation_id_reservation', 7, 'reserve_model_provider_operation_id', false)
                 )
                 SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = coalesce(@role, current_user)
                                AND NOT rolsuper AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls)
@@ -333,7 +334,7 @@ internal static partial class ProjectsConfigRuntimeGrantPlan
                    AND (SELECT count(*) FROM pg_catalog.pg_trigger
                         WHERE tgrelid = (SELECT oid FROM relations WHERE relname = 'model_providers') AND NOT tgisinternal) = 4
                    AND (SELECT count(*) FROM pg_catalog.pg_trigger
-                        WHERE tgrelid = (SELECT oid FROM relations WHERE relname = 'model_provider_revisions') AND NOT tgisinternal) = 4
+                           WHERE tgrelid = (SELECT oid FROM relations WHERE relname = 'model_provider_revisions') AND NOT tgisinternal) = 5
                    AND NOT EXISTS (
                        SELECT 1 FROM pg_catalog.pg_proc p
                        WHERE p.pronamespace = (SELECT oid FROM owner)
@@ -438,7 +439,7 @@ internal static partial class ProjectsConfigRuntimeGrantPlan
                 var expected = reader.GetString(0) switch
                 {
                     "mark_model_provider_write" => "251d3b422db7283268c1264b4743de38b0af2454e34fc23330e1a0d9eba11c18",
-                    "check_model_provider_pair" => "5499524241b6b4a25e0185ed40b6f552119a1521a4fd6191715f1fc737b77e93",
+                    "check_model_provider_pair" => "10fad8d9081c1e3cd636bce7eb695444ac7e72b3e1d53efac580b88db80057dc",
                     "guard_model_provider_reference_cross_table" => "d83b113d3eacaddfa44b872440903b00f366179822b7fc915e3c401ad4b46447",
                     "reject_immutable_record_mutation" => "c6c7bd8d7525928ec038d60c6e986bd8148e9c5bf4d59668a712e832bd549175",
                     _ => "",

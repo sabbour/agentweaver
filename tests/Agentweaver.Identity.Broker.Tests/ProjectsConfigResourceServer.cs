@@ -193,6 +193,7 @@ internal sealed class ProjectsConfigResourceServer : IAsyncDisposable
                 else
                     services.AddScoped<ModelProviderDraftService>();
                 services.AddScoped<ModelProviderCredentialPublicationV2Service>();
+                services.AddScoped<ModelProviderRemovalService>();
                 configureServices?.Invoke(services);
                 services.AddScoped<ProjectRoleAssignmentService>();
                 services.AddScoped<ProjectSetupAuthorityAuditService>();

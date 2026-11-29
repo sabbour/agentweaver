@@ -27,6 +27,22 @@ Run commands from the repository root unless a procedure says otherwise.
 
 ## Test slot-backed BYOK model credentials
 
+Provider removal fixtures use the Projects and Broker PostgreSQL databases.
+Run the focused checks with:
+
+```powershell
+dotnet test tests\Agentweaver.Projects.Config.Tests\Agentweaver.Projects.Config.Tests.csproj `
+  --configuration Release --filter "FullyQualifiedName~ProviderRemoval|FullyQualifiedName~PendingRemovalRejectsNewCredentialPreflight|FullyQualifiedName~PreflightRejectsRetryOfPreviousOperationIdWhenRemovalIsPending|FullyQualifiedName~FinalizeRejectsUnknownReceiptOutcomeBeforeDatabaseCall|FullyQualifiedName~DrainCredentialClaim|FullyQualifiedName~FeatureOffReplayPreserves409FingerprintMismatchAnd404ArchivedProject"
+dotnet test tests\Agentweaver.Identity.Broker.Tests\Agentweaver.Identity.Broker.Tests.csproj `
+  --configuration Release --filter "FullyQualifiedName~ProviderRemoval|FullyQualifiedName~BrokerModelProviderRemovalClientTests"
+```
+
+The checks cover exact-request replay with the original provider revision,
+global removal operation identity, one terminal provider revision, the
+credential write fence, settlement drain and `SlotDisabled` / `NoSlot`
+reconciliation, `BrokerModelProviderRemovalClient` private token and receipt
+calls, and Gateway `202` and `204` forwarding contracts (`ProviderRemovalForwardsExactBodyAndPreservesCompletion204`).
+
 Run the identity, Projects, and Broker regressions from the repository root:
 
 ```powershell

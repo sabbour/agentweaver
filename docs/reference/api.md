@@ -53,12 +53,14 @@ project Owner or PlatformAdmin. Every operation requires `api.read` and
 | `GET /api/v1/platform/byok-providers/{providerId}` | Projects `GET /api/platform/byok-providers/{providerId}` | `readPlatformByokProviderDraft` |
 | `POST /api/v1/platform/byok-providers` | Projects `POST /api/platform/byok-providers` | `createPlatformByokProviderDraft` |
 | `PUT /api/v1/platform/byok-providers/{providerId}` | Projects `PUT /api/platform/byok-providers/{providerId}` | `updatePlatformByokProviderDraft` |
+| `DELETE /api/v1/platform/byok-providers/{providerId}` | Projects `DELETE /api/platform/byok-providers/{providerId}` | `removePlatformByokProvider` |
 | `POST /api/v1/platform/byok-providers/{providerId}/activate` | Projects `POST /api/platform/byok-providers/{providerId}/activate` | `activatePlatformByokProviderDraft` |
 | `POST /api/v1/platform/byok-providers/deactivate` | Projects `POST /api/platform/byok-providers/deactivate` | `deactivatePlatformByokProviderDraft` |
 | `GET /api/v1/projects/{projectId}/byok-providers` | Projects `GET /api/projects/{projectId}/byok-providers` | `listProjectByokProviderDrafts` |
 | `GET /api/v1/projects/{projectId}/byok-providers/{providerId}` | Projects `GET /api/projects/{projectId}/byok-providers/{providerId}` | `readProjectByokProviderDraft` |
 | `POST /api/v1/projects/{projectId}/byok-providers` | Projects `POST /api/projects/{projectId}/byok-providers` | `createProjectByokProviderDraft` |
 | `PUT /api/v1/projects/{projectId}/byok-providers/{providerId}` | Projects `PUT /api/projects/{projectId}/byok-providers/{providerId}` | `updateProjectByokProviderDraft` |
+| `DELETE /api/v1/projects/{projectId}/byok-providers/{providerId}` | Projects `DELETE /api/projects/{projectId}/byok-providers/{providerId}` | `removeProjectByokProvider` |
 | `GET /api/v1/platform/byok-providers/{providerId}/credential` | Identity Broker `GET /api/platform/byok-providers/{providerId}/credential` | `readPlatformByokProviderCredential` |
 | `PUT /api/v1/platform/byok-providers/{providerId}/credential` | Identity Broker `PUT /api/platform/byok-providers/{providerId}/credential` | `setPlatformByokProviderCredential` |
 | `DELETE /api/v1/platform/byok-providers/{providerId}/credential` | Identity Broker `DELETE /api/platform/byok-providers/{providerId}/credential` | `disablePlatformByokProviderCredential` |
@@ -78,6 +80,16 @@ verifies the linked rate card against Events during key publication. Activation 
 `expectedSettingsRevision` and `expectedProviderRevision`. It also requires an
 `Available` platform provider with stored credential and pricing evidence.
 Deactivation requires `expectedSettingsRevision`.
+
+Provider removal requires a JSON object with a nonempty UUID `operationId`
+and the current positive provider `expectedRevision`. `202` returns
+`{"operationId":"...","status":"pending"}` after Projects commits the removal
+intent. Retry the same request with the same ID and original revision. Exact
+replays return `202` while Broker settles the credential or `204` after
+Projects finalizes the `Disabled` revision. A removed platform default is
+restored atomically to hosted Copilot for future runs. Accepted runs keep
+their original provider, key, and price pins. The provider is hidden from new
+lists and selections while removal is pending or complete.
 
 Credential `GET` status routes return only `scope`, `projectId`, `providerId`, `providerRevision`, `state` (`not_set`, `enabled`, `disabled`, `pending`, or `quarantined`), and `credentialRevision` with `Cache-Control: no-store`. Credential `PUT` routes are write-only and store raw API keys in the dedicated
 BYOK Key Vault (`byok-<scope>-<providerId>`). Responses and logs never include

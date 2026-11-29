@@ -68,7 +68,10 @@ public sealed partial class ModelProviderDraftService
                 join reservation in db.ModelProviderReferenceReservations.AsNoTracking()
                     on head.ProviderId equals reservation.ProviderId into reservations
                 from reservation in reservations.DefaultIfEmpty()
-                where head.Scope == scope && head.ProjectId == projectId
+                where head.Scope == scope && head.ProjectId == projectId &&
+                    head.State != ModelProviderDraftState.Disabled &&
+                    !db.ModelProviderRemovals.Any(item => item.ProviderId == head.ProviderId &&
+                        item.State == ModelProviderRemovalState.Pending)
                 orderby head.DisplayName, head.ProviderId
                 select new { head.State, Revision = revision, Reference = reservation == null ? null : reservation.Reference })
             .ToArrayAsync(cancellationToken)
@@ -117,6 +120,9 @@ public sealed partial class ModelProviderDraftService
                             on head.ProviderId equals reservation.ProviderId into reservations
                         from reservation in reservations.DefaultIfEmpty()
                         where head.Scope == scope && head.ProjectId == projectId &&
+                            head.State != ModelProviderDraftState.Disabled &&
+                            !db.ModelProviderRemovals.Any(item => item.ProviderId == head.ProviderId &&
+                                item.State == ModelProviderRemovalState.Pending) &&
                             (afterProviderId == null || head.ProviderId.CompareTo(afterProviderId) > 0)
                         orderby head.ProviderId
                         select new { head.ProviderId, head.State, Revision = revision, Reference = reservation == null ? null : reservation.Reference })
@@ -200,6 +206,12 @@ public sealed partial class ModelProviderDraftService
             .ConfigureAwait(false);
         if (draft is null)
             throw ModelProviderDraftException.NotFound();
+        if (draft.State == ModelProviderDraftState.Disabled)
+            throw ModelProviderDraftException.NotFound();
+        if (await db.ModelProviderRemovals.AsNoTracking().AnyAsync(
+                item => item.ProviderId == providerId && item.State == ModelProviderRemovalState.Pending,
+                cancellationToken).ConfigureAwait(false))
+            throw ModelProviderDraftException.Conflict("provider_removal_pending");
         var projected = ToDraft(draft.State, draft.Revision, draft.Reference);
         var withEgress = await AttachEgressStatusesAsync([projected], cancellationToken).ConfigureAwait(false);
         return withEgress[0];
@@ -280,6 +292,18 @@ public sealed partial class ModelProviderDraftService
                 .ConfigureAwait(false);
             var tenantId = await LockCurrentAuthorityAsync(caller, scope, projectId, cancellationToken)
                 .ConfigureAwait(false);
+            var saveConnection = (NpgsqlConnection)db.Database.GetDbConnection();
+            var saveTransaction = (NpgsqlTransaction)db.Database.CurrentTransaction!.GetDbTransaction();
+            await using (var providerLock = new NpgsqlCommand(
+                "SELECT provider_id FROM projects_config.model_providers WHERE provider_id = @provider_id AND scope = @scope AND project_id IS NOT DISTINCT FROM @project_id FOR UPDATE",
+                saveConnection, saveTransaction))
+            {
+                providerLock.Parameters.AddWithValue("provider_id", providerId);
+                providerLock.Parameters.AddWithValue("scope", scope.ToString());
+                providerLock.Parameters.AddWithValue("project_id", (object?)projectId ?? DBNull.Value);
+                if (await providerLock.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+                    throw ModelProviderDraftException.Conflict();
+            }
 
             // Check completed operations under lock so revocation before lock denies the save and replay creates no new revision or request.
             var replay = await ReadReplayAsync(
@@ -305,6 +329,10 @@ public sealed partial class ModelProviderDraftService
                 current.ProjectId != projectId ||
                 current.CurrentRevision != request.ExpectedRevision)
                 throw ModelProviderDraftException.Conflict();
+            if (await db.ModelProviderRemovals.AsNoTracking().AnyAsync(item =>
+                    item.ProviderId == providerId && item.State == ModelProviderRemovalState.Pending,
+                    cancellationToken).ConfigureAwait(false))
+                throw ModelProviderDraftException.Unavailable();
             if (current.State != ModelProviderDraftState.Draft)
                 throw ModelProviderDraftException.Unavailable();
 

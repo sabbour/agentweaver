@@ -31,12 +31,14 @@ public sealed class GatewayModelProviderDraftTests
         ("GET", "/api/v1/platform/byok-providers/{providerId}", "readPlatformByokProviderDraft", "/api/platform/byok-providers/{providerId}"),
         ("POST", "/api/v1/platform/byok-providers", "createPlatformByokProviderDraft", "/api/platform/byok-providers"),
         ("PUT", "/api/v1/platform/byok-providers/{providerId}", "updatePlatformByokProviderDraft", "/api/platform/byok-providers/{providerId}"),
+        ("DELETE", "/api/v1/platform/byok-providers/{providerId}", "removePlatformByokProvider", "/api/platform/byok-providers/{providerId}"),
         ("POST", "/api/v1/platform/byok-providers/{providerId}/activate", "activatePlatformByokProviderDraft", "/api/platform/byok-providers/{providerId}/activate"),
         ("POST", "/api/v1/platform/byok-providers/deactivate", "deactivatePlatformByokProviderDraft", "/api/platform/byok-providers/deactivate"),
         ("GET", "/api/v1/projects/{projectId}/byok-providers", "listProjectByokProviderDrafts", "/api/projects/{projectId}/byok-providers"),
         ("GET", "/api/v1/projects/{projectId}/byok-providers/{providerId}", "readProjectByokProviderDraft", "/api/projects/{projectId}/byok-providers/{providerId}"),
         ("POST", "/api/v1/projects/{projectId}/byok-providers", "createProjectByokProviderDraft", "/api/projects/{projectId}/byok-providers"),
         ("PUT", "/api/v1/projects/{projectId}/byok-providers/{providerId}", "updateProjectByokProviderDraft", "/api/projects/{projectId}/byok-providers/{providerId}"),
+        ("DELETE", "/api/v1/projects/{projectId}/byok-providers/{providerId}", "removeProjectByokProvider", "/api/projects/{projectId}/byok-providers/{providerId}"),
     ];
 
     [Fact]
@@ -271,8 +273,11 @@ public sealed class GatewayModelProviderDraftTests
             Assert.Equal("Projects", operation.GetProperty("x-agentweaver-owner").GetString());
             Assert.True(operation.GetProperty("x-agentweaver-mcp-excluded").GetBoolean());
             Assert.Equal(route.OwnerPath, operation.GetProperty("x-agentweaver-owner-path").GetString());
-            Assert.True(operation.GetProperty("responses").GetProperty("200")
+            Assert.True(operation.GetProperty("responses").GetProperty(
+                    route.Method == "DELETE" ? "202" : "200")
                 .GetProperty("headers").TryGetProperty("Cache-Control", out _));
+            if (route.Method == "DELETE")
+                Assert.True(operation.GetProperty("responses").TryGetProperty("204", out _));
             var responses = operation.GetProperty("responses");
             foreach (var status in new[] { "400", "401", "403", "409", "503" })
             {
@@ -413,8 +418,10 @@ public sealed class GatewayModelProviderDraftTests
                 .GetProperty("enum").EnumerateArray()
                 .Select(value => value.GetString()!).ToArray());
         Assert.True(paths.TryGetProperty("/api/v1/platform/byok-providers/{providerId}/activate", out _));
-        Assert.False(paths.TryGetProperty("/api/v1/platform/byok-providers/{providerId}", out var item) &&
+        Assert.True(paths.TryGetProperty("/api/v1/platform/byok-providers/{providerId}", out var item) &&
             item.TryGetProperty("delete", out _));
+        Assert.True(paths.GetProperty("/api/v1/projects/{projectId}/byok-providers/{providerId}")
+            .TryGetProperty("delete", out _));
 
         var pricing = paths
             .GetProperty("/api/v1/platform/model-pricing/rate-cards/{id}/{version}")
@@ -1525,6 +1532,47 @@ public sealed partial class GatewayModelProviderDraftPostgresTests(PostgresConta
                         text.AppendLine(exception.ToString());
                 }
             }
+        }
+    }
+    [Fact]
+    public async Task ProviderRemovalForwardsExactBodyAndPreservesCompletion204()
+    {
+        using var rsa = RSA.Create(2048);
+        using var ownerHandler = new RemovalOwnerHandler();
+        await using var gateway = await GatewayResourceServer.StartAsync(
+            new RsaSecurityKey(rsa), () => ownerHandler,
+            (_, _, _) => throw new InvalidOperationException("The removal owner must be Projects."));
+        var body = """{"operationId":"11111111-1111-1111-1111-111111111111","expectedRevision":7}""";
+        using var request = new HttpRequestMessage(
+            HttpMethod.Delete, "/api/v1/platform/byok-providers/provider-1")
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue(
+            "Bearer", CreateToken(new RsaSecurityKey(rsa), "actor-1", "api.read projects.admin"));
+        request.Headers.Add("X-Agentweaver-Tenant", "tenant-1");
+
+        using var response = await gateway.Client.SendAsync(request);
+
+        var responseBody = await response.Content.ReadAsStringAsync();
+        Assert.True(
+            response.StatusCode == HttpStatusCode.NoContent,
+            $"Expected 204, got {(int)response.StatusCode}: {responseBody}");
+        Assert.Equal(Encoding.UTF8.GetBytes(body), ownerHandler.Body);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+    }
+
+    private sealed class RemovalOwnerHandler : HttpMessageHandler
+    {
+        public byte[]? Body { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Body = await request.Content!.ReadAsByteArrayAsync(cancellationToken);
+            var response = new HttpResponseMessage(HttpStatusCode.NoContent);
+            response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+            return response;
         }
     }
 }

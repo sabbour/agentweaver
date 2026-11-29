@@ -95,6 +95,28 @@ public sealed class P1PostgresContinuationPostgresTests(ProbePostgresFixture fix
                 InitializerChecks.AssertMutationDenialGuards(referenceTables, changed, ownerOid, runtimeOid));
             await transaction.RollbackAsync();
         }
+
+        var removalTable = service with
+        {
+            Tables = [service.Tables.Single(table => table.Table == "model_provider_removals")],
+        };
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            var removalGuards = await InitializerChecks.ReadMutationGuardStatesAsync(
+                connection, transaction, removalTable, CancellationToken.None);
+            InitializerChecks.AssertMutationDenialGuards(removalTable, removalGuards, ownerOid, runtimeOid);
+            var completionGuard = Assert.Single(removalGuards,
+                guard => guard.TriggerName == "model_provider_removals_completion_consistency");
+            Assert.True(completionGuard.Deferrable);
+            Assert.True(completionGuard.InitiallyDeferred);
+            var nonDeferrable = removalGuards.Select(guard =>
+                guard.TriggerName == "model_provider_removals_completion_consistency"
+                    ? guard with { Deferrable = false, InitiallyDeferred = false }
+                    : guard).ToArray();
+            Assert.Throws<InvalidOperationException>(() =>
+                InitializerChecks.AssertMutationDenialGuards(removalTable, nonDeferrable, ownerOid, runtimeOid));
+            await transaction.RollbackAsync();
+        }
     }
 
     [Fact]

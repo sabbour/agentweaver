@@ -66,7 +66,7 @@ const GROUPS = {
     // assignment only through the column-scoped UPDATE in UPDATE_COLUMNS below.
     SELECT: 'tenant_memberships __ef_migrations_history installation_identity project_skill_builtin_releases',
     'SELECT,UPDATE': 'platform_runtime_heads',
-    'SELECT,INSERT,UPDATE': 'projects marketplace_sources project_casting_proposals casting_generation_requests hosted_model_reasoning_catalog model_providers project_skill_admission_fence',
+    'SELECT,INSERT,UPDATE': 'projects marketplace_sources project_casting_proposals casting_generation_requests hosted_model_reasoning_catalog model_providers project_skill_admission_fence model_provider_removals',
     'SELECT,INSERT': 'project_configuration_revisions platform_runtime_revisions project_run_selections project_skill_content_revisions project_skill_import_idempotency project_skill_content_revocations project_skill_trust_evidence project_skill_admissions project_skill_refresh_receipts project_skill_refresh_audit_intents project_role_assignments authority_audit model_provider_revisions model_provider_reference_reservations model_provider_credential_operations model_provider_credential_preflights model_provider_host_requests native_acs_policy_heads native_acs_policy_preparations native_acs_policy_revisions native_acs_policy_artifact_files native_acs_policy_idempotency native_acs_policy_change_audit native_acs_policy_outbox native_acs_project_policy_baselines project_governance_decision_stream_heads project_governance_decisions project_governance_decision_outbox project_governance_decision_checkpoints',
   },
   environment: {
@@ -245,6 +245,67 @@ DECLARE
     op projects_config.model_provider_credential_operations%ROWTYPE;
     transaction_id text := pg_catalog.pg_current_xact_id()::text;
 BEGIN
+                    IF to_regclass('projects_config.model_provider_removals') IS NOT NULL THEN
+                    IF TG_TABLE_NAME = 'model_providers' THEN
+                        IF NEW.current_revision = OLD.current_revision
+                           AND NEW.removal_fence = OLD.removal_fence + 1
+                           AND ROW(NEW.provider_id, NEW.scope, NEW.project_id, NEW.display_name,
+                                   NEW.type, NEW.base_url, NEW.deployment, NEW.wire_api,
+                                   NEW.azure_api_version, NEW.reasoning_efforts,
+                                   NEW.prompt_capacity_tokens, NEW.state, NEW.created_by_actor_id,
+                                   NEW.created_at, NEW.updated_by_actor_id, NEW.updated_at)
+                               IS NOT DISTINCT FROM
+                               ROW(OLD.provider_id, OLD.scope, OLD.project_id, OLD.display_name,
+                                   OLD.type, OLD.base_url, OLD.deployment, OLD.wire_api,
+                                   OLD.azure_api_version, OLD.reasoning_efforts,
+                                   OLD.prompt_capacity_tokens, OLD.state, OLD.created_by_actor_id,
+                                   OLD.created_at, OLD.updated_by_actor_id, OLD.updated_at)
+                           AND EXISTS (
+                               SELECT 1 FROM projects_config.model_provider_removals fence_removal
+                               WHERE fence_removal.provider_id = NEW.provider_id
+                                 AND fence_removal.state = 'Pending') THEN
+                            RETURN NULL;
+                        END IF;
+                        IF NEW.state = 'Disabled' THEN
+                            IF NOT EXISTS (
+                                SELECT 1
+                                FROM projects_config.model_provider_removals removal
+                                JOIN projects_config.model_provider_revisions revision
+                                  ON revision.provider_id = removal.provider_id
+                                 AND revision.provider_revision = NEW.current_revision
+                                WHERE removal.provider_id = NEW.provider_id
+                                  AND removal.state = 'Completed'
+                                  AND NEW.current_revision = removal.expected_revision + 1
+                                  AND revision.operation_id = removal.operation_id
+                                  AND revision.request_fingerprint = removal.intent_fingerprint
+                                  AND revision.credential_version IS NULL
+                                  AND revision.credential_slot_id IS NULL
+                                  AND revision.credential_secret_id IS NULL
+                                  AND revision.rate_card_pin_json IS NULL
+                                  AND OLD.state IN ('Draft', 'Available')) THEN
+                                RAISE EXCEPTION 'provider removal transition is unavailable'
+                                    USING ERRCODE = '23514', CONSTRAINT = 'ck_model_provider_write_guard';
+                            END IF;
+                            RETURN NULL;
+                        END IF;
+                    ELSE
+                        IF EXISTS (
+                            SELECT 1
+                            FROM projects_config.model_provider_removals pending_removal
+                            WHERE pending_removal.provider_id = NEW.provider_id
+                              AND pending_removal.operation_id = NEW.operation_id
+                              AND pending_removal.state = 'Completed'
+                              AND pending_removal.intent_fingerprint = NEW.request_fingerprint
+                              AND NEW.provider_revision = pending_removal.expected_revision + 1) THEN
+                            IF NEW.credential_version IS NOT NULL OR NEW.credential_slot_id IS NOT NULL
+                               OR NEW.credential_secret_id IS NOT NULL OR NEW.rate_card_pin_json IS NOT NULL THEN
+                                RAISE EXCEPTION 'provider removal revision is unavailable'
+                                    USING ERRCODE = '23514', CONSTRAINT = 'ck_model_provider_write_guard';
+                            END IF;
+                            RETURN NULL;
+                        END IF;
+                    END IF;
+                    END IF;
     IF TG_TABLE_NAME = 'model_providers' THEN
         SELECT * INTO h FROM projects_config.model_providers
         WHERE provider_id = NEW.provider_id;
@@ -447,6 +508,141 @@ END;`,
       },
       providerWriteGuard('model_provider_revisions_write_marker', true, 7),
       providerWriteGuard('model_provider_revisions_write_pair', false, 5),
+      {
+        trigger: 'model_provider_revisions_operation_id_reservation',
+        function: 'reserve_model_provider_operation_id()', triggerType: 7,
+        message: 'provider operation ID is already used', sqlState: '23505',
+        functionSource: `
+BEGIN
+    IF TG_TABLE_NAME = 'model_provider_credential_preflights' THEN
+        IF EXISTS (
+            SELECT 1 FROM projects_config.model_provider_operation_ids operation
+            WHERE operation.operation_id = NEW.operation_id
+              AND operation.owner = 'credential') THEN
+            RETURN NEW;
+        END IF;
+        INSERT INTO projects_config.model_provider_operation_ids(operation_id, owner)
+        VALUES (NEW.operation_id, 'credential');
+        RETURN NEW;
+    END IF;
+    IF TG_TABLE_NAME IN ('model_provider_revisions', 'model_provider_credential_operations')
+       AND EXISTS (
+           SELECT 1 FROM projects_config.model_provider_operation_ids operation
+           WHERE operation.operation_id = NEW.operation_id
+             AND operation.owner = 'credential') THEN
+        RETURN NEW;
+    END IF;
+    IF TG_TABLE_NAME = 'model_provider_revisions' THEN
+        IF EXISTS (
+            SELECT 1
+            FROM projects_config.model_provider_operation_ids operation
+            JOIN projects_config.model_provider_removals removal
+              ON removal.operation_id = operation.operation_id
+            WHERE operation.operation_id = NEW.operation_id
+              AND operation.owner = 'removal'
+              AND removal.provider_id = NEW.provider_id
+              AND removal.state IN ('Pending', 'Completed')
+              AND removal.intent_fingerprint = NEW.request_fingerprint
+              AND NEW.provider_revision = removal.expected_revision + 1) THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+    INSERT INTO projects_config.model_provider_operation_ids(operation_id, owner)
+    VALUES (
+        NEW.operation_id,
+        CASE WHEN TG_TABLE_NAME = 'model_provider_removals' THEN 'removal' ELSE 'credential' END);
+    RETURN NEW;
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'provider operation ID is already used'
+        USING ERRCODE = '23505', CONSTRAINT = 'ux_model_provider_operation_id';
+END;`,
+      },
+    ],
+    model_provider_removals: [
+      {
+        trigger: 'model_provider_removals_immutable',
+        function: 'guard_model_provider_removal()', triggerType: 31,
+        message: 'provider removal records are immutable', sqlState: '55000',
+        functionSource: `
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'provider removal records are immutable' USING ERRCODE = '55000';
+    END IF;
+    IF TG_OP = 'INSERT' AND (NEW.state <> 'Pending' OR NEW.completed_at IS NOT NULL) THEN
+        RAISE EXCEPTION 'provider removal initial state is invalid' USING ERRCODE = '23514';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        IF ROW(NEW.operation_id, NEW.provider_id, NEW.scope, NEW.project_id, NEW.expected_revision,
+               NEW.tenant_id, NEW.issuer, NEW.actor_id, NEW.request_fingerprint,
+               NEW.intent_fingerprint, NEW.configuration_hash, NEW.credential_slot_id, NEW.accepted_at)
+           IS DISTINCT FROM
+           ROW(OLD.operation_id, OLD.provider_id, OLD.scope, OLD.project_id, OLD.expected_revision,
+               OLD.tenant_id, OLD.issuer, OLD.actor_id, OLD.request_fingerprint,
+               OLD.intent_fingerprint, OLD.configuration_hash, OLD.credential_slot_id, OLD.accepted_at)
+           OR OLD.state IS DISTINCT FROM 'Pending' OR NEW.state IS DISTINCT FROM 'Completed'
+           OR NEW.completed_at IS NULL
+           OR (
+               (OLD.credential_slot_id IS NOT NULL
+                AND NEW.receipt_outcome = 'SlotDisabled'
+                AND NEW.receipt_credential_slot_id = OLD.credential_slot_id
+                AND NEW.receipt_credential_revision IS NOT NULL
+                AND NEW.receipt_credential_revision > 0)
+               OR
+               (OLD.credential_slot_id IS NULL
+                AND ((NEW.receipt_outcome = 'NoSlot'
+                      AND NEW.receipt_credential_slot_id IS NULL
+                      AND NEW.receipt_credential_revision IS NULL)
+                     OR
+                     (NEW.receipt_outcome = 'SlotDisabled'
+                      AND NEW.receipt_credential_slot_id IS NOT NULL
+                      AND NEW.receipt_credential_revision IS NOT NULL
+                      AND NEW.receipt_credential_revision > 0)))
+           ) IS NOT TRUE THEN
+            RAISE EXCEPTION 'provider removal transition is invalid' USING ERRCODE = '23514';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;`,
+      },
+      {
+        trigger: 'model_provider_removals_no_truncate',
+        function: 'reject_immutable_record_mutation()', triggerType: 34,
+        message: 'records in %.% are immutable', sqlState: '55000',
+      },
+      {
+        trigger: 'model_provider_removals_completion_consistency',
+        function: 'check_model_provider_removal_completion()', triggerType: 21,
+        message: 'provider removal completion is inconsistent', sqlState: '23514',
+        deferrable: true,
+        functionSource: `
+BEGIN
+    IF NEW.state = 'Completed' THEN
+        IF NOT EXISTS (
+            SELECT 1
+            FROM projects_config.model_providers head
+            JOIN projects_config.model_provider_revisions revision
+              ON revision.provider_id = head.provider_id
+             AND revision.provider_revision = head.current_revision
+            WHERE head.provider_id = NEW.provider_id
+              AND head.scope = NEW.scope
+              AND head.project_id IS NOT DISTINCT FROM NEW.project_id
+              AND head.state = 'Disabled'
+              AND head.current_revision = NEW.expected_revision + 1
+              AND revision.scope = NEW.scope
+              AND revision.project_id IS NOT DISTINCT FROM NEW.project_id
+              AND revision.operation_id = NEW.operation_id
+              AND revision.request_fingerprint = NEW.intent_fingerprint
+              AND revision.credential_version IS NULL
+              AND revision.credential_slot_id IS NULL
+              AND revision.credential_secret_id IS NULL
+              AND revision.rate_card_pin_json IS NULL) THEN
+            RAISE EXCEPTION 'provider removal completion is inconsistent'
+                USING ERRCODE = '23514', CONSTRAINT = 'ck_model_provider_removal_completion';
+        END IF;
+    END IF;
+    RETURN NULL;
+END;`,
+      },
     ],
     model_provider_credential_operations: [
       {
@@ -1134,6 +1330,9 @@ const FUNCTIONS = {
     'reject_immutable_record_mutation()',
     'guard_model_provider_credential_preflight_mutation()',
     'guard_model_provider_host_request_mutation()',
+    'guard_model_provider_removal()',
+    'check_model_provider_removal_completion()',
+    'reserve_model_provider_operation_id()',
     'require_native_acs_policy_file_insert_in_revision_transaction()',
     'require_native_acs_policy_head_advance()',
     'guard_native_acs_project_policy_baseline_insert()',
@@ -1235,7 +1434,7 @@ const UPDATE_COLUMNS = {
 
 const OWNER_ONLY_OBJECTS = {
   projects_config: {
-    tables: ['project_setup_operations'],
+    tables: ['project_setup_operations', 'model_provider_operation_ids'],
     sequences: ['platform_runtime_revisions_revision_seq'],
   },
 };

@@ -1283,7 +1283,7 @@ public sealed class P1PostgresInitializerTests
         {
             Service = "projects-config",
             Schema = "projects_config",
-            OwnerOnlyTables = ["project_setup_operations"],
+            OwnerOnlyTables = ["project_setup_operations", "model_provider_operation_ids"],
             OwnerOnlySequences = ["platform_runtime_revisions_revision_seq"],
             Functions =
             [
@@ -1446,6 +1446,21 @@ public sealed class P1PostgresInitializerTests
                         "last_attempt_at", "updated_at",
                     ],
                 },
+                new TablePlan("model_provider_removals", ["SELECT", "INSERT", "UPDATE"], null, true, null,
+                    [
+                        new("model_provider_removals_immutable", "guard_model_provider_removal()",
+                            31, "provider removal records are immutable", "55000",
+                            providerTables.Single(table => table.Table == "model_provider_removals")
+                                .MutationDenialGuards!.Single(guard => guard.Trigger == "model_provider_removals_immutable")
+                                .FunctionSource),
+                        new("model_provider_removals_completion_consistency", "check_model_provider_removal_completion()",
+                            21, "provider removal completion is inconsistent", "23514",
+                            providerTables.Single(table => table.Table == "model_provider_removals")
+                                .MutationDenialGuards!.Single(guard => guard.Trigger == "model_provider_removals_completion_consistency")
+                                .FunctionSource, Deferrable: true),
+                        new("model_provider_removals_no_truncate", "reject_immutable_record_mutation()",
+                            34, "records in %.% are immutable", "55000"),
+                    ]),
                 AppendOnlyTable("native_acs_policy_preparations"),
                 AppendOnlyTable("native_acs_policy_revisions"),
                 NativeAcsPolicyFilesTable(),
@@ -1517,6 +1532,8 @@ public sealed class P1PostgresInitializerTests
                 new("reject_immutable_record_mutation()", false),
                 new("guard_model_provider_credential_preflight_mutation()", false),
                 new("guard_model_provider_host_request_mutation()", false),
+                new("guard_model_provider_removal()", false),
+                new("check_model_provider_removal_completion()", false),
                 new("require_native_acs_policy_file_insert_in_revision_transaction()", false),
                 new("require_native_acs_policy_head_advance()", false),
                 new("require_governance_decision_head_initialize()", false),

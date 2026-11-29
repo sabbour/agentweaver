@@ -251,7 +251,10 @@ public sealed partial class ProjectsConfigService
                 from reservation in reservations.DefaultIfEmpty()
                 where head.Scope == ModelProviderBindingScope.Platform &&
                     head.ProjectId == null &&
-                    head.State == ModelProviderDraftState.Available
+                    head.State == ModelProviderDraftState.Available &&
+                    !db.ModelProviderRemovals.Any(removal =>
+                        removal.ProviderId == head.ProviderId &&
+                        removal.State == ModelProviderRemovalState.Pending)
                 orderby head.ProviderId
                 select new
                 {
@@ -1026,7 +1029,10 @@ public sealed partial class ProjectsConfigService
             var provider = await LockAndReadPlatformProviderAsync(
                 db, providerId, cancellationToken).ConfigureAwait(false);
             if (provider is null || provider.Head.State != ModelProviderDraftState.Available ||
-                provider.Head.CurrentRevision != expectedProviderRevision)
+                provider.Head.CurrentRevision != expectedProviderRevision ||
+                await db.ModelProviderRemovals.AsNoTracking().AnyAsync(item =>
+                    item.ProviderId == providerId && item.State == ModelProviderRemovalState.Pending,
+                    cancellationToken).ConfigureAwait(false))
                 throw ProjectConfigException.Conflict("The provider revision changed or is unavailable.");
             var binding = ModelProviderDraftService.ToBinding(provider.Revision);
             var switched = ApplyPlatformProviderSwitch(
@@ -1840,7 +1846,7 @@ public sealed partial class ProjectsConfigService
         });
     }
 
-    private static PlatformRuntimeDefaults RestoreHostedPlatformFallbacks(PlatformRuntimeDefaults current)
+    internal static PlatformRuntimeDefaults RestoreHostedPlatformFallbacks(PlatformRuntimeDefaults current)
     {
         var shipped = ModelTaskSelectionDefaults.Create()
             .ToDictionary(item => item.TaskKind);
@@ -2295,7 +2301,10 @@ public sealed partial class ProjectsConfigService
                     where head.ProviderId == identity.ProviderId &&
                         head.Scope == identity.Scope &&
                         head.ProjectId == identity.ProjectId &&
-                        head.State == ModelProviderDraftState.Available
+                        head.State == ModelProviderDraftState.Available &&
+                        !context.ModelProviderRemovals.Any(item =>
+                            item.ProviderId == head.ProviderId &&
+                            item.State == ModelProviderRemovalState.Pending)
                     select revision)
                 .SingleOrDefaultAsync(cancellationToken)
                 .ConfigureAwait(false);
@@ -3174,7 +3183,7 @@ public sealed partial class ProjectsConfigService
         };
     }
 
-    private static string Serialize<T>(T value) => JsonSerializer.Serialize(value, JsonOptions);
+    internal static string Serialize<T>(T value) => JsonSerializer.Serialize(value, JsonOptions);
 
     internal static T Deserialize<T>(string value) =>
         JsonSerializer.Deserialize<T>(value, JsonOptions)
