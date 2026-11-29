@@ -681,7 +681,6 @@ public sealed partial class ProjectsConfigPostgresTests(ProjectsConfigPostgresFi
             .UseNpgsql(fixture.MigrationDataSource, npgsql => npgsql.MigrationsHistoryTable(
                 "__ef_migrations_history", ProjectsConfigDbContext.Schema)).Options;
         await RemoveLegacySkillAdmissionFenceAsync();
-        await db.Database.ExecuteSqlRawAsync("DROP TABLE IF EXISTS projects_config.model_provider_removals;");
         await ProjectsConfigMigrator.MigrateAsync(fixture.MigrationDataSource, migrationOptions);
         await using var reopened = CreateDbContext();
         var persisted = await reopened.RunSelections.AsNoTracking()
@@ -4616,7 +4615,10 @@ public sealed partial class ProjectsConfigPostgresTests(ProjectsConfigPostgresFi
     {
         await using var connection = await fixture.DataSource.OpenConnectionAsync();
         await using var drop = new NpgsqlCommand(
-            "DROP TABLE projects_config.project_skill_admission_fence",
+            """
+            DROP TABLE projects_config.project_skill_admission_fence;
+            DROP TABLE IF EXISTS projects_config.model_provider_removals;
+            """,
             connection);
         await drop.ExecuteNonQueryAsync();
     }
