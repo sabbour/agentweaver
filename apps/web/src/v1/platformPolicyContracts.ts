@@ -1,7 +1,9 @@
 export const PLATFORM_POLICY_SCOPE_ID = 'default';
 export const PLATFORM_POLICY_HISTORY_PAGE_SIZE = 20;
 export const PLATFORM_POLICY_MAX_CURSOR_LENGTH = 2_048;
+export const PROJECT_POLICY_MAX_CURSOR_LENGTH = 4_096;
 export const PLATFORM_POLICY_MAX_HTTP_BYTES = 5 * 1024 * 1024;
+export const PROJECT_POLICY_PAGE_SIZE = 20;
 
 const MAX_MANIFEST_BYTES = 65_536;
 const MAX_FILES = 64;
@@ -17,7 +19,6 @@ export interface PlatformPolicyRevisionSummary {
   contentSha256: string;
   createdAt: string;
 }
-
 export interface PlatformPolicyRevisionPage {
   scopeType: 'platform';
   scopeId: typeof PLATFORM_POLICY_SCOPE_ID;
@@ -71,6 +72,30 @@ export interface PlatformPolicyRevisionReadResult {
   contentSha256: string;
   artifact: PlatformPolicyArtifactText;
   createdAt: string;
+}
+
+export interface ProjectPolicyScopeSummary {
+  scopeType: 'project';
+  scopeId: string;
+  policyId: string;
+  revision: number;
+  contentSha256: string;
+  updatedAt: string;
+}
+
+export interface ProjectPolicyScopePage {
+  items: ProjectPolicyScopeSummary[];
+  nextCursor: string | null;
+}
+
+export interface ProjectPolicyReadResult {
+  scopeType: 'project';
+  scopeId: string;
+  policyId: string;
+  revision: number;
+  contentSha256: string;
+  artifact: PlatformPolicyArtifactText;
+  updatedAt: string;
 }
 
 export interface PlatformPolicySavedRevisionExportDocument {
@@ -757,3 +782,101 @@ export function parsePlatformPolicyRevisionReadResult(
     createdAt: value.createdAt,
   };
 }
+
+export function parseProjectPolicyScopePage(value: unknown): ProjectPolicyScopePage | null {
+    if (!isRecord(value) ||
+        !hasExactKeys(value, ['items', 'nextCursor']) ||
+        !Array.isArray(value.items) ||
+        value.items.length > MAX_HISTORY_ITEMS ||
+        !(value.nextCursor === null ||
+          (typeof value.nextCursor === 'string' &&
+            value.nextCursor.length > 0 &&
+            value.nextCursor.length <= PROJECT_POLICY_MAX_CURSOR_LENGTH)))
+      return null;
+
+    const seen = new Set<string>();
+    const items: ProjectPolicyScopeSummary[] = [];
+    for (const item of value.items) {
+      if (!isRecord(item) ||
+          !hasExactKeys(item, [
+            'scopeType', 'scopeId', 'policyId', 'revision', 'contentSha256', 'updatedAt',
+          ]) ||
+          item.scopeType !== 'project' ||
+          !isText(item.scopeId) ||
+          !isText(item.policyId) ||
+          item.policyId.length > 256 ||
+          !isRevision(item.revision) ||
+          !isHash(item.contentSha256) ||
+          !isTimestamp(item.updatedAt) ||
+          seen.has(item.scopeId))
+        return null;
+      seen.add(item.scopeId);
+      items.push({
+        scopeType: 'project',
+        scopeId: item.scopeId,
+        policyId: item.policyId,
+        revision: item.revision,
+        contentSha256: item.contentSha256,
+        updatedAt: item.updatedAt,
+      });
+    }
+    return { items, nextCursor: value.nextCursor as string | null };
+  }
+
+export function parseProjectPolicyReadResult(value: unknown): ProjectPolicyReadResult | null {
+    if (!isRecord(value) ||
+        !hasExactKeys(value, [
+          'scopeType', 'scopeId', 'policyId', 'revision', 'contentSha256', 'artifact', 'updatedAt',
+        ]) ||
+        value.scopeType !== 'project' ||
+        !isText(value.scopeId) ||
+        !isText(value.policyId) ||
+        value.policyId.length > 256 ||
+        !isRevision(value.revision) ||
+        !isHash(value.contentSha256) ||
+        !isTimestamp(value.updatedAt) ||
+        !isRecord(value.artifact) ||
+        !hasExactKeys(value.artifact, ['manifestBytes', 'files', 'contentSha256']) ||
+        !isHash(value.artifact.contentSha256) ||
+        value.artifact.contentSha256 !== value.contentSha256 ||
+        !Array.isArray(value.artifact.files) ||
+        value.artifact.files.length > MAX_FILES)
+      return null;
+
+    const manifestBytes = readByteArray(value.artifact.manifestBytes, MAX_MANIFEST_BYTES);
+    if (!manifestBytes) return null;
+    const manifest = decodeUtf8(manifestBytes);
+    if (manifest === null) return null;
+
+    let totalBytes = manifestBytes.byteLength;
+    const paths = new Set<string>();
+    const files: { relativePath: string; content: string }[] = [];
+    for (const fileValue of value.artifact.files) {
+      if (!isRecord(fileValue) ||
+          !hasExactKeys(fileValue, ['relativePath', 'bytes']) ||
+          !isRelativePath(fileValue.relativePath) ||
+          paths.has(fileValue.relativePath))
+        return null;
+      const bytes = readByteArray(fileValue.bytes, MAX_FILE_BYTES, true);
+      if (!bytes) return null;
+      totalBytes += bytes.byteLength;
+      if (totalBytes > MAX_ARTIFACT_BYTES) return null;
+      const content = decodeUtf8(bytes);
+      if (content === null) return null;
+      paths.add(fileValue.relativePath);
+      files.push({ relativePath: fileValue.relativePath, content });
+    }
+    return {
+      scopeType: 'project',
+      scopeId: value.scopeId,
+      policyId: value.policyId,
+      revision: value.revision,
+      contentSha256: value.contentSha256,
+      artifact: {
+        manifest,
+        files,
+        contentSha256: value.artifact.contentSha256,
+      },
+      updatedAt: value.updatedAt,
+    };
+  }

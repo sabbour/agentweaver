@@ -3,10 +3,14 @@ import { isProjectAuthorizationContextResponse, isRemoteMcpConnectionDirectoryPa
 import {
   PLATFORM_POLICY_HISTORY_PAGE_SIZE,
   PLATFORM_POLICY_MAX_CURSOR_LENGTH,
+  PROJECT_POLICY_MAX_CURSOR_LENGTH,
   PLATFORM_POLICY_MAX_HTTP_BYTES,
+  PROJECT_POLICY_PAGE_SIZE,
   parsePlatformPolicyRevisionPage,
   parsePlatformPolicyRevisionReadResult,
   parsePlatformPolicyValidationResult,
+  parseProjectPolicyReadResult,
+  parseProjectPolicyScopePage,
 } from './platformPolicyContracts';
 import type {
   AgentSuiteAgentPolicy,
@@ -160,6 +164,8 @@ import type {
   PlatformPolicyRevisionPage,
   PlatformPolicyRevisionReadResult,
   PlatformPolicyValidationResult,
+  ProjectPolicyReadResult,
+  ProjectPolicyScopePage,
 } from './platformPolicyContracts';
 
 /** HTTP error returned by a Gateway request, including the parsed problem payload. */
@@ -397,11 +403,23 @@ export class AgentweaverGatewayClient {
       ...(options.method ? { method: options.method } : {}),
       ...(options.body !== undefined ? { body: options.body } : {}),
     });
-    if (!response.ok && !(options.acceptInvalidArtifact && response.status === 422))
-      throw new GatewayError(response.status, { code: 'platform_policy_request_failed' },
+    if (!response.ok && !(options.acceptInvalidArtifact && response.status === 422)) {
+      let problem: Record<string, unknown> = {};
+      try {
+        const value: unknown = await response.json();
+        if (value && typeof value === 'object' && !Array.isArray(value))
+          problem = value as Record<string, unknown>;
+      } catch {
+        // The HTTP status still supplies a bounded error result.
+      }
+      const gatewayProblem = typeof problem.code === 'string'
+        ? problem
+        : { ...problem, code: 'platform_policy_request_failed' };
+      throw new GatewayError(response.status, gatewayProblem,
         response.status === 403
           ? 'Platform Policy access was denied.'
           : 'Platform Policy data could not be loaded.');
+    }
     if (response.status === 204)
       throw new GatewayError(502, { code: 'platform_policy_response_invalid' },
         'Platform Policy data could not be loaded.');
@@ -554,11 +572,16 @@ export class AgentweaverGatewayClient {
   }
 
   /** Reads one project summary. */
-  getProject(token: string, projectId: string, tenantSelector?: string | null): Promise<ProjectSummary> {
+  getProject(
+    token: string,
+    projectId: string,
+    tenantSelector?: string | null,
+    signal?: AbortSignal,
+  ): Promise<ProjectSummary> {
     return this.request(
       token,
       `/projects/${encodeSegments(projectId)}`,
-      {},
+      { signal },
       this.baseUrl,
       tenantSelector,
     );
@@ -2993,6 +3016,54 @@ export class AgentweaverGatewayClient {
     if (!result)
       throw new GatewayError(502, { code: 'platform_policy_response_invalid' },
         'Platform Policy data could not be loaded.');
+    return result;
+  }
+
+  async listProjectNativeAcsPolicies(
+    token: string,
+    tenantSelector: string,
+    options: { cursor?: string | null; pageSize?: number; signal?: AbortSignal } = {},
+  ): Promise<ProjectPolicyScopePage> {
+    const pageSize = options.pageSize ?? PROJECT_POLICY_PAGE_SIZE;
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100 ||
+        (options.cursor !== undefined && options.cursor !== null &&
+          (options.cursor.length === 0 || options.cursor.length > PROJECT_POLICY_MAX_CURSOR_LENGTH)))
+      throw new GatewayError(400, { code: 'native_acs_policy_scope_list_request_invalid' },
+        'Project Policies could not be listed.');
+    const query = new URLSearchParams({ pageSize: String(pageSize) });
+    if (options.cursor) query.set('cursor', options.cursor);
+    const value = await this.requestPlatformPolicy<unknown>(
+      token,
+      `/policies/projects?${query.toString()}`,
+      tenantSelector,
+      { signal: options.signal },
+    );
+    const page = parseProjectPolicyScopePage(value);
+    if (!page)
+      throw new GatewayError(502, { code: 'project_policy_response_invalid' },
+        'Project Policies could not be read.');
+    return page;
+  }
+
+  async readProjectNativeAcsPolicy(
+    token: string,
+    tenantSelector: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ): Promise<ProjectPolicyReadResult> {
+    if (!projectId.trim() || projectId.trim() !== projectId)
+      throw new GatewayError(400, { code: 'project_policy_request_invalid' },
+        'Choose a Project before reading its saved Policy.');
+    const value = await this.requestPlatformPolicy<unknown>(
+      token,
+      `/policies/projects/${encodeSegments(projectId)}`,
+      tenantSelector,
+      { signal },
+    );
+    const result = parseProjectPolicyReadResult(value);
+    if (!result)
+      throw new GatewayError(502, { code: 'project_policy_response_invalid' },
+        'The saved Project Policy could not be read.');
     return result;
   }
 

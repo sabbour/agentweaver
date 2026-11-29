@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react';
 import type { ReactNode } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { GatewayError } from './api';
 import { useAuth } from './AuthContext';
 import type {
@@ -32,6 +32,9 @@ import type {
   PlatformPolicyRevisionPage,
   PlatformPolicyRevisionReadResult,
   PlatformPolicyRevisionSummary,
+  ProjectPolicyReadResult,
+  ProjectPolicyScopePage,
+  ProjectPolicyScopeSummary,
 } from './platformPolicyContracts';
 
 type PolicyPageStatus = 'idle' | 'checking' | 'needsTenant' | 'ready' | 'denied' | 'unavailable';
@@ -51,7 +54,8 @@ interface PlatformPolicyDraftFile {
 
 type RetryRead =
   | { kind: 'revision'; selection: PolicyRevisionSelection }
-  | { kind: 'continuation'; cursor: string; previousPage: PlatformPolicyRevisionPage };
+  | { kind: 'continuation'; cursor: string; previousPage: PlatformPolicyRevisionPage }
+  | { kind: 'project-current'; selection: ProjectPolicyScopeSummary; hadDetail: boolean };
 
 interface ExpectedRefreshChange {
   previousAuthSessionGeneration: number;
@@ -74,6 +78,7 @@ export interface PlatformPoliciesControllerValue {
   projects: ProjectSummary[];
   status: PolicyPageStatus;
   authorized: boolean;
+  canAuthor: boolean;
   platformNavigationAuthorized: boolean;
   history: PlatformPolicyRevisionPage | null;
   historyLoading: boolean;
@@ -81,6 +86,9 @@ export interface PlatformPoliciesControllerValue {
   detail: PlatformPolicyRevisionReadResult | null;
   detailLoading: boolean;
   detailError: string | null;
+  projectPolicyRows: ProjectPolicyScopeSummary[];
+  projectPolicySelection: ProjectPolicyScopeSummary | null;
+  projectDetail: ProjectPolicyReadResult | null;
   savedRevisionDownloadLoading: boolean;
   savedRevisionDownloadError: string | null;
   draftManifest: PlatformPolicyTextBuffer;
@@ -91,6 +99,7 @@ export interface PlatformPoliciesControllerValue {
   validationLoading: boolean;
   retry: () => void;
   viewRevision: (revision: PlatformPolicyRevisionSummary) => void;
+  viewProjectPolicy: (policy: ProjectPolicyScopeSummary) => void;
   setDraftManifest: (buffer: PlatformPolicyTextBuffer) => void;
   addDraftFile: () => void;
   removeDraftFile: (id: number) => void;
@@ -117,6 +126,13 @@ function sameLineage(left: PlatformPolicyRevisionPage, right: PlatformPolicyRevi
     left.scopeId === right.scopeId &&
     left.policyId === right.policyId &&
     left.snapshotRevision === right.snapshotRevision;
+}
+
+function isGateway401(reason: unknown): reason is GatewayError {
+  return reason instanceof GatewayError &&
+    reason.status === 401 &&
+    (reason.code === 'platform_policy_request_failed' ||
+     reason.code === 'unauthenticated');
 }
 
 function validateFirstPage(page: PlatformPolicyRevisionPage): void {
@@ -162,16 +178,25 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     readPlatformPolicyRevision,
     validatePlatformPolicyArtifact,
     establishProjectPolicyAccess,
+    listProjectNativeAcsPolicies,
+    readProjectNativeAcsPolicy,
     validateProjectPolicyArtifact,
     refreshPlatformPolicySession,
   } = auth;
   const location = useLocation();
-  const [scope, setScopeState] = useState<PolicyScope>('platform');
+  const navigate = useNavigate();
+  const initialSearch = new URLSearchParams(location.search);
+  const initialProjectScope = location.pathname === '/policies' &&
+    initialSearch.get('scope') === 'project';
+  const [scope, setScopeState] = useState<PolicyScope>(initialProjectScope ? 'project' : 'platform');
   const [tenantId, setTenantIdState] = useState(auth.authorizationContext?.tenantId ?? '');
-  const [projectId, setProjectIdState] = useState('');
+  const [projectId, setProjectIdState] = useState(initialProjectScope
+    ? initialSearch.get('projectId')?.trim() ?? ''
+    : '');
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [status, setStatus] = useState<PolicyPageStatus>('idle');
   const [authorized, setAuthorizedState] = useState(false);
+  const [canAuthor, setCanAuthor] = useState(false);
   const [platformNavigationAuthorized, setPlatformNavigationAuthorized] = useState(false);
   const [history, setHistoryState] = useState<PlatformPolicyRevisionPage | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -179,6 +204,10 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
   const [detail, setDetailState] = useState<PlatformPolicyRevisionReadResult | null>(null);
   const [detailLoading, setDetailLoadingState] = useState(false);
   const [detailError, setDetailErrorState] = useState<string | null>(null);
+  const [projectPolicyRows, setProjectPolicyRows] = useState<ProjectPolicyScopeSummary[]>([]);
+  const [projectPolicySelection, setProjectPolicySelection] =
+    useState<ProjectPolicyScopeSummary | null>(null);
+  const [projectDetail, setProjectDetail] = useState<ProjectPolicyReadResult | null>(null);
   const [savedRevisionDownloadLoading, setSavedRevisionDownloadLoading] = useState(false);
   const [savedRevisionDownloadError, setSavedRevisionDownloadError] = useState<string | null>(null);
   const [draftManifest, setDraftManifestState] = useState(() => createPlatformPolicyTextBuffer(''));
@@ -213,6 +242,9 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
   const tenantRef = useRef(tenantId);
   const scopeRef = useRef<PolicyScope>(scope);
   const projectRef = useRef(projectId);
+  const canAuthorRef = useRef(false);
+  const projectSelectionRef = useRef<ProjectPolicyScopeSummary | null>(null);
+  const projectDetailRef = useRef<ProjectPolicyReadResult | null>(null);
   const tenantWasSelectedRef = useRef(false);
   const authorizedRef = useRef(false);
   const statusRef = useRef(status);
@@ -223,6 +255,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
   const lastActiveContextTenantRef = useRef(auth.authorizationContext?.tenantId ?? null);
   const lastActiveContextSessionGenerationRef = useRef(auth.authSessionGeneration);
   const routePathRef = useRef(location.pathname);
+  const routeSearchRef = useRef(location.search);
   const focusAfterHideRef = useRef(false);
   const runCheckRef = useRef<((
     requestedTenant: string,
@@ -237,9 +270,12 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
   }, []);
 
   useLayoutEffect(() => {
-    if (latestAuthRef.current !== auth || routePathRef.current !== location.pathname)
+    if (latestAuthRef.current !== auth ||
+        routePathRef.current !== location.pathname ||
+        routeSearchRef.current !== location.search)
       downloadGenerationRef.current += 1;
-    if (routePathRef.current !== location.pathname) {
+    if (routePathRef.current !== location.pathname ||
+        routeSearchRef.current !== location.search) {
       exportGenerationRef.current += 1;
       exportControllerRef.current?.abort();
       exportControllerRef.current = null;
@@ -247,7 +283,8 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     }
     latestAuthRef.current = auth;
     routePathRef.current = location.pathname;
-  }, [auth, location.pathname, notifyRunCheckWaiters]);
+    routeSearchRef.current = location.search;
+  }, [auth, location.pathname, location.search, notifyRunCheckWaiters]);
 
   useEffect(() => () => {
     downloadGenerationRef.current += 1;
@@ -375,12 +412,19 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
       setPlatformNavigationAuthorized(false);
     setProjects([]);
     setAuthorized(false);
+    canAuthorRef.current = false;
+    setCanAuthor(false);
     setHistory(null);
     setHistoryLoading(false);
     setHistoryError(null);
     setDetail(null);
     setDetailLoading(false);
     setDetailError(null);
+    setProjectPolicyRows([]);
+    projectSelectionRef.current = null;
+    setProjectPolicySelection(null);
+    projectDetailRef.current = null;
+    setProjectDetail(null);
     setPageStatus(nextStatus);
     notifyRunCheckWaiters();
   }, [
@@ -402,11 +446,15 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     setTenantIdState(value);
     if (userSelected && changed) tenantWasSelectedRef.current = true;
     if (changed) {
-      projectRef.current = '';
-      setProjectIdState('');
+      const routeProject = routePathRef.current === '/policies' &&
+        scopeRef.current === 'project'
+        ? new URLSearchParams(routeSearchRef.current).get('projectId')?.trim() ?? ''
+        : '';
+      projectRef.current = routeProject;
+      setProjectIdState(routeProject);
       clearPolicyState(value.trim() ? 'idle' : 'needsTenant');
     }
-  }, [clearPolicyState]);
+  }, [clearPolicyState, setTenantIdState]);
 
   const setTenantId = useCallback((value: string) => {
     updateTenantId(value, true);
@@ -424,7 +472,11 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     );
     if (tenantRef.current.trim())
       window.setTimeout(() => { void runCheckRef.current?.(tenantRef.current); }, 0);
-  }, [clearPolicyState]);
+    if (location.pathname === '/policies')
+      navigate(value === 'project'
+        ? '/policies?scope=project'
+        : '/policies');
+  }, [clearPolicyState, location.pathname, navigate, setScopeState]);
 
   const setProjectId = useCallback((value: string) => {
     if (projectRef.current === value) return;
@@ -438,7 +490,12 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     );
     if (tenantRef.current.trim())
       window.setTimeout(() => { void runCheckRef.current?.(tenantRef.current); }, 0);
-  }, [clearPolicyState]);
+    if (location.pathname === '/policies') {
+      const query = new URLSearchParams({ scope: 'project' });
+      if (value) query.set('projectId', value);
+      navigate(`/policies?${query.toString()}`);
+    }
+  }, [clearPolicyState, location.pathname, navigate]);
 
   const setDraftManifest = useCallback((buffer: PlatformPolicyTextBuffer) => {
     importGenerationRef.current += 1;
@@ -500,7 +557,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     if (!authorizedRef.current ||
         statusRef.current !== 'ready' ||
         !policyIdentityRef.current ||
-        (importScope === 'project' && !projectRef.current))
+        (importScope === 'project' && (!projectRef.current || !canAuthorRef.current)))
       return;
     downloadGenerationRef.current += 1;
     const importIdentityEpoch = identityEpochRef.current;
@@ -591,6 +648,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
       routePathRef.current === '/policies' &&
       scopeRef.current === activeScope &&
       authorizedRef.current &&
+      (activeScope !== 'project' || canAuthorRef.current) &&
       statusRef.current === 'ready' &&
       (activeScope !== 'project' || projectRef.current === activeProject) &&
       tenantRef.current.trim() === selectedTenant &&
@@ -608,7 +666,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
         authorizationContext?.membershipRevision;
 
     if (!isCurrentDownload() ||
-        (activeScope === 'project' && !activeProject))
+        (activeScope === 'project' && (!activeProject || !canAuthorRef.current)))
       return;
     importGenerationRef.current += 1;
     setDraftError(null);
@@ -708,7 +766,17 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
       return;
     }
     if (scopeRef.current === 'project') {
+      if (statusRef.current === 'checking' &&
+          tenantRef.current === selectedTenant &&
+          currentRequestRef.current)
+        return;
       const selectedProject = projectRef.current;
+      const previousSelection = retryRead?.kind === 'project-current'
+        ? retryRead.selection
+        : projectSelectionRef.current;
+      const previousDetail = retryRead?.kind === 'project-current'
+        ? retryRead.hadDetail
+        : projectDetailRef.current !== null;
       currentRequestRef.current?.abort();
       const controller = new AbortController();
       currentRequestRef.current = controller;
@@ -717,6 +785,8 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
       clearDraftValidation(true, 'Project Policy access changed. Validate the draft again when access is ready.');
       policyIdentityRef.current = null;
       setAuthorized(false);
+      canAuthorRef.current = false;
+      setCanAuthor(false);
       setHistory(null);
       setHistoryLoading(false);
       setHistoryError(null);
@@ -724,6 +794,11 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
       setDetailLoading(false);
       setDetailError(null);
       setProjects([]);
+      setProjectPolicyRows([]);
+      projectSelectionRef.current = null;
+      setProjectPolicySelection(null);
+      projectDetailRef.current = null;
+      setProjectDetail(null);
       setPageStatus('checking');
 
       let resolvedIdentity: PlatformPolicyIdentity | null = expectedIdentity;
@@ -740,13 +815,118 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
         resolvedIdentity = access.identity;
         policyIdentityRef.current = access.identity;
         setProjects(access.projects);
+        canAuthorRef.current = access.canAuthor;
+        setCanAuthor(access.canAuthor);
         setAuthorized(Boolean(selectedProject));
+
+        if (selectedProject) {
+          let cursor: string | null = null;
+          let restarted = false;
+          const rows: ProjectPolicyScopeSummary[] = [];
+          while (true) {
+            let page: ProjectPolicyScopePage;
+            try {
+              page = await listProjectNativeAcsPolicies(
+                selectedTenant,
+                { cursor, signal: controller.signal },
+              );
+            } catch (reason) {
+              if (!isCurrentRequest(identityEpoch, requestGeneration, controller)) return;
+              if (!restarted && cursor !== null &&
+                  reason instanceof GatewayError &&
+                  reason.status === 400 &&
+                  reason.code === 'native_acs_policy_scope_list_request_invalid') {
+                restarted = true;
+                cursor = null;
+                rows.length = 0;
+                setProjectPolicyRows([]);
+                setProjectPolicySelection(null);
+                setProjectDetail(null);
+                continue;
+              }
+              throw reason;
+            }
+            if (!isCurrentRequest(identityEpoch, requestGeneration, controller)) return;
+            for (const row of page.items) {
+              if (row.scopeId === selectedProject && !rows.some((item) =>
+                item.policyId === row.policyId))
+                rows.push(row);
+            }
+            if (rows.length > 0 || page.nextCursor === null) break;
+            cursor = page.nextCursor;
+          }
+          setProjectPolicyRows(rows);
+          const matchingSelection = rows.find((row) =>
+            row.scopeId === selectedProject &&
+            row.policyId === previousSelection?.policyId);
+          if (matchingSelection && previousDetail) {
+            projectSelectionRef.current = matchingSelection;
+            setProjectPolicySelection(matchingSelection);
+            setDetailLoading(true);
+            let current: ProjectPolicyReadResult;
+            try {
+              current = await readProjectNativeAcsPolicy(
+                selectedTenant,
+                selectedProject,
+                controller.signal,
+              );
+            } catch (reason) {
+              if (!isCurrentRequest(identityEpoch, requestGeneration, controller)) return;
+              if (reason instanceof GatewayError &&
+                  (reason.status === 403 || reason.status === 404)) {
+                setProjectPolicyRows([]);
+                projectSelectionRef.current = null;
+                setProjectPolicySelection(null);
+                projectDetailRef.current = null;
+                setProjectDetail(null);
+                setDetailLoading(false);
+                const reader = await establishProjectPolicyAccess(
+                  selectedTenant,
+                  selectedProject,
+                  controller.signal,
+                );
+                if (!isCurrentRequest(identityEpoch, requestGeneration, controller)) return;
+                if (!sameIdentity(reader.identity, access.identity))
+                  throw new GatewayError(403, { code: 'policy_identity_changed' },
+                    'Project Policy access was denied.');
+                policyIdentityRef.current = reader.identity;
+                setProjects(reader.projects);
+                canAuthorRef.current = reader.canAuthor;
+                setCanAuthor(reader.canAuthor);
+                setAuthorized(true);
+                setPageStatus('ready');
+              } else {
+                throw reason;
+              }
+              return;
+            }
+            if (!isCurrentRequest(identityEpoch, requestGeneration, controller)) return;
+            if (current.scopeId !== selectedProject ||
+                current.policyId !== matchingSelection.policyId ||
+                current.artifact.contentSha256 !== current.contentSha256)
+              throw new GatewayError(502, { code: 'project_policy_response_invalid' },
+                'The saved Project Policy could not be read.');
+            projectDetailRef.current = current;
+            setProjectDetail(current);
+            setDetailLoading(false);
+          }
+        }
         setPageStatus('ready');
       } catch (reason) {
         if (!isCurrentRequest(identityEpoch, requestGeneration, controller)) return;
-        if (reason instanceof GatewayError &&
-            reason.status === 401 &&
-            retryCount === 0) {
+        if (reason instanceof GatewayError && reason.status === 401 && retryCount === 0) {
+          if (reason.code === 'policy_access_expired') {
+            clearPolicyState('checking', false, true, true);
+            await runCheckRef.current?.(
+              selectedTenant,
+              resolvedIdentity,
+              1,
+              previousSelection
+                ? { kind: 'project-current', selection: previousSelection, hadDetail: previousDetail }
+                : undefined,
+            );
+            return;
+          }
           clearPolicyState('checking', false, true, true);
           const recoveryIdentityEpoch = identityEpochRef.current;
           const recoveryRequestGeneration = requestGenerationRef.current;
@@ -760,7 +940,14 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
             refreshResult,
           )) return;
           if (refreshResult.refreshed) {
-            await runCheckRef.current?.(selectedTenant, resolvedIdentity, 1);
+            await runCheckRef.current?.(
+              selectedTenant,
+              resolvedIdentity,
+              1,
+              previousSelection
+                ? { kind: 'project-current', selection: previousSelection, hadDetail: previousDetail }
+                : undefined,
+            );
             return;
           }
         }
@@ -860,7 +1047,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
       if (!isCurrentRequest(identityEpoch, requestGeneration, controller)) return;
       if (reason instanceof GatewayError &&
           reason.status === 401 &&
-          reason.code === 'platform_policy_request_failed' &&
+          isGateway401(reason) &&
           retryCount === 0) {
         clearPolicyState('checking', false, true);
         const recoveryIdentityEpoch = identityEpochRef.current;
@@ -902,6 +1089,8 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
   }, [
     establishPlatformPolicyAccess,
     establishProjectPolicyAccess,
+    listProjectNativeAcsPolicies,
+    readProjectNativeAcsPolicy,
     getPlatformPolicyRevisionHistory,
     readPlatformPolicyRevision,
     refreshPlatformPolicySession,
@@ -924,6 +1113,33 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     runCheckRef.current = runCheck;
   }, [runCheck]);
 
+  useEffect(() => {
+    if (location.pathname !== '/policies') {
+      if (scopeRef.current === 'project') {
+        scopeRef.current = 'platform';
+        projectRef.current = '';
+        setScopeState('platform');
+        setProjectIdState('');
+        clearPolicyState(tenantRef.current.trim() ? 'idle' : 'needsTenant');
+        if (tenantRef.current.trim())
+          window.setTimeout(() => { void runCheckRef.current?.(tenantRef.current); }, 0);
+      }
+      return;
+    }
+    const query = new URLSearchParams(location.search);
+    const nextScope: PolicyScope = query.get('scope') === 'project' ? 'project' : 'platform';
+    const nextProject = nextScope === 'project' ? query.get('projectId')?.trim() ?? '' : '';
+    if (scopeRef.current === nextScope && projectRef.current === nextProject) return;
+    scopeRef.current = nextScope;
+    projectRef.current = nextProject;
+    setScopeState(nextScope);
+    setProjectIdState(nextProject);
+    clearPolicyState(tenantRef.current.trim() ? 'idle' : 'needsTenant',
+      false, false, nextScope === 'project');
+    if (tenantRef.current.trim())
+      window.setTimeout(() => { void runCheckRef.current?.(tenantRef.current); }, 0);
+  }, [clearPolicyState, location.pathname, location.search]);
+
   const validateDraft = useCallback(() => {
     const identity = policyIdentityRef.current;
     const activeProject = projectRef.current;
@@ -932,7 +1148,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
         statusRef.current !== 'ready' ||
         !identity ||
         tenantRef.current.trim() !== identity.tenantId ||
-        (scopeRef.current === 'project' && !activeProject))
+        (scopeRef.current === 'project' && (!activeProject || !canAuthorRef.current)))
       return;
 
     clearDraftValidation();
@@ -1001,7 +1217,11 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
                   return;
                 policyIdentityRef.current = access.identity;
                 setProjects(access.projects);
+                canAuthorRef.current = access.canAuthor;
+                setCanAuthor(access.canAuthor);
                 setPageStatus('ready');
+                if (!access.canAuthor)
+                  setDraftError('Project Policy author access ended. Saved source remains available while reader access is current.');
               } catch (accessReason) {
                 if (!isCurrentProjectActivation()) return;
                 if (accessReason instanceof GatewayError &&
@@ -1013,26 +1233,35 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
               return;
             }
             if (reason instanceof GatewayError &&
-                (reason.status === 403 || reason.status === 404)) {
-              if (isCurrentProjectActivation())
-                clearPolicyState('denied', false, false, true);
+                (reason.status === 403 || reason.status === 404) &&
+                isCurrentProjectActivation()) {
+              try {
+                const access = await establishProjectPolicyAccess(
+                  identity.tenantId,
+                  activeProject,
+                );
+                if (!isCurrentProjectActivation() || !sameIdentity(access.identity, identity))
+                  return;
+                policyIdentityRef.current = access.identity;
+                setProjects(access.projects);
+                canAuthorRef.current = access.canAuthor;
+                setCanAuthor(access.canAuthor);
+                setPageStatus('ready');
+                setDraftError('Project Policy author access ended. Saved source remains available while reader access is current.');
+              } catch (accessReason) {
+                if (!isCurrentProjectActivation()) return;
+                if (accessReason instanceof GatewayError &&
+                    (accessReason.status === 403 || accessReason.status === 404))
+                  clearPolicyState('denied', false, false, true);
+                else
+                  setDraftError('Project Policy access could not be checked. Try again.');
+              }
               return;
             }
             if (!isCurrentProjectValidation()) return;
             if (reason instanceof GatewayError && reason.status === 401) {
-              const recoveryIdentityEpoch = identityEpochRef.current;
-              const recoveryRequestGeneration = requestGenerationRef.current;
-              const expectedRefresh = expectPolicyRefreshChange(identity.tenantId);
-              const refreshResult = await refreshPlatformPolicySession();
-              if (!isCurrentRecovery(
-                recoveryIdentityEpoch,
-                recoveryRequestGeneration,
-                identity.tenantId,
-                expectedRefresh,
-                refreshResult,
-              ) || !isCurrentProjectValidation()) return;
-              if (refreshResult.refreshed) {
-                let access: ProjectPolicyAccess;
+              let access: ProjectPolicyAccess | null = null;
+              if (reason.code === 'policy_access_expired') {
                 try {
                   access = await establishProjectPolicyAccess(
                     identity.tenantId,
@@ -1048,35 +1277,70 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
                   }
                   return;
                 }
-                if (!isCurrentProjectValidation() ||
-                    !sameIdentity(access.identity, identity))
-                  return;
-                policyIdentityRef.current = access.identity;
-                setProjects(access.projects);
-                try {
-                  result = await validateProjectPolicyArtifact(
-                    identity.tenantId,
-                    activeProject,
-                    artifact,
-                    controller.signal,
-                  );
-                } catch (retryReason) {
-                  if (retryReason instanceof GatewayError &&
-                      (retryReason.status === 403 || retryReason.status === 404)) {
-                    if (isCurrentProjectActivation())
-                      clearPolicyState('denied', false, false, true);
-                    return;
-                  }
-                  if (!isCurrentProjectValidation()) return;
-                  setDraftError(retryReason instanceof GatewayError && retryReason.status === 401
-                    ? 'Project Policy access expired. Check access, then validate again.'
-                    : retryReason instanceof Error
-                      ? retryReason.message
-                      : 'Project Policy validation could not complete. Try again.');
+              } else {
+                const recoveryIdentityEpoch = identityEpochRef.current;
+                const recoveryRequestGeneration = requestGenerationRef.current;
+                const expectedRefresh = expectPolicyRefreshChange(identity.tenantId);
+                const refreshResult = await refreshPlatformPolicySession();
+                if (!isCurrentRecovery(
+                  recoveryIdentityEpoch,
+                  recoveryRequestGeneration,
+                  identity.tenantId,
+                  expectedRefresh,
+                  refreshResult,
+                ) || !isCurrentProjectValidation()) return;
+                if (!refreshResult.refreshed) {
+                  setDraftError('Project Policy access expired. Check access, then validate again.');
                   return;
                 }
-              } else {
-                setDraftError('Project Policy access expired. Check access, then validate again.');
+                try {
+                  access = await establishProjectPolicyAccess(
+                    identity.tenantId,
+                    activeProject,
+                  );
+                } catch (accessReason) {
+                  if (isCurrentProjectActivation() &&
+                      accessReason instanceof GatewayError &&
+                      (accessReason.status === 403 || accessReason.status === 404)) {
+                    clearPolicyState('denied', false, false, true);
+                  } else if (isCurrentProjectValidation()) {
+                    setDraftError('Project Policy access could not be checked. Try again.');
+                  }
+                  return;
+                }
+              }
+              if (!access ||
+                  !isCurrentProjectValidation() ||
+                  !sameIdentity(access.identity, identity))
+                return;
+              policyIdentityRef.current = access.identity;
+              setProjects(access.projects);
+              canAuthorRef.current = access.canAuthor;
+              setCanAuthor(access.canAuthor);
+              if (!access.canAuthor) {
+                setDraftError('Project Policy author access ended. Saved source remains available while reader access is current.');
+                return;
+              }
+              try {
+                result = await validateProjectPolicyArtifact(
+                  identity.tenantId,
+                  activeProject,
+                  artifact,
+                  controller.signal,
+                );
+              } catch (retryReason) {
+                if (retryReason instanceof GatewayError &&
+                    (retryReason.status === 403 || retryReason.status === 404)) {
+                  if (isCurrentProjectActivation())
+                    clearPolicyState('denied', false, false, true);
+                  return;
+                }
+                if (!isCurrentProjectValidation()) return;
+                setDraftError(retryReason instanceof GatewayError && retryReason.status === 401
+                  ? 'Project Policy access expired. Check access, then validate again.'
+                  : retryReason instanceof Error
+                    ? retryReason.message
+                    : 'Project Policy validation could not complete. Try again.');
                 return;
               }
             } else {
@@ -1140,7 +1404,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
           clearPolicyState('denied');
         } else if (reason instanceof GatewayError &&
             reason.status === 401 &&
-            reason.code === 'platform_policy_request_failed') {
+            isGateway401(reason)) {
           const selection = revisionSelectionRef.current;
           clearPolicyState('checking', true, true);
           setDraftError('Platform Policy access expired. Check access, then validate again.');
@@ -1246,7 +1510,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
           clearPolicyState('denied');
         } else if (reason instanceof GatewayError &&
             reason.status === 401 &&
-            reason.code === 'platform_policy_request_failed') {
+            isGateway401(reason)) {
           clearPolicyState('checking', false, true);
           const recoveryIdentityEpoch = identityEpochRef.current;
           const recoveryRequestGeneration = requestGenerationRef.current;
@@ -1285,6 +1549,169 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     setDetail,
     setDetailError,
     setDetailLoading,
+    setPageStatus,
+  ]);
+
+  const viewProjectPolicy = useCallback((selection: ProjectPolicyScopeSummary) => {
+    const identity = policyIdentityRef.current;
+    const activeProject = projectRef.current;
+    const route = `${routePathRef.current}${routeSearchRef.current}`;
+    if (scopeRef.current !== 'project' ||
+        !authorizedRef.current ||
+        statusRef.current !== 'ready' ||
+        !identity ||
+        !activeProject ||
+        selection.scopeType !== 'project' ||
+        selection.scopeId !== activeProject)
+      return;
+    const controller = new AbortController();
+    currentRequestRef.current?.abort();
+    currentRequestRef.current = controller;
+    const identityEpoch = identityEpochRef.current;
+    const requestGeneration = ++requestGenerationRef.current;
+    projectSelectionRef.current = selection;
+    setProjectPolicySelection(selection);
+    projectDetailRef.current = null;
+    setProjectDetail(null);
+    setDetailError(null);
+    setDetailLoading(true);
+    const isCurrent = () =>
+      isCurrentRequest(identityEpoch, requestGeneration, controller) &&
+      scopeRef.current === 'project' &&
+      projectRef.current === activeProject &&
+      `${routePathRef.current}${routeSearchRef.current}` === route &&
+      policyIdentityRef.current !== null &&
+      sameIdentity(policyIdentityRef.current, identity);
+
+    void (async () => {
+      let retried = false;
+      while (true) {
+        try {
+          const result = await readProjectNativeAcsPolicy(
+            identity.tenantId,
+            activeProject,
+            controller.signal,
+          );
+          if (!isCurrent()) return;
+          if (result.scopeType !== 'project' ||
+              result.scopeId !== activeProject ||
+              result.scopeId !== selection.scopeId ||
+              result.policyId !== selection.policyId ||
+              result.artifact.contentSha256 !== result.contentSha256)
+            throw new GatewayError(502, { code: 'project_policy_response_invalid' },
+              'The saved Project Policy could not be read.');
+          projectDetailRef.current = result;
+          setProjectDetail(result);
+          return;
+        } catch (reason) {
+          if (!isCurrent()) return;
+          if (reason instanceof GatewayError &&
+              (reason.status === 403 || reason.status === 404)) {
+            projectDetailRef.current = null;
+            setProjectDetail(null);
+            setProjectPolicyRows([]);
+            projectSelectionRef.current = null;
+            setProjectPolicySelection(null);
+            try {
+              const access = await establishProjectPolicyAccess(
+                identity.tenantId,
+                activeProject,
+                controller.signal,
+              );
+              if (!isCurrent() || !sameIdentity(access.identity, identity)) return;
+              policyIdentityRef.current = access.identity;
+              setProjects(access.projects);
+              canAuthorRef.current = access.canAuthor;
+              setCanAuthor(access.canAuthor);
+              setAuthorized(true);
+              setPageStatus('ready');
+            } catch (accessReason) {
+              if (!isCurrent()) return;
+              if (accessReason instanceof GatewayError &&
+                  (accessReason.status === 403 || accessReason.status === 404)) {
+                clearPolicyState('denied', false, false, true);
+              } else {
+                clearPolicyState('unavailable', false, false, true);
+              }
+            }
+            return;
+          }
+          if (reason instanceof GatewayError && reason.status === 401 && !retried) {
+            retried = true;
+            let nextIdentity: ProjectPolicyAccess;
+            if (reason.code === 'policy_access_expired') {
+              try {
+                nextIdentity = await establishProjectPolicyAccess(
+                  identity.tenantId,
+                  activeProject,
+                  controller.signal,
+                );
+              } catch (accessReason) {
+                if (!isCurrent()) return;
+                if (accessReason instanceof GatewayError &&
+                    (accessReason.status === 403 || accessReason.status === 404))
+                  clearPolicyState('denied', false, false, true);
+                else
+                  setDetailError('The saved Project Policy access expired. Try again.');
+                return;
+              }
+            } else {
+              const recoveryIdentityEpoch = identityEpochRef.current;
+              const recoveryRequestGeneration = requestGenerationRef.current;
+              const expectedRefresh = expectPolicyRefreshChange(identity.tenantId);
+              const refreshResult = await refreshPlatformPolicySession();
+              if (!isCurrentRecovery(
+                recoveryIdentityEpoch,
+                recoveryRequestGeneration,
+                identity.tenantId,
+                expectedRefresh,
+                refreshResult,
+              ) || !refreshResult.refreshed) return;
+              try {
+                nextIdentity = await establishProjectPolicyAccess(
+                  identity.tenantId,
+                  activeProject,
+                  controller.signal,
+                );
+              } catch {
+                if (isCurrent()) clearPolicyState('denied', false, false, true);
+                return;
+              }
+            }
+            if (!isCurrent() || !sameIdentity(nextIdentity.identity, identity)) return;
+            policyIdentityRef.current = nextIdentity.identity;
+            setProjects(nextIdentity.projects);
+            canAuthorRef.current = nextIdentity.canAuthor;
+            setCanAuthor(nextIdentity.canAuthor);
+            continue;
+          }
+          if (isCurrent())
+            setDetailError('The saved Project Policy could not load. Try again.');
+          return;
+        } finally {
+          if (currentRequestRef.current === controller &&
+              (retried || !isCurrentRequest(identityEpoch, requestGeneration, controller))) {
+            setDetailLoading(false);
+          }
+        }
+      }
+    })().finally(() => {
+      if (currentRequestRef.current === controller) {
+        currentRequestRef.current = null;
+        setDetailLoading(false);
+      }
+    });
+  }, [
+    clearPolicyState,
+    establishProjectPolicyAccess,
+    expectPolicyRefreshChange,
+    isCurrentRecovery,
+    isCurrentRequest,
+    readProjectNativeAcsPolicy,
+    refreshPlatformPolicySession,
+    setDetailError,
+    setDetailLoading,
+    setAuthorized,
     setPageStatus,
   ]);
 
@@ -1472,7 +1899,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
 
             if (reason instanceof GatewayError &&
                 reason.status === 401 &&
-                reason.code === 'platform_policy_request_failed' &&
+                isGateway401(reason) &&
                 !retriedGateway401) {
               retriedGateway401 = true;
               clearPolicyState('checking', false, true);
@@ -1638,7 +2065,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
         }
         if (reason instanceof GatewayError &&
             reason.status === 401 &&
-            reason.code === 'platform_policy_request_failed') {
+            isGateway401(reason)) {
           clearPolicyState('checking', false, true);
           const recoveryIdentityEpoch = identityEpochRef.current;
           const recoveryRequestGeneration = requestGenerationRef.current;
@@ -1800,13 +2227,20 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
       setVisible(nextVisible);
       if (nextVisible) {
         const selectedTenant = tenantRef.current.trim();
-        const selection = revisionSelectionRef.current;
-        if (selectedTenant) void runCheck(
-          selectedTenant,
-          policyIdentityRef.current,
-          0,
-          selection ? { kind: 'revision', selection } : undefined,
-        );
+        if (selectedTenant) {
+          const retryRead: RetryRead | undefined = scopeRef.current === 'project'
+            ? (projectSelectionRef.current && projectDetailRef.current
+                ? {
+                    kind: 'project-current',
+                    selection: projectSelectionRef.current,
+                    hadDetail: true,
+                  }
+                : undefined)
+            : (revisionSelectionRef.current
+                ? { kind: 'revision', selection: revisionSelectionRef.current }
+                : undefined);
+          void runCheck(selectedTenant, policyIdentityRef.current, 0, retryRead);
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -1817,13 +2251,20 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     if (!visible) return;
     const timer = window.setInterval(() => {
       const selectedTenant = tenantRef.current.trim();
-      const selection = revisionSelectionRef.current;
-      if (selectedTenant) void runCheck(
-        selectedTenant,
-        policyIdentityRef.current,
-        0,
-        selection ? { kind: 'revision', selection } : undefined,
-      );
+      if (selectedTenant) {
+        const retryRead: RetryRead | undefined = scopeRef.current === 'project'
+          ? (projectSelectionRef.current && projectDetailRef.current
+              ? {
+                  kind: 'project-current',
+                  selection: projectSelectionRef.current,
+                  hadDetail: true,
+                }
+              : undefined)
+          : (revisionSelectionRef.current
+              ? { kind: 'revision', selection: revisionSelectionRef.current }
+              : undefined);
+        void runCheck(selectedTenant, policyIdentityRef.current, 0, retryRead);
+      }
     }, 60_000);
     return () => window.clearInterval(timer);
   }, [runCheck, visible]);
@@ -1851,6 +2292,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     projects,
     status,
     authorized,
+    canAuthor,
     platformNavigationAuthorized,
     history,
     historyLoading,
@@ -1858,6 +2300,9 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     detail,
     detailLoading,
     detailError,
+    projectPolicyRows,
+    projectPolicySelection,
+    projectDetail,
     savedRevisionDownloadLoading,
     savedRevisionDownloadError,
     draftManifest,
@@ -1868,6 +2313,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     validationLoading,
     retry,
     viewRevision,
+    viewProjectPolicy,
     setDraftManifest,
     addDraftFile,
     removeDraftFile,
@@ -1882,10 +2328,14 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
   }), [
     addDraftFile,
     authorized,
+    canAuthor,
     platformNavigationAuthorized,
     detail,
     detailError,
     detailLoading,
+    projectDetail,
+    projectPolicyRows,
+    projectPolicySelection,
     savedRevisionDownloadError,
     savedRevisionDownloadLoading,
     draftError,
@@ -1912,6 +2362,7 @@ export function PlatformPoliciesControllerProvider({ children }: { children: Rea
     validation,
     validationLoading,
     viewRevision,
+    viewProjectPolicy,
     scope,
     setScope,
     projectId,

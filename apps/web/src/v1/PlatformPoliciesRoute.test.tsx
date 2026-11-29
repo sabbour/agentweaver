@@ -162,6 +162,7 @@ let resolvePlatformValidation: ((response: Response) => void) | null;
 let requests: { url: string; init?: RequestInit }[];
 let projectValidationStatus: number;
 let projectAuthority: boolean;
+let projectReader: boolean;
 let unauthorizedProjectValidationOnce: boolean;
 let abortProjectValidationOnce: boolean;
 let resolveProjectValidation: ((response: Response) => void) | null;
@@ -299,6 +300,7 @@ describe('Platform Policies served route', () => {
     validationStatus = 200;
     projectValidationStatus = 200;
     projectAuthority = false;
+    projectReader = false;
     unauthorizedProjectValidationOnce = false;
     abortProjectValidationOnce = false;
     resolveProjectValidation = null;
@@ -369,7 +371,7 @@ describe('Platform Policies served route', () => {
         const tenantSelector = new Headers(init?.headers).get('X-Agentweaver-Tenant');
         if (unauthorizedTenantOnce === tenantSelector) {
           unauthorizedTenantOnce = null;
-          return jsonResponse({ detail: 'private server detail' }, 401);
+          return jsonResponse({ title: 'Authentication required', status: 401, code: 'unauthenticated' }, 401);
         }
         if (delayHistory)
           return new Promise<Response>((resolve) => { resolveHistory = resolve; });
@@ -385,7 +387,7 @@ describe('Platform Policies served route', () => {
         const tenantSelector = new Headers(init?.headers).get('X-Agentweaver-Tenant');
         if (unauthorizedValidationTenantOnce === tenantSelector) {
           unauthorizedValidationTenantOnce = null;
-          return jsonResponse({ detail: 'private server detail' }, 401);
+          return jsonResponse({ title: 'Authentication required', status: 401, code: 'unauthenticated' }, 401);
         }
         if (validationStatus === 202)
           return new Promise<Response>((resolve) => {
@@ -409,7 +411,7 @@ describe('Platform Policies served route', () => {
         }
         if (unauthorizedProjectValidationOnce) {
           unauthorizedProjectValidationOnce = false;
-          return jsonResponse({ detail: 'private server detail' }, 401);
+          return jsonResponse({ title: 'Authentication required', status: 401, code: 'unauthenticated' }, 401);
         }
         if (resolveProjectValidation === null && projectValidationStatus === 202)
           return new Promise<Response>((resolve) => {
@@ -459,7 +461,7 @@ describe('Platform Policies served route', () => {
         ),
     );
     vi.spyOn(gatewayClient, 'listProjects').mockImplementation(async () =>
-      projectAuthority ? [{
+      projectAuthority || projectReader ? [{
         projectId: 'project-1',
         name: 'Project One',
         state: 'active',
@@ -467,12 +469,59 @@ describe('Platform Policies served route', () => {
         configurationRevision: 1,
         createdAt: '2026-01-01T00:00:00Z',
         updatedAt: '2026-01-01T00:00:00Z',
-        effectiveRoles: [{
+        effectiveRoles: projectAuthority ? [{
           resourceType: 'project',
           resourceId: 'project-1',
           role: 'owner',
+        }] : [{
+          resourceType: 'project',
+          resourceId: 'project-1',
+          role: 'viewer',
         }],
       }] : []);
+    vi.spyOn(gatewayClient, 'getProject').mockImplementation(async (
+      _token,
+      projectId,
+    ) => {
+      if ((projectAuthority || projectReader) && projectId === 'project-1') {
+        return {
+          projectId,
+          name: 'Project One',
+          state: 'active',
+          revision: 1,
+          configurationRevision: 1,
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          effectiveRoles: projectAuthority ? [{
+            resourceType: 'project',
+            resourceId: projectId,
+            role: 'owner',
+          }] : [{
+            resourceType: 'project',
+            resourceId: projectId,
+            role: 'viewer',
+          }],
+        };
+      }
+      throw new GatewayError(404, { code: 'project_not_found' }, 'Project unavailable.');
+    });
+    vi.spyOn(gatewayClient, 'listProjectNativeAcsPolicies').mockResolvedValue({
+      items: [],
+      nextCursor: null,
+    });
+    vi.spyOn(gatewayClient, 'readProjectNativeAcsPolicy').mockResolvedValue({
+      scopeType: 'project',
+      scopeId: 'project-1',
+      policyId: 'project-policy-1',
+      revision: 3,
+      contentSha256: hash,
+      updatedAt: '2026-01-04T03:04:05Z',
+      artifact: {
+        manifest: 'name: saved-project-policy\n',
+        files: [{ relativePath: 'rules/project.yaml', content: policyText }],
+        contentSha256: hash,
+      },
+    });
     vi.spyOn(gatewayClient, 'listNotifications').mockResolvedValue({
       items: [],
       count: 0,
@@ -484,6 +533,500 @@ describe('Platform Policies served route', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('opens a Viewer directly in saved Project mode without draft controls or Platform Policy reads', async () => {
+    projectReader = true;
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [{
+        scopeType: 'project',
+        scopeId: 'project-1',
+        policyId: 'project-policy-1',
+        revision: 3,
+        contentSha256: hash,
+        updatedAt: '2026-01-04T03:04:05Z',
+      }],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    const tenantInput = await screen.findByRole('textbox', { name: 'Tenant ID' });
+    fireEvent.change(tenantInput, { target: { value: 'tenant-1' } });
+    await screen.findByText('project-policy-1', {}, { timeout: 4_000 });
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+
+    expect(await screen.findByText(policyText)).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Draft editor' })).toBeNull();
+    expect(policyRequests()).toHaveLength(0);
+  });
+
+  it('follows Saved policies from a Project card and stops Platform Policy reads in Project mode', async () => {
+    projectReader = true;
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [{
+        scopeType: 'project',
+        scopeId: 'project-1',
+        policyId: 'project-policy-1',
+        revision: 3,
+        contentSha256: hash,
+        updatedAt: '2026-01-04T03:04:05Z',
+      }],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/projects');
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await waitFor(() => expect(policyRequests().length).toBeGreaterThan(0));
+    const platformReadsBeforeProject = policyRequests().length;
+    fireEvent.click(await screen.findByRole('button', { name: 'Saved policies' }));
+    await screen.findByText('project-policy-1');
+
+    expect(policyRequests()).toHaveLength(platformReadsBeforeProject);
+    expect(screen.queryByRole('heading', { name: 'Draft editor' })).toBeNull();
+
+    const projectListReads = vi.mocked(gatewayClient.listProjectNativeAcsPolicies)
+      .mock.calls.length;
+    window.history.pushState({}, '', '/projects');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await waitFor(() => expect(policyRequests().length).toBeGreaterThan(platformReadsBeforeProject));
+    expect(vi.mocked(gatewayClient.listProjectNativeAcsPolicies))
+      .toHaveBeenCalledTimes(projectListReads);
+  });
+
+  it('opens Saved policies from Project card keyboard actions', async () => {
+    projectReader = true;
+    window.history.replaceState({}, '', '/projects');
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    const saved = await screen.findByRole('button', { name: 'Saved policies' });
+    saved.focus();
+    const user = userEvent.setup();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(window.location.search)
+      .toBe('?scope=project&projectId=project-1'));
+    expect(window.location.pathname).toBe('/policies');
+  });
+
+  it('keeps the server-backed Platform navigation probe on Projects without projects.admin', async () => {
+    projectAuthority = false;
+    window.history.replaceState({}, '', '/projects');
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await waitFor(() => expect(policyRequests().length).toBeGreaterThan(0));
+    expect(await screen.findByRole('link', { name: 'Platform Policies' })).toBeTruthy();
+  });
+
+  it('paginates to the selected Project and restarts one stale continuation cursor', async () => {
+    projectReader = true;
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies)
+      .mockResolvedValueOnce({
+        items: [{
+          scopeType: 'project',
+          scopeId: 'other-project',
+          policyId: 'other-policy',
+          revision: 1,
+          contentSha256: hash,
+          updatedAt: '2026-01-01T00:00:00Z',
+        }],
+        nextCursor: 'stale-cursor',
+      })
+      .mockRejectedValueOnce(new GatewayError(
+        400,
+        { code: 'native_acs_policy_scope_list_request_invalid' },
+        'Stale cursor.',
+      ))
+      .mockResolvedValueOnce({
+        items: [{
+          scopeType: 'project',
+          scopeId: 'project-1',
+          policyId: 'replacement-policy',
+          revision: 4,
+          contentSha256: hash,
+          updatedAt: '2026-01-05T03:04:05Z',
+        }],
+        nextCursor: null,
+      });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    expect(await screen.findByText('replacement-policy')).toBeTruthy();
+    expect(screen.queryByText('other-policy')).toBeNull();
+    const calls = vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mock.calls;
+    expect(calls.map((call) => call[2]?.cursor ?? null)).toEqual([
+      null,
+      'stale-cursor',
+      null,
+    ]);
+  });
+
+  it('ignores a delayed stale cursor rejection after switching Project', async () => {
+    projectReader = true;
+    const rejection = deferred<
+      Awaited<ReturnType<typeof gatewayClient.listProjectNativeAcsPolicies>>
+    >();
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies)
+      .mockResolvedValueOnce({
+        items: [{
+          scopeType: 'project',
+          scopeId: 'project-1',
+          policyId: 'project-policy-1',
+          revision: 3,
+          contentSha256: hash,
+          updatedAt: '2026-01-04T03:04:05Z',
+        }],
+        nextCursor: null,
+      })
+      .mockResolvedValueOnce({
+        items: [{
+          scopeType: 'project',
+          scopeId: 'other-project',
+          policyId: 'other-policy',
+          revision: 1,
+          contentSha256: hash,
+          updatedAt: '2026-01-01T00:00:00Z',
+        }],
+        nextCursor: 'stale-cursor',
+      })
+      .mockReturnValueOnce(rejection.promise);
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await screen.findByText('project-policy-1');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(gatewayClient.listProjectNativeAcsPolicies)
+      .toHaveBeenCalledTimes(3));
+
+    vi.mocked(gatewayClient.getProject).mockRejectedValue(
+      new GatewayError(404, { code: 'project_not_found' }, 'Unavailable'),
+    );
+    window.history.pushState({}, '', '/policies?scope=project&projectId=project-2');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await screen.findByText('You do not have permission to access this Project Policy.');
+
+    rejection.reject(new GatewayError(
+      400,
+      { code: 'native_acs_policy_scope_list_request_invalid' },
+      'Stale cursor.',
+    ));
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText(
+      'You do not have permission to access this Project Policy.',
+    )).toBeTruthy();
+    expect(screen.queryByText('other-policy')).toBeNull();
+  });
+
+  it('renders a newer Project detail revision and rejects a mismatched scope', async () => {
+    projectReader = true;
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [{
+        scopeType: 'project',
+        scopeId: 'project-1',
+        policyId: 'project-policy-1',
+        revision: 2,
+        contentSha256: hash,
+        updatedAt: '2026-01-03T03:04:05Z',
+      }],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await screen.findByText('project-policy-1');
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    expect(await screen.findByRole('heading', { name: 'Revision 3' })).toBeTruthy();
+
+    vi.mocked(gatewayClient.readProjectNativeAcsPolicy).mockRejectedValueOnce(
+      new GatewayError(502, { code: 'project_policy_response_invalid' },
+        'The scope did not match.'),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    expect(await screen.findByText('The saved Project Policy could not load. Try again.'))
+      .toBeTruthy();
+    expect(screen.queryByText('name: saved-project-policy')).toBeNull();
+  });
+
+  it('recovers open Project source once for Gateway and local 401 on recheck', async () => {
+    projectReader = true;
+    const row = {
+      scopeType: 'project' as const,
+      scopeId: 'project-1',
+      policyId: 'project-policy-1',
+      revision: 3,
+      contentSha256: hash,
+      updatedAt: '2026-01-04T03:04:05Z',
+    };
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [row],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await screen.findByText('project-policy-1');
+    const successfulDetail = {
+      scopeType: 'project' as const,
+      scopeId: 'project-1',
+      policyId: 'project-policy-1',
+      revision: 3,
+      contentSha256: hash,
+      updatedAt: '2026-01-04T03:04:05Z',
+      artifact: {
+        manifest: 'name: saved-project-policy\n',
+        files: [{ relativePath: 'rules/project.yaml', content: policyText }],
+        contentSha256: hash,
+      },
+    };
+    vi.mocked(gatewayClient.readProjectNativeAcsPolicy).mockResolvedValueOnce(successfulDetail);
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    expect(await screen.findByText(policyText)).toBeTruthy();
+
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    vi.mocked(gatewayClient.readProjectNativeAcsPolicy)
+      .mockRejectedValueOnce(new GatewayError(
+        401,
+        { code: 'platform_policy_request_failed' },
+        'Expired',
+      ))
+      .mockResolvedValueOnce(successfulDetail);
+    visibility.mockReturnValue('hidden');
+    act(() => document.dispatchEvent(new Event('visibilitychange')));
+    visibility.mockReturnValue('visible');
+    act(() => document.dispatchEvent(new Event('visibilitychange')));
+    await waitFor(() => expect(gatewayClient.readProjectNativeAcsPolicy)
+      .toHaveBeenCalledTimes(3));
+    expect(authMocks.refreshBrokerToken).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(policyText)).toBeTruthy();
+
+    vi.mocked(gatewayClient.readProjectNativeAcsPolicy)
+      .mockRejectedValueOnce(new GatewayError(401, { code: 'policy_access_expired' }, 'Expired'))
+      .mockResolvedValueOnce(successfulDetail);
+    visibility.mockReturnValue('hidden');
+    act(() => document.dispatchEvent(new Event('visibilitychange')));
+    visibility.mockReturnValue('visible');
+    act(() => document.dispatchEvent(new Event('visibilitychange')));
+    await waitFor(() => expect(gatewayClient.readProjectNativeAcsPolicy)
+      .toHaveBeenCalledTimes(5));
+    expect(authMocks.refreshBrokerToken).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(policyText)).toBeTruthy();
+
+    vi.mocked(gatewayClient.readProjectNativeAcsPolicy)
+      .mockRejectedValueOnce(new GatewayError(
+        401,
+        { code: 'policy_access_expired' },
+        'Expired',
+      ))
+      .mockRejectedValueOnce(new GatewayError(
+        401,
+        { code: 'policy_access_expired' },
+        'Expired again',
+      ));
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    await waitFor(() => expect(gatewayClient.readProjectNativeAcsPolicy)
+      .toHaveBeenCalledTimes(7));
+    expect(await screen.findByText(
+      'The saved Project Policy could not load. Try again.',
+    )).toBeTruthy();
+  });
+
+  it('clears Project source when local 401 access recovery is denied', async () => {
+    projectReader = true;
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [{
+        scopeType: 'project',
+        scopeId: 'project-1',
+        policyId: 'project-policy-1',
+        revision: 3,
+        contentSha256: hash,
+        updatedAt: '2026-01-04T03:04:05Z',
+      }],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await screen.findByText('project-policy-1');
+    vi.mocked(gatewayClient.readProjectNativeAcsPolicy).mockRejectedValueOnce(
+      new GatewayError(401, { code: 'policy_access_expired' }, 'Expired'),
+    );
+    vi.mocked(gatewayClient.getProject).mockRejectedValueOnce(
+      new GatewayError(403, { code: 'forbidden' }, 'Denied'),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    expect(await screen.findByText(
+      'You do not have permission to access this Project Policy.',
+    )).toBeTruthy();
+    expect(screen.queryByText('project-policy-1')).toBeNull();
+  });
+
+  it('preserves reader source and hides the editor when Project author access ends', async () => {
+    projectAuthority = true;
+    projectReader = true;
+    const row = {
+      scopeType: 'project' as const,
+      scopeId: 'project-1',
+      policyId: 'project-policy-1',
+      revision: 3,
+      contentSha256: hash,
+      updatedAt: '2026-01-04T03:04:05Z',
+    };
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [row],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await screen.findByText('project-policy-1');
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    await screen.findByText(policyText);
+    expect(screen.getByRole('heading', { name: 'Draft editor' })).toBeTruthy();
+
+    projectAuthority = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(
+      screen.queryByRole('heading', { name: 'Draft editor' }),
+    ).toBeNull());
+    expect(screen.getByText(policyText)).toBeTruthy();
+  });
+
+  it('clears Project row, selection, and source after revocation and ignores late detail', async () => {
+    projectReader = true;
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [{
+        scopeType: 'project',
+        scopeId: 'project-1',
+        policyId: 'project-policy-1',
+        revision: 3,
+        contentSha256: hash,
+        updatedAt: '2026-01-04T03:04:05Z',
+      }],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await screen.findByText('project-policy-1');
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    await screen.findByText(policyText);
+
+    vi.mocked(gatewayClient.readProjectNativeAcsPolicy).mockRejectedValueOnce(
+      new GatewayError(404, { code: 'native_acs_policy_not_found' }, 'Unavailable'),
+    );
+    projectReader = false;
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    await screen.findByText('You do not have permission to access this Project Policy.');
+    expect(screen.queryByText('project-policy-1')).toBeNull();
+    expect(screen.queryByText(policyText)).toBeNull();
+
+    projectReader = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText('project-policy-1');
+    const late = deferred<Awaited<ReturnType<typeof gatewayClient.readProjectNativeAcsPolicy>>>();
+    vi.mocked(gatewayClient.readProjectNativeAcsPolicy).mockReturnValue(late.promise);
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    projectReader = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText('You do not have permission to access this Project Policy.');
+    late.resolve({
+      scopeType: 'project',
+      scopeId: 'different-project',
+      policyId: 'project-policy-1',
+      revision: 3,
+      contentSha256: hash,
+      updatedAt: '2026-01-04T03:04:05Z',
+      artifact: {
+        manifest: 'name: stale\n',
+        files: [{ relativePath: 'rules/stale.yaml', content: 'stale-source' }],
+        contentSha256: hash,
+      },
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByText('project-policy-1')).toBeNull();
+    expect(screen.queryByText('stale-source')).toBeNull();
+  });
+
+  it('shows distinct empty and denied Project states', async () => {
+    projectReader = true;
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    expect(await screen.findByText(
+      'No saved Project Policy is available for the selected Project.',
+    )).toBeTruthy();
+    projectReader = false;
+    vi.mocked(gatewayClient.getProject).mockRejectedValue(
+      new GatewayError(403, { code: 'forbidden' }, 'Denied'),
+    );
+    vi.mocked(gatewayClient.listProjects).mockResolvedValue([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText(
+      'You do not have permission to access this Project Policy.',
+    )).toBeTruthy();
+  });
+
+  it('ignores a delayed Project detail after the route switches Projects', async () => {
+    projectReader = true;
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [{
+        scopeType: 'project',
+        scopeId: 'project-1',
+        policyId: 'project-policy-1',
+        revision: 3,
+        contentSha256: hash,
+        updatedAt: '2026-01-04T03:04:05Z',
+      }],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await screen.findByText('project-policy-1');
+    const late = deferred<Awaited<ReturnType<typeof gatewayClient.readProjectNativeAcsPolicy>>>();
+    vi.mocked(gatewayClient.readProjectNativeAcsPolicy).mockReturnValue(late.promise);
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+
+    vi.mocked(gatewayClient.getProject).mockRejectedValue(
+      new GatewayError(404, { code: 'project_not_found' }, 'Unavailable'),
+    );
+    window.history.pushState({}, '', '/policies?scope=project&projectId=project-2');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await screen.findByText('You do not have permission to access this Project Policy.');
+    late.resolve({
+      scopeType: 'project',
+      scopeId: 'project-1',
+      policyId: 'project-policy-1',
+      revision: 3,
+      contentSha256: hash,
+      updatedAt: '2026-01-04T03:04:05Z',
+      artifact: {
+        manifest: 'stale',
+        files: [{ relativePath: 'rules/stale.yaml', content: 'wrong-project-source' }],
+        contentSha256: hash,
+      },
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByText('wrong-project-source')).toBeNull();
   });
 
   it('reads the saved snapshot through App and renders source as text', async () => {
@@ -1419,6 +1962,7 @@ describe('Platform Policies served route', () => {
     fireEvent.change(screen.getByRole('textbox', { name: 'Project Policy manifest' }), {
       target: { value: 'edited before denial' },
     });
+    projectAuthority = false;
     await act(async () => {
       resolveProjectValidation?.(jsonResponse({ detail: 'private server detail' }, 403));
     });
@@ -1533,14 +2077,14 @@ describe('Platform Policies served route', () => {
     ));
 
     act(() => {
-      window.history.pushState({}, '', '/policies');
+      window.history.pushState({}, '', '/policies?scope=project&projectId=project-1');
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
     await waitFor(() => expect(
-      screen.getByRole('textbox', { name: 'Project Policy manifest' }),
-    ).toBeTruthy());
-    expect((screen.getByRole('textbox', { name: 'Project Policy manifest' }) as HTMLTextAreaElement).value)
-      .toBe('');
+      (screen.getByRole('textbox', {
+        name: 'Project Policy manifest',
+      }) as HTMLTextAreaElement).value,
+    ).toBe(''));
   });
 
   it('does not let an old Project response clear a current Platform draft', async () => {
@@ -1616,16 +2160,13 @@ describe('Platform Policies served route', () => {
     fireEvent.change(screen.getByRole('textbox', { name: 'Project Policy manifest' }), {
       target: { value: 'local sensitive draft' },
     });
+    projectAuthority = false;
     fireEvent.click(screen.getByRole('button', { name: 'Validate draft' }));
     expect(await screen.findByText(
       'You do not have permission to access this Project Policy.',
     )).toBeTruthy();
 
-    projectValidationStatus = 200;
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(
-      (screen.getByRole('textbox', { name: 'Project Policy manifest' }) as HTMLTextAreaElement).value,
-    ).toBe(''));
+    expect(screen.queryByRole('textbox', { name: 'Project Policy manifest' })).toBeNull();
   });
 
   it('rechecks Project access and resends one unchanged draft after a 401', async () => {
@@ -1662,6 +2203,83 @@ describe('Platform Policies served route', () => {
       String(calls[1]?.init?.body),
     ]);
     expect(authMocks.refreshBrokerToken).toHaveBeenCalledOnce();
+  });
+
+  it('stops validation retry and keeps source when a validation 401 removes author access', async () => {
+    projectAuthority = true;
+    projectReader = true;
+    unauthorizedProjectValidationOnce = true;
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [{
+        scopeType: 'project',
+        scopeId: 'project-1',
+        policyId: 'project-policy-1',
+        revision: 3,
+        contentSha256: hash,
+        updatedAt: '2026-01-04T03:04:05Z',
+      }],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await screen.findByText('project-policy-1');
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    await screen.findByText(policyText);
+    const manifest = screen.getByRole('textbox', { name: 'Project Policy manifest' });
+    fireEvent.change(manifest, { target: { value: 'name: owner-draft' } });
+
+    projectAuthority = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Validate draft' }));
+
+    await waitFor(() => expect(
+      screen.queryByRole('heading', { name: 'Draft editor' }),
+    ).toBeNull());
+    expect(screen.getByText(policyText)).toBeTruthy();
+    expect(requests.filter(({ url }) =>
+      url.includes('/policies/projects/project-1/validate'))).toHaveLength(1);
+    expect(authMocks.refreshBrokerToken).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['forbidden', new GatewayError(403, { code: 'forbidden' }, 'Denied')],
+    ['abort', new DOMException('Cancelled', 'AbortError')],
+  ])('keeps reader source after pending validation %s ends author access', async (_label, failure) => {
+    projectAuthority = true;
+    projectReader = true;
+    vi.mocked(gatewayClient.listProjectNativeAcsPolicies).mockResolvedValue({
+      items: [{
+        scopeType: 'project',
+        scopeId: 'project-1',
+        policyId: 'project-policy-1',
+        revision: 3,
+        contentSha256: hash,
+        updatedAt: '2026-01-04T03:04:05Z',
+      }],
+      nextCursor: null,
+    });
+    window.history.replaceState({}, '', '/policies?scope=project&projectId=project-1');
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await completeSignIn();
+    await screen.findByText('project-policy-1');
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    await screen.findByText(policyText);
+    const pending = deferred<Awaited<ReturnType<typeof gatewayClient.validateProjectPolicyArtifact>>>();
+    vi.mocked(gatewayClient.validateProjectPolicyArtifact).mockReturnValueOnce(pending.promise);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Project Policy manifest' }), {
+      target: { value: 'name: pending' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate draft' }));
+    await waitFor(() => expect(gatewayClient.validateProjectPolicyArtifact)
+      .toHaveBeenCalledTimes(1));
+    projectAuthority = false;
+    pending.reject(failure);
+    await waitFor(() => expect(
+      screen.queryByRole('heading', { name: 'Draft editor' }),
+    ).toBeNull());
+    expect(screen.getByText(policyText)).toBeTruthy();
   });
 
   it('rechecks Project access without resending after a same-scope abort', async () => {
