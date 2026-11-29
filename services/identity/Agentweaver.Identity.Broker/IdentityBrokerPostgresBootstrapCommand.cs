@@ -70,7 +70,7 @@ internal static class IdentityBrokerPostgresBootstrapCommand
         "repo_app_connections", "repo_app_installations", "repo_app_repository_selections",
         "issue_sync_grants", "issue_sync_mint_audit",
         "model_provider_credentials", "model_provider_credential_revisions",
-        "model_provider_credential_write_claims"
+        "model_provider_credential_write_claims", "model_provider_removal_claims"
     ];
 
     public static bool IsRequested(string[] args) => args.Length == 1 && args[0] == Argument;
@@ -217,7 +217,7 @@ internal static class IdentityBrokerPostgresBootstrapCommand
         var grantsApplied = await ApplyRuntimeGrantsIfMigratedAsync(databaseConnection,
             options.RuntimeRole, options.MigrationRole, cancellationToken).ConfigureAwait(false);
         Console.WriteLine(grantsApplied
-            ? $"IDENTITY_POSTGRES_RUNTIME_GRANTS_APPLIED runtimeRole={options.RuntimeRole} explicitDmlTables=24 runtimeGrantDelete=FALSE repoAppDelete=FALSE copilotAuditUpdate=FALSE runtimeAuditUpdate=FALSE credentialSlotDelete=FALSE credentialHistoryUpdate=FALSE credentialHistoryDelete=FALSE credentialHistoryTruncate=FALSE historySelect=TRUE historyWrite=FALSE schemaCreate=FALSE"
+            ? $"IDENTITY_POSTGRES_RUNTIME_GRANTS_APPLIED runtimeRole={options.RuntimeRole} explicitDmlTables=25 runtimeGrantDelete=FALSE repoAppDelete=FALSE copilotAuditUpdate=FALSE runtimeAuditUpdate=FALSE credentialSlotDelete=FALSE credentialHistoryUpdate=FALSE credentialHistoryDelete=FALSE credentialHistoryTruncate=FALSE providerRemovalDelete=FALSE historySelect=TRUE historyWrite=FALSE schemaCreate=FALSE"
             : "IDENTITY_POSTGRES_RUNTIME_GRANTS_PENDING migrationHistory=absent");
         Console.WriteLine($"IDENTITY_POSTGRES_BOOTSTRAP_OK database={options.DatabaseName} schema=identity_broker");
     }
@@ -251,7 +251,7 @@ internal static class IdentityBrokerPostgresBootstrapCommand
         var statements = Regex.Matches(definition, @"SELECT format\([\s\S]*?\) \\gexec")
             .Select(match => match.Value.Replace(" \\gexec", "", StringComparison.Ordinal)).ToArray();
         if (!tables.ToHashSet(StringComparer.Ordinal).SetEquals(RuntimeTables) ||
-            statements.Length != 30)
+            statements.Length != 33)
             throw new InvalidOperationException("The canonical Identity runtime grant contract is malformed.");
 
         await VerifyTableOwnershipAsync(connection, transaction, migrationRole, cancellationToken).ConfigureAwait(false);
@@ -351,6 +351,7 @@ internal static class IdentityBrokerPostgresBootstrapCommand
             readback.Parameters.AddWithValue("delete",
                 !history && !runtimeGrant && !copilotConnection && !repoAppTable &&
                 !credentialHead && !credentialHistory && !credentialWriteClaims &&
+                table != "model_provider_removal_claims" &&
                 table is not ("issue_sync_grants" or "issue_sync_mint_audit"));
             if (await readback.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
                 throw new InvalidOperationException(

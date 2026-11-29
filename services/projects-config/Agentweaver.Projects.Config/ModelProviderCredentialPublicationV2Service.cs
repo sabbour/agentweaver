@@ -138,6 +138,7 @@ internal sealed class ModelProviderCredentialPublicationV2Service(
                 var head = await LockProviderHeadAsync(
                     request.ProviderId, request.Scope, request.ProjectId, forUpdate: false, cancellationToken)
                     .ConfigureAwait(false);
+                await RejectPendingRemovalAsync(request.ProviderId, cancellationToken).ConfigureAwait(false);
                 providerRevision = head.CurrentRevision;
                 providerState = head.State.ToString();
                 var current = await db.ModelProviderDraftRevisions.AsNoTracking()
@@ -253,6 +254,7 @@ internal sealed class ModelProviderCredentialPublicationV2Service(
                     return ToPublicationReceipt(existingOp);
                 throw ModelProviderCredentialPublicationV2Exception.Conflict();
             }
+            await RejectPendingRemovalAsync(request.ProviderId, cancellationToken).ConfigureAwait(false);
 
             if (head.CurrentRevision != request.ExpectedProviderRevision)
                 throw ModelProviderCredentialPublicationV2Exception.Conflict();
@@ -611,6 +613,7 @@ internal sealed class ModelProviderCredentialPublicationV2Service(
                 }
                 throw ModelProviderCredentialPublicationV2Exception.Conflict();
             }
+            await RejectPendingRemovalAsync(request.ProviderId, cancellationToken).ConfigureAwait(false);
 
             var authority = await ResolveAndLockAuthorityAsync(
                 request.Issuer, request.ActorId, request.Scope, request.ProjectId,
@@ -915,6 +918,15 @@ internal sealed class ModelProviderCredentialPublicationV2Service(
         if (head is null || head.Scope != scope || head.ProjectId != projectId)
             throw ModelProviderCredentialPublicationV2Exception.NotFound();
         return head;
+    }
+
+    private async Task RejectPendingRemovalAsync(
+        string providerId, CancellationToken cancellationToken)
+    {
+        if (await db.ModelProviderRemovals.AsNoTracking().AnyAsync(item =>
+                item.ProviderId == providerId && item.State == ModelProviderRemovalState.Pending,
+                cancellationToken).ConfigureAwait(false))
+            throw ModelProviderCredentialPublicationV2Exception.Conflict("provider_removal_pending");
     }
 
     private static ModelProviderCredentialPublicationReceipt ToPublicationReceipt(ModelProviderCredentialOperationRecord op) =>

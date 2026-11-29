@@ -431,6 +431,10 @@ test('the planning CLI reports usage errors without writing a plan', () => {
 });
 
 test('the planning CLI writes the same source-bound plan as the library for the repository manifest', (t) => {
+  if (git(repositoryRoot, 'status', '--short', '--', '.changeset')) {
+    t.skip('requires changesets committed at HEAD; uncommitted changesets are intentionally rejected by planning');
+    return;
+  }
   const parent = path.resolve('artifacts', 'release-tests');
   mkdirSync(parent, { recursive: true });
   const outDir = mkdtempSync(path.join(parent, 'v1-plan-cli-'));

@@ -368,6 +368,11 @@ namespace Agentweaver.Projects.Config.Migrations
                         .IsConcurrencyToken()
                         .HasColumnType("bigint")
                         .HasColumnName("current_revision");
+                    b.Property<long>("RemovalFence")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(0L)
+                        .HasColumnName("removal_fence");
 
                     b.Property<string>("Deployment")
                         .IsRequired()
@@ -453,7 +458,7 @@ namespace Agentweaver.Projects.Config.Migrations
 
                             t.HasCheckConstraint("ck_model_providers_scope_project", "(scope = 'Platform' AND project_id IS NULL) OR (scope = 'Project' AND project_id IS NOT NULL)");
 
-                            t.HasCheckConstraint("ck_model_providers_state", "state IN ('Draft', 'Available')");
+                            t.HasCheckConstraint("ck_model_providers_state", "state IN ('Draft', 'Available', 'Disabled')");
                         });
                 });
 
@@ -817,6 +822,124 @@ namespace Agentweaver.Projects.Config.Migrations
                             t.HasCheckConstraint("ck_provider_reference_folded", "reference_folded = translate(reference COLLATE \"C\", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')");
 
                             t.HasCheckConstraint("ck_provider_reference_syntax", "reference COLLATE \"C\" ~ '^[A-Za-z0-9.-]([A-Za-z0-9._-]{0,254}[A-Za-z0-9.-])?$' AND position('__' in reference) = 0");
+                        });
+                });
+
+            modelBuilder.Entity("Agentweaver.Projects.Config.ModelProviderRemovalRecord", b =>
+                {
+                    b.Property<Guid>("OperationId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("operation_id");
+
+                    b.Property<DateTimeOffset>("AcceptedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("accepted_at");
+
+                    b.Property<string>("ActorId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)")
+                        .HasColumnName("actor_id");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<string>("ConfigurationHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("configuration_hash");
+
+                    b.Property<Guid?>("CredentialSlotId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("credential_slot_id");
+
+                    b.Property<long>("ExpectedRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("expected_revision");
+
+                    b.Property<string>("IntentFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("intent_fingerprint");
+
+                    b.Property<string>("Issuer")
+                        .IsRequired()
+                        .HasMaxLength(2048)
+                        .HasColumnType("character varying(2048)")
+                        .HasColumnName("issuer");
+
+                    b.Property<string>("ProjectId")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("project_id");
+
+                    b.Property<string>("ProviderId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("provider_id");
+
+                    b.Property<long?>("ReceiptCredentialRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("receipt_credential_revision");
+
+                    b.Property<Guid?>("ReceiptCredentialSlotId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("receipt_credential_slot_id");
+
+                    b.Property<string>("ReceiptOutcome")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("receipt_outcome");
+
+                    b.Property<string>("RequestFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("request_fingerprint");
+
+                    b.Property<string>("Scope")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("scope");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("state");
+
+                    b.Property<string>("TenantId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)")
+                        .HasColumnName("tenant_id");
+
+                    b.HasKey("OperationId");
+
+                    b.HasIndex("ProviderId")
+                        .IsUnique();
+
+                    b.HasIndex("State");
+
+                    b.HasIndex("ProviderId", "ExpectedRevision");
+
+                    b.ToTable("model_provider_removals", "projects_config", t =>
+                        {
+                            t.HasCheckConstraint("ck_model_provider_removals_fingerprints", "request_fingerprint ~ '^[0-9a-f]{64}$' AND intent_fingerprint ~ '^[0-9a-f]{64}$'");
+
+                            t.HasCheckConstraint("ck_model_provider_removals_outcome", "(state = 'Pending' AND completed_at IS NULL AND receipt_outcome IS NULL AND receipt_credential_slot_id IS NULL AND receipt_credential_revision IS NULL) OR (state = 'Completed' AND completed_at IS NOT NULL AND ((receipt_outcome = 'NoSlot' AND receipt_credential_slot_id IS NULL AND receipt_credential_revision IS NULL) OR (receipt_outcome = 'SlotDisabled' AND receipt_credential_slot_id IS NOT NULL AND receipt_credential_revision > 0)))");
+
+                            t.HasCheckConstraint("ck_model_provider_removals_revision", "expected_revision > 0 AND expected_revision < 9223372036854775807");
+
+                            t.HasCheckConstraint("ck_model_provider_removals_scope_project", "(scope = 'Platform' AND project_id IS NULL) OR (scope = 'Project' AND project_id IS NOT NULL)");
+
+                            t.HasCheckConstraint("ck_model_provider_removals_state", "state IN ('Pending', 'Completed')");
                         });
                 });
 
@@ -3512,6 +3635,15 @@ namespace Agentweaver.Projects.Config.Migrations
                     b.HasOne("Agentweaver.Projects.Config.ModelProviderDraftRevisionRecord", null)
                         .WithMany()
                         .HasForeignKey("ProviderId", "CreationRevision")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Agentweaver.Projects.Config.ModelProviderRemovalRecord", b =>
+                {
+                    b.HasOne("Agentweaver.Projects.Config.ModelProviderDraftRevisionRecord", null)
+                        .WithMany()
+                        .HasForeignKey("ProviderId", "ExpectedRevision")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });

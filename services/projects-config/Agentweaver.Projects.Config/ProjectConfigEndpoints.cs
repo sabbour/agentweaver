@@ -1244,6 +1244,7 @@ public static class ProjectConfigEndpoints
         app.MapModelProviderDraftEndpoints();
         app.MapModelProviderCredentialPublicationEndpoints(enableBrokerRunBinding);
         app.MapModelProviderCredentialPublicationV2Endpoints(enableBrokerRunBinding);
+        app.MapModelProviderRemovalEndpoints(enableBrokerRunBinding);
         return app;
     }
 

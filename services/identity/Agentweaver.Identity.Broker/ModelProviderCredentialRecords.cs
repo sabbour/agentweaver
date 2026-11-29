@@ -64,6 +64,23 @@ public enum ModelProviderCredentialPinnedStatus
     NotFound,
 }
 
+public sealed class ModelProviderRemovalClaim
+{
+    public Guid OperationId { get; set; }
+    public required string ProviderId { get; set; }
+    public ModelProviderCredentialScope Scope { get; set; }
+    public string? ProjectId { get; set; }
+    public long ExpectedProviderRevision { get; set; }
+    public required string TenantId { get; set; }
+    public required string IntentFingerprint { get; set; }
+    public ModelProviderRemovalState State { get; set; }
+    public ModelProviderRemovalReceiptOutcome? ReceiptOutcome { get; set; }
+    public Guid? CredentialSlotId { get; set; }
+    public long? CredentialRevision { get; set; }
+    public DateTimeOffset ClaimedAt { get; set; }
+    public DateTimeOffset? CompletedAt { get; set; }
+}
+
 public sealed class ModelProviderCredentialHead
 {
     public Guid CredentialSlotId { get; set; }
@@ -189,7 +206,8 @@ internal sealed record ClaimModelProviderCredentialDisable(
     string ProviderId,
     string ActorId,
     string Issuer,
-    Guid PreflightId);
+    Guid PreflightId,
+    string? Tenant = null);
 
 internal sealed record CompleteModelProviderCredentialDisable(
     Guid OperationId,

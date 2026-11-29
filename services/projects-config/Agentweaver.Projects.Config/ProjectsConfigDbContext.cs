@@ -29,6 +29,7 @@ public sealed class ProjectsConfigDbContext(DbContextOptions<ProjectsConfigDbCon
         Set<ModelProviderCredentialOperationRecord>();
     public DbSet<ModelProviderCredentialPreflightRecord> ModelProviderCredentialPreflights =>
         Set<ModelProviderCredentialPreflightRecord>();
+    public DbSet<ModelProviderRemovalRecord> ModelProviderRemovals => Set<ModelProviderRemovalRecord>();
     public DbSet<ModelProviderHostRequestRecord> ModelProviderHostRequests =>
         Set<ModelProviderHostRequestRecord>();
     public DbSet<ProjectMarketplaceSourceRecord> MarketplaceSources => Set<ProjectMarketplaceSourceRecord>();
@@ -292,7 +293,7 @@ public sealed class ProjectsConfigDbContext(DbContextOptions<ProjectsConfigDbCon
                 table.HasCheckConstraint(
                     "ck_model_providers_scope_project",
                     "(scope = 'Platform' AND project_id IS NULL) OR (scope = 'Project' AND project_id IS NOT NULL)");
-                table.HasCheckConstraint("ck_model_providers_state", "state IN ('Draft', 'Available')");
+                table.HasCheckConstraint("ck_model_providers_state", "state IN ('Draft', 'Available', 'Disabled')");
                 table.HasCheckConstraint("ck_model_providers_revision", "current_revision > 0");
                 table.HasCheckConstraint(
                     "ck_model_providers_reasoning_efforts",
@@ -327,6 +328,8 @@ public sealed class ProjectsConfigDbContext(DbContextOptions<ProjectsConfigDbCon
             entity.Property(head => head.State).HasColumnName("state")
                 .HasConversion<string>().HasMaxLength(16);
             entity.Property(head => head.CurrentRevision).HasColumnName("current_revision").IsConcurrencyToken();
+            entity.Property(head => head.RemovalFence).HasColumnName("removal_fence")
+                .HasDefaultValue(0);
             entity.Property(head => head.CreatedByActorId).HasColumnName("created_by_actor_id")
                 .HasMaxLength(ModelProviderDraftLimits.ActorId).IsRequired();
             entity.Property(head => head.CreatedAt).HasColumnName("created_at");
@@ -444,6 +447,53 @@ public sealed class ProjectsConfigDbContext(DbContextOptions<ProjectsConfigDbCon
                     "ck_model_provider_credential_operations_rate_card",
                     "(provider_state = 'Available' AND operation_kind = 'Publish' AND rate_card_id IS NOT NULL AND length(rate_card_id) > 0 AND rate_card_version IS NOT NULL AND length(rate_card_version) > 0 AND rate_card_pin_hash ~ '^[0-9a-f]{64}$') OR " +
                     "(provider_state IS DISTINCT FROM 'Available' AND rate_card_id IS NULL AND rate_card_version IS NULL AND rate_card_pin_hash IS NULL)");
+            });
+
+            modelBuilder.Entity<ModelProviderRemovalRecord>(entity =>
+            {
+                entity.ToTable("model_provider_removals", table =>
+                {
+                    table.HasCheckConstraint("ck_model_provider_removals_state", "state IN ('Pending', 'Completed')");
+                    table.HasCheckConstraint(
+                        "ck_model_provider_removals_scope_project",
+                        "(scope = 'Platform' AND project_id IS NULL) OR (scope = 'Project' AND project_id IS NOT NULL)");
+                    table.HasCheckConstraint(
+                        "ck_model_provider_removals_fingerprints",
+                        "request_fingerprint ~ '^[0-9a-f]{64}$' AND intent_fingerprint ~ '^[0-9a-f]{64}$'");
+                    table.HasCheckConstraint(
+                        "ck_model_provider_removals_revision",
+                        "expected_revision > 0 AND expected_revision < 9223372036854775807");
+                    table.HasCheckConstraint(
+                        "ck_model_provider_removals_outcome",
+                        "(state = 'Pending' AND completed_at IS NULL AND receipt_outcome IS NULL AND receipt_credential_slot_id IS NULL AND receipt_credential_revision IS NULL) OR " +
+                        "(state = 'Completed' AND completed_at IS NOT NULL AND ((receipt_outcome = 'NoSlot' AND receipt_credential_slot_id IS NULL AND receipt_credential_revision IS NULL) OR " +
+                        "(receipt_outcome = 'SlotDisabled' AND receipt_credential_slot_id IS NOT NULL AND receipt_credential_revision > 0)))");
+                });
+                entity.HasKey(removal => removal.OperationId);
+                entity.Property(removal => removal.OperationId).HasColumnName("operation_id");
+                entity.Property(removal => removal.ProviderId).HasColumnName("provider_id").HasMaxLength(128).IsRequired();
+                entity.Property(removal => removal.Scope).HasColumnName("scope").HasConversion<string>().HasMaxLength(16);
+                entity.Property(removal => removal.ProjectId).HasColumnName("project_id").HasMaxLength(32);
+                entity.Property(removal => removal.ExpectedRevision).HasColumnName("expected_revision");
+                entity.Property(removal => removal.TenantId).HasColumnName("tenant_id").HasMaxLength(256).IsRequired();
+                entity.Property(removal => removal.Issuer).HasColumnName("issuer").HasMaxLength(2048).IsRequired();
+                entity.Property(removal => removal.ActorId).HasColumnName("actor_id").HasMaxLength(256).IsRequired();
+                entity.Property(removal => removal.RequestFingerprint).HasColumnName("request_fingerprint").HasMaxLength(64).IsRequired();
+                entity.Property(removal => removal.IntentFingerprint).HasColumnName("intent_fingerprint").HasMaxLength(64).IsRequired();
+                entity.Property(removal => removal.ConfigurationHash).HasColumnName("configuration_hash").HasMaxLength(64).IsRequired();
+                entity.Property(removal => removal.CredentialSlotId).HasColumnName("credential_slot_id");
+                entity.Property(removal => removal.State).HasColumnName("state").HasConversion<string>().HasMaxLength(16);
+                entity.Property(removal => removal.AcceptedAt).HasColumnName("accepted_at");
+                entity.Property(removal => removal.CompletedAt).HasColumnName("completed_at");
+                entity.Property(removal => removal.ReceiptOutcome).HasColumnName("receipt_outcome").HasConversion<string>().HasMaxLength(16);
+                entity.Property(removal => removal.ReceiptCredentialSlotId).HasColumnName("receipt_credential_slot_id");
+                entity.Property(removal => removal.ReceiptCredentialRevision).HasColumnName("receipt_credential_revision");
+                entity.HasIndex(removal => removal.ProviderId).IsUnique();
+                entity.HasIndex(removal => removal.State);
+                entity.HasOne<ModelProviderDraftRevisionRecord>()
+                    .WithMany()
+                    .HasForeignKey(removal => new { removal.ProviderId, ProviderRevision = removal.ExpectedRevision })
+                    .OnDelete(DeleteBehavior.Restrict);
             });
             entity.HasKey(op => op.OperationId).HasName("pk_model_provider_credential_operations");
             entity.Property(op => op.OperationId).HasColumnName("operation_id");

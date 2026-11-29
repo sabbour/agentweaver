@@ -536,7 +536,7 @@ public sealed class ModelProviderGuardMigrationPostgresTests
         {
             await using var connection = await Admin.OpenConnectionAsync();
             await using var command = new NpgsqlCommand("""
-                SELECT coalesce(string_agg((to_jsonb(h) - 'write_transaction_id')::text, ',' ORDER BY provider_id), '')
+                SELECT coalesce(string_agg((to_jsonb(h) - 'write_transaction_id' - 'removal_fence')::text, ',' ORDER BY provider_id), '')
                 FROM projects_config.model_providers h
                 """, connection);
             return (string)(await command.ExecuteScalarAsync())!;

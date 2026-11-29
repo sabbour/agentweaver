@@ -125,10 +125,14 @@ internal static partial class GatewayOpenApi
             ["readPlatformByokProviderDraft"] = C(null, "ModelProviderDraft", "200"),
             ["createPlatformByokProviderDraft"] = C("ModelProviderDraftPlatformCreateRequest", "ModelProviderDraft", "200"),
             ["updatePlatformByokProviderDraft"] = C("ModelProviderDraftSaveRequest", "ModelProviderDraft", "200"),
+            ["removePlatformByokProvider"] = C(
+                "ModelProviderRemovalRequest", "ModelProviderRemovalResponse", "202", "204"),
             ["listProjectByokProviderDrafts"] = C(null, "ModelProviderDraftPage", "200"),
             ["readProjectByokProviderDraft"] = C(null, "ModelProviderDraft", "200"),
             ["createProjectByokProviderDraft"] = C("ModelProviderDraftProjectCreateRequest", "ModelProviderDraft", "200"),
             ["updateProjectByokProviderDraft"] = C("ModelProviderDraftSaveRequest", "ModelProviderDraft", "200"),
+            ["removeProjectByokProvider"] = C(
+                "ModelProviderRemovalRequest", "ModelProviderRemovalResponse", "202", "204"),
             ["readPlatformByokProviderCredential"] = C(null, "ModelProviderCredentialStatusResponse", "200"),
             ["setPlatformByokProviderCredential"] = C("ModelProviderCredentialPutRequest", "ModelProviderCredentialOperationResponse", "200"),
             ["readPlatformByokProviderCredentialOperation"] = C(null, "ModelProviderCredentialOperationStatusResponse", "200"),
@@ -565,7 +569,7 @@ internal static partial class GatewayOpenApi
                             "readPlatformByokProviderCredentialOperation" or
                             "readProjectByokProviderCredential" or
                             "readProjectByokProviderCredentialOperation" ||
-                        IsModelProviderDraftRoute(route.OperationId)) && status == "200") ||
+                        IsModelProviderDraftRoute(route.OperationId)) && status is ("200" or "202")) ||
                         ((route.OperationId is "savePlatformManualRuntimeRateCard" or "savePlatformAzureRetailRuntimeRateCard") &&
                          status is "200" or "201")
                             ? new Dictionary<string, object>(StringComparer.Ordinal)
@@ -1550,9 +1554,11 @@ else if (route.OperationId is
     private static bool IsModelProviderDraftRoute(string operationId) =>
         operationId is "readPlatformByokDeploymentBindings" or "listPlatformByokProviderDrafts" or "readPlatformByokProviderDraft" or
             "createPlatformByokProviderDraft" or "updatePlatformByokProviderDraft" or
+            "removePlatformByokProvider" or
             "activatePlatformByokProviderDraft" or "deactivatePlatformByokProviderDraft" or
             "listProjectByokProviderDrafts" or "readProjectByokProviderDraft" or
-            "createProjectByokProviderDraft" or "updateProjectByokProviderDraft";
+            "createProjectByokProviderDraft" or "updateProjectByokProviderDraft" or
+            "removeProjectByokProvider";
 
     private static object EventStreamResponse() =>
         new
@@ -2860,6 +2866,20 @@ else if (route.OperationId is
                 Ref("NativeAcsPolicyWriteReceipt"),
             },
         },
+        ["ModelProviderRemovalRequest"] = StrictObj(
+            ["operationId", "expectedRevision"],
+            ("operationId", Uuid()),
+            ("expectedRevision", new
+            {
+                type = "integer",
+                format = "int64",
+                minimum = 1L,
+                maximum = long.MaxValue - 1,
+            })),
+        ["ModelProviderRemovalResponse"] = StrictObj(
+            ["operationId", "status"],
+            ("operationId", Uuid()),
+            ("status", Enum("pending"))),
         ["ModelProviderDraftSaveRequest"] = WithRateCardPair(StrictObj(
             ["operationId", "expectedRevision", "name", "type", "base_url", "model"],
             ("operationId", Uuid()), ("expectedRevision", new { type = "integer", format = "int64",

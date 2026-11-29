@@ -240,6 +240,7 @@ builder.Services.AddScoped<ModelProviderDraftService>(services => new(
     builder.Configuration.GetValue<bool>("ProjectsConfig:ProviderReferenceReservationsEnabled"),
     services.GetService<IEnvironmentHostRequestClient>()));
 builder.Services.AddScoped<ModelProviderCredentialPublicationV2Service>();
+builder.Services.AddScoped<ModelProviderRemovalService>();
 builder.Services.AddDataProtection()
     .SetApplicationName("Agentweaver.Projects.Config");
 builder.Services.AddScoped<NativeAcsPolicyStore>();

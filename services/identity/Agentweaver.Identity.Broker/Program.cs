@@ -402,6 +402,15 @@ builder.Services.AddScoped(provider => new BrokerModelProviderCredentialPublicat
     provider.GetRequiredService<IHttpClientFactory>()
         .CreateClient(BrokerRunBindingAuthority.HttpClientName),
     provider.GetRequiredService<TimeProvider>()));
+builder.Services.AddScoped(provider => new BrokerModelProviderRemovalClient(
+    identityOptions,
+    provider.GetRequiredService<X509Certificate2>(),
+    provider.GetRequiredService<IHttpClientFactory>()
+        .CreateClient(BrokerRunBindingAuthority.HttpClientName),
+    provider.GetRequiredService<TimeProvider>()));
+builder.Services.AddScoped<ModelProviderRemovalSettlementService>();
+if (identityOptions.RunBinding is not null)
+    builder.Services.AddHostedService<ModelProviderRemovalWorker>();
 builder.Services.AddDataProtection()
     .SetApplicationName("Agentweaver.Identity.Broker")
     .PersistKeysToFileSystem(new DirectoryInfo(identityOptions.DataProtectionKeyPath))

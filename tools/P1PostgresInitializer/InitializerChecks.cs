@@ -504,10 +504,10 @@ internal static class InitializerChecks
         var appendOnlyLedgers = protectedTables.Count(item =>
             item.Table.MutationDenialGuards?.Any(guard => guard.TriggerType == 34) == true);
         // Two append-only ledgers also use row-lock columns, so the protected tables overlap.
-        if (services.Length != 5 || protectedTables.Length != 41 ||
-            lockTables.Length != 14 || appendOnlyLedgers != 28)
+        if (services.Length != 5 || protectedTables.Length != 42 ||
+            lockTables.Length != 14 || appendOnlyLedgers != 29)
             throw new InvalidOperationException(
-                $"The exact fourteen row-lock columns, twenty-eight append-only ledgers, and provider insert guard are required " +
+                $"The exact fourteen row-lock columns, twenty-nine append-only ledgers, and provider insert guard are required " +
                 $"(services={services.Length}, protected={protectedTables.Length}, locks={lockTables.Length}, append-only={appendOnlyLedgers}).");
 
         foreach (var (service, table) in protectedTables)
@@ -520,6 +520,8 @@ internal static class InitializerChecks
                 service.Schema == "projects_config" && table.Table == "model_provider_reference_reservations";
             var providerRevision = service.Service == "projects-config" &&
                 service.Schema == "projects_config" && table.Table == "model_provider_revisions";
+            var providerRemoval = service.Service == "projects-config" &&
+                service.Schema == "projects_config" && table.Table == "model_provider_removals";
             bool IsProviderWriteGuard(MutationDenialGuardPlan guard)
             {
                 var marker = guard.Function == "mark_model_provider_write()";
@@ -528,7 +530,7 @@ internal static class InitializerChecks
                 var expectedType = marker ? (providerHead ? 23 : 7) : (providerHead ? 21 : 5);
                 var expectedHash = marker
                     ? "251d3b422db7283268c1264b4743de38b0af2454e34fc23330e1a0d9eba11c18"
-                    : "5499524241b6b4a25e0185ed40b6f552119a1521a4fd6191715f1fc737b77e93";
+                    : "10fad8d9081c1e3cd636bce7eb695444ac7e72b3e1d53efac580b88db80057dc";
                 return (providerHead || providerRevision) && (marker || pair)
                     && guard.Trigger == $"{name}_write_{(marker ? "marker" : "pair")}"
                     && guard.TriggerType == expectedType && guard.Deferrable == pair
@@ -724,13 +726,22 @@ internal static class InitializerChecks
                 typeNineteenGuards[0].FunctionSource is { } baselineTransitionSource &&
                 NormalizeGuardSource(baselineTransitionSource) ==
                     NormalizeGuardSource(ProjectPolicyBaselineTransitionFunctionSource);
+            var hasProviderOperationIdReservationGuard = providerRevision &&
+                typeSevenGuards.Any(guard =>
+                    guard.Trigger == "model_provider_revisions_operation_id_reservation" &&
+                    guard.Function == "reserve_model_provider_operation_id()" &&
+                    guard.Message == "provider operation ID is already used" &&
+                    guard.SqlState == "23505");
             var hasKnownTypeSevenGuard =
                 hasReservationIdentityGuard || hasHoldReservationGuard || hasProofReceiptIdentityGuard ||
                 hasNativeAcsRevisionGuard || hasGovernanceStampGuard ||
                 hasGovernanceHeadInitializeGuard || hasGovernanceCheckpointAnchorGuard ||
                 hasProjectPolicyBaselineInsertGuard ||
                 hasProviderReferenceGuard ||
-                (providerRevision && typeSevenGuards.Length == 1 && IsProviderWriteGuard(typeSevenGuards[0]));
+                (providerRevision &&
+                 ((typeSevenGuards.Length == 1 && IsProviderWriteGuard(typeSevenGuards[0])) ||
+                  (typeSevenGuards.Length == 2 && hasProviderOperationIdReservationGuard &&
+                   typeSevenGuards.Any(IsProviderWriteGuard))));
             string[] hostRequestUpdateColumns =
             [
                 "delivery_state", "attempt_count", "next_attempt_at", "lease_owner", "lease_token",
@@ -742,7 +753,7 @@ internal static class InitializerChecks
                 service.Schema == "projects_config" && table.Table == "model_provider_credential_preflights";
             var hostRequestTable = service.Service == "projects-config" &&
                 service.Schema == "projects_config" && table.Table == "model_provider_host_requests";
-            var mutationGuardCount = guards.Count(guard => guard.TriggerType is 11 or 19 or 27 or 34);
+            var mutationGuardCount = guards.Count(guard => guard.TriggerType is 11 or 19 or 27 or 31 or 34);
             var invalidColumnUpdates = governanceDecisionHead
                 ? !(table.UpdateColumns ?? []).SequenceEqual(GovernanceDecisionHeadUpdateColumns, StringComparer.Ordinal)
                 : preflightTable
@@ -755,8 +766,8 @@ internal static class InitializerChecks
             if (!table.MutationDenialRequired || guards.Length == 0 ||
                 (typeSevenGuards.Length > 0 && !hasKnownTypeSevenGuard) ||
                 guards.Length != mutationGuardCount + typeSevenGuards.Length +
-                    (providerHead ? 2 : providerRevision ? 1 : 0) ||
-                (table.Privileges.Contains("UPDATE") && !providerHead) ||
+                    (providerHead ? 2 : (providerRevision || providerRemoval) ? 1 : 0) ||
+                (table.Privileges.Contains("UPDATE") && !providerHead && !providerRemoval) ||
                 (environmentReservation && !hasReservationIdentityGuard) ||
                 (environmentHold && !hasHoldReservationGuard) ||
                 (environmentReceipt && !hasProofReceiptIdentityGuard) ||
@@ -787,7 +798,8 @@ internal static class InitializerChecks
                         string.IsNullOrWhiteSpace(guard.Function) ||
                         (!hasProviderIdGuard || guard.Trigger != "model_providers_id_immutable") &&
                             (guard.Column is not null || guard.Condition is not null) ||
-                        guard.TriggerType is not (7 or 11 or 19 or 27 or 34) ||
+                        (guard.TriggerType is not (7 or 11 or 19 or 27 or 31 or 34) &&
+                         !(providerRemoval && guard.TriggerType == 21)) ||
                         (guard.TriggerType == 7 &&
                          (guard.FunctionSource is null ||
                           (!hasGovernanceStampGuard &&
@@ -799,7 +811,13 @@ internal static class InitializerChecks
                            guard.Function == "require_governance_decision_head_advance()") &&
                          !(hasProjectPolicyBaselineTransitionGuard && guard.TriggerType == 19 &&
                            guard.Trigger == "native_acs_project_policy_baselines_transition_guard" &&
-                           guard.Function == "guard_native_acs_project_policy_baseline_transition()")) ||
+                           guard.Function == "guard_native_acs_project_policy_baseline_transition()") &&
+                         !(providerRemoval && guard.TriggerType == 31 &&
+                           guard.Trigger == "model_provider_removals_immutable" &&
+                           guard.Function == "guard_model_provider_removal()") &&
+                         !(providerRemoval && guard.TriggerType == 21 &&
+                           guard.Trigger == "model_provider_removals_completion_consistency" &&
+                           guard.Function == "check_model_provider_removal_completion()")) ||
                         (string.IsNullOrWhiteSpace(guard.Message) && !hasGovernanceStampGuard) ||
                         (guard.SqlState is not null &&
                          !System.Text.RegularExpressions.Regex.IsMatch(guard.SqlState, "^[0-9A-Z]{5}$")) ||
@@ -920,7 +938,7 @@ internal static class InitializerChecks
     {
         var projects = services.SingleOrDefault(service => service.Schema == "projects_config");
         if (services.Length != 5 || projects is null ||
-            !projects.OwnerOnlyTables.SequenceEqual(["project_setup_operations"], StringComparer.Ordinal) ||
+            !projects.OwnerOnlyTables.SequenceEqual(["project_setup_operations", "model_provider_operation_ids"], StringComparer.Ordinal) ||
             !projects.OwnerOnlySequences.SequenceEqual(
                 ["platform_runtime_revisions_revision_seq"], StringComparer.Ordinal) ||
             services.Where(service => service.Schema != "projects_config")

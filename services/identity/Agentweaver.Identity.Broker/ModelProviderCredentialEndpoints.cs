@@ -1478,7 +1478,8 @@ internal static class ModelProviderCredentialEndpoints
             ModelProviderCredentialDisableClaimResult claim;
             var disableClaimRequest = new ClaimModelProviderCredentialDisable(
                 operationId, expectedProviderRevision, expectedCredentialRevision,
-                credScope, projectId, providerId, caller.ActorId, caller.Issuer, initialPreflight.PreflightId);
+                credScope, projectId, providerId, caller.ActorId, caller.Issuer, initialPreflight.PreflightId,
+                initialPreflight.ResolvedTenant);
             try
             {
                 claim = await store.ClaimDisableAsync(disableClaimRequest, cancellationToken)

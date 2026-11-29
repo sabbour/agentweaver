@@ -129,6 +129,22 @@ The command returns `operationId`, `scope`, `projectId`, `providerId`,
 `hasCredential`, and exits `0` for any valid status. Do not combine
 `--operation-id` with `--credential-status`.
 
+## Remove a provider through the API
+
+Provider removal is available through
+`DELETE /api/v1/projects/{projectId}/byok-providers/{providerId}`. It is not a
+native CLI command. Send a nonempty UUID `operationId` and the current positive
+`expectedRevision`.
+
+Projects accepts the request as `202` after committing durable intent when
+`ProjectsConfig__ProviderRemovalAcceptanceEnabled` is `true` (default `false`;
+new removals return `503 provider_removal_unavailable` when off). Retry
+the same body after an uncertain reply. Do not create another operation ID.
+The exact request returns `204` after Broker settles the credential and
+Projects appends the terminal `Disabled` revision. Current project-bound Owner
+or PlatformAdmin authority is required for the initial request and every replay.
+Accepted runs keep their saved key and price revisions.
+
 ## Recheck availability for a saved credential
 
 If a saved credential left the provider in `Draft` because pricing was missing

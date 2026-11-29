@@ -1,4 +1,9 @@
 using System.Data.Common;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using System.Text;
+using System.Net;
 using Agentweaver.Abstractions;
 using Agentweaver.Identity.Broker;
 using Microsoft.EntityFrameworkCore;
@@ -55,7 +60,6 @@ public sealed class ModelProviderCredentialStorePostgresTests(PostgresContainerF
                 (await db.ModelProviderCredentialWriteClaims.AsNoTracking().SingleAsync()).RequestFingerprint);
         }
     }
-
     [Fact]
     public async Task PublicationIdentityValidationRejectsInvalidInputsOnAcquisitionAndReplay()
     {
@@ -1282,7 +1286,7 @@ public sealed class ModelProviderCredentialStorePostgresTests(PostgresContainerF
             "repo_app_authorization_transactions", "repo_app_connections", "repo_app_installations",
             "repo_app_repository_selections", "issue_sync_grants", "issue_sync_mint_audit",
             "model_provider_credentials", "model_provider_credential_revisions",
-            "model_provider_credential_write_claims",
+            "model_provider_credential_write_claims", "model_provider_removal_claims",
         };
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
@@ -1681,24 +1685,23 @@ public sealed class ModelProviderCredentialStorePostgresTests(PostgresContainerF
             Assert.Equal("credential_write_claim_identity_immutable", err.MessageText);
         }
 
-        await using (var insertWithTenant = new NpgsqlCommand("""
+        await using (var insertWithoutPreflight = new NpgsqlCommand("""
             INSERT INTO identity_broker.model_provider_credential_write_claims
             (operation_id, credential_slot_id, scope, project_id, provider_id, vault_source, vault_uri,
              secret_name, expected_revision, request_fingerprint, actor_id, state, claimed_at,
              pending_secret_version, purpose, issuer, tenant, preflight_id)
             VALUES (@op, @slot, 'Project', 'project-1', @provider, 'Existing', @vault,
              'provider-key', 1, @fp, 'broker:actor', 'DisablePending', now(),
-             @ver, 'credential-disable', 'https://issuer.example/', 'tenant-1', @preflight)
+             @ver, 'credential-disable', 'https://issuer.example/', 'tenant-1', NULL)
             """, conn))
         {
-            insertWithTenant.Parameters.AddWithValue("op", Guid.NewGuid());
-            insertWithTenant.Parameters.AddWithValue("slot", Guid.NewGuid());
-            insertWithTenant.Parameters.AddWithValue("provider", Guid.NewGuid().ToString("N"));
-            insertWithTenant.Parameters.AddWithValue("vault", ExistingVault);
-            insertWithTenant.Parameters.AddWithValue("fp", new string('c', 64));
-            insertWithTenant.Parameters.AddWithValue("ver", new string('d', 32));
-            insertWithTenant.Parameters.AddWithValue("preflight", Guid.NewGuid());
-            var err = await Assert.ThrowsAsync<PostgresException>(() => insertWithTenant.ExecuteNonQueryAsync());
+            insertWithoutPreflight.Parameters.AddWithValue("op", Guid.NewGuid());
+            insertWithoutPreflight.Parameters.AddWithValue("slot", Guid.NewGuid());
+            insertWithoutPreflight.Parameters.AddWithValue("provider", Guid.NewGuid().ToString("N"));
+            insertWithoutPreflight.Parameters.AddWithValue("vault", ExistingVault);
+            insertWithoutPreflight.Parameters.AddWithValue("fp", new string('c', 64));
+            insertWithoutPreflight.Parameters.AddWithValue("ver", new string('d', 32));
+            var err = await Assert.ThrowsAsync<PostgresException>(() => insertWithoutPreflight.ExecuteNonQueryAsync());
             Assert.Equal(PostgresErrorCodes.CheckViolation, err.SqlState);
         }
 
@@ -2048,5 +2051,765 @@ public sealed class ModelProviderCredentialStorePostgresTests(PostgresContainerF
         private static bool IsRevisionInsert(DbCommand command) =>
             command.CommandText.Contains("INSERT", StringComparison.OrdinalIgnoreCase) &&
             command.CommandText.Contains("model_provider_credential_revisions", StringComparison.Ordinal);
+    }
+    [Fact]
+    public async Task ProviderRemovalClaimRejectsLaterCredentialWrites()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        await using var db = CreateDb(connectionString);
+        var providerId = "provider-removal-" + Guid.NewGuid().ToString("N");
+        db.ModelProviderRemovalClaims.Add(new ModelProviderRemovalClaim
+        {
+            OperationId = Guid.NewGuid(),
+            ProviderId = providerId,
+            Scope = ModelProviderCredentialScope.Platform,
+            ExpectedProviderRevision = 2,
+            TenantId = "tenant-removal",
+            IntentFingerprint = new string('a', 64),
+            State = ModelProviderRemovalState.Pending,
+            ClaimedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+        var write = Claim(Guid.NewGuid(), 0, Identity() with { ProviderId = providerId });
+
+        await AssertCodeAsync(
+            "credential_slot_conflict",
+            () => Store(db).ClaimWriteAsync(write));
+        Assert.Empty(await db.ModelProviderCredentialWriteClaims.ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task ProviderRemovalNoSlotReceiptIsDurableAcrossRestart()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var operationId = Guid.NewGuid();
+        var intent = new ModelProviderRemovalIntent(
+            operationId,
+            ModelProviderBindingScope.Platform,
+            null,
+            "provider-removal-no-slot-" + Guid.NewGuid().ToString("N"),
+            3,
+            "tenant-removal",
+            "https://issuer.test/",
+            "actor-removal",
+            new string('b', 64),
+            null,
+            new string('c', 64));
+        using var rsa = RSA.Create(2048);
+        using var certificate = new CertificateRequest(
+            "CN=removal-worker.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        var handler = new RemovalReceiptHandler();
+        using var http = new HttpClient(handler);
+        await using var db = CreateDb(connectionString);
+        var client = new BrokerModelProviderRemovalClient(
+            BrokerRunBindingAuthorityTests.CreateOptions(), certificate, http, TimeProvider.System);
+        var service = new ModelProviderRemovalSettlementService(
+            db, Store(db), client, TimeProvider.System);
+
+        Assert.True(await service.SettleAsync(intent, CancellationToken.None));
+        Assert.True(await service.SettleAsync(intent, CancellationToken.None));
+        var claim = await db.ModelProviderRemovalClaims.AsNoTracking().SingleAsync();
+
+        Assert.Equal(ModelProviderRemovalState.Completed, claim.State);
+        Assert.Equal(ModelProviderRemovalReceiptOutcome.NoSlot, claim.ReceiptOutcome);
+        Assert.Null(claim.CredentialSlotId);
+        Assert.Equal(2, handler.Submissions);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalCommitsPendingClaimBeforeDrainingAndBlocksNewWrites()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var providerId = "provider-gate-" + Guid.NewGuid().ToString("N");
+        var identity = Identity() with { ProviderId = providerId };
+        var writeOpId = Guid.NewGuid();
+        var pubClaim = new ClaimModelProviderCredentialPublication(
+            Claim(writeOpId, 0, identity),
+            1,
+            "credential-publication",
+            "https://issuer.example/",
+            "tenant-writer");
+
+        await using (var setupDb = CreateDb(connectionString))
+            await Store(setupDb).ClaimPublicationWriteAsync(pubClaim);
+
+        var removalOpId = Guid.NewGuid();
+        var intent = new ModelProviderRemovalIntent(
+            removalOpId,
+            ModelProviderBindingScope.Platform,
+            null,
+            providerId,
+            1,
+            "tenant-removal",
+            "https://issuer.example/",
+            "actor-removal",
+            new string('b', 64),
+            null,
+            new string('c', 64));
+
+        using var rsa = RSA.Create(2048);
+        using var certificate = new CertificateRequest(
+            "CN=removal-gate.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+
+        var sawPendingClaimDuringDrain = false;
+        var blockedWriteDuringDrain = false;
+        var handler = new RemovalDrainAndReceiptHandler(async (path, body) =>
+        {
+            if (path.EndsWith("/drain-credential-claim", StringComparison.Ordinal))
+            {
+                await using var probeDb = CreateDb(connectionString);
+                var pending = await probeDb.ModelProviderRemovalClaims.AsNoTracking()
+                    .SingleOrDefaultAsync(item => item.OperationId == removalOpId);
+                sawPendingClaimDuringDrain = pending?.State == ModelProviderRemovalState.Pending;
+                try
+                {
+                    await Store(probeDb).ClaimWriteAsync(Claim(Guid.NewGuid(), 0, identity));
+                }
+                catch (ModelProviderCredentialException ex) when (ex.Code == "credential_slot_conflict")
+                {
+                    blockedWriteDuringDrain = true;
+                }
+                return """{"operationId":"%CRED_OP%","outcome":"cancelled","resolvedTenant":"tenant-writer"}"""
+                    .Replace("%CRED_OP%", writeOpId.ToString("D"), StringComparison.Ordinal);
+            }
+            return null;
+        });
+
+        using var http = new HttpClient(handler);
+        await using var db = CreateDb(connectionString);
+        var client = new BrokerModelProviderRemovalClient(
+            BrokerRunBindingAuthorityTests.CreateOptions(), certificate, http, TimeProvider.System);
+        var service = new ModelProviderRemovalSettlementService(
+            db, Store(db), client, TimeProvider.System);
+
+        Assert.True(await service.SettleAsync(intent, CancellationToken.None));
+        Assert.True(sawPendingClaimDuringDrain);
+        Assert.True(blockedWriteDuringDrain);
+        var claim = await db.ModelProviderRemovalClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOpId);
+        Assert.Equal(ModelProviderRemovalState.Completed, claim.State);
+        Assert.Equal(ModelProviderRemovalReceiptOutcome.NoSlot, claim.ReceiptOutcome);
+        var drainedWrite = await db.ModelProviderCredentialWriteClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == writeOpId);
+        Assert.Equal(ModelProviderCredentialWriteClaimState.Cancelled, drainedWrite.State);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalDrainsInFlightRecheckClaimWithExactFingerprint()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var providerId = "provider-recheck-" + Guid.NewGuid().ToString("N");
+        var identity = Identity() with { ProviderId = providerId };
+        var recheckOpId = Guid.NewGuid();
+        var recheckClaim = new ClaimModelProviderCredentialPublication(
+            Claim(recheckOpId, 1, identity),
+            1,
+            "credential-publication",
+            "https://issuer.example/",
+            "tenant-writer",
+            IsRecheck: true);
+
+        await using (var setupDb = CreateDb(connectionString))
+        {
+            await Store(setupDb).RecordReferenceAsync(Record(Guid.NewGuid(), 0, identity, Ref("provider-key", 'a')));
+            await Store(setupDb).ClaimRecheckPublicationAsync(recheckClaim, Ref("provider-key", 'a'));
+        }
+
+        var removalOpId = Guid.NewGuid();
+        var intent = new ModelProviderRemovalIntent(
+            removalOpId,
+            ModelProviderBindingScope.Platform,
+            null,
+            providerId,
+            1,
+            "tenant-removal",
+            "https://issuer.example/",
+            "actor-removal",
+            new string('b', 64),
+            null,
+            new string('d', 64));
+
+        using var rsa = RSA.Create(2048);
+        using var certificate = new CertificateRequest(
+            "CN=removal-recheck.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+
+        var handler = new RemovalDrainAndReceiptHandler((path, _) =>
+        {
+            if (path.EndsWith("/drain-credential-claim", StringComparison.Ordinal))
+                return Task.FromResult<string?>(
+                    $$"""{"operationId":"{{recheckOpId:D}}","outcome":"cancelled","resolvedTenant":"tenant-writer"}""");
+            return Task.FromResult<string?>(null);
+        });
+
+        using var http = new HttpClient(handler);
+        await using var db = CreateDb(connectionString);
+        var client = new BrokerModelProviderRemovalClient(
+            BrokerRunBindingAuthorityTests.CreateOptions(), certificate, http, TimeProvider.System);
+        var service = new ModelProviderRemovalSettlementService(
+            db, Store(db), client, TimeProvider.System);
+
+        Assert.True(await service.SettleAsync(intent, CancellationToken.None));
+        var claim = await db.ModelProviderCredentialWriteClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == recheckOpId);
+        Assert.Equal(ModelProviderCredentialWriteClaimState.Cancelled, claim.State);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalDrainsCrossTenantDisablePendingClaim()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var providerId = "provider-cross-disable-" + Guid.NewGuid().ToString("N");
+        var identity = new ModelProviderCredentialIdentity(
+            Guid.NewGuid(), ModelProviderCredentialScope.Project, "proj-1", providerId);
+        var opRecord = Guid.NewGuid();
+        await using (var setupDb = CreateDb(connectionString))
+            await Store(setupDb).RecordReferenceAsync(Record(opRecord, 0, identity, Ref("provider-key", 'a')));
+
+        var disableOpId = Guid.NewGuid();
+        var preflightId = Guid.NewGuid();
+        await using (var setupDb = CreateDb(connectionString))
+        {
+            var acquired = await Store(setupDb).ClaimDisableAsync(new ClaimModelProviderCredentialDisable(
+                disableOpId, 1, 1, identity.Scope, identity.ProjectId, identity.ProviderId,
+                "owner-actor", "https://issuer.example/", preflightId, "tenant-writer"));
+            Assert.Equal(ModelProviderCredentialWriteClaimStatus.DisablePending, acquired.Status);
+            var persisted = await setupDb.ModelProviderCredentialWriteClaims.AsNoTracking()
+                .SingleAsync(item => item.OperationId == disableOpId);
+            Assert.Equal("tenant-writer", persisted.Tenant);
+        }
+
+        var removalOpId = Guid.NewGuid();
+        var intent = new ModelProviderRemovalIntent(
+            removalOpId,
+            ModelProviderBindingScope.Project,
+            "proj-1",
+            providerId,
+            1,
+            "tenant-platform-admin",
+            "https://issuer.example/",
+            "platform-admin-actor",
+            new string('b', 64),
+            identity.CredentialSlotId,
+            new string('e', 64));
+
+        using var rsa = RSA.Create(2048);
+        using var certificate = new CertificateRequest(
+            "CN=removal-cross-disable.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+
+        string? capturedClaimTenant = null;
+        string? capturedRemovalTenant = null;
+        var handler = new RemovalDrainAndReceiptHandler((path, body) =>
+        {
+            if (path.EndsWith("/drain-credential-claim", StringComparison.Ordinal))
+            {
+                capturedClaimTenant = body.RootElement.GetProperty("tenantId").GetString();
+                capturedRemovalTenant = body.RootElement.GetProperty("removalTenantId").GetString();
+                return Task.FromResult<string?>(
+                    $$"""{"operationId":"{{disableOpId:D}}","outcome":"cancelled","resolvedTenant":"tenant-writer"}""");
+            }
+            return Task.FromResult<string?>(null);
+        });
+
+        using var http = new HttpClient(handler);
+        await using var db = CreateDb(connectionString);
+        var client = new BrokerModelProviderRemovalClient(
+            BrokerRunBindingAuthorityTests.CreateOptions(), certificate, http, TimeProvider.System);
+        var service = new ModelProviderRemovalSettlementService(
+            db, Store(db), client, TimeProvider.System);
+
+        Assert.True(await service.SettleAsync(intent, CancellationToken.None));
+        Assert.Equal("tenant-writer", capturedClaimTenant);
+        Assert.Equal("tenant-platform-admin", capturedRemovalTenant);
+        var disableClaim = await db.ModelProviderCredentialWriteClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == disableOpId);
+        Assert.Equal(ModelProviderCredentialWriteClaimState.Cancelled, disableClaim.State);
+        Assert.Equal("tenant-writer", disableClaim.Tenant);
+        var removalClaim = await db.ModelProviderRemovalClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOpId);
+        Assert.Equal(ModelProviderRemovalState.Completed, removalClaim.State);
+        Assert.Equal(ModelProviderRemovalReceiptOutcome.SlotDisabled, removalClaim.ReceiptOutcome);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalSettlesEnabledSlotAndKeepsFenceClosed()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var providerId = "provider-enabled-slot-" + Guid.NewGuid().ToString("N");
+        var identity = Identity() with { Scope = ModelProviderCredentialScope.Platform, ProjectId = null, ProviderId = providerId };
+        await using (var setupDb = CreateDb(connectionString))
+            await Store(setupDb).RecordReferenceAsync(Record(Guid.NewGuid(), 0, identity, Ref("provider-key", 'a')));
+
+        var removalOpId = Guid.NewGuid();
+        var intentFingerprint = new string('f', 64);
+        var intent = new ModelProviderRemovalIntent(
+            removalOpId,
+            ModelProviderBindingScope.Platform,
+            null,
+            providerId,
+            2,
+            "tenant-removal",
+            "https://issuer.example/",
+            "actor-removal",
+            new string('b', 64),
+            identity.CredentialSlotId,
+            intentFingerprint);
+
+        using var rsa = RSA.Create(2048);
+        using var certificate = new CertificateRequest(
+            "CN=removal-enabled.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        var handler = new RemovalDrainAndReceiptHandler((_, _) => Task.FromResult<string?>(null));
+        using var http = new HttpClient(handler);
+        await using var db = CreateDb(connectionString);
+        var client = new BrokerModelProviderRemovalClient(
+            BrokerRunBindingAuthorityTests.CreateOptions(), certificate, http, TimeProvider.System);
+        var service = new ModelProviderRemovalSettlementService(
+            db, Store(db), client, TimeProvider.System);
+
+        Assert.True(await service.SettleAsync(intent, CancellationToken.None));
+
+        var head = await db.ModelProviderCredentialHeads.AsNoTracking()
+            .SingleAsync(item => item.CredentialSlotId == identity.CredentialSlotId);
+        Assert.Equal(ModelProviderCredentialState.Disabled, head.State);
+        Assert.Equal(2, head.Revision);
+
+        var disableRevision = await db.ModelProviderCredentialRevisions.AsNoTracking()
+            .SingleAsync(item => item.CredentialSlotId == identity.CredentialSlotId && item.Revision == 2);
+        Assert.Equal(ModelProviderCredentialMutationKind.Disable, disableRevision.MutationKind);
+        Assert.Equal(ModelProviderCredentialState.Disabled, disableRevision.State);
+        Assert.Equal(removalOpId, disableRevision.OperationId);
+        Assert.Equal(intentFingerprint, disableRevision.RequestFingerprint);
+
+        Assert.Equal(ModelProviderRemovalReceiptOutcome.SlotDisabled, handler.LastReceiptOutcome);
+        Assert.Equal(identity.CredentialSlotId, handler.LastReceiptSlotId);
+        Assert.Equal(2, handler.LastReceiptRevision);
+
+        var claim = await db.ModelProviderRemovalClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOpId);
+        Assert.Equal(ModelProviderRemovalState.Completed, claim.State);
+        Assert.Equal(ModelProviderRemovalReceiptOutcome.SlotDisabled, claim.ReceiptOutcome);
+
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var insertRevision = new NpgsqlCommand("""
+            INSERT INTO identity_broker.model_provider_credential_revisions (
+                credential_slot_id, revision, scope, project_id, provider_id,
+                vault_source, vault_uri, secret_name, secret_version,
+                state, mutation_kind, operation_id, request_fingerprint, actor_id, recorded_at)
+            VALUES (
+                @slot, 3, 'Platform', NULL, @provider,
+                'Existing', 'https://vault.example.net/', 'provider-key', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                'Disabled', 'Disable', @op, @fp, 'intruder', now())
+            """, conn);
+        insertRevision.Parameters.AddWithValue("slot", identity.CredentialSlotId);
+        insertRevision.Parameters.AddWithValue("provider", providerId);
+        insertRevision.Parameters.AddWithValue("op", Guid.NewGuid());
+        insertRevision.Parameters.AddWithValue("fp", new string('1', 64));
+        var triggerEx = await Assert.ThrowsAsync<PostgresException>(() => insertRevision.ExecuteNonQueryAsync());
+        Assert.Equal("23514", triggerEx.SqlState);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalDrainsInFlightPublicationPendingPublishedOutcome()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var providerId = "provider-drain-pub-" + Guid.NewGuid().ToString("N");
+        var identity = Identity() with { Scope = ModelProviderCredentialScope.Platform, ProjectId = null, ProviderId = providerId };
+        var writeOpId = Guid.NewGuid();
+        var secretRef = Ref("provider-key", 'a');
+        var pubClaim = new ClaimModelProviderCredentialPublication(
+            Claim(writeOpId, 0, identity),
+            1,
+            "credential-publication",
+            "https://issuer.example/",
+            "tenant-writer");
+
+        await using (var setupDb = CreateDb(connectionString))
+        {
+            await Store(setupDb).ClaimPublicationWriteAsync(pubClaim);
+            await Store(setupDb).CompletePublicationWriteAsync(pubClaim, secretRef);
+        }
+
+        var removalOpId = Guid.NewGuid();
+        var intent = new ModelProviderRemovalIntent(
+            removalOpId,
+            ModelProviderBindingScope.Platform,
+            null,
+            providerId,
+            2,
+            "tenant-removal",
+            "https://issuer.example/",
+            "actor-removal",
+            new string('b', 64),
+            identity.CredentialSlotId,
+            new string('a', 64));
+
+        using var rsa = RSA.Create(2048);
+        using var certificate = new CertificateRequest(
+            "CN=removal-drain-pub.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+
+        var receipt = new ModelProviderCredentialPublicationReceipt(
+            writeOpId,
+            ModelProviderBindingScope.Platform,
+            null,
+            providerId,
+            2,
+            secretRef.Version,
+            new string('b', 64),
+            new ModelCredentialIdentity(identity.CredentialSlotId, ModelProviderBindingScope.Platform, null, providerId),
+            secretRef);
+        var cancelResponse = new ModelProviderCredentialCancelResponse(
+            writeOpId, "published", receipt, null, "tenant-writer");
+        var cancelJson = JsonSerializer.Serialize(cancelResponse, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
+        });
+
+        var handler = new RemovalDrainAndReceiptHandler((path, _) =>
+        {
+            if (path.EndsWith("/drain-credential-claim", StringComparison.Ordinal))
+                return Task.FromResult<string?>(cancelJson);
+            return Task.FromResult<string?>(null);
+        });
+
+        using var http = new HttpClient(handler);
+        await using var db = CreateDb(connectionString);
+        var client = new BrokerModelProviderRemovalClient(
+            BrokerRunBindingAuthorityTests.CreateOptions(), certificate, http, TimeProvider.System);
+        var service = new ModelProviderRemovalSettlementService(
+            db, Store(db), client, TimeProvider.System);
+
+        Assert.True(await service.SettleAsync(intent, CancellationToken.None));
+
+        var settledClaim = await db.ModelProviderCredentialWriteClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == writeOpId);
+        Assert.Equal(ModelProviderCredentialWriteClaimState.Published, settledClaim.State);
+        Assert.Equal(1, settledClaim.CompletedRevision);
+
+        var pubRevision = await db.ModelProviderCredentialRevisions.AsNoTracking()
+            .SingleAsync(item => item.CredentialSlotId == identity.CredentialSlotId && item.Revision == 1);
+        Assert.Equal(ModelProviderCredentialMutationKind.RecordReference, pubRevision.MutationKind);
+        Assert.Equal(writeOpId, pubRevision.OperationId);
+
+        var head = await db.ModelProviderCredentialHeads.AsNoTracking()
+            .SingleAsync(item => item.CredentialSlotId == identity.CredentialSlotId);
+        Assert.Equal(ModelProviderCredentialState.Disabled, head.State);
+        Assert.Equal(2, head.Revision);
+
+        var removalClaim = await db.ModelProviderRemovalClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOpId);
+        Assert.Equal(ModelProviderRemovalState.Completed, removalClaim.State);
+        Assert.Equal(ModelProviderRemovalReceiptOutcome.SlotDisabled, removalClaim.ReceiptOutcome);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalDrainsInFlightDisablePendingDisabledOutcome()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var providerId = "provider-drain-dis-" + Guid.NewGuid().ToString("N");
+        var identity = Identity() with { Scope = ModelProviderCredentialScope.Platform, ProjectId = null, ProviderId = providerId };
+        await using (var setupDb = CreateDb(connectionString))
+            await Store(setupDb).RecordReferenceAsync(Record(Guid.NewGuid(), 0, identity, Ref("provider-key", 'a')));
+
+        var disableOpId = Guid.NewGuid();
+        var preflightId = Guid.NewGuid();
+        await using (var setupDb = CreateDb(connectionString))
+        {
+            var acquired = await Store(setupDb).ClaimDisableAsync(new ClaimModelProviderCredentialDisable(
+                disableOpId, 1, 1, identity.Scope, identity.ProjectId, identity.ProviderId,
+                "owner-actor", "https://issuer.example/", preflightId, "tenant-writer"));
+            Assert.Equal(ModelProviderCredentialWriteClaimStatus.DisablePending, acquired.Status);
+        }
+
+        var removalOpId = Guid.NewGuid();
+        var intent = new ModelProviderRemovalIntent(
+            removalOpId,
+            ModelProviderBindingScope.Platform,
+            null,
+            providerId,
+            2,
+            "tenant-removal",
+            "https://issuer.example/",
+            "actor-removal",
+            new string('b', 64),
+            identity.CredentialSlotId,
+            new string('e', 64));
+
+        using var rsa = RSA.Create(2048);
+        using var certificate = new CertificateRequest(
+            "CN=removal-drain-dis.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+
+        var disableReceipt = new ModelProviderCredentialDisableReceipt(
+            disableOpId,
+            ModelProviderBindingScope.Platform,
+            null,
+            providerId,
+            1,
+            2,
+            1,
+            identity.CredentialSlotId,
+            new string('b', 64),
+            "tenant-writer");
+        var cancelResponse = new ModelProviderCredentialCancelResponse(
+            disableOpId, "disabled", null, disableReceipt, "tenant-writer");
+        var cancelJson = JsonSerializer.Serialize(cancelResponse, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
+        });
+
+        var handler = new RemovalDrainAndReceiptHandler((path, _) =>
+        {
+            if (path.EndsWith("/drain-credential-claim", StringComparison.Ordinal))
+                return Task.FromResult<string?>(cancelJson);
+            return Task.FromResult<string?>(null);
+        });
+
+        using var http = new HttpClient(handler);
+        await using var db = CreateDb(connectionString);
+        var client = new BrokerModelProviderRemovalClient(
+            BrokerRunBindingAuthorityTests.CreateOptions(), certificate, http, TimeProvider.System);
+        var service = new ModelProviderRemovalSettlementService(
+            db, Store(db), client, TimeProvider.System);
+
+        Assert.True(await service.SettleAsync(intent, CancellationToken.None));
+
+        var settledClaim = await db.ModelProviderCredentialWriteClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == disableOpId);
+        Assert.Equal(ModelProviderCredentialWriteClaimState.Disabled, settledClaim.State);
+        Assert.Equal(2, settledClaim.CompletedRevision);
+
+        var disableRevision = await db.ModelProviderCredentialRevisions.AsNoTracking()
+            .SingleAsync(item => item.CredentialSlotId == identity.CredentialSlotId && item.Revision == 2);
+        Assert.Equal(ModelProviderCredentialMutationKind.Disable, disableRevision.MutationKind);
+        Assert.Equal(disableOpId, disableRevision.OperationId);
+
+        var head = await db.ModelProviderCredentialHeads.AsNoTracking()
+            .SingleAsync(item => item.CredentialSlotId == identity.CredentialSlotId);
+        Assert.Equal(ModelProviderCredentialState.Disabled, head.State);
+        Assert.Equal(2, head.Revision);
+
+        var removalClaim = await db.ModelProviderRemovalClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOpId);
+        Assert.Equal(ModelProviderRemovalState.Completed, removalClaim.State);
+        Assert.Equal(ModelProviderRemovalReceiptOutcome.SlotDisabled, removalClaim.ReceiptOutcome);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalClaimGuardRejectsDirectCompletedOrUnprovenTerminalWritesUnderRuntimeRole()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var runtimeRole = $"broker_runtime_{Guid.NewGuid():N}";
+        var migrationRole = $"broker_migration_{Guid.NewGuid():N}";
+        var tableNames = new[]
+        {
+            "broker_users", "pending_authorizations", "secret_grant_heads", "secret_grant_revisions",
+            "secret_grant_operations", "OpenIddictApplications", "OpenIddictAuthorizations",
+            "OpenIddictScopes", "OpenIddictTokens", "__ef_migrations_history",
+            "runtime_grant_heads", "runtime_grant_revisions", "runtime_grant_operations",
+            "runtime_grant_operation_receipts", "copilot_connections", "copilot_connection_revisions",
+            "repo_app_authorization_transactions", "repo_app_connections", "repo_app_installations",
+            "repo_app_repository_selections", "issue_sync_grants", "issue_sync_mint_audit",
+            "model_provider_credentials", "model_provider_credential_revisions",
+            "model_provider_credential_write_claims", "model_provider_removal_claims",
+        };
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using (var setup = new NpgsqlCommand(
+            $"CREATE ROLE \"{runtimeRole}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT; " +
+            $"CREATE ROLE \"{migrationRole}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT; " +
+            $"ALTER SCHEMA identity_broker OWNER TO \"{migrationRole}\";", connection))
+            await setup.ExecuteNonQueryAsync();
+        foreach (var table in tableNames)
+        {
+            await using var owner = new NpgsqlCommand(
+                $"ALTER TABLE identity_broker.{QuoteIdentifier(table)} OWNER TO \"{migrationRole}\"", connection);
+            await owner.ExecuteNonQueryAsync();
+        }
+        Assert.True(await IdentityBrokerPostgresBootstrapCommand.ApplyRuntimeGrantsIfMigratedAsync(
+            connection, runtimeRole, migrationRole));
+
+        var providerWithSlot = "provider-slot-evidence-" + Guid.NewGuid().ToString("N");
+        var identity = Identity() with { Scope = ModelProviderCredentialScope.Platform, ProjectId = null, ProviderId = providerWithSlot };
+        await using (var setupDb = CreateDb(connectionString))
+            await Store(setupDb).RecordReferenceAsync(Record(Guid.NewGuid(), 0, identity, Ref("provider-key", 'a')));
+
+        await using (var setRole = new NpgsqlCommand($"SET ROLE \"{runtimeRole}\"", connection))
+            await setRole.ExecuteNonQueryAsync();
+        try
+        {
+            await using var directCompleted = new NpgsqlCommand("""
+                INSERT INTO identity_broker.model_provider_removal_claims (
+                    operation_id, provider_id, scope, project_id, expected_provider_revision,
+                    tenant_id, intent_fingerprint, state, receipt_outcome, claimed_at, completed_at)
+                VALUES (
+                    @op, @provider, 'Platform', NULL, 1,
+                    'tenant-1', @fp, 'Completed', 'NoSlot', now(), now())
+                """, connection);
+            directCompleted.Parameters.AddWithValue("op", Guid.NewGuid());
+            directCompleted.Parameters.AddWithValue("provider", "provider-direct-" + Guid.NewGuid().ToString("N"));
+            directCompleted.Parameters.AddWithValue("fp", new string('a', 64));
+            var directEx = await Assert.ThrowsAsync<PostgresException>(() => directCompleted.ExecuteNonQueryAsync());
+            Assert.Equal("23514", directEx.SqlState);
+
+            var pendingNoSlotOp = Guid.NewGuid();
+            await using (var insertPending = new NpgsqlCommand("""
+                INSERT INTO identity_broker.model_provider_removal_claims (
+                    operation_id, provider_id, scope, project_id, expected_provider_revision,
+                    tenant_id, intent_fingerprint, state, claimed_at)
+                VALUES (
+                    @op, @provider, 'Platform', NULL, 1,
+                    'tenant-1', @fp, 'Pending', now())
+                """, connection))
+            {
+                insertPending.Parameters.AddWithValue("op", pendingNoSlotOp);
+                insertPending.Parameters.AddWithValue("provider", providerWithSlot);
+                insertPending.Parameters.AddWithValue("fp", new string('b', 64));
+                await insertPending.ExecuteNonQueryAsync();
+            }
+
+            await using var falseNoSlot = new NpgsqlCommand("""
+                UPDATE identity_broker.model_provider_removal_claims
+                SET state = 'Completed', receipt_outcome = 'NoSlot', completed_at = now()
+                WHERE operation_id = @op
+                """, connection);
+            falseNoSlot.Parameters.AddWithValue("op", pendingNoSlotOp);
+            var noSlotEx = await Assert.ThrowsAsync<PostgresException>(() => falseNoSlot.ExecuteNonQueryAsync());
+            Assert.Equal("23514", noSlotEx.SqlState);
+
+            await using var falseSlotDisabled = new NpgsqlCommand("""
+                UPDATE identity_broker.model_provider_removal_claims
+                SET state = 'Completed', receipt_outcome = 'SlotDisabled',
+                    credential_slot_id = @slot, credential_revision = 1, completed_at = now()
+                WHERE operation_id = @op
+                """, connection);
+            falseSlotDisabled.Parameters.AddWithValue("op", pendingNoSlotOp);
+            falseSlotDisabled.Parameters.AddWithValue("slot", identity.CredentialSlotId);
+            var slotEx = await Assert.ThrowsAsync<PostgresException>(() => falseSlotDisabled.ExecuteNonQueryAsync());
+            Assert.Equal("23514", slotEx.SqlState);
+
+            var runtimeDbOptions = new DbContextOptionsBuilder<IdentityBrokerDbContext>()
+                .UseNpgsql(connection, npgsql => npgsql.MigrationsHistoryTable(
+                    "__ef_migrations_history", IdentityBrokerDbContext.Schema))
+                .Options;
+            await using var runtimeDb = new IdentityBrokerDbContext(runtimeDbOptions);
+            using var rsa = RSA.Create(2048);
+            using var certificate = new CertificateRequest(
+                "CN=removal-role-settle.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+                .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+            var handler = new RemovalDrainAndReceiptHandler((_, _) => Task.FromResult<string?>(null));
+            using var http = new HttpClient(handler);
+            var client = new BrokerModelProviderRemovalClient(
+                BrokerRunBindingAuthorityTests.CreateOptions(), certificate, http, TimeProvider.System);
+            var settlementService = new ModelProviderRemovalSettlementService(
+                runtimeDb, Store(runtimeDb), client, TimeProvider.System);
+            var intent = new ModelProviderRemovalIntent(
+                pendingNoSlotOp,
+                ModelProviderBindingScope.Platform,
+                null,
+                providerWithSlot,
+                1,
+                "tenant-1",
+                "https://issuer.example/",
+                "actor-1",
+                new string('d', 64),
+                identity.CredentialSlotId,
+                new string('b', 64));
+
+            Assert.True(await settlementService.SettleAsync(intent, CancellationToken.None));
+
+            var settledClaim = await runtimeDb.ModelProviderRemovalClaims.AsNoTracking()
+                .SingleAsync(item => item.OperationId == pendingNoSlotOp);
+            var disabledHead = await runtimeDb.ModelProviderCredentialHeads.AsNoTracking()
+                .SingleAsync(item => item.CredentialSlotId == identity.CredentialSlotId);
+            var terminalRevision = await runtimeDb.ModelProviderCredentialRevisions.AsNoTracking()
+                .SingleAsync(item => item.CredentialSlotId == identity.CredentialSlotId && item.Revision == 2);
+            Assert.Equal(ModelProviderRemovalState.Completed, settledClaim.State);
+            Assert.Equal(ModelProviderRemovalReceiptOutcome.SlotDisabled, settledClaim.ReceiptOutcome);
+            Assert.Equal(identity.CredentialSlotId, settledClaim.CredentialSlotId);
+            Assert.Equal(2, settledClaim.CredentialRevision);
+            Assert.Equal(ModelProviderCredentialState.Disabled, disabledHead.State);
+            Assert.Equal(2, disabledHead.Revision);
+            Assert.Equal(ModelProviderCredentialState.Disabled, terminalRevision.State);
+            Assert.Equal(ModelProviderCredentialMutationKind.Disable, terminalRevision.MutationKind);
+            Assert.Equal(pendingNoSlotOp, terminalRevision.OperationId);
+            Assert.Equal(ModelProviderRemovalReceiptOutcome.SlotDisabled, handler.LastReceiptOutcome);
+            Assert.Equal(identity.CredentialSlotId, handler.LastReceiptSlotId);
+            Assert.Equal(2, handler.LastReceiptRevision);
+        }
+        finally
+        {
+            await using var resetRole = new NpgsqlCommand("RESET ROLE", connection);
+            await resetRole.ExecuteNonQueryAsync();
+        }
+    }
+
+    private sealed class RemovalDrainAndReceiptHandler(
+        Func<string, JsonDocument, Task<string?>> onRequest) : HttpMessageHandler
+    {
+        public ModelProviderRemovalReceiptOutcome? LastReceiptOutcome { get; private set; }
+        public Guid? LastReceiptSlotId { get; private set; }
+        public long? LastReceiptRevision { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            using var body = JsonDocument.Parse(
+                await request.Content!.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+            var custom = await onRequest(path, body).ConfigureAwait(false);
+            if (custom is null && path.EndsWith("/receipts", StringComparison.Ordinal))
+            {
+                LastReceiptOutcome = Enum.Parse<ModelProviderRemovalReceiptOutcome>(
+                    body.RootElement.GetProperty("outcome").GetString()!, ignoreCase: true);
+                LastReceiptSlotId = body.RootElement.TryGetProperty("credentialSlotId", out var slotProp) &&
+                    slotProp.ValueKind != JsonValueKind.Null
+                    ? slotProp.GetGuid()
+                    : null;
+                LastReceiptRevision = body.RootElement.TryGetProperty("credentialRevision", out var revProp) &&
+                    revProp.ValueKind != JsonValueKind.Null
+                    ? revProp.GetInt64()
+                    : null;
+                custom = $$"""{"operationId":"{{body.RootElement.GetProperty("operationId").GetGuid():D}}","status":"complete"}""";
+            }
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(custom!, Encoding.UTF8, "application/json"),
+            };
+            response.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue
+            {
+                NoStore = true,
+            };
+            return response;
+        }
+    }
+
+    private sealed class RemovalReceiptHandler : HttpMessageHandler
+    {
+        public int Submissions { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Submissions++;
+            using var receipt = JsonDocument.Parse(
+                await request.Content!.ReadAsStringAsync(cancellationToken));
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $$"""{"operationId":"{{receipt.RootElement.GetProperty("operationId").GetGuid():D}}","status":"complete"}""",
+                    Encoding.UTF8, "application/json"),
+            };
+            response.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue
+            {
+                NoStore = true,
+            };
+            return response;
+        }
     }
 }

@@ -33,6 +33,7 @@ public sealed class IdentityBrokerDbContext : DbContext
         Set<ModelProviderCredentialRevision>();
     public DbSet<ModelProviderCredentialWriteClaim> ModelProviderCredentialWriteClaims =>
         Set<ModelProviderCredentialWriteClaim>();
+    public DbSet<ModelProviderRemovalClaim> ModelProviderRemovalClaims => Set<ModelProviderRemovalClaim>();
 
     public DbSet<RuntimeGrantHead> RuntimeGrantHeads => Set<RuntimeGrantHead>();
     public DbSet<RuntimeGrantRevision> RuntimeGrantRevisions => Set<RuntimeGrantRevision>();
@@ -60,6 +61,7 @@ public sealed class IdentityBrokerDbContext : DbContext
         RuntimeGrantModel.Configure(modelBuilder);
         ConfigureModelProviderCredentials(modelBuilder);
         ConfigureModelProviderCredentialWriteClaims(modelBuilder);
+        ConfigureModelProviderRemovalClaims(modelBuilder);
         CopilotConnectionModel.Configure(modelBuilder);
         RemoteMcpOAuthModel.Configure(modelBuilder);
 
@@ -334,7 +336,7 @@ public sealed class IdentityBrokerDbContext : DbContext
                     "(state IN ('Completed', 'Published') AND quarantined_at IS NULL AND cancelled_at IS NULL AND completed_revision IS NOT NULL AND completed_at IS NOT NULL AND " +
                     "CASE WHEN expected_revision < 9223372036854775807 THEN completed_revision = expected_revision + 1 ELSE FALSE END AND " +
                     "((state = 'Completed' AND pending_secret_version IS NULL AND expected_provider_revision IS NULL) OR (state = 'Published' AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND expected_provider_revision IS NOT NULL))) OR " +
-                    "(state = 'DisablePending' AND purpose = 'credential-disable' AND tenant IS NULL AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND completed_revision IS NULL AND completed_at IS NULL) OR " +
+                    "(state = 'DisablePending' AND purpose = 'credential-disable' AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND completed_revision IS NULL AND completed_at IS NULL) OR " +
                     "(state = 'Disabled' AND purpose = 'credential-disable' AND tenant IS NOT NULL AND quarantined_at IS NULL AND cancelled_at IS NULL AND pending_secret_version IS NOT NULL AND pending_secret_version ~ '^[0-9A-Fa-f]{32}$' AND completed_revision IS NOT NULL AND completed_at IS NOT NULL AND " +
                     "CASE WHEN expected_revision < 9223372036854775807 THEN completed_revision = expected_revision + 1 ELSE FALSE END)) AND " +
                     "((state NOT IN ('Published', 'Disabled') AND published_provider_revision IS NULL AND published_configuration_hash IS NULL AND published_at IS NULL) OR " +
@@ -386,6 +388,42 @@ public sealed class IdentityBrokerDbContext : DbContext
                 .WithMany()
                 .HasForeignKey(claim => new { claim.CredentialSlotId, claim.CompletedRevision })
                 .OnDelete(DeleteBehavior.Restrict);
+        });
+    }
+
+    private static void ConfigureModelProviderRemovalClaims(ModelBuilder modelBuilder)
+    {
+        modelBuilder.Entity<ModelProviderRemovalClaim>(entity =>
+        {
+            entity.ToTable("model_provider_removal_claims", table =>
+            {
+                table.HasCheckConstraint(
+                    "ck_model_provider_removal_claims_scope_project",
+                    "(scope = 'Platform' AND project_id IS NULL) OR (scope = 'Project' AND project_id IS NOT NULL)");
+                table.HasCheckConstraint(
+                    "ck_model_provider_removal_claims_state",
+                    "state IN ('Pending', 'Completed')");
+                table.HasCheckConstraint(
+                    "ck_model_provider_removal_claims_outcome",
+                    "(state = 'Pending' AND completed_at IS NULL AND receipt_outcome IS NULL AND credential_slot_id IS NULL AND credential_revision IS NULL) OR " +
+                    "(state = 'Completed' AND completed_at IS NOT NULL AND ((receipt_outcome = 'NoSlot' AND credential_slot_id IS NULL AND credential_revision IS NULL) OR " +
+                    "(receipt_outcome = 'SlotDisabled' AND credential_slot_id IS NOT NULL AND credential_revision > 0)))");
+            });
+            entity.HasKey(claim => claim.OperationId);
+            entity.Property(claim => claim.OperationId).HasColumnName("operation_id");
+            entity.Property(claim => claim.ProviderId).HasColumnName("provider_id").HasMaxLength(128).IsRequired();
+            entity.Property(claim => claim.Scope).HasColumnName("scope").HasConversion<string>().HasMaxLength(16);
+            entity.Property(claim => claim.ProjectId).HasColumnName("project_id").HasMaxLength(32);
+            entity.Property(claim => claim.ExpectedProviderRevision).HasColumnName("expected_provider_revision");
+            entity.Property(claim => claim.TenantId).HasColumnName("tenant_id").HasMaxLength(256).IsRequired();
+            entity.Property(claim => claim.IntentFingerprint).HasColumnName("intent_fingerprint").HasMaxLength(64).IsRequired();
+            entity.Property(claim => claim.State).HasColumnName("state").HasConversion<string>().HasMaxLength(16);
+            entity.Property(claim => claim.ReceiptOutcome).HasColumnName("receipt_outcome").HasConversion<string>().HasMaxLength(16);
+            entity.Property(claim => claim.CredentialSlotId).HasColumnName("credential_slot_id");
+            entity.Property(claim => claim.CredentialRevision).HasColumnName("credential_revision");
+            entity.Property(claim => claim.ClaimedAt).HasColumnName("claimed_at");
+            entity.Property(claim => claim.CompletedAt).HasColumnName("completed_at");
+            entity.HasIndex(claim => claim.ProviderId).IsUnique();
         });
     }
 

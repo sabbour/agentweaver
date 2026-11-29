@@ -58,7 +58,7 @@ test('P1 plan binds five service roles to the provisioned principal IDs', () => 
   assert.deepEqual(plan.services.map(item => item.schema),
     ['projects_config', 'environment', 'knowledge', 'events_sessions', 'orchestrator']);
   assert.deepEqual(plan.services.map(item => [item.ownerOnlyTables, item.ownerOnlySequences]), [
-    [['project_setup_operations'], ['platform_runtime_revisions_revision_seq']],
+    [['project_setup_operations', 'model_provider_operation_ids'], ['platform_runtime_revisions_revision_seq']],
     [[], []],
     [[], []],
     [[], []],
@@ -119,6 +119,7 @@ test('Only exact table DML is planned; history and memberships stay SELECT-only'
     ['model_provider_revisions_no_truncate', 'reject_immutable_record_mutation()', 34],
     ['model_provider_revisions_write_marker', 'mark_model_provider_write()', 7],
     ['model_provider_revisions_write_pair', 'check_model_provider_pair()', 5],
+    ['model_provider_revisions_operation_id_reservation', 'reserve_model_provider_operation_id()', 7],
   ]);
   assert.deepEqual(
     projectsConfig.tables.find(item => item.table === 'hosted_model_reasoning_catalog').privileges,
@@ -565,7 +566,7 @@ test('Initializer binds exact plan versions to compiled migrator catalogs and ap
 test('Catalog inventory includes exact source functions, tables, and lock grants without setup-table grants', () => {
   // Check exact grants as well as counts; a new table must not gain broader default privileges.
   const plan = buildP1PostgresPlan();
-  assert.equal(plan.services.flatMap(service => service.tables).length, 164);
+  assert.equal(plan.services.flatMap(service => service.tables).length, 165);
   const projectsConfig = plan.services.find(service => service.schema === 'projects_config');
   const projectPolicyBaselines = projectsConfig.tables.find(table =>
     table.table === 'native_acs_project_policy_baselines');
@@ -614,8 +615,8 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
     ['chief_of_staff_priority_links', ['SELECT', 'INSERT', 'DELETE']],
   ])
     assert.deepEqual(orchestrator.tables.find(item => item.table === table).privileges, privileges);
-  assert.deepEqual(plan.services.map(service => service.functions.length), [26, 10, 4, 4, 26]);
-  assert.equal(plan.services.flatMap(service => service.functions).length, 70);
+  assert.deepEqual(plan.services.map(service => service.functions.length), [29, 10, 4, 4, 26]);
+  assert.equal(plan.services.flatMap(service => service.functions).length, 73);
   assert.deepEqual(
     orchestrator.functions.find(item => item.signature === 'guard_terminal_cleanup_recovery()'),
     { signature: 'guard_terminal_cleanup_recovery()', execute: false });
@@ -671,7 +672,7 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
   assert.ok(plan.services.every(service =>
     service.tables.every(table => table.table !== 'project_setup_operations')));
   const projects = plan.services.find(service => service.schema === 'projects_config');
-  assert.deepEqual(projects.ownerOnlyTables, ['project_setup_operations']);
+  assert.deepEqual(projects.ownerOnlyTables, ['project_setup_operations', 'model_provider_operation_ids']);
   assert.deepEqual(projects.ownerOnlySequences, ['platform_runtime_revisions_revision_seq']);
   assert.ok(!projects.tables.some(table => projects.ownerOnlyTables.includes(table.table)));
   assert.deepEqual(plan.services.find(service => service.schema === 'environment').tables
@@ -721,6 +722,7 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
             'require_skill_admission_writer()', 'require_skill_admission_writer()',
             'guard_native_acs_project_policy_baseline_transition()',
             'guard_native_acs_project_policy_baseline_transition()',
+            'check_model_provider_pair()',
           ]
         : owner.startsWith('orchestrator/')
           ? ['close_workflow_generation_jobs_on_cancel()']

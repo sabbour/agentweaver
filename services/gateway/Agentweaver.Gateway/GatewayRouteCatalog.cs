@@ -503,6 +503,12 @@ public static class GatewayRouteCatalog
             maximumRequestBodyBytes: ModelProviderDraftSaveLimit, forwardTenantSelector: true,
             exposedResponseHeaders: ["Cache-Control"], maximumResponseBytes: ModelProviderDraftRowLimit,
             excludeFromMcp: true);
+        Add("DELETE", GatewayOwner.Projects, "/platform/byok-providers/{providerId}",
+            "/api/platform/byok-providers/{providerId}", "removePlatformByokProvider",
+            "Remove a platform BYOK provider", body: true,
+            maximumRequestBodyBytes: 8 * 1024, forwardTenantSelector: true,
+            exposedResponseHeaders: ["Cache-Control"], maximumResponseBytes: 8 * 1024,
+            excludeFromMcp: true);
         Add("POST", GatewayOwner.Projects, "/platform/byok-providers/{providerId}/activate",
             "/api/platform/byok-providers/{providerId}/activate", "activatePlatformByokProviderDraft",
             "Activate a platform BYOK provider for new runs", body: true,
@@ -536,6 +542,12 @@ public static class GatewayRouteCatalog
             "Update a project BYOK provider draft", body: true,
             maximumRequestBodyBytes: ModelProviderDraftSaveLimit, forwardTenantSelector: true,
             exposedResponseHeaders: ["Cache-Control"], maximumResponseBytes: ModelProviderDraftRowLimit,
+            excludeFromMcp: true);
+        Add("DELETE", GatewayOwner.Projects, "/projects/{projectId}/byok-providers/{providerId}",
+            "/api/projects/{projectId}/byok-providers/{providerId}", "removeProjectByokProvider",
+            "Remove a project BYOK provider", body: true,
+            maximumRequestBodyBytes: 8 * 1024, forwardTenantSelector: true,
+            exposedResponseHeaders: ["Cache-Control"], maximumResponseBytes: 8 * 1024,
             excludeFromMcp: true);
         const long ModelProviderCredentialPutLimit = 16 * 1024;
         const long ModelProviderCredentialDeleteLimit = 8 * 1024;

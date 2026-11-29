@@ -119,6 +119,8 @@ internal sealed class ModelProviderCredentialStore(
                 .ConfigureAwait(false);
             await LockCredentialWriteAsync(claim.ProviderId, claim.CredentialSlotId, claim.OperationId, cancellationToken)
                 .ConfigureAwait(false);
+            await RejectRemovedProviderAsync(
+                claim.ProviderId, claim.OperationId, cancellationToken).ConfigureAwait(false);
             if (await db.ModelProviderCredentialRevisions.AsNoTracking()
                     .AnyAsync(row => row.OperationId == claim.OperationId, cancellationToken)
                     .ConfigureAwait(false))
@@ -232,6 +234,8 @@ internal sealed class ModelProviderCredentialStore(
                 .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
                 .ConfigureAwait(false);
             await LockCredentialWriteAsync(request.ProviderId, request.CredentialSlotId, request.OperationId, cancellationToken).ConfigureAwait(false);
+            await RejectRemovedProviderAsync(
+                request.ProviderId, request.OperationId, cancellationToken).ConfigureAwait(false);
             if (await db.ModelProviderCredentialRevisions.AsNoTracking()
                     .AnyAsync(row => row.OperationId == request.OperationId, cancellationToken)
                     .ConfigureAwait(false))
@@ -822,6 +826,8 @@ internal sealed class ModelProviderCredentialStore(
                 .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
                 .ConfigureAwait(false);
             await LockCredentialWriteAsync(request.ProviderId, request.CredentialSlotId, request.OperationId, cancellationToken).ConfigureAwait(false);
+            await RejectRemovedProviderAsync(
+                request.ProviderId, request.OperationId, cancellationToken).ConfigureAwait(false);
             if (await db.ModelProviderCredentialRevisions.AsNoTracking()
                     .AnyAsync(row => row.OperationId == request.OperationId, cancellationToken)
                     .ConfigureAwait(false))
@@ -1025,6 +1031,24 @@ internal sealed class ModelProviderCredentialStore(
             reference, cancellationToken);
     }
 
+    private async Task RejectRemovedProviderAsync(
+        string providerId, Guid operationId, CancellationToken cancellationToken)
+    {
+        var connection = db.Database.GetDbConnection();
+        if (connection.State != ConnectionState.Open)
+            await db.Database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var existsCommand = connection.CreateCommand();
+        existsCommand.CommandText = "SELECT to_regclass('identity_broker.model_provider_removal_claims') IS NOT NULL";
+        if (db.Database.CurrentTransaction is { } tx)
+            existsCommand.Transaction = tx.GetDbTransaction();
+        if (await existsCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
+            return;
+
+        if (await db.ModelProviderRemovalClaims.AsNoTracking().AnyAsync(item =>
+                item.ProviderId == providerId, cancellationToken).ConfigureAwait(false))
+            throw ModelProviderCredentialException.Conflict();
+    }
+
     internal async Task<ModelProviderCredentialReference> DisableAsync(
         DisableModelProviderCredential request,
         CancellationToken cancellationToken = default)
@@ -1050,6 +1074,10 @@ internal sealed class ModelProviderCredentialStore(
                 .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
                 .ConfigureAwait(false);
             await LockCredentialWriteAsync(request.ProviderId, request.CredentialSlotId, request.OperationId, cancellationToken).ConfigureAwait(false);
+            if (await db.ModelProviderRemovalClaims.AsNoTracking().AnyAsync(item =>
+                    item.ProviderId == request.ProviderId &&
+                    item.OperationId != request.OperationId, cancellationToken).ConfigureAwait(false))
+                throw ModelProviderCredentialException.Conflict();
             if (await db.ModelProviderCredentialRevisions.AsNoTracking()
                     .AnyAsync(row => row.OperationId == request.OperationId, cancellationToken)
                     .ConfigureAwait(false) ||
@@ -1146,6 +1174,8 @@ internal sealed class ModelProviderCredentialStore(
             string.IsNullOrWhiteSpace(request.ActorId) ||
             string.IsNullOrWhiteSpace(request.Issuer))
             throw ModelProviderCredentialException.InvalidRequest();
+        if (request.Tenant is not null)
+            ValidateOpaque(request.Tenant, 256);
 
         var fingerprint = Fingerprint(new DisableClaimFingerprint(
             "disable-v2-claim",
@@ -1165,6 +1195,8 @@ internal sealed class ModelProviderCredentialStore(
                 .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
                 .ConfigureAwait(false);
             await LockProviderWriteAsync(request.ProviderId, cancellationToken).ConfigureAwait(false);
+            await RejectRemovedProviderAsync(
+                request.ProviderId, request.OperationId, cancellationToken).ConfigureAwait(false);
 
             var existingClaim = await db.ModelProviderCredentialWriteClaims.AsNoTracking()
                 .SingleOrDefaultAsync(row => row.OperationId == request.OperationId, cancellationToken)
@@ -1249,7 +1281,7 @@ internal sealed class ModelProviderCredentialStore(
                 ExpectedProviderRevision = request.ExpectedProviderRevision,
                 Purpose = "credential-disable",
                 Issuer = request.Issuer,
-                Tenant = null,
+                Tenant = request.Tenant,
                 PreflightId = request.PreflightId,
             });
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);

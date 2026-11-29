@@ -1,0 +1,1042 @@
+using System.Net;
+using System.Security.Claims;
+using System.Text;
+using System.Text.Json;
+using Agentweaver.Abstractions;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Connections.Features;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Xunit;
+
+namespace Agentweaver.Projects.Config.Tests;
+
+public sealed partial class ProjectsConfigPostgresTests
+{
+    [Fact]
+    public async Task ProviderRemovalReplaysOriginalRevisionAndFinalizesOnce()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-tenant-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "removal-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var draftService = new ModelProviderDraftService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var providerId = "removal-provider-" + suffix;
+        await draftService.SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Removal provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+        var operationId = Guid.NewGuid();
+        var request = new RemoveModelProviderRequest(operationId, 1);
+
+        var accepted = await removalService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            request, CancellationToken.None);
+        var replay = await removalService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            request, CancellationToken.None);
+
+        Assert.Equal("pending", accepted.Status);
+        Assert.Equal("pending", replay.Status);
+        Assert.Single(await db.ModelProviderRemovals
+            .Where(item => item.ProviderId == providerId)
+            .ToArrayAsync());
+        var removal = await db.ModelProviderRemovals.AsNoTracking()
+            .SingleAsync(item => item.ProviderId == providerId);
+        var receipt = new ModelProviderRemovalReceipt(
+            operationId, ModelProviderBindingScope.Platform, null, providerId, 1,
+            removal.IntentFingerprint, tenantId,
+            ModelProviderRemovalReceiptOutcome.NoSlot, null, null);
+
+        var completed = await removalService.FinalizeAsync(receipt, CancellationToken.None);
+        var completedReplay = await removalService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            request, CancellationToken.None);
+        var head = await db.ModelProviderDrafts.AsNoTracking().SingleAsync(item =>
+            item.ProviderId == providerId);
+        var terminal = await db.ModelProviderDraftRevisions.AsNoTracking().SingleAsync(item =>
+            item.ProviderId == providerId && item.ProviderRevision == 2);
+
+        Assert.Equal("complete", completed.Status);
+        Assert.Equal("complete", completedReplay.Status);
+        Assert.Equal(ModelProviderDraftState.Disabled, head.State);
+        Assert.Equal(2, head.CurrentRevision);
+        Assert.Null(terminal.CredentialVersion);
+        Assert.Null(terminal.RateCardPinJson);
+        await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalService.RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                request with { OperationId = Guid.NewGuid() }, CancellationToken.None));
+        await db.RoleAssignments
+            .Where(item => item.MembershipId == caller.MembershipId)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.State, ProjectAuthorityRecordState.Revoked)
+                .SetProperty(item => item.Revision, item => item.Revision + 1),
+                CancellationToken.None);
+        await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            removalService.RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                request, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RemovalOperationIdIsUniqueAcrossProviders()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-unique-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "removal-unique-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var draftService = new ModelProviderDraftService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var providerA = "removal-a-" + suffix;
+        var providerB = "removal-b-" + suffix;
+        foreach (var provider in new[] { providerA, providerB })
+            await draftService.SaveAsync(
+                caller, ModelProviderBindingScope.Platform, null, provider,
+                new SaveModelProviderDraftRequest(
+                    Guid.NewGuid(), 0, "Removal " + provider, "openai",
+                    "https://api.openai.com/v1", "gpt-5"),
+                CancellationToken.None);
+        var operationId = Guid.NewGuid();
+
+        _ = await removalService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerA,
+            new(operationId, 1), CancellationToken.None);
+        var error = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalService.RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerB,
+                new(operationId, 1), CancellationToken.None));
+
+        Assert.Equal(409, error.StatusCode);
+        Assert.Single(await db.ModelProviderRemovals.AsNoTracking().Where(item =>
+            item.OperationId == operationId).ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task RemovalCannotReuseMetadataOperationId()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-reserve-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "removal-reserve-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var draftService = new ModelProviderDraftService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var operationId = Guid.NewGuid();
+        var providerId = "removal-reserve-" + suffix;
+        await draftService.SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                operationId, 0, "Reserved operation", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var error = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalService.RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                new(operationId, 1), CancellationToken.None));
+
+        Assert.Equal(409, error.StatusCode);
+        Assert.False(await db.ModelProviderRemovals.AsNoTracking().AnyAsync(item =>
+            item.OperationId == operationId));
+    }
+
+    [Fact]
+    public async Task PendingRemovalRejectsNewCredentialPreflight()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-preflight-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "removal-preflight-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var providerId = "removal-preflight-provider-" + suffix;
+        var drafts = new ModelProviderDraftService(db, TimeProvider.System);
+        await drafts.SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Pending provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+        var removals = new ModelProviderRemovalService(db, TimeProvider.System);
+        await removals.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new(Guid.NewGuid(), 1), CancellationToken.None);
+        var operationId = Guid.NewGuid();
+
+        var error = await Assert.ThrowsAsync<ModelProviderCredentialPublicationV2Exception>(() =>
+            new ModelProviderCredentialPublicationV2Service(db, TimeProvider.System).PreflightAsync(
+                new ModelProviderCredentialPublicationPreflightRequest(
+                    operationId, ModelProviderBindingScope.Platform, null, providerId,
+                    caller.Issuer, caller.ActorId, tenantId, null, null, "draft-snapshot"),
+                CancellationToken.None));
+
+        Assert.Equal("provider_removal_pending", error.Code);
+        Assert.Empty(await db.ModelProviderCredentialPreflights.AsNoTracking().Where(item =>
+            item.OperationId == operationId).ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task RemovingActivePlatformProviderRestoresHostedFallbackInAcceptance()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var service = new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-default-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "removal-default-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var initial = await service.UpdatePlatformRuntimeDefaultsAsync(
+            caller, 0, PlatformDefaults(), CancellationToken.None);
+        var providerId = "removal-default-provider-" + suffix;
+        var provider = await SeedAvailablePlatformByokProviderAsync(this, db, caller, providerId);
+        var activated = await service.ActivatePlatformModelProviderAsync(
+            caller, providerId, initial.Revision, provider.ProviderRevision,
+            CancellationToken.None);
+
+        var removal = await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new(Guid.NewGuid(), provider.ProviderRevision), CancellationToken.None);
+        var after = await service.GetPlatformRuntimeDefaultsAsync(caller, CancellationToken.None);
+
+        Assert.Equal("pending", removal.Status);
+        Assert.Equal(activated.SettingsRevision + 1, after.Revision);
+        Assert.Equal(PlatformModelDefaultSwitchMode.ExplicitHosted,
+            after.Defaults!.ModelDefaultSwitch.Mode);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalAndReplayRequireExactProjectBinding()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-bind-" + suffix;
+        var ownerSubject = "removal-bind-owner-" + suffix;
+        var tenantAdmin = await SeedCallerAsync(
+            db, authority, ownerSubject, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Tenant,
+            tenantId,
+            ProjectAuthorityRole.TenantAdmin);
+        var project = await new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System)
+            .CreateProjectAsync(tenantAdmin, "Binding test", CancellationToken.None);
+        var unboundOwner = await ResolveCallerAsync(
+            db, ownerSubject, tenantId, ["api.read", "projects.admin"]);
+        var boundOwner = await ResolveCallerAsync(
+            db, ownerSubject, tenantId, ["api.read", "projects.admin"],
+            boundProjectId: project.ProjectId);
+        var providerId = "removal-bind-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Bound provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+        var removals = new ModelProviderRemovalService(db, TimeProvider.System);
+        var request = new RemoveModelProviderRequest(Guid.NewGuid(), 1);
+
+        var removeForbidden = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            removals.RemoveAsync(
+                unboundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+                request, CancellationToken.None));
+        Assert.Equal(403, removeForbidden.StatusCode);
+
+        var accepted = await removals.RemoveAsync(
+            boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            request, CancellationToken.None);
+        Assert.Equal("pending", accepted.Status);
+
+        var replayForbidden = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            removals.ReplayAsync(
+                unboundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+                request, CancellationToken.None));
+        Assert.Equal(403, replayForbidden.StatusCode);
+
+        var replayAllowed = await removals.ReplayAsync(
+            boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            request, CancellationToken.None);
+        Assert.Equal("pending", replayAllowed.Status);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalAcceptanceSwitchDefaultsOffWhilePreservingReplayAndPrivateRoutes()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-switch-" + suffix;
+        var subject = "removal-switch-admin-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, subject, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var providerId = "removal-switch-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Switch provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var existingOp = Guid.NewGuid();
+        var existingRequest = new RemoveModelProviderRequest(existingOp, 1);
+        await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            existingRequest, CancellationToken.None);
+
+        using var host = await new HostBuilder()
+            .ConfigureWebHost(web =>
+            {
+                web.UseTestServer();
+                web.ConfigureAppConfiguration(config =>
+                    config.AddInMemoryCollection(new Dictionary<string, string?>()));
+                web.ConfigureServices(services =>
+                {
+                    services.AddRouting();
+                    services.AddAuthentication(ProjectSummaryTestAuthenticationHandler.SchemeName)
+                        .AddScheme<AuthenticationSchemeOptions, ProjectSummaryTestAuthenticationHandler>(
+                            ProjectSummaryTestAuthenticationHandler.SchemeName, _ => { });
+                    services.AddAuthorization(options =>
+                    {
+                        options.AddPolicy(
+                            ProjectAuthorizationOwner.BrokerRunBindingAuthorizationPolicy,
+                            policy => policy.RequireAuthenticatedUser());
+                        options.AddPolicy(
+                            ProjectAuthorizationOwner.BrokerCredentialPublicationAuthorizationPolicy,
+                            policy => policy.RequireAuthenticatedUser());
+                    });
+                    services.AddDbContextFactory<ProjectsConfigDbContext>(options => options.UseNpgsql(
+                        fixture.DataSource,
+                        npgsql => npgsql.MigrationsHistoryTable(
+                            "__ef_migrations_history", ProjectsConfigDbContext.Schema)));
+                    services.AddSingleton(TimeProvider.System);
+                    services.AddSingleton(new ProjectsConfigIdentityOptions(TestIssuer));
+                    services.AddScoped<ProjectAuthorizationOwner>();
+                    services.AddScoped<ModelProviderRemovalService>();
+                });
+                web.Configure(app =>
+                {
+                    app.UseRouting();
+                    app.UseAuthentication();
+                    app.UseAuthorization();
+                    app.UseEndpoints(endpoints => endpoints.MapModelProviderRemovalEndpoints(privateEnabled: true));
+                });
+            })
+            .StartAsync();
+
+        using var client = host.GetTestClient();
+
+        HttpRequestMessage DeleteRequest(Guid operationId)
+        {
+            var message = new HttpRequestMessage(
+                HttpMethod.Delete, $"/api/platform/byok-providers/{providerId}")
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new { operationId, expectedRevision = 1 }),
+                    Encoding.UTF8, "application/json"),
+            };
+            message.Headers.Add("X-Test-Subject", subject);
+            message.Headers.Add("X-Test-Scope", "api.read projects.admin");
+            message.Headers.Add(ProjectAuthorizationOwner.TenantSelectorHeader, tenantId);
+            return message;
+        }
+
+        using (var newReq = DeleteRequest(Guid.NewGuid()))
+        using (var newResp = await client.SendAsync(newReq))
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, newResp.StatusCode);
+            var body = await newResp.Content.ReadAsStringAsync();
+            Assert.Contains("provider_removal_unavailable", body, StringComparison.Ordinal);
+        }
+
+        using (var replayReq = DeleteRequest(existingOp))
+        using (var replayResp = await client.SendAsync(replayReq))
+        {
+            Assert.Equal(HttpStatusCode.Accepted, replayResp.StatusCode);
+        }
+
+        var internalReq = new HttpRequestMessage(
+            HttpMethod.Post, ModelProviderRemovalEndpoints.BaseRoute + "/pending")
+        {
+            Content = new StringContent("""{"pageSize":10}""", Encoding.UTF8, "application/json"),
+        };
+        using (var internalResp = await client.SendAsync(internalReq))
+        {
+            Assert.NotEqual(HttpStatusCode.NotFound, internalResp.StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task PreflightRejectsRetryOfPreviousOperationIdWhenRemovalIsPending()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-preflight-retry-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "removal-preflight-retry-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var providerId = "removal-preflight-retry-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Preflight retry provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var pubService = new ModelProviderCredentialPublicationV2Service(db, TimeProvider.System);
+        var operationId = Guid.NewGuid();
+        var preflightRequest = new ModelProviderCredentialPublicationPreflightRequest(
+            operationId, ModelProviderBindingScope.Platform, null, providerId,
+            caller.Issuer, caller.ActorId, tenantId, null, null, "draft-snapshot");
+        var firstPreflight = await pubService.PreflightAsync(preflightRequest, CancellationToken.None);
+        Assert.NotEqual(Guid.Empty, firstPreflight.PreflightId);
+
+        await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new(Guid.NewGuid(), 1), CancellationToken.None);
+
+        var error = await Assert.ThrowsAsync<ModelProviderCredentialPublicationV2Exception>(() =>
+            pubService.PreflightAsync(preflightRequest, CancellationToken.None));
+        Assert.Equal("provider_removal_pending", error.Code);
+        Assert.Single(await db.ModelProviderCredentialPreflights.AsNoTracking()
+            .Where(item => item.OperationId == operationId).ToArrayAsync());
+
+        var read = await pubService.ReadOperationAsync(
+            new ModelProviderCredentialOperationReadRequest(
+                operationId, ModelProviderBindingScope.Platform, null, providerId,
+                caller.Issuer, caller.ActorId, tenantId, null, null),
+            CancellationToken.None);
+        Assert.Equal(tenantId, read.ResolvedTenant);
+    }
+
+    [Fact]
+    public async Task FinalizeRejectsUnknownReceiptOutcomeBeforeDatabaseCall()
+    {
+        await using var db = CreateDbContext();
+        var service = new ModelProviderRemovalService(db, TimeProvider.System);
+        var receipt = new ModelProviderRemovalReceipt(
+            Guid.NewGuid(),
+            ModelProviderBindingScope.Platform,
+            null,
+            "missing-provider",
+            1,
+            new string('a', 64),
+            "tenant-1",
+            (ModelProviderRemovalReceiptOutcome)999,
+            Guid.NewGuid(),
+            1);
+
+        Assert.False(receipt.IsValid);
+        var error = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            service.FinalizeAsync(receipt, CancellationToken.None));
+        Assert.Equal(400, error.StatusCode);
+        Assert.Equal("model_provider_removal_receipt_invalid", error.Code);
+    }
+
+    [Fact]
+    public async Task DrainCredentialClaimSeparatesRemoverTenantFromClaimTenant()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var writerTenant = "writer-tenant-" + suffix;
+        var adminTenant = "admin-tenant-" + suffix;
+        var writerSubject = "writer-owner-" + suffix;
+        var adminSubject = "platform-admin-" + suffix;
+
+        var tenantAdmin = await SeedCallerAsync(
+            db, authority, writerSubject, writerTenant,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Tenant,
+            writerTenant,
+            ProjectAuthorityRole.TenantAdmin);
+        var project = await new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System)
+            .CreateProjectAsync(tenantAdmin, "Cross-tenant drain", CancellationToken.None);
+        var boundWriter = await ResolveCallerAsync(
+            db, writerSubject, writerTenant, ["api.read", "projects.admin"],
+            boundProjectId: project.ProjectId);
+        _ = await SeedCallerAsync(
+            db, authority, adminSubject, adminTenant,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var platformAdmin = await ResolveCallerAsync(
+            db, adminSubject, adminTenant, ["api.read", "projects.admin"],
+            boundProjectId: project.ProjectId);
+
+        var providerId = "cross-tenant-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            boundWriter, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Cross tenant provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var credOpId = Guid.NewGuid();
+        var preflight = await new ModelProviderCredentialPublicationV2Service(db, TimeProvider.System)
+            .PreflightAsync(
+                new ModelProviderCredentialPublicationPreflightRequest(
+                    credOpId, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+                    boundWriter.Issuer, boundWriter.ActorId, writerTenant, null, project.ProjectId, "draft-snapshot"),
+                CancellationToken.None);
+
+        var removalOpId = Guid.NewGuid();
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        await removalService.RemoveAsync(
+            platformAdmin, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            new(removalOpId, 1), CancellationToken.None);
+        var removal = await db.ModelProviderRemovals.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOpId);
+
+        var wrongRemovalTenant = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalService.DrainCredentialClaimAsync(
+                new DrainModelProviderRemovalCredentialClaimRequest(
+                    removalOpId, removal.IntentFingerprint, credOpId,
+                    ModelProviderBindingScope.Project, project.ProjectId, providerId,
+                    boundWriter.Issuer, boundWriter.ActorId, writerTenant,
+                    Guid.NewGuid(), 1, 1, preflight.PreflightId, "draft-snapshot",
+                    writerTenant),
+                CancellationToken.None));
+        Assert.Equal(409, wrongRemovalTenant.StatusCode);
+
+        var drained = await removalService.DrainCredentialClaimAsync(
+            new DrainModelProviderRemovalCredentialClaimRequest(
+                removalOpId, removal.IntentFingerprint, credOpId,
+                ModelProviderBindingScope.Project, project.ProjectId, providerId,
+                boundWriter.Issuer, boundWriter.ActorId, writerTenant,
+                Guid.NewGuid(), 1, 1, preflight.PreflightId, "draft-snapshot",
+                adminTenant),
+            CancellationToken.None);
+
+        Assert.Equal("cancelled", drained.Outcome);
+        Assert.Equal(writerTenant, drained.ResolvedTenant);
+        var cancelOp = await db.ModelProviderCredentialOperations.AsNoTracking()
+            .SingleAsync(item => item.OperationId == credOpId);
+        Assert.Equal(writerTenant, cancelOp.OriginalTenant);
+    }
+
+    [Fact]
+    public async Task ProviderRemovalAndReplaySucceedUnderRestrictedRuntimeRoleAndRejectIncompleteReceipt()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-role-" + suffix;
+        var subject = "removal-role-owner-" + suffix;
+        var tenantAdmin = await SeedCallerAsync(
+            db, authority, subject, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Tenant,
+            tenantId,
+            ProjectAuthorityRole.TenantAdmin);
+        var project = await new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System)
+            .CreateProjectAsync(tenantAdmin, "Restricted role removal", CancellationToken.None);
+        var boundOwner = await ResolveCallerAsync(
+            db, subject, tenantId, ["api.read", "projects.admin"],
+            boundProjectId: project.ProjectId);
+        var providerId = "removal-role-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Role provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var operationId = Guid.NewGuid();
+        var request = new RemoveModelProviderRequest(operationId, 1);
+
+        await using var runtimeDb = CreateDbContext();
+        await runtimeDb.Database.OpenConnectionAsync();
+        try
+        {
+            await runtimeDb.Database.ExecuteSqlRawAsync(
+                """SET ROLE "agentweaver-id-projects-config";""");
+            var runtimeRemovals = new ModelProviderRemovalService(runtimeDb, TimeProvider.System);
+            var accepted = await runtimeRemovals.RemoveAsync(
+                boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+                request, CancellationToken.None);
+            Assert.Equal("pending", accepted.Status);
+
+            var replayed = await runtimeRemovals.ReplayAsync(
+                boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+                request, CancellationToken.None);
+            Assert.Equal("pending", replayed.Status);
+
+            var nullOutcomeEx = await Assert.ThrowsAsync<Npgsql.PostgresException>(() =>
+                runtimeDb.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE projects_config.model_provider_removals
+                    SET state = 'Completed', completed_at = now(), receipt_outcome = NULL
+                    WHERE operation_id = {operationId}
+                    """));
+            Assert.Equal("23514", nullOutcomeEx.SqlState);
+
+            var ledgerOnlyEx = await Assert.ThrowsAsync<Npgsql.PostgresException>(() =>
+                runtimeDb.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE projects_config.model_provider_removals
+                    SET state = 'Completed', completed_at = now(), receipt_outcome = 'NoSlot'
+                    WHERE operation_id = {operationId}
+                    """));
+            Assert.Equal("23514", ledgerOnlyEx.SqlState);
+            Assert.Equal("ck_model_provider_removal_completion", ledgerOnlyEx.ConstraintName);
+
+            var stillPending = await runtimeDb.ModelProviderRemovals.AsNoTracking()
+                .SingleAsync(item => item.OperationId == operationId);
+            Assert.Equal(ModelProviderRemovalState.Pending, stillPending.State);
+
+            var receipt = new ModelProviderRemovalReceipt(
+                operationId, ModelProviderBindingScope.Project, project.ProjectId, providerId, 1,
+                stillPending.IntentFingerprint, tenantId,
+                ModelProviderRemovalReceiptOutcome.NoSlot, null, null);
+            var completed = await runtimeRemovals.FinalizeAsync(receipt, CancellationToken.None);
+            Assert.Equal("complete", completed.Status);
+
+            var completedLedger = await runtimeDb.ModelProviderRemovals.AsNoTracking()
+                .SingleAsync(item => item.OperationId == operationId);
+            var disabledHead = await runtimeDb.ModelProviderDrafts.AsNoTracking()
+                .SingleAsync(item => item.ProviderId == providerId);
+            var terminalRevision = await runtimeDb.ModelProviderDraftRevisions.AsNoTracking()
+                .SingleAsync(item => item.ProviderId == providerId && item.ProviderRevision == 2);
+            Assert.Equal(ModelProviderRemovalState.Completed, completedLedger.State);
+            Assert.Equal(ModelProviderRemovalReceiptOutcome.NoSlot, completedLedger.ReceiptOutcome);
+            Assert.NotNull(completedLedger.CompletedAt);
+            Assert.Equal(ModelProviderDraftState.Disabled, disabledHead.State);
+            Assert.Equal(2, disabledHead.CurrentRevision);
+            Assert.Equal(2, terminalRevision.ProviderRevision);
+            Assert.Equal(operationId, terminalRevision.OperationId);
+            Assert.Equal(stillPending.IntentFingerprint, terminalRevision.RequestFingerprint);
+            Assert.Null(terminalRevision.CredentialVersion);
+            Assert.Null(terminalRevision.RateCardPinJson);
+        }
+        finally
+        {
+            await runtimeDb.Database.ExecuteSqlRawAsync("RESET ROLE;");
+        }
+    }
+
+    [Fact]
+    public async Task DrainCredentialClaimSupportsNoPreflightPublicationAndRejectsMismatchedOrAmbiguousClaims()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "drain-nopreflight-" + suffix;
+        var subject = "drain-nopreflight-admin-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, subject, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var providerId = "drain-nopreflight-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "No preflight provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var removalOpId = Guid.NewGuid();
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        await removalService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new(removalOpId, 1), CancellationToken.None);
+        var removal = await db.ModelProviderRemovals.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOpId);
+
+        var slotId = Guid.NewGuid();
+        var noPreflightOpId = Guid.NewGuid();
+        var drained = await removalService.DrainCredentialClaimAsync(
+            new DrainModelProviderRemovalCredentialClaimRequest(
+                removalOpId, removal.IntentFingerprint, noPreflightOpId,
+                ModelProviderBindingScope.Platform, null, providerId,
+                caller.Issuer, caller.ActorId, tenantId,
+                slotId, 0, 1, null, null, tenantId),
+            CancellationToken.None);
+        Assert.Equal("cancelled", drained.Outcome);
+
+        var wrongRev = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalService.DrainCredentialClaimAsync(
+                new DrainModelProviderRemovalCredentialClaimRequest(
+                    removalOpId, removal.IntentFingerprint, Guid.NewGuid(),
+                    ModelProviderBindingScope.Platform, null, providerId,
+                    caller.Issuer, caller.ActorId, tenantId,
+                    slotId, 0, 2, null, null, tenantId),
+                CancellationToken.None));
+        Assert.Equal(409, wrongRev.StatusCode);
+
+        var ambiguous = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalService.DrainCredentialClaimAsync(
+                new DrainModelProviderRemovalCredentialClaimRequest(
+                    removalOpId, removal.IntentFingerprint, Guid.NewGuid(),
+                    ModelProviderBindingScope.Platform, null, providerId,
+                    caller.Issuer, caller.ActorId, tenantId,
+                    slotId, 0, null, null, null, tenantId),
+                CancellationToken.None));
+        Assert.Equal("model_provider_credential_claim_unresolved", ambiguous.Code);
+    }
+
+    [Fact]
+    public async Task FeatureOffReplayPreserves409FingerprintMismatchAnd404ArchivedProject()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-off-" + suffix;
+        var subject = "removal-off-owner-" + suffix;
+        var tenantAdmin = await SeedCallerAsync(
+            db, authority, subject, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Tenant,
+            tenantId,
+            ProjectAuthorityRole.TenantAdmin);
+        var projectsService = new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System);
+        var project = await projectsService.CreateProjectAsync(
+            tenantAdmin, "Feature off replay", CancellationToken.None);
+        var boundOwner = await ResolveCallerAsync(
+            db, subject, tenantId, ["api.read", "projects.admin"],
+            boundProjectId: project.ProjectId);
+        var providerId = "removal-off-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Feature off provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var existingOp = Guid.NewGuid();
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        await removalService.RemoveAsync(
+            boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            new(existingOp, 1), CancellationToken.None);
+
+        using var host = await new HostBuilder()
+            .ConfigureWebHost(web =>
+            {
+                web.UseTestServer();
+                web.ConfigureAppConfiguration(config =>
+                    config.AddInMemoryCollection(new Dictionary<string, string?>()));
+                web.ConfigureServices(services =>
+                {
+                    services.AddRouting();
+                    services.AddAuthentication(ProjectSummaryTestAuthenticationHandler.SchemeName)
+                        .AddScheme<AuthenticationSchemeOptions, ProjectSummaryTestAuthenticationHandler>(
+                            ProjectSummaryTestAuthenticationHandler.SchemeName, _ => { });
+                    services.AddAuthorization(options =>
+                    {
+                        options.AddPolicy(
+                            ProjectAuthorizationOwner.BrokerRunBindingAuthorizationPolicy,
+                            policy => policy.RequireAuthenticatedUser());
+                        options.AddPolicy(
+                            ProjectAuthorizationOwner.BrokerCredentialPublicationAuthorizationPolicy,
+                            policy => policy.RequireAuthenticatedUser());
+                    });
+                    services.AddDbContextFactory<ProjectsConfigDbContext>(options => options.UseNpgsql(
+                        fixture.DataSource,
+                        npgsql => npgsql.MigrationsHistoryTable(
+                            "__ef_migrations_history", ProjectsConfigDbContext.Schema)));
+                    services.AddSingleton(TimeProvider.System);
+                    services.AddSingleton(new ProjectsConfigIdentityOptions(TestIssuer));
+                    services.AddScoped<ProjectAuthorizationOwner>();
+                    services.AddScoped<ModelProviderRemovalService>();
+                });
+                web.Configure(app =>
+                {
+                    app.UseRouting();
+                    app.UseAuthentication();
+                    app.UseAuthorization();
+                    app.UseEndpoints(endpoints => endpoints.MapModelProviderRemovalEndpoints(privateEnabled: true));
+                });
+            })
+            .StartAsync();
+
+        using var client = host.GetTestClient();
+        HttpRequestMessage DeleteProjectRequest(Guid operationId, long expectedRevision)
+        {
+            var message = new HttpRequestMessage(
+                HttpMethod.Delete, $"/api/projects/{project.ProjectId}/byok-providers/{providerId}")
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new { operationId, expectedRevision }),
+                    Encoding.UTF8, "application/json"),
+            };
+            message.Headers.Add("X-Test-Subject", subject);
+            message.Headers.Add("X-Test-Scope", "api.read projects.admin");
+            message.Headers.Add(ProjectAuthorizationOwner.TenantSelectorHeader, tenantId);
+            message.Headers.Add("X-Test-Bound-Project", project.ProjectId);
+            return message;
+        }
+
+        using (var mismatchReq = DeleteProjectRequest(existingOp, 2))
+        using (var mismatchResp = await client.SendAsync(mismatchReq))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, mismatchResp.StatusCode);
+        }
+
+        await projectsService.UpdateProjectAsync(
+            tenantAdmin, project.ProjectId, project.Revision, project.Name,
+            ProjectLifecycleState.Archived, CancellationToken.None);
+
+        using (var archivedReq = DeleteProjectRequest(existingOp, 1))
+        using (var archivedResp = await client.SendAsync(archivedReq))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, archivedResp.StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task RemovalAndReplayReturnConflictOnAuthorityLockNotAvailable()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "removal-lock-" + suffix;
+        var subject = "removal-lock-admin-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, subject, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var providerId = "removal-lock-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Lock provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var replayOp = Guid.NewGuid();
+        var replayRequest = new RemoveModelProviderRequest(replayOp, 1);
+        await removalService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            replayRequest, CancellationToken.None);
+
+        await using var lockConn = await fixture.DataSource.OpenConnectionAsync();
+        await using var lockTx = await lockConn.BeginTransactionAsync();
+        await using (var lockCmd = new Npgsql.NpgsqlCommand(
+            "SELECT membership_id FROM projects_config.tenant_memberships WHERE membership_id = @id FOR UPDATE",
+            lockConn, lockTx))
+        {
+            lockCmd.Parameters.AddWithValue("id", caller.MembershipId);
+            Assert.NotNull(await lockCmd.ExecuteScalarAsync());
+        }
+
+        var removeConflict = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalService.RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                new(Guid.NewGuid(), 1), CancellationToken.None));
+        Assert.Equal(409, removeConflict.StatusCode);
+        Assert.Equal("model_provider_draft_conflict", removeConflict.Code);
+
+        var replayConflict = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalService.ReplayAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                replayRequest, CancellationToken.None));
+        Assert.Equal(409, replayConflict.StatusCode);
+        Assert.Equal("model_provider_draft_conflict", replayConflict.Code);
+
+        await lockTx.RollbackAsync();
+
+        await db.TenantMemberships
+            .Where(item => item.MembershipId == caller.MembershipId)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.State, ProjectAuthorityRecordState.Revoked)
+                .SetProperty(item => item.Revision, item => item.Revision + 1));
+
+        var forbidden = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            removalService.ReplayAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                replayRequest, CancellationToken.None));
+        Assert.Equal(403, forbidden.StatusCode);
+    }
+
+    [Fact]
+    public async Task PrivateBrokerRemovalRoutesEnforceExactConfiguredHost()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "host-check-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "host-check-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var providerId = "host-check-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Host check provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+        var operationId = Guid.NewGuid();
+        await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new(operationId, 1), CancellationToken.None);
+        var removal = await db.ModelProviderRemovals.AsNoTracking()
+            .SingleAsync(item => item.OperationId == operationId);
+
+        using var host = await new HostBuilder()
+            .ConfigureWebHost(web =>
+            {
+                web.UseTestServer();
+                web.ConfigureAppConfiguration(config =>
+                    config.AddInMemoryCollection(new Dictionary<string, string?>
+                    {
+                        [ModelProviderRemovalEndpoints.PrivateHostConfigKey] = "projects-private.test",
+                    }));
+                web.ConfigureServices(services =>
+                {
+                    services.AddRouting();
+                    services.AddAuthentication(ProjectSummaryTestAuthenticationHandler.SchemeName)
+                        .AddScheme<AuthenticationSchemeOptions, ProjectSummaryTestAuthenticationHandler>(
+                            ProjectSummaryTestAuthenticationHandler.SchemeName, _ => { });
+                    services.AddAuthorization(options =>
+                    {
+                        options.AddPolicy(
+                            ProjectAuthorizationOwner.BrokerRunBindingAuthorizationPolicy,
+                            policy => policy.RequireAuthenticatedUser());
+                        options.AddPolicy(
+                            ProjectAuthorizationOwner.BrokerCredentialPublicationAuthorizationPolicy,
+                            policy => policy.RequireAuthenticatedUser());
+                    });
+                    services.AddDbContextFactory<ProjectsConfigDbContext>(options => options.UseNpgsql(
+                        fixture.DataSource,
+                        npgsql => npgsql.MigrationsHistoryTable(
+                            "__ef_migrations_history", ProjectsConfigDbContext.Schema)));
+                    services.AddSingleton(TimeProvider.System);
+                    services.AddSingleton(new ProjectsConfigIdentityOptions(TestIssuer));
+                    services.AddScoped<ProjectAuthorizationOwner>();
+                    services.AddScoped<ModelProviderRemovalService>();
+                });
+                web.Configure(app =>
+                {
+                    app.Use(async (context, next) =>
+                    {
+                        context.Request.Scheme = "https";
+                        context.Features.Set<ITlsHandshakeFeature>(new TestTlsHandshakeFeature());
+                        await next(context);
+                    });
+                    app.UseRouting();
+                    app.UseAuthentication();
+                    app.Use(async (context, next) =>
+                    {
+                        context.User = new ClaimsPrincipal(new ClaimsIdentity(
+                        [
+                            new("sub", ProjectAuthorizationOwner.BrokerCredentialPublicationServiceSubject),
+                            new("purpose", ModelProviderRemovalEndpoints.Purpose),
+                            new("operation_id", operationId.ToString("D")),
+                        ], "TestBroker"));
+                        await next(context);
+                    });
+                    app.UseAuthorization();
+                    app.UseEndpoints(endpoints => endpoints.MapModelProviderRemovalEndpoints(privateEnabled: true));
+                });
+            })
+            .StartAsync();
+
+        using var client = host.GetTestClient();
+        var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
+        };
+        var drainBody = JsonSerializer.Serialize(
+            new DrainModelProviderRemovalCredentialClaimRequest(
+                operationId, removal.IntentFingerprint, Guid.NewGuid(),
+                ModelProviderBindingScope.Platform, null, providerId,
+                caller.Issuer, caller.ActorId, tenantId,
+                Guid.NewGuid(), 0, 1, null, null, tenantId),
+            jsonOptions);
+        var receiptBody = JsonSerializer.Serialize(
+            new ModelProviderRemovalReceipt(
+                operationId, ModelProviderBindingScope.Platform, null, providerId, 1,
+                removal.IntentFingerprint, tenantId,
+                ModelProviderRemovalReceiptOutcome.NoSlot, null, null),
+            jsonOptions);
+
+        foreach (var (route, body) in new[]
+        {
+            ("/pending", """{"pageSize":10}"""),
+            ("/drain-credential-claim", drainBody),
+            ("/receipts", receiptBody),
+        })
+        {
+            using var wrongHostReq = new HttpRequestMessage(
+                HttpMethod.Post, ModelProviderRemovalEndpoints.BaseRoute + route)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+            wrongHostReq.Headers.Host = "wrong-host.test";
+            using var wrongHostResp = await client.SendAsync(wrongHostReq);
+            Assert.Equal(HttpStatusCode.BadRequest, wrongHostResp.StatusCode);
+            Assert.Contains("model_provider_removal_invalid_request",
+                await wrongHostResp.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+            using var exactHostReq = new HttpRequestMessage(
+                HttpMethod.Post, ModelProviderRemovalEndpoints.BaseRoute + route)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+            exactHostReq.Headers.Host = "projects-private.test";
+            using var exactHostResp = await client.SendAsync(exactHostReq);
+            Assert.Equal(HttpStatusCode.OK, exactHostResp.StatusCode);
+        }
+    }
+}

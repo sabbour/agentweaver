@@ -198,7 +198,7 @@ public sealed class IdentityBrokerPostgresBootstrapCommandTests(PostgresContaine
             "repo_app_connections", "repo_app_installations", "repo_app_repository_selections",
             "issue_sync_grants", "issue_sync_mint_audit",
             "model_provider_credentials", "model_provider_credential_revisions",
-            "model_provider_credential_write_claims",
+            "model_provider_credential_write_claims", "model_provider_removal_claims",
         };
         foreach (var table in tables)
         {

@@ -171,6 +171,20 @@ claims before calling Projects & Config `/disable`, then disables the Broker
 slot from the durable original revision in the receipt while keeping earlier
 `Enabled` history revisions redeemable.
 
+For provider removal (`DELETE` on a platform or project BYOK provider), Projects
+commits a `Pending` removal record, increments `removal_fence`, and blocks new
+`draft-snapshot` preflights. Identity Broker commits a `Pending` removal claim
+under the provider lock to close the credential-write gate, drains any older
+in-flight write or disable claim outside the lock through Projects
+`/internal/byok/provider-removals/drain-credential-claim` (reconciling an
+already-committed `published` or `disabled` receipt or recording `cancelled`
+against the stored preflight or frozen head), and then reacquires the provider
+lock to disable an `Enabled` slot or record `NoSlot`. Broker submits the
+terminal receipt to Projects `/internal/byok/provider-removals/receipts`, which
+appends the terminal `Disabled` provider revision (`204` on replay). Accepted
+runs keep their pinned credential slot and secret version and remain redeemable
+from `Enabled` history revisions.
+
 Migration `AddCredentialLifecycleDispatchAndCancel` supports empty-state
 rollback by restoring the prior `guard_model_provider_credential_write_claim()`
 trigger, and refuses downgrade (`credential_lifecycle_rollback_blocked`) if any
@@ -213,10 +227,27 @@ path. The client treats that response as a failure, not a receipt. Pending and
 quarantined claims stay reserved until a separate reconciliation resolves them.
 Existing run pins continue to select the exact retained credential version.
 
+Provider removal uses a separate durable operation. Projects & Config checks
+current authority and the provider revision, records one operation ID across
+all tenants and scopes, and commits a pending marker before Broker can act. If
+the target is the active platform default, the same acceptance transaction
+restores hosted Copilot for new runs. Pending providers are excluded from
+model choices and cannot accept new credential writes or run pins.
+
+The Broker worker claims the exact removal fingerprint through the existing
+private Projects channel. It drains or leaves unresolved older credential
+claims, then records either the exact disabled slot revision or an explicit
+no-slot receipt. Broker does not disable or delete a Key Vault version.
+Projects accepts the matching receipt and appends one immutable `Disabled`
+provider revision. Exact public replays retain the original expected revision.
+Historical accepted-run bindings continue to redeem the exact retained
+credential version and rate-card pin.
+
 ```mermaid
 sequenceDiagram
     participant Owner as Trusted owner
     participant Ledger as Identity Broker credential ledger
+    participant Projects as Projects & Config
     Owner->>Ledger: Claim provider slot and expected ledger revision
     Ledger->>Ledger: Persist durable write claim
     Ledger-->>Owner: Acquired
@@ -239,6 +270,17 @@ sequenceDiagram
     Ledger-->>Owner: Deny current use when Disabled
     Owner->>Ledger: Read exact historical reference
     Ledger-->>Owner: Return retained Enabled-history reference
+    Owner->>Projects: Remove provider with operation ID and expected revision
+    Projects->>Projects: Check authority and atomically restore hosted fallback when active
+    Projects-->>Owner: 202 pending
+    Ledger->>Projects: Pull committed removal intent
+    Ledger->>Ledger: Exclude new credential claims and settle exact slot
+    Ledger->>Projects: Submit SlotDisabled or NoSlot receipt
+    Projects->>Projects: Append one Disabled provider revision
+    Owner->>Projects: Replay original removal request
+    Projects-->>Owner: 204 complete
+    Owner->>Ledger: Redeem historical accepted-run binding
+    Ledger-->>Owner: Return retained credential version and rate-card pin
 ```
 
 `POST /secrets/redeem` accepts a `SecretRef` identifier and exact version, purpose, and run ID. The bearer token supplies actor, project, and run claims. The broker does not accept caller-supplied identity claims.

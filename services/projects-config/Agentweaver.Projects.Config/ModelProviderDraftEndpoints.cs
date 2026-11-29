@@ -127,6 +127,7 @@ internal static class ModelProviderDraftEndpoints
         "activatePlatformByokProviderDraft", "deactivatePlatformByokProviderDraft",
         "listProjectByokProviderDrafts", "readProjectByokProviderDraft",
         "createProjectByokProviderDraft", "updateProjectByokProviderDraft",
+        "removePlatformByokProvider", "removeProjectByokProvider",
     };
 
     public static IEndpointRouteBuilder MapModelProviderDraftEndpoints(this IEndpointRouteBuilder app)
@@ -622,6 +623,7 @@ internal static class ModelProviderDraftEndpoints
         {
             "model_provider_draft_not_found" => StatusCodes.Status404NotFound,
             "model_provider_draft_conflict" => StatusCodes.Status409Conflict,
+            "provider_removal_pending" => StatusCodes.Status409Conflict,
             "reference_conflict" => StatusCodes.Status409Conflict,
             "target_installation_mismatch" => StatusCodes.Status409Conflict,
             "reference_reconciliation_required" => StatusCodes.Status409Conflict,
@@ -671,7 +673,7 @@ internal static class ModelProviderDraftEndpoints
         EndpointNames.Contains(name);
 
     private static bool IsSaveEndpoint(HttpContext context) =>
-        context.Request.Method is "POST" or "PUT";
+        context.Request.Method is "POST" or "PUT" or "DELETE";
 
     private static bool IsProviderId(string? value) =>
         !string.IsNullOrWhiteSpace(value) && value is not ("." or "..") &&
