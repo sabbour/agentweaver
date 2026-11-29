@@ -30,15 +30,15 @@ internal static class ModelProviderRemovalEndpoints
         var platform = app.MapGroup("/api/platform/byok-providers").RequireAuthorization();
         platform.MapDelete("/{providerId}", (
                 HttpContext context, string providerId, ProjectAuthorizationOwner owner,
-                ModelProviderRemovalService service, CancellationToken cancellationToken) =>
-            RemoveAsync(context, owner, service, ModelProviderBindingScope.Platform,
+                CancellationToken cancellationToken) =>
+            RemoveAsync(context, owner, ModelProviderBindingScope.Platform,
                 null, providerId, privateEnabled && IsAcceptanceEnabled(context), cancellationToken))
             .WithName("removePlatformByokProvider");
         var project = app.MapGroup("/api/projects/{projectId}/byok-providers").RequireAuthorization();
         project.MapDelete("/{providerId}", (
                 HttpContext context, string projectId, string providerId, ProjectAuthorizationOwner owner,
-                ModelProviderRemovalService service, CancellationToken cancellationToken) =>
-            RemoveAsync(context, owner, service, ModelProviderBindingScope.Project,
+                CancellationToken cancellationToken) =>
+            RemoveAsync(context, owner, ModelProviderBindingScope.Project,
                 projectId, providerId, privateEnabled && IsAcceptanceEnabled(context), cancellationToken))
             .WithName("removeProjectByokProvider");
 
@@ -47,14 +47,14 @@ internal static class ModelProviderRemovalEndpoints
             var internalGroup = app.MapGroup(BaseRoute)
                 .RequireAuthorization(ProjectAuthorizationOwner.BrokerCredentialPublicationAuthorizationPolicy);
             internalGroup.MapPost("/pending", (
-                HttpContext context, ModelProviderRemovalService service, CancellationToken cancellationToken) =>
-                ReadPendingAsync(context, service, cancellationToken));
+                HttpContext context, CancellationToken cancellationToken) =>
+                ReadPendingAsync(context, cancellationToken));
             internalGroup.MapPost("/receipts", (
-                HttpContext context, ModelProviderRemovalService service, CancellationToken cancellationToken) =>
-                FinalizeAsync(context, service, cancellationToken));
+                HttpContext context, CancellationToken cancellationToken) =>
+                FinalizeAsync(context, cancellationToken));
             internalGroup.MapPost("/drain-credential-claim", (
-                HttpContext context, ModelProviderRemovalService service, CancellationToken cancellationToken) =>
-                DrainCredentialClaimAsync(context, service, cancellationToken));
+                HttpContext context, CancellationToken cancellationToken) =>
+                DrainCredentialClaimAsync(context, cancellationToken));
         }
         return app;
     }
@@ -62,13 +62,13 @@ internal static class ModelProviderRemovalEndpoints
     private static async Task<IResult> RemoveAsync(
         HttpContext context,
         ProjectAuthorizationOwner owner,
-        ModelProviderRemovalService service,
         ModelProviderBindingScope scope,
         string? projectId,
         string providerId,
         bool acceptanceEnabled,
         CancellationToken cancellationToken)
     {
+        var service = context.RequestServices.GetRequiredService<ModelProviderRemovalService>();
         context.Response.Headers.CacheControl = "no-store";
         try
         {
@@ -121,7 +121,7 @@ internal static class ModelProviderRemovalEndpoints
     }
 
     private static async Task<IResult> ReadPendingAsync(
-        HttpContext context, ModelProviderRemovalService service, CancellationToken cancellationToken)
+        HttpContext context, CancellationToken cancellationToken)
     {
         context.Response.Headers.CacheControl = "no-store";
         if (!IsRemovalPeer(context) || !BrokerRunBindingTlsIdentity.IsNativeHttps(context) ||
@@ -131,12 +131,13 @@ internal static class ModelProviderRemovalEndpoints
             .ConfigureAwait(false);
         if (request is null || request.PageSize is < 1 or > 100)
             return Error("model_provider_removal_invalid_request", 400);
+        var service = context.RequestServices.GetRequiredService<ModelProviderRemovalService>();
         return Results.Ok(await service.ReadPendingAsync(
             request.PageSize, request.AfterOperationId, cancellationToken).ConfigureAwait(false));
     }
 
     private static async Task<IResult> FinalizeAsync(
-        HttpContext context, ModelProviderRemovalService service, CancellationToken cancellationToken)
+        HttpContext context, CancellationToken cancellationToken)
     {
         context.Response.Headers.CacheControl = "no-store";
         if (!IsRemovalPeer(context) || !BrokerRunBindingTlsIdentity.IsNativeHttps(context) ||
@@ -149,6 +150,7 @@ internal static class ModelProviderRemovalEndpoints
             if (receipt is null || !receipt.IsValid ||
                 ReadClaim(context.User, "operation_id") != receipt.OperationId.ToString("D"))
                 return Error("model_provider_removal_receipt_invalid", 400);
+            var service = context.RequestServices.GetRequiredService<ModelProviderRemovalService>();
             return Results.Ok(await service.FinalizeAsync(receipt, cancellationToken).ConfigureAwait(false));
         }
         catch (ModelProviderRemovalException exception)
@@ -158,7 +160,7 @@ internal static class ModelProviderRemovalEndpoints
     }
 
     private static async Task<IResult> DrainCredentialClaimAsync(
-        HttpContext context, ModelProviderRemovalService service, CancellationToken cancellationToken)
+        HttpContext context, CancellationToken cancellationToken)
     {
         context.Response.Headers.CacheControl = "no-store";
         if (!IsRemovalPeer(context) || !BrokerRunBindingTlsIdentity.IsNativeHttps(context) ||
@@ -171,6 +173,7 @@ internal static class ModelProviderRemovalEndpoints
             if (request is null ||
                 ReadClaim(context.User, "operation_id") != request.RemovalOperationId.ToString("D"))
                 return Error("model_provider_removal_invalid_request", 400);
+            var service = context.RequestServices.GetRequiredService<ModelProviderRemovalService>();
             return Results.Ok(await service.DrainCredentialClaimAsync(
                 request, cancellationToken).ConfigureAwait(false));
         }

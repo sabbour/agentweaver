@@ -210,38 +210,39 @@ public sealed partial class ProjectsConfigPostgresTests
     }
 
     [Fact]
-    public async Task RemovingActivePlatformProviderRestoresHostedFallbackInAcceptance()
-    {
-        await using var db = CreateDbContext();
-        var authority = new ProjectsConfigPrivilegedAuthorityStore(
-            CreateDbContextOptions(), TimeProvider.System);
-        var service = new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System);
-        var suffix = Guid.NewGuid().ToString("N");
-        var tenantId = "removal-default-" + suffix;
-        var caller = await SeedCallerAsync(
-            db, authority, "removal-default-admin-" + suffix, tenantId,
-            ["api.read", "projects.admin"],
-            ProjectAuthorityResourceType.Platform,
-            ProjectAuthorizationOwner.PlatformResourceId,
-            ProjectAuthorityRole.PlatformAdmin);
-        var initial = await service.UpdatePlatformRuntimeDefaultsAsync(
-            caller, 0, PlatformDefaults(), CancellationToken.None);
-        var providerId = "removal-default-provider-" + suffix;
-        var provider = await SeedAvailablePlatformByokProviderAsync(this, db, caller, providerId);
-        var activated = await service.ActivatePlatformModelProviderAsync(
-            caller, providerId, initial.Revision, provider.ProviderRevision,
-            CancellationToken.None);
+    public Task RemovingActivePlatformProviderRestoresHostedFallbackInAcceptance() =>
+        RunWithIsolatedProjectsAsync(async isolated =>
+        {
+            await using var db = isolated.CreateDbContext();
+            var authority = new ProjectsConfigPrivilegedAuthorityStore(
+                isolated.CreateDbContextOptions(), TimeProvider.System);
+            var service = new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System);
+            var suffix = Guid.NewGuid().ToString("N");
+            var tenantId = "removal-default-" + suffix;
+            var caller = await SeedCallerAsync(
+                db, authority, "removal-default-admin-" + suffix, tenantId,
+                ["api.read", "projects.admin"],
+                ProjectAuthorityResourceType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                ProjectAuthorityRole.PlatformAdmin);
+            var initial = await service.UpdatePlatformRuntimeDefaultsAsync(
+                caller, 0, PlatformDefaults(), CancellationToken.None);
+            var providerId = "removal-default-provider-" + suffix;
+            var provider = await SeedAvailablePlatformByokProviderAsync(isolated, db, caller, providerId);
+            var activated = await service.ActivatePlatformModelProviderAsync(
+                caller, providerId, initial.Revision, provider.ProviderRevision,
+                CancellationToken.None);
 
-        var removal = await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
-            caller, ModelProviderBindingScope.Platform, null, providerId,
-            new(Guid.NewGuid(), provider.ProviderRevision), CancellationToken.None);
-        var after = await service.GetPlatformRuntimeDefaultsAsync(caller, CancellationToken.None);
+            var removal = await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                new(Guid.NewGuid(), provider.ProviderRevision), CancellationToken.None);
+            var after = await service.GetPlatformRuntimeDefaultsAsync(caller, CancellationToken.None);
 
-        Assert.Equal("pending", removal.Status);
-        Assert.Equal(activated.SettingsRevision + 1, after.Revision);
-        Assert.Equal(PlatformModelDefaultSwitchMode.ExplicitHosted,
-            after.Defaults!.ModelDefaultSwitch.Mode);
-    }
+            Assert.Equal("pending", removal.Status);
+            Assert.Equal(activated.SettingsRevision + 1, after.Revision);
+            Assert.Equal(PlatformModelDefaultSwitchMode.ExplicitHosted,
+                after.Defaults!.ModelDefaultSwitch.Mode);
+        });
 
     [Fact]
     public async Task ProviderRemovalAndReplayRequireExactProjectBinding()

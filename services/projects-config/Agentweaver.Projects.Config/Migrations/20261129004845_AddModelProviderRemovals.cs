@@ -151,12 +151,12 @@ namespace Agentweaver.Projects.Config.Migrations
                 $function$;
                 REVOKE ALL ON FUNCTION projects_config.reserve_model_provider_operation_id() FROM PUBLIC;
                 INSERT INTO projects_config.model_provider_operation_ids(operation_id, owner)
-                SELECT operation_id, 'model_provider_revisions'
+                SELECT operation_id, 'credential'
                 FROM projects_config.model_provider_revisions
                 WHERE operation_id IS NOT NULL
                 ON CONFLICT DO NOTHING;
                 INSERT INTO projects_config.model_provider_operation_ids(operation_id, owner)
-                SELECT operation_id, 'model_provider_credential_operations'
+                SELECT operation_id, 'credential'
                 FROM projects_config.model_provider_credential_operations
                 ON CONFLICT DO NOTHING;
                 CREATE TRIGGER model_provider_revisions_operation_id_reservation
