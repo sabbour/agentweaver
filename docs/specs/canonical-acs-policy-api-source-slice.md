@@ -1,44 +1,39 @@
 # Specification: Canonical ACS Policy API source slice
 
-**Status:** Proposed.
+**Status:** The original Platform source slice and later source increments are in `v1`. The remaining design and rollout decisions are open.
 
 **Target:** v1.1.0, issue [#2655](https://github.com/sabbour/agentweaver/issues/2655).
 
 ## Problem and goals
 
-Projects & Config stores immutable ACS policy revisions, but no public API reads
-or writes them. Later egress work must update the canonical Policy source. It
-must not add a second writable egress policy.
+Projects & Config owns the complete native Agent Control Specification (ACS)
+artifact and its immutable revisions. Use that canonical source for later
+Policy consumers, including egress. Do not add a second writable egress policy.
 
-This slice adds a bounded Platform Policy read, validation, and compare-and-swap
-(CAS) write API. CAS means a write succeeds only when its expected revision is
-still current. The API stores the complete native ACS artifact in the existing
-store. It does not activate that artifact in a runtime.
-
-Writes that change the head are off by default. They stay off until every
-included policy domain has a proven consumer and a profile check. While writes
-are off, the write route still returns the saved receipt for a retry of an
-earlier committed request.
+The original Platform API delivers a bounded read, validation, and
+compare-and-swap (CAS) write. CAS requires the expected revision to match the
+current head. Storing an artifact leaves runtime activation separate.
 
 The resource boundary follows the owner decision: one artifact and one head per
 scope; each artifact contains every policy domain. Scope and domain selection
-remain server-owned. Future consumers evaluate applicable scope/domain policies
-independently, with hard-deny precedence. This API only stores the source.
+remain server-owned. [Consumer rules](#overall-policy-requirements-beyond-the-original-source-slice) govern evaluation and rollout.
 
 ## Non-goals
 
-- Project-scope Policy API. Project writes need checks that enforce the
-  #2653 narrow-only rule and prevent a project editor from changing the shared
-  egress baseline. This slice does not add those checks.
-- List, history, exact-revision reads, preview, activation, rollback, CLI, or UI.
-- v4 source migration, consumer cutover, egress implementation, or live policy
-  activation.
-- Budget, cost, quota, or numeric-limit policy fields.
-- AgentMesh adoption, identity mapping, or identity enrollment.
-- Live acceptance, package or image publication, or deployment.
-
-The existing v4 Policy path remains unchanged. This API adds a canonical source;
-it does not make that source active.
+- The original Platform slice excluded Project routes, list, history,
+  exact-revision reads, preview, rollback, CLI, UI, and runtime activation.
+  The baseline below identifies later increments separately.
+- Keep budget, cost, quota, and numeric limits on their existing independent
+  platform, project, and run settings and API/CLI/UI surfaces. Exclude these
+  semantics from ACS documents, projections, context, decision payloads, and
+  migration. Reject unsupported fields, modules, and fact access, including
+  stock budget helpers, counters, cap tiers, and disguised budget semantics;
+  a keyword filter is insufficient. Independent budget guards still stop
+  dispatch after Policy allows it. Agent Governance Toolkit (AGT) budget
+  compatibility is not a release gate.
+- This specification grants no live acceptance, package or image publication,
+  or deployment authority. The [migration and recovery design](#migration-and-recovery-open)
+  remains unresolved; the original slice leaves the v4 path and data unchanged.
 
 ## Source-backed baseline
 
@@ -54,21 +49,27 @@ it does not make that source active.
 - PR #2740 added immutable artifact revisions, a current head, actor-scoped
   idempotency, append-only audit and outbox records, and a serializable CAS
   write in `NativeAcsPolicyStore`. The store rechecks current authority and
-  membership/role revisions before commit. It has no read method or HTTP route.
-- `ProjectsConfigDbContext` currently keys policy heads by scope and
-  `PolicyId`, so the schema permits more than one head per scope. The API must
-  use one server-owned `PolicyId` and the schema must enforce one head per
-  scope.
+  membership/role revisions before commit. The current schema enforces one
+  head per scope.
+- Platform and Project APIs serve persisted heads, history, and exact
+  revisions. Project listing filters for visible Projects with saved heads.
+  Validation uses the shared native validator. The guarded first Project write
+  creates Skills-only revision 1 from a pinned, approved baseline; it cannot
+  edit the Platform egress baseline. See the [Project read design](./canonical-acs-project-policy-read-slice.md).
 - `ProjectConfigEndpoints` maps owner routes. `GatewayRouteCatalog` maps
   public v1 routes and sets request and response limits. The Gateway does not
   infer policy scope from request data.
-- The Projects & Config project does not reference `Agentweaver.Policy.Acs`
-  and its image does not contain OPA. `eng/acs/README.md` records the pinned
-  `AgentControlSpecification` `0.4.0-beta.0` package and OPA `0.70.0` asset
-  provenance. Existing image checks cover AgentHost and Orchestrator, not
-  Projects & Config.
-- Orchestrator still reads the v4 YAML Policy. No current consumer reads the
-  ACS policy store.
+- The shared Projects HTTPS listener serves the complete Platform artifact
+  on a private read-only route with a pinned Environment workload identity
+  and overlapping pins on rotation. It grants no Project reads or writes.
+  The standard .NET certificate revocation list (CRL) cache can accept a
+  revoked certificate until the cached list expires at the issuer's
+  `nextUpdate`. Deny when valid revocation status is unavailable. Activation
+  requires access to the issuer's revocation endpoints. See the
+  [Environment read boundary](../architecture/projects-config.md#environment-policy-source-read).
+- The [shared native profile and final-image probes](#package-and-exact-image-verification-gate)
+  are in source. Asset verification and stored Policy alone leave consumer
+  activation, v4 migration, and live acceptance separate.
 - The v0.x `/api/sandbox-policy` GET/PUT pair is only a route-shape precedent.
   It reads and updates repository settings through a different store. It does
   not provide v1 authorization, immutable revisions, CAS, native validation,
@@ -81,17 +82,24 @@ it does not make that source active.
 Binding decisions: the [#2653 design and owner answers](https://github.com/sabbour/agentweaver/issues/2653#issuecomment-6756973283)
 and the [#2655 resource-boundary clarification](https://github.com/sabbour/agentweaver/issues/2655#issuecomment-6865210000).
 
-## Intended behavior and requirements
+## Original Platform API contract
 
 ### Resource and routes
 
-For this bounded slice, expose only the Platform resource:
+The original Platform slice exposes these routes:
 
 | Public route | Owner route | Behavior |
 | --- | --- | --- |
 | `GET /api/v1/policies/platform` | `GET /api/policies/platform` | Read the current artifact and revision metadata. |
 | `POST /api/v1/policies/platform/validate` | `POST /api/policies/platform/validate` | Validate a supplied artifact without reading or writing policy state. |
 | `PUT /api/v1/policies/platform` | `PUT /api/policies/platform` | Validate and append a complete artifact at the expected revision. |
+
+Later source increments add `GET` on `/decisions`, `/revisions`, and
+`/revisions/{revision}` under the Platform resource. Under
+`/api/v1/policies/projects`, `GET` lists visible heads. A Project resource
+at `/{projectId}` supports `GET`, guarded `PUT`, `GET` on `/decisions`,
+`/revisions`, and `/revisions/{revision}`, and `POST` on `/validate`,
+`/baseline-approvals`, and `/baseline-approvals/{baselineId}/revoke`.
 
 The route selects the Platform scope. The service sets scope ID `default`. It
 finds the one existing head for that scope and keeps its `PolicyId`. An older
@@ -126,9 +134,9 @@ patch. The server processes a write in this order:
 A request that stops before step 6 writes no revision, receipt, audit, or
 outbox row. A successful write commits those records in the same transaction.
 
-Add a unique database constraint on `(scope_type, scope_id)` for policy heads.
+A unique database constraint on `(scope_type, scope_id)` enforces one policy head.
 Project IDs are globally unique, so this key does not need a tenant column.
-Before the migration adds the constraint, it locks the head table and checks
+The uniqueness migration locks the head table and checks
 for scopes with more than one head. If it finds one, it stops with an error
 that names each affected scope and its policy IDs. It does not show policy
 content. It does not merge, select, delete, or renumber any row. The migration
@@ -136,6 +144,18 @@ runs in one transaction, so a stopped migration changes no record and is not
 recorded as applied. Recovery requires a separate reviewed plan.
 
 ### Authorization
+
+Apply one current role, scope, kind, and operation matrix to all Policy
+surfaces, including CLI, UI, raw artifacts, modules, reports, exports, history,
+aggregates, and any future preview or rollback. Use the existing PlatformAdmin,
+TenantAdmin, Owner, Contributor, Viewer, and Orchestrator roles. Resolve current
+Projects authority and resource permissions. PlatformAdmin alone grants no
+Project access; Owner alone grants no run-Orchestrator rights. Contributor and
+Viewer access is limited to authorized reads. Use the existing OAuth scope,
+purpose, audience, and binding checks. Recheck authority and membership/role
+revisions at commit.
+Client choices never replace server enforcement. Management recovery authority
+stays independent of editable Policy.
 
 - Platform reads and validation require the current unbound PlatformAdmin
   grant and `api.read`. Use a current-role check, not the existing platform
@@ -155,15 +175,13 @@ recorded as applied. Recovery requires a separate reviewed plan.
 
 ### Validation and bounds
 
-Use the shared `NativeAcsArtifactValidator` for both the validation route and
-every write. Extend `NativeAcsValidationResult` with a nullable,
-machine-readable dependency-failure value, separate from policy diagnostics.
-Set it when OPA is missing or unusable, its process cannot start, crashes, or
+Validation and writes share `NativeAcsArtifactValidator`. Its result separates
+a nullable, machine-readable dependency failure from policy diagnostics.
+Report a dependency failure when OPA is missing or unusable, its process cannot start, crashes, or
 times out, OPA fails without a structured Rego parse error, or native
-validation throws. A timeout does not prove that the policy is invalid. Report
+validation throws. Report
 invalid Rego only when OPA exits with code 1 and its error output contains
-only `rego_parse_error` items. Return diagnostics without source excerpts. A
-valid artifact is not proof of activation or provider enforcement.
+only `rego_parse_error` items. Return diagnostics without source excerpts.
 
 Projects & Config registers the validator only when `ACS_OPA_PATH` is an
 absolute path. If the setting is missing, the service starts and its other
@@ -191,17 +209,8 @@ not by a single 5,000 ms request deadline. Treat a Rego module that exceeds
 these validation limits as an unavailable dependency, not as invalid input.
 Test the timeout and process cleanup behavior in both passes.
 
-The Projects & Config image must use the pinned Linux-x64 ACS package and OPA
-`0.70.0` at `/app/opa`, with `ACS_OPA_PATH=/app/opa` and
-`LD_LIBRARY_PATH=/app`. Verify OPA against the SHA-256 in `eng/acs/README.md`.
-Do not add a runtime download or `PATH` fallback. Extend the image probe to run
-the shared artifact validator against a valid artifact. The probe policy uses
-only allowed input facts. The AgentHost, Orchestrator, and Projects & Config
-Docker builds copy `packages/Agentweaver.Policy.Acs` for this probe. The ACR
-candidate builder and the integration image workflow build Projects & Config
-from its Dockerfile when that file exists, and stop if the pinned ACS package
-is missing. The final image must pass this probe before any future
-publication. Do not run publication or deployment in this phase.
+The [exact-image gate](#package-and-exact-image-verification-gate) applies to
+this validator and future evaluator images.
 
 The API must distinguish invalid policy input from an unavailable native or
 OPA dependency. Return proven invalid or unsupported input as `422`
@@ -213,9 +222,8 @@ validator, the codes `opa_timeout`, `opa_invalid_executable`,
 are dependency failures. Other native validator diagnostics are invalid input.
 Never return `400` or `422`
 for an unavailable validator. A malformed request body still returns `400`. Keep the two outcomes distinct in the shared validator result and the
-API response. Validation success proves only the checks implemented by the
-shared validator. It does not prove that every future policy domain is
-supported by a runtime consumer.
+API response. Validate the artifact without effects or an execution grant.
+Runtime consumers need their own supported-profile and enforcement evidence.
 
 ### Errors and recovery
 
@@ -242,247 +250,275 @@ to get the saved receipt. Do not return an allow token or use validation as an e
 
 ## Acceptance and validation
 
-| Criterion | How to verify | State or evidence |
-| --- | --- | --- |
-| One Platform head exists for the Platform scope and a second Policy ID cannot create another head for that scope | EF model and migration checks; PostgreSQL regression test | Planned |
-| An upgrade keeps one existing head with a non-`canonical` ID and stops, without changes, on duplicate heads | PostgreSQL upgrade test from the previous migration | Planned |
-| Head writes are off by default, and a lost-response retry returns its receipt while writes or validation are unavailable | PostgreSQL API tests | Planned |
-| Projects & Config starts without `ACS_OPA_PATH` and reports Policy validation as unavailable | API tests with no registered validator | Planned |
-| Reads return complete, hash-verified bytes only to unbound PlatformAdmins with `api.read`, without requiring `projects.admin` | Focused Projects & Config API tests | Planned |
-| Invalid Rego returns `422` policy diagnostics, while unavailable, crashed, ambiguous, or timed-out OPA/native dependencies return a typed `503` dependency failure | Shared validator and API tests | Planned |
-| Invalid artifacts and unavailable assets do not write rows | Controlled endpoint and PostgreSQL tests | Planned |
-| CAS races, idempotent retry, current-authority recheck, audit and outbox remain atomic | Existing and new PostgreSQL tests | Planned |
-| Owner and Gateway body/response bounds agree | API route tests at and above each limit | Planned |
-| Rate and concurrency limits reject excess work without an unbounded queue | Controlled limiter tests | Planned |
-| Every changed release component has pending changeset coverage | Existing release changeset check | Planned |
-| Projects & Config uses the pinned Linux-x64 package and OPA in its image | Build and run the ACS image probe in the final image | Deferred to acceptance |
-| No runtime consumer, v4 migration, or policy activation changed | Source diff and focused regression tests | Planned |
+Preserve these focused checks for the original Platform contract and its
+exact-image gate. Source regressions, image probes, and live acceptance are
+separate evidence.
 
-Run the focused `Agentweaver.Projects.Config.Tests`, applicable ACS tests, and
-the repository's required docs build, link, and diagram checks. Add changeset
-coverage for each changed release component through the existing workflow; do
-not edit package versions manually. Keep source tests separate from exact-image
-and live acceptance evidence. No live API, policy activation, policy migration,
-image publication, or deployment is part of this slice.
+| Criterion | How to verify |
+| --- | --- |
+| A second Policy ID cannot create another head for a scope. An upgrade keeps a single existing non-`canonical` head and stops unchanged on duplicate heads. | EF model and PostgreSQL migration regression tests |
+| Head writes default to off. A lost-response retry returns the saved receipt while writes or validation are unavailable. | PostgreSQL API tests |
+| Projects & Config starts without `ACS_OPA_PATH`; validation returns a dependency failure. | API tests without a registered validator |
+| Reads return complete, hash-verified bytes to unbound PlatformAdmins with `api.read` without requiring `projects.admin`. | Projects & Config API tests |
+| Invalid Rego returns `422`; unavailable, crashed, ambiguous, or timed-out OPA/native dependencies return typed `503`. Neither case writes rows. | Shared validator, endpoint, and PostgreSQL tests |
+| CAS races, idempotent retry, current-authority recheck, audit, and outbox preserve atomicity. | PostgreSQL tests |
+| Owner and Gateway body and response bounds agree. Rate and concurrency limits reject excess work without a queue. | Route boundary and limiter tests |
+| The Platform source slice leaves runtime consumers, v4 data, and activation unchanged. | Source diff and focused regression tests |
 
 ## Rollout and compatibility
 
-The API adds a route over the existing immutable source. It does not alter
-runtime behavior or move v4 policy data. Head writes stay off until a later
-reviewed change sets `NativeAcsPolicy:HeadWritesEnabled` to `true`. The head uniqueness migration must
-stop on duplicate scope heads; it must not choose a winner. No migration is run
-against a live target during this work.
+Platform head writes default to off under `NativeAcsPolicy:HeadWritesEnabled`.
+Enable them through a reviewed change. The guarded Project first write has its own
+`NativeAcsPolicy:ProjectHeadWritesEnabled` setting, also off by default. Keep
+lost-response receipt replay independent of those settings as specified above.
 
-Update the Projects & Config and ACS asset references in the architecture,
-contract, and testing documentation. No existing diagram shows this API's
-request path, so do not add a diagram unless review finds a concrete reader
-need. Run all required diagram checks.
+For changes to these contracts, update the affected architecture, API and CLI
+references, authorization and authoring tasks, testing and release guides,
+diagrams, navigation, and source map. Run the focused Projects & Config, ACS,
+CLI/apphost, and scan tests or builds that cover the changed surface, plus the
+required docs build, link, drift, and diagram checks. Cover affected release
+components with changesets, including CLI or harness when its shipped behavior
+changes. Use the release workflow for versions. Keep controlled tests,
+exact-image and native acceptance, AKS/Kata proof, package and image publication,
+and deployment as separate evidence.
 
 ## Open questions and follow-up
 
-- Confirm per-caller and concurrency limits against the supported Projects &
-  Config replica and CPU limits during exact-image acceptance.
-- Add project Policy routes only with enforced narrow-only checks: the
-  first-write route (`PUT /api/policies/projects/{projectId}`) creates
-  Skills-only revision 1 from a pinned baseline and stays gated behind
-  `NativeAcsPolicy:ProjectHeadWritesEnabled` (default `false`). Do not let a
-  project API edit the platform egress baseline.
-- Add preview, history, rollback, v4 source migration, and consumer cutover in
-  later reviewed slices. Preview needs a separate design for simulated context,
-  verified identity inputs, and oracle limits. Keep ACS inactive until the
-  separate acceptance phase.
+- Check the source-level rate and concurrency bounds against supported Projects
+  & Config replica counts and CPU limits during exact-image acceptance.
+- Policy `preview` and `rollback` are unshipped. Their remaining design and
+  v1.1.0 scope are open. Preview needs simulated context, verified identity
+  inputs, no effects, and limits against unauthorized inference. Any eventual
+  rollback must check current authority and append an audited revision, never
+  delete history. A stored revision or validation result grants no activation.
+- Inherited and effective Policy views are open design items. Current reads and
+  exports cover stored, authorized scope data. A future inherited view must
+  show only relevant authorized slices, not raw global policy.
+- [Migration and recovery](#migration-and-recovery-open) and
+  [scan thresholds](#static-governance-checks-and-optional-release-report)
+  remain unresolved.
 
 ## Overall Policy requirements beyond the original source slice
 
-These requirements describe follow-on scope. The original source slice and its non-goals still apply. Activation needs separate evidence.
+Use one Policy resource for network egress, agent actions, tools and MCP,
+sandbox file and execution permissions, model and provider use, guardrails,
+and approvals. The API, native `agentweaver policy` CLI, and Policies UI use the
+same artifact. Preserve the
+same revision, hash, and decision across API, CLI, forms, and raw edits. Forms
+must preserve advanced modules. Egress edits use that same head. Platform reads,
+parts of the CLI, and the Platform raw editor shipped in #2963, #2946, and #2931.
 
-### Outcome
+### Consumer rules
 
-Use one Policy resource for network egress, agent actions, tools and MCP, sandbox permissions, model use, guardrails, and approvals. The API, native `agentweaver policy` CLI, and Policies UI use the same Agent Control Specification (ACS) artifact from the Agent Governance Toolkit (AGT). Platform reads, parts of the CLI, and the platform raw editor have merged (#2963, #2946, #2931). Activation and domain rollout remain open.
+- Evaluate applicable scope and domain rules independently and give hard denies
+  precedence. Lower scopes narrow permissions only; omitted narrowing differs
+  from empty or default-Deny. Run snapshots are immutable and subject to fresh
+  restrictions. Keep permissions, containment, human approval checks, and
+  decisions during migration.
+- Project users with write access can request Platform egress; a current
+  unbound PlatformAdmin approves or revokes the request. Track provider
+  `Accepted` separately from `Enforced`.
+- Under the [owner-approved admission design](https://github.com/sabbour/agentweaver/issues/2653#issuecomment-6924751120),
+  a newer head awaiting admission interrupts non-System traffic even when it
+  changes another domain. Require a real revision fence before packet rules
+  take effect; a second read leaves a race.
 
-### Rules
-
-- Projects & Config owns one artifact and revision head per scope. The server selects applicable scope and domain rules, evaluates them independently, and gives hard denies precedence. Forms and raw edits round-trip. Egress commands edit the same head.
-- Apply the existing role and scope matrix on every server path, including preview and rollback. Project users with write access can request platform egress; a current unbound PlatformAdmin approves or revokes it. Run snapshots are immutable and can narrow permissions.
-- Keep budgets, costs, and numeric limits on their existing surfaces and out of ACS documents and context. Use verified Entra and existing runtime IDs as attributes, not grants. AgentMesh adoption remains undecided. Apply Skills trust gates to new or updated third-party Skills; existing built-ins are exempt.
-
-### Acceptance
-
-API, CLI, form, and raw edits converge on the same revision, hash, and decision. Preview has no effects. Rollback creates an audited revision. Preserve permissions, containment, human approval checks, and decisions during migration. Track request-to-provider status without conflating `Accepted` and `Enforced`.
-
-### Rollout and remaining work
-
-#2655 must establish .NET/linux-x64 native ACS and OPA support in the exact evaluator images. Otherwise defer rollout and keep the current release scope without a fallback format. Remaining rollout and source work: #2659, #2660, #2657, #2656, #2658, and #2666. Keep the third-party Skill trust rules that shipped under #2667.
-
-The [owner-approved source and admission design](https://github.com/sabbour/agentweaver/issues/2653#issuecomment-6924751120) keeps the complete Platform artifact on a private, read-only route with a pinned Environment workload identity, overlapping pins on rotation, and no project reads or writes. A newer head awaiting admission interrupts non-System traffic even when it changes another domain. A real revision fence, not a second read, precedes packet rule application.
+See the [egress rollout specification](./canonical-platform-egress-rollout.md)
+and [native domain specification](./native-acs-composable-domains.md). Consumer
+activation and domain rollout are separate from source delivery.
 
 ## Native image, authorization, and migration requirements
 
-Parent: #2653. [Canonical Policy API specification](https://github.com/sabbour/agentweaver/blob/v1/docs/specs/canonical-acs-policy-api-source-slice.md#problem-and-goals). Target: v1.1.0. The canonical source and guarded Skills-only first Project write have shipped. Activation remains separate.
+### Native artifact and evaluator baseline
 
-### Deliverable: one native ACS source
+The shared validator and native evaluator implement the bounded ACS profile
+from [#2721](https://github.com/sabbour/agentweaver/pull/2721). The manifest
+uses `agent_control_specification_version: 0.4.0-alpha.1`; the inspected
+engine is `agent-control-spec =0.4.0-alpha.4`. Package, engine, and manifest
+versions are independent. Use the separate .NET AgentControlSpecification
+host, not the legacy Microsoft.AgentGovernance PolicyEngine or 0.5 annotator
+chaining.
 
-Projects & Config owns the authored Policy resource for actions, network, tools/MCP, sandbox file/exec, model/provider USE, guardrails and approval requirements. Budget/cost/quota/numeric-limit settings are NOT policies and are excluded entirely; their existing platform/project/run settings, API/CLI/UI, accounting and enforcement do not migrate or become policy projections.
+Use a complete immutable artifact: exact manifest bytes plus content-addressed
+relative Rego module and data files, covered by one revision and content hash.
+Preserve compatibility, provenance, actor, reason, audit, and outbox. Commit
+head, revision, receipt, audit, and outbox atomically. Use the same supported
+profile across policy kinds. Do not add hidden semantic fields, a second format,
+Copilot profile JSON, parallel legacy writer, draft/publish workflow, or separate
+decision service. Keep Environment independent of Orchestrator Core.
 
-- Canonical manifest contract: `agent_control_specification_version: 0.4.0-alpha.1`; inspected engine `agent-control-spec =0.4.0-alpha.4`. Toolkit/NuGet versions are independent. Use the separate .NET AgentControlSpecification host (inspected source 0.4.0-beta.0), not the legacy Microsoft.AgentGovernance PolicyEngine. No 0.5 annotator chaining.
-- One immutable native ACS artifact: manifest plus content-addressed relative Rego modules/data, all covered by revision/hash. Same supported profile for all in-scope kinds; no hidden semantic envelope fields, second feature format, Copilot profile JSON, parallel legacy writer or separate decision service. Environment must not depend on Orchestrator Core.
-- Immutable revisions/heads, canonical hash, server-owned scope/kind, compatibility/provenance, actor/reason, append-only change audit and durable outbox. Commit head/revision/audit/outbox atomically. Actor-scoped idempotency and expectedRevision; retry after uncertain responses reads the durable result.
-- Unified proposed `/api/v1/policies` list/create/read/history/exact-revision/validate/preview/activate/rollback. Rollback creates a new revision after current checks, never deletes history. No extra draft/publish workflow or reusable Allow token.
-- Native ArtifactValidator supplies bounded manifest/Rego diagnostics shared by API, CLI and UI. Friendly forms edit supported templates; advanced manifest/module editing must preserve all bytes/rules. Unknown or unenforceable syntax cannot activate. Reject transforms for v1.1, external artifact URLs/extends, ambient credential lookup, executable/custom dispatchers, network-capable OPA builtins and unsupported resource use. Bundle exact native/OPA assets; no runtime download/PATH fallback.
-- The supported rule/fact/module profile excludes all budget/cost/limit/reservation/warning semantics. Do not copy budget fields or counters into ACS documents, context, projections or decision payloads. Validate supported modules and fact access, not a naive keyword filter; unreviewed/unknown semantics cannot activate. There is NO AGT decimal/window/reserve compatibility or release gate. Independent budget guards still stop dispatch after ACS Allow; they do not depend on policy evaluation.
+Reject unknown or unenforceable syntax, transforms, external artifact URLs or
+inheritance via `extends`, ambient credential lookup, executable or custom
+dispatchers, network-capable OPA builtins, and unsupported resource use.
 
-### Package and exact-image verification gate; fallback
+### Package and exact-image verification gate
 
-Before rollout, prove compatible published packages, native C ABI and OPA assets, provenance/locks, loading and allow/deny/error behavior for our .NET services on **linux-x64**, in the **exact service and AgentHost container candidates** that load the evaluator. A source csproj version, host-only build or healthy unrelated container establishes a different result. Test loading and evaluation in the exact image runtime, including libc and native dependencies. Retain the required development tests for supported platforms.
+The accepted [local NuGet feed](../../eng/acs/README.md#package-provenance) uses
+Microsoft AGT source at `48f04e5ad1efd4f2e5692d4b67def2e0f99a6870` to
+supply `AgentControlSpecification` `0.4.0-beta.0` and its Linux-x64 native
+library. Locked restores and hash verification cover provenance. Image builds
+verify OPA `0.70.0`, install it at `/app/opa`, and set `ACS_OPA_PATH=/app/opa`
+and `LD_LIBRARY_PATH=/app`. The current AgentHost and Orchestrator image proof
+[shipped in #2693](https://github.com/sabbour/agentweaver/issues/2655#issuecomment-6789488110).
+The Projects & Config Dockerfile also runs the shared artifact probe in its
+final image. The probe loads the image's native library, validates a complete
+artifact, and checks OPA allow, deny, error denial, and timeout denial.
 
-If compatible assets are unavailable, **defer the ACS/unified capability rollout and retain the current verified deployed release at its existing limited capability scope**. Do not activate new ACS policy, introduce another policy format/Node/Python fallback, auto-build/vendor upstream, or claim full unification. Canonical future format stays ACS. If ACS is already active, admit or roll back to verified ACS-compatible images and schemas. Never launch v4 against its store. Loss of required runtime evaluator/assets blocks protected admission, never fails open.
+For each new evaluator image, verify the pinned package, native C ABI, OPA,
+provenance and locks, and evaluation in the exact Linux-x64 image, including
+its libc and native dependencies. Retain the supported development tests.
+Fail the image check on absent or tampered assets. Missing or unusable assets
+at runtime block protected admission. Defer the affected rollout and retain
+the verified scope. Do not download assets at runtime, fall back to `PATH`,
+substitute an alternate format or Node/Python evaluator, or launch v4 against
+an ACS store. Use verified ACS-compatible images and schemas for recovery
+where ACS is already active. Use the reviewed asset build, not an automatic
+upstream rebuild or vendored fallback. Image evidence covers assets and evaluation;
+activation and live behavior require separate evidence.
 
-### Existing IDs for ACS; optional AgentMesh adoption is undecided
+### Identity and typed evaluation
 
-AGT provides an optional AgentMesh identity/trust model. Adoption and identity mapping are not decided and remain outside this ACS-only implementation scope unless later approved. This issue adds no AgentMesh enrollment or mapping task; the user did not decide to ban AgentMesh. For agent-backed evaluation, `envelope.agent.id` is `RuntimeOwnerContext.AgentId` verbatim; `envelope.session.id` is its existing SessionId. Existing RunId, tenant/project and accepted role/assignment IDs are protected attributes, not grants. Missing required runtime IDs blocks that evaluation. The new ACS adapter uses the existing runtime AgentId rather than the old adapter-internal constant; this does not adopt or migrate AgentMesh identities. Historical receipts remain unchanged.
+AgentMesh adoption, identity mapping, and enrollment are undecided and outside
+this ACS-only scope. For agents, use `RuntimeOwnerContext.AgentId` verbatim
+as `envelope.agent.id` and the existing SessionId as `envelope.session.id`.
+Existing run, tenant, project, role, and assignment IDs are protected facts,
+not grants. Missing required identity facts deny evaluation. Keep historical
+receipts unchanged.
 
-Human attribution uses the authenticated Entra object ID (`oid`) with its tenant, from the existing verified security context. Keep current Broker issuer/subject accurately typed as authorization references; never manufacture oid from sub, ActorId or UPN. If that optional verified attribute is absent, mark it unavailable and fail a rule that requires it; do not invent a mapping/Graph lookup/new identity service. Human Policy CRUD uses existing server authorization and actor audit, not a fake agent. Syntax validation needs no agent; effect-free previews use authorized existing IDs or explicit test fixtures without granting execution authority.
+Audit and export use the verified human Entra object ID (`oid`) and tenant
+when the security context supplies them. The Broker issuer and subject are
+separate authorization references. Never infer `oid` from Broker `sub`,
+ActorId, or UPN, or add an identity lookup or mapping service. If the verified
+attribute is unavailable, deny rules that require it. Human management uses
+server authorization and actor audit; syntax validation needs no agent. Any
+future effect-free preview uses authorized existing IDs or explicit test fixtures.
 
-Use the low-level .NET `EvaluateInterventionPointAsync(point, snapshot)` with an Agentweaver-owned typed, bounded projection. The stock AGT `AGT-SNAPSHOT-1.0` host profile requires budget counters; it is NOT our host profile and no conformance to it is claimed. Omit those fields, do not feed dummy zeros or adopt stock budget helpers. Prove the selected ACS/native path accepts this profile; if not, block rollout rather than import budget semantics. This is native ACS with a documented host context, not another authored policy format.
+The native profile uses `EvaluateInterventionPointAsync(point, snapshot)` with
+Agentweaver's typed, bounded projection. It excludes the stock
+`AGT-SNAPSHOT-1.0` budget counters, including dummy values. Prove the typed
+profile on the actual native path before enabling each applicable consumer;
+block rollout if that path requires budget semantics.
 
-### Authorization, migration and recovery
+### Migration and recovery (open)
 
-Implement #2653's full kind × scope × operation matrix with existing roles only: PlatformAdmin, TenantAdmin, Owner, Contributor, Viewer, Orchestrator. Reuse fresh Projects authority, effective permission/resource checks, OAuth scopes, purpose/audience/bindings, membership/role revisions and transactional rechecks. PlatformAdmin alone grants no project access; Owner alone grants no run-Orchestrator rights. Project inherited reads expose relevant slices, not raw global policy. Preview/export/history/rollback/module/report/aggregate routes are authorized too.
-
-Independent scope/domain decisions use hard-deny precedence. Lower scopes narrow only; omitted narrowing differs from empty/default-Deny. Run snapshots remain immutable plus fresh current restrictions. Management recovery authorization cannot depend on editable policy.
-
-Prove actual v4 action semantics/default-deny/protected facts/priority/bounds with conversion goldens; test the .NET string-condition dialect separately from the Python one-way migrator. Dry-run copied/exported artifacts; unsupported conversion stops. Preserve old bytes/reports and historical receipt identities as evidence only. Drain/finish or stop v4 runs/approvals before ACS activation. Stage consumers and hold protected admission until complete; no cross-engine approval or dual writer/evaluator fallback. Normal rollback is a checked ACS revision; data/binary recovery requires admission stopped.
+The v4-to-ACS migration, cutover, and recovery scope remain unresolved. Keep
+these gates for any reviewed plan: compare actual v4 action semantics,
+default-deny, protected facts, priorities, and bounds with conversion goldens.
+Verify the .NET string-condition dialect separately from the Python one-way
+migrator. Dry-run copied or exported artifacts and stop on unsupported
+conversion. Preserve old bytes, reports, and historical receipt identities as
+evidence. Drain, finish, or stop v4 runs and approvals before activation. Stage
+the consumers and hold protected admission until migration completes. Do not
+allow cross-engine approval or dual writers/evaluators. Stop admission for
+data or binary recovery. These gates do not select a migration or rollback route.
 
 ### Acceptance checks
 
 - [ ] Existing AgtPolicyProviderTests and ExecutableActionGuardTests preserve actual in-scope behavior. Full native artifact/form/raw roundtrip; advanced modules cannot be dropped.
 - [ ] Budget/cost/limit fields, stock helper imports, counter access and disguised unsupported modules cannot activate. Existing budget settings remain independently readable/writable and enforced; no budget migration/projection/schema gate.
 - [ ] Exact linux-x64 image/package/native/OPA provenance and evaluation checks, including missing/tampered assets and error/timeout denial. Unavailable assets exercise the explicit deferred-rollout fallback.
-- [ ] Agent/session/run/role attributes use existing IDs; verified human oid is not inferred from Broker sub. Missing required attribute denies; this ACS-only issue introduces no identity enrollment or principal replacement. Optional AgentMesh adoption/mapping remains undecided and outside scope unless later approved. Budget-free typed snapshots work through the actual native path or remain blocked.
+- [ ] Agent/session/run/role attributes use existing IDs; verified human oid is not inferred from Broker sub. Missing required attributes deny. Verify budget-free typed snapshots through the actual native path before enabling a consumer.
 - [ ] Relevant scope/kind selection, deny precedence, no widening, omitted/empty, unknown facts/actions, duplicate rules, parser/resource bounds and unsupported hook/transform rejection.
 - [ ] Full current-role matrix: dual roles, wrong tenant/project/run, bound/purpose tokens, revoked membership, raw/facade/module/report/export/aggregate disclosure and preview-oracle rejection.
 - [ ] Concurrent edits, idempotency conflict, response loss/restart, outbox durability, audit failure, source outage, restrictive-head enforcement, interrupted cutover and one-way recovery.
 - [ ] Runtime/migration authority stays separate; runtime cannot UPDATE/DELETE audit history. Audit includes existing actor IDs/verified human oid where available, role revisions, source hash, diff, reason and correlation, not secrets/content.
 
-### Docs, changesets, dependencies and release
-
-Update the source-backed specification/ADR, native artifact/resource/host-context reference, authorization and authoring/rollback tasks, existing budget-settings boundary and affected diagrams/source map. Follow docs/authoring. Add affected shared/service changesets; no manual version edits. Run focused existing .NET tests/builds and required docs/link/drift/diagram checks from #2653. No new budget subsystem/tests are requested; preserve its independent guard regression behavior.
-
-#2666 adds optional offline lint/local scans; #2667 adds eligible third-party Skills trust evidence. This native validator does not depend on #2666's optional workflow. Scope owners, CLI and UI use the same artifact. This issue does not authorize an unrelated upgrade, live target, publication, or deployment.
-
-Reuse the existing Projects & Config HTTPS listener. Use .NET’s standard cached certificate revocation list. A newly revoked certificate remains eligible until the issuer’s cached list expires at `nextUpdate`; there is no separate fixed delay cap. Deny when valid revocation status is unavailable. The issuer’s revocation endpoints must be reachable for activation. See the [Environment read boundary](../architecture/projects-config.md#environment-policy-source-read).
-
 ## Native CLI Policy management requirements
 
-### Owner scope answers — 2026-11-09
+The native CLI ships Platform and Project reads, revision history, and export.
+Export verifies the canonical hash and writes the complete artifact to a new
+file. It preserves advanced modules and prints metadata, not source bytes.
+The [Platform CLI guide](../guide/cli.md#read-validate-and-apply-platform-policy)
+and [Project CLI guide](../guide/cli.md#read-project-policy-sources) document shipped
+operations. This is one .NET `agentweaver policy` tree over the canonical API,
+with no separate Node runner. Coordinate egress conveniences with #2639:
+edit the same document at its expected revision, with no second writable mode
+or allowlist.
 
-See the [Policy API scope exclusions](https://github.com/sabbour/agentweaver/blob/v1/docs/specs/canonical-acs-policy-api-source-slice.md#non-goals). The one policy tree covers in-scope model/provider USE, not budgets/cost/quotas/numeric limits. Keep existing platform/project/run budget commands/settings outside Policies; do not make them Policy facades or migrate their values. API/native validation rejects unsupported budget semantics without exposing counters in preview.
-
-#2655 verifies real .NET/linux-x64/native/OPA packages in exact service/AgentHost images. If unavailable, defer ACS rollout and retain the current verified release's existing capability scope; no alternate-format/Node/Python fallback, no v4 binary against an active ACS store.
-
-Use existing verified human Entra oid/tenant and run/agent/role IDs as attributes; optional AgentMesh adoption/mapping is undecided and outside the current ACS-only scope unless later approved, so no enrollment or mapping command is included. Audit/export reflects actual verified fields, never fabricated oid. Existing built-in Skills are exempt from new trust gates; only newly added/updated third-party revisions enter #2667. Existing budget guards and ordinary permission/integrity checks remain independent and unchanged. Add focused help/input/report assertions for these exclusions; preserve existing docs/changeset and release requirements.
-
-### Reviewed ACS amendment: one native artifact and report surface
-
-Use #2655's pinned ACS manifest plus relative Rego modules/data. See the [complete artifact contract](https://github.com/sabbour/agentweaver/blob/v1/docs/specs/canonical-acs-policy-api-source-slice.md#resource-and-routes). Native input/export covers the complete immutable artifact, not a v4-only YAML file; never drop advanced modules. Keep one native .NET policy tree and no Node policy runner.
-
-Share #2655 native validation diagnostics and #2666 offline lint/local scan workflow. AGT's Python CLI is tooling, not a second Agentweaver authoring path or a protected-runtime dependency. Reports show incomplete/Unknown state and actual wired coverage. Current agt verify importability/legacy deny-key checks are supplemental, not .NET ACS proof or a signed attestation.
-
-Scope/current-role checks cover artifact files, reports, exports, preview, aggregates and rollback. Validate/preview remains effect-free. One-way cutover/downgrade limits come from #2655. Update native CLI tests, docs and changesets; no live target is authorized.
-
-Depends on #2655. Coordinate #2639; do not create a second network policy model or duplicate its implementation.
-
-### Deliverable
-
-One native .NET policy command tree over the unified Policy API:
-
-`agentweaver policy list|show|validate|preview|apply|history|rollback`
-
-The [CLI guide](https://github.com/sabbour/agentweaver/blob/v1/docs/guide/cli.md#read-validate-and-apply-platform-policy) lists shipped commands. This issue also tracks the remaining commands and their owner operations. Support explicit platform/project scope, exact policy ID/revision, bounded native ACS artifact input (manifest plus pinned relative Rego modules/data), reason/expectedRevision, safe output, and server authority. Native source export/import is the same document used by API/forms/raw UI. History/rollback uses immutable revisions; rollback creates a new revision after current checks. Validate/preview cannot execute effects, activate policy, or issue reusable Allow tokens.
-
-Show inheritance, effective scope, source revision/hash, protected provenance, unsupported format/enforcement, and Desired/Accepted/Enforced/Failed/Unknown truthfully. #2639's platform egress commands can remain convenience facades that edit the same canonical document at its expected revision. Do not retain an independently editable mode or allowlist format. No separate platform/project policy command implementations or Node policy runner.
-
-### Permissions and errors
-
-Use #2653's full actual-role matrix and existing Broker/Projects scope/audience/binding mechanisms. UI/CLI choices never replace server checks. PlatformAdmin alone has no project policy authority; Owner alone has no run Orchestrator authority. Contributors/Viewers have only authorized reads; raw export/preview cannot disclose other scopes. Print bounded denial/conflict/unsupported/dependency reasons, not secrets, prompts, arbitrary evaluator context, or exception text. Stale revision cannot silently overwrite. On uncertain write response, read the durable idempotent result before retry.
+Show stored scope, revision, hash, protected provenance, supported format, and
+actual enforcement state. Keep `Desired`, `Accepted`, `Enforced`, `Failed`,
+and `Unknown` distinct. Apply the [server authorization matrix](#authorization)
+to reads, exports, reports, and any approved future operation. Use bounded
+native artifact input, explicit scope, exact Policy ID and revision, reason and
+expected revision on writes, and safe machine-readable output where supported.
+Print bounded error reasons without secrets, prompts, arbitrary evaluator context, or exception
+text. Resolve uncertain writes through the durable receipt contract. The
+[open questions](#open-questions-and-follow-up) govern preview, rollback,
+and inherited or effective views. Keep exclusions visible in help, input, and reports.
 
 ### Acceptance and tests
 
 - [ ] CLI/API/forms/raw document reads and edits share canonical revision/hash/decision; no duplicate policy representation.
-- [ ] Actual self-contained native apphost tests cover scoped list/show, native file validation/preview/apply, history/rollback, bounded input, reason/expectedRevision, errors, safe output and machine-readable contracts where supported.
-- [ ] Controlled API tests cover current roles, wrong scope/purpose/run-bound token, revoke, 409 conflicts, idempotency/restart/response loss, unsupported native rules and enforcement capability, no effect on preview/validation.
-- [ ] Existing egress conveniences use the same policy source and preserve the [egress provider architecture](https://github.com/sabbour/agentweaver/blob/v1/docs/architecture/environment-egress.md#platform-egress-provider-and-reconciler) status distinctions; Accepted is not packet proof.
-- [ ] Implement the native API acceptance journey as a scriptable sequence of normal `agentweaver` CLI commands and/or `agentweaver rest` through the exact source-published or distribution apphost against an explicitly approved non-production target. Case input selects the target; browser authorization must be permitted. A successful case dry run uses no network or authentication and creates no evidence. Partial command sequences and unit tests do not replace the complete journey.
-
-### Docs, changeset, release
-
-Update CLI reference and unified policy authoring/validation/rollback task; link scopes/permissions and supported native document examples/gaps. Follow docs/authoring, update source map and applicable navigation, and run docs/link/drift/diagram checks plus focused CLI/apphost tests and build. Add CLI changeset and harness changeset only if its shipped behavior changes; no manual version edits. Target v1.1.0. Keep controlled tests/live API/Kata/publication/deployment evidence separate. No live target, release, or deployment is authorized by this issue.
+- [ ] Self-contained apphost tests cover scoped list/show, native export, validation and apply where supported, history, bounded input, reason/expected revision, errors, safe output, and machine-readable contracts. Keep preview/rollback tests tied to any approved implementation.
+- [ ] Controlled API tests cover current roles, wrong scope/purpose/run-bound tokens, revocation, conflicts, idempotency/restart/response loss, unsupported native rules and enforcement capability, and effect-free validation. Any approved preview needs effect-free tests as well.
+- [ ] Egress conveniences use the same source and preserve the [provider state distinctions](../architecture/environment-egress.md#platform-egress-provider-and-reconciler).
+- [ ] #2656 owns the native API acceptance journey: a scriptable sequence of normal `agentweaver` CLI commands or `agentweaver rest` through the exact source-published or distribution apphost against an explicitly approved non-production target. The case input selects the target; get authorization before using a browser. A successful dry run uses no network or authentication and creates no evidence. Partial command sequences and unit or static scan tests cover narrower results.
 
 ## Static governance checks and optional release report
 
-### Owner scope answers — 2026-11-09
+#2666 R1–R3 shipped: [R1 isolated ACS lint](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6946012334),
+[R2 local prompt and content scanning](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6953459820),
+and [R3 owner-side Skill scan admission](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6974173120).
+The API, CLI, and editor share the native validator. Native validation and
+protected .NET execution do not depend on offline Python tooling.
 
-See the [Policy API scope exclusions](https://github.com/sabbour/agentweaver/blob/v1/docs/specs/canonical-acs-policy-api-source-slice.md#non-goals). Budget/cost/quota/numeric-limit data is excluded from ACS rules, documents, context, projections and this tooling's migrations. Do not copy stock budget helpers/cap-tier settings, inject dummy counters, or retain an AGT budget compatibility gate. #2655 owns the budget-free typed host-profile proof; the generic AGT-SNAPSHOT-1.0 budget-bearing profile is not adopted. Existing settings/guard evidence stays independent.
+### Static checks baseline and invariants
 
-Prompt validation remains for applicable authored prompts, but NEW Skills trust scans/gates cover only new/updated third-party revisions from #2667. Existing built-in Skills are exempt; missing/failed new trust evidence must not block them. Report optional observations separately from built-in Skill eligibility. Existing ordinary source/content/permission/containment/network checks still apply to all content. A default marketplace suggestion is not a built-in content attestation.
+- Run isolated `agt lint-policy` in CI against explicit exported manifests and
+  their pinned references, not every YAML or JSON file. Use the locked offline
+  dependencies and the [lint procedure](../guide/testing.md#lint-exported-acs-artifacts).
+  Keep the native artifact restrictions on external references, ambient
+  credentials, arbitrary execution, and network-enabled policy builtins.
+- The [local scanner and admission paths](../architecture/projects-config.md#local-prompt-and-content-scans)
+  cover applicable authored prompt saves and eligible Skill changes. They use
+  finite inputs and treat their content as data. They make no network or
+  paid model calls and do not upload prompts. Reports bind the exact input
+  bytes and digest, source provenance and path, owner revision, applicable
+  policy revision, scanner and vector versions, timestamp, status, and sanitized
+  findings. Record the source revision and resolved commit for Git sources.
+- The owner runs the scan or verifies its evidence. Reject caller assertions.
+  Generic Skill preview and import require a current passing scan for all but
+  existing built-in Skills. Treat absent, unknown, and caller-supplied source
+  metadata as third-party. A marketplace suggestion is not a built-in
+  attestation. Keep existing source, content, permission, containment, and
+  network checks for all content. Apply #2667's separate trust rules to new
+  or updated third-party revisions. See the [scan admission decision](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6961767488).
+- Missing, stale, invalid, or failed required evidence blocks eligible
+  admission. Content or policy changes invalidate applicable evidence.
+  Report optional or inactive observations as `Unknown`, not `Passed`.
+  They do not block an exempt built-in. Keep .NET coverage separate from any
+  optional pinned Python `agt red-team` scan; their vector suites differ.
+  Policy-authored scan thresholds and required-check rules are open design
+  items. Any such rules belong in the canonical artifact, not a second Policy
+  format or writer.
 
-Native package/OPA verification is in #2655 for .NET/linux-x64 and exact service/AgentHost container candidates. If unavailable, defer ACS rollout; no alternate policy format/Node/Python protected-runtime fallback. Keep current verified deployed capability scope and never run v4 against ACS storage. Plain human Entra oid/tenant and existing run/agent/role attributes do not require AgentMesh integration for this ACS-only scope. AGT has an optional AgentMesh identity model; adoption/mapping is undecided and outside this work unless later approved. Add narrow fixtures proving excluded budget semantics, eligible-only trust scanning and truthful ID/report state, with existing docs/changeset/release boundaries unchanged.
+### Acceptance and validation
 
-Parent: #2653. Target: v1.1.0. Design only. Depends on #2655's canonical ACS profile and native validation contract. #2655 does not depend on this optional tooling workflow. #2656/#2658 consume the same diagnostics; Skills trust evidence depends on the scan contract here.
+- Check native, CLI, and editor diagnostics on identical bytes, including
+  unsupported ACS and references, modified modules, malformed Rego, timeout,
+  and missing native/OPA assets. Keep the validation error and dependency
+  failure outcomes distinct.
+- Verify exact-byte and scanner-version binding. Reject modified content,
+  stale evidence, required scan errors, and forged reports. Cover eligible-only
+  scanning, optional/inactive state, and the absence of budget semantics.
+- Check current authorization for scan inputs and reports and for shared
+  validation, export, and raw artifacts. Reject cross-project disclosure,
+  secret-bearing diagnostics, or UI-only enforcement. Verify reported identity
+  fields and status against their actual sources.
+- Use [#2656's native API acceptance criteria](#native-cli-policy-management-requirements)
+  for the apphost journey. Keep static reports separate from product acceptance.
+  This scope adds no SRE kill switch, SLO, circuit breaker, chaos runtime, or
+  live adversarial campaign.
 
-### Source-backed boundary
+### Optional release report (R4)
 
-Upstream microsoft/agent-governance-toolkit commit 48f04e5ad1efd4f2e5692d4b67def2e0f99a6870: agent-compliance lint_policy.py parses/validates ACS and checks relative references. AgentControlSpecification .NET ArtifactValidator validates manifest/Rego through the native core. The agt CLI and OWASP verifier are Python workflows. Verifier component mode checks Python imports. Evidence mode searches legacy `default_action`-style fields. Verify ACS/Rego default-deny semantics through the native enforcement path. attestation_hash is a digest, not a signature.
-
-.NET/TypeScript PromptDefenseEvaluator supports local static checks. Python agt red-team scan is another static suite with different vectors; do not assume parity. attack --target constructs a Python chaos experiment and is not live Agentweaver acceptance. The parent amendment has immutable source links.
-
-### Deliverable
-
-- Declare and lock compatible offline tool/package/native/OPA dependencies. No runtime download or Python dependency in protected .NET execution.
-- #2655 owns the authoritative bounded native validation endpoint. Return structured schema, Rego and supported-profile diagnostics over the exact ACS artifact. CLI and editor share that contract; neither has a second policy parser or hidden policy format.
-- Use isolated `agt lint-policy` in CI. See [Lint exported ACS artifacts](https://github.com/sabbour/agentweaver/blob/v1/docs/guide/testing.md#lint-exported-acs-artifacts). The editor uses the shared native diagnostics. Run against explicit exported manifest artifacts and their pinned references, not every YAML/JSON file in the repo. No ambient credentials, external policy URLs, arbitrary execution or network-enabled policy builtins.
-- Add .NET static PromptDefense scans at applicable prompt-save boundaries and eligible new/updated third-party Skills preview/import/content admission boundaries; existing built-in Skills are exempt from these new trust gates. Optional pinned Python agt red-team scan in CI is separately labelled. Reports bind exact input digest/source commit/path/revision, algorithm/vector/package version, policy revision, timestamp, status and sanitized findings. Keep untrusted instructions as data; use finite resource limits and no remote model or prompt upload.
-- The owner service runs the scan or verifies its evidence. Reject client assertions as trust evidence. In generic preview and import, require a current passing scan for every Skill except an existing built-in. Treat absent, unknown, and caller-supplied origin metadata as third-party. See the [owner decision](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6961767488).
-- Required scan missing/stale/error blocks the relevant eligible admission; it does not block exempt built-in Skills. Explicit optional observations remain Unknown, not Passed. Content or policy changes invalidate evidence as applicable. Thresholds and required-check rules belong only in the canonical ACS document.
-- Running the supplemental verifier (`agt --json verify --evidence`) is optional. Record its disposition in the release tracker and attach the report when generated. `not_run` is valid and does not block release. Current failures/unsupported ACS checks remain visible and do not count as a passed .NET control. Do not add fake legacy policy fields, suppress failures, claim a signed report or emit an OWASP compliance badge. Native typed evaluation and exact-apphost negative journeys establish product acceptance separately.
-- Keep `agt verify` supplemental, as specified by the [release acceptance runbook](https://github.com/sabbour/agentweaver/blob/v1/releases/README.md#release-acceptance). It does not gate .NET ACS release acceptance.
-- Keep separate static lint/scan, controlled test, exact-apphost acceptance, AKS/Kata proof, package/image publication and deployment sections. No SRE kill switch, SLO, circuit breaker, chaos runtime or live adversarial campaign.
-
-### Acceptance checks
-
-- [ ] Invalid/unsupported ACS, missing references, module tampering, malformed Rego, timeout and missing native/OPA asset cannot validate or activate. Native/CLI/UI diagnostics agree on the same bytes and supported profile.
-- [ ] Exact prompt/Skills bytes and scanner versions bind reports. Modified content, stale policy, required scan error and forged report are rejected. Optional/inactive states stay explicit.
-- [ ] Local scans make no provider request or paid model call. Report optional Python scan coverage separately from .NET coverage.
-- [ ] A Python-import-only report or current legacy deny-key scan cannot mark .NET ACS enforcement passed. Unsupported verifier checks remain visible; attestation hash is not labelled a cryptographic signature.
-- [ ] Existing-role authorization covers scan inputs/reports, validation/preview/export and raw artifact files; no cross-project disclosure, secret-bearing diagnostics or UI-only enforcement.
-- [ ] Run native CLI API journey acceptance as a scriptable sequence of normal `agentweaver` CLI commands and/or `agentweaver rest` through the exact native apphost against an explicitly approved non-production target. Unit/scan reports do not substitute for that journey.
-
-### Docs, changesets, release
-
-Update policy validation, local prompt/Skills scan limitations, report interpretation and release/testing guides plus affected diagrams/source map. Follow docs/authoring. Add affected package/service/CLI/web changesets; no manual versions. Run focused native validation and scan tests, CI tooling fixtures and required builds/docs/link/drift/diagram checks from #2653. Publication/native compatibility gaps block rollout, not the canonical ACS decision. This issue authorizes no live test, publication or deployment.
-
-
-
-Record the optional verifier disposition in the release tracker, including `not_run`. Attach the JSON report when the verifier generates one. Keep lint and prompt and Skills scans under **Static checks**. The report never gates a release, claims compliance, or replaces native Agent Control Specification (ACS) validation or product acceptance through the exact native executable.
-
-### Candidate and input binding
-
-The release owner runs `python scripts/release/verify-governance.py --candidate <commit> --evidence <input-record.json> --output <new-report.json>`. The input record contains the full candidate commit ID and expected SHA-256 digests for the evidence JSON and any exact-revision policy export. Resolve the candidate locally and require an exact commit-ID match before AGT starts. Include that commit in the report and read component versions from `releases/foundation.json` at that commit.
-
-Compare staged bytes with the recorded digests. Match the export scope, policy ID, and revision against the input record. Use the existing export materializer to preserve manifest and companion bytes; compare staged file digests with the decoded export bytes. If evidence records a loaded policy, require the unchanged `policy/manifest.yaml` reference. Recompute the canonical ACS digest from the complete export and match the declared digest; omit it when there is no export.
-
-### Offline run and report
-
-Prepare the pinned Agent Governance Toolkit (AGT) image before the run. The wrapper starts it by immutable image ID with `--network none`, `--pull never`, and `--log-driver=none`. Start the Docker client with a clean environment and fresh empty `DOCKER_CONFIG`. Mount only staged inputs, read-only. Inside the container, run the pinned `agt --json verify --evidence` executable by absolute path, with a clean environment and finite timeout. Capture bounded stdout and stderr inside the container. Return only approved report fields and fixed diagnostic codes; raw output stays out of the console, report, and Docker logs.
-
-Omitted `--evidence` produces `not_run`. An explicitly supplied missing or rejected input, timeout, malformed output, or AGT error envelope produces `error`. A valid evidence-mode result produces `completed`, including when checks fail. AGT exits `1` for failed checks and execution errors, so classify the JSON envelope before interpreting the exit code. Keep each check outcome and its ACS applicability separate. Label `attestation_hash` as a digest, not a signature. A corrected input or pinned runner produces a new attempt.
-
-### Validation and impact
-
-Test candidate A's input record with candidate B and require rejection before AGT starts. Use dummy host credentials and a dummy credential-bearing Docker proxy setting to verify neither reaches the container. Use marker text on both AGT output streams to confirm raw text reaches neither Docker logs nor the console or report. Test unchanged ACS bytes, digest mismatches, unsafe references, omitted versus missing evidence, timeout, malformed output, valid failed-check JSON, and AGT error JSON; both exit-1 cases must produce different statuses.
-
-Update the testing guide and release runbook. Run focused tests, documentation build, link, drift, diagram, and release checks. No product changeset or version edit is needed.
-
-R4 excludes R1-R3 implementation, UI work, fake legacy fields, alternate policy formats, Python fallback for protected .NET execution, compliance badges, live testing, publication, and deployment.
-
-Use the [reviewed report design](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-7260495088) for pinned dependency and materializer references.
+Running `agt --json verify --evidence` is optional. Record the verifier
+disposition in the release tracker, including `not_run`.
+Attach the report when generated. Keep lint and prompt and Skill scans under
+**Static checks**. The report never gates a release or replaces native product
+acceptance. Keep failed and unsupported checks visible. Python import and
+legacy deny-key checks do not count as passed .NET ACS controls. Treat
+`attestation_hash` as a digest, not a signature. Do not add fake legacy policy
+fields, suppress failures, or claim compliance. See the
+[reviewed R4 design](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-7260495088)
+and the [release acceptance runbook](../../releases/README.md#release-acceptance).
