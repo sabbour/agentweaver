@@ -2,9 +2,9 @@
 
 Run one model-backed workflow from team casting to task completion on one
 test project. The existing workflow generation and task completion cases
-exercise separate parts of this path. `full-flow-delivery` must prove that
-the work that completed used the team, workflow, and plan the operator
-confirmed. [Provider and egress](./model-provider-egress-acceptance.md)
+exercise separate parts of this path. `full-flow-delivery` verifies that the
+completed work used the team, workflow, and plan the operator confirmed.
+[Provider and egress](./model-provider-egress-acceptance.md)
 and [numeric boundaries](#numeric-and-credit-boundaries) have separate cases.
 
 ## Run the journey
@@ -28,7 +28,7 @@ selection.
    `workPlanConfirmation` to their saved candidates and current decision
    versions. Inspect every plan item before dispatch. Reject the case when
    any item contains a command, tool, or write step.
-4. Ready and claim that task. Dispatch its approved plan and
+4. Mark that task ready, then claim it. Dispatch its approved plan and
    read the owner result until the task completes. Bind each child result
    and its digest to the project, run, task, claim, plan item, confirmed
    workflow revision, child session, accepted selection and execution fence.
@@ -88,9 +88,9 @@ same accepted native CLI path and target rules as the full workflow case.
   spend, replay within the same bucket, period and budget revision without
   a duplicate notification; a new revision can emit its own notification
   when it reaches the limit.
-- Join admitted send and completion to their own receipts. A reservation
-  does not stand for a native send or executed tool. Keep unsupported rows
-  blocked and reuse checkpoint observations only for the fact they prove.
+- Match each admitted send and completion to its own receipt. A reservation
+  records a slot, not a native send or tool execution. Keep unsupported rows
+  blocked. Reuse a checkpoint observation for the specific result it shows.
 
 **Acceptance:** Wrong run, selection, fence or stale authority rejects the
 evidence. Missing completion receipts keep the row incomplete. Observe denial

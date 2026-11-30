@@ -1,6 +1,7 @@
 # Specification: Admit canonical Platform Policy and cut over AgentHost egress
 
-Control AgentHost destinations through the canonical Platform Policy.
+Control where AgentHost can send network traffic through the canonical
+Platform Policy.
 Keep existing shared Gateway access and its access checks. Prove safe
 admission, enforcement and recovery for each affected target. See the
 [installer cutover](./installer-egress-policy-cutover.md) for deployment
@@ -24,15 +25,15 @@ Config saves the Policy change.
 1. Apply canonical Policy on targets configured to use it. Leave other
    targets on their current enforcement path.
 2. Environment owns the active-target registry. Serialize target enrollment and
-   removal with Policy commits. Freeze the affected target inventory for each
-   Policy change.
+   removal with Policy commits. Keep the affected target list fixed during
+   each Policy change.
 3. Projects & Config prepares the canonical Platform Policy and sends the
    prepared Policy to Environment over mutual TLS. Environment authenticates
    Projects & Config before it accepts or processes the Policy.
-4. Persist or replay the preparation before any provider effect. Keep
-   Kubernetes calls outside database transactions. Reserve each target apply.
-   A proof hold must name the current reservation for the same target. Reject a
-   replacement reservation while that hold owns the target.
+4. Save or replay the preparation before the provider changes anything. Keep
+   Kubernetes calls outside database transactions. Reserve each policy apply
+   for its target. A proof hold must name that target's current reservation.
+   Reject a replacement reservation while the hold is active.
 5. Prepare the candidate without granting new non-System traffic. Prove the
    candidate's exact rules and the combined Kubernetes and Cilium policy for
    the full admitted AgentHost population. Require default-deny egress across
@@ -115,6 +116,5 @@ to preserve effective protection during a transition.
 
 ## Open design questions
 
-The first rollout cohort and any wider network mode are separate from
-implementation of admission for the existing exact-host allowlist. Neither
-is needed to exercise the exact-host admission and recovery contract.
+The first group of rollout targets and any wider network mode remain open.
+Test admission and recovery with the existing exact-host allowlist.
