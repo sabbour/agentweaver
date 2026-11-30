@@ -427,40 +427,10 @@ receipts; an unsupported conversion leaves the original policy intact.
 - [ ] Concurrent edits, idempotency conflict, response loss/restart, outbox durability, audit failure, source outage, restrictive-head enforcement, interrupted cutover and one-way recovery.
 - [ ] Runtime/migration authority stays separate; runtime cannot UPDATE/DELETE audit history. Audit includes existing actor IDs/verified human oid where available, role revisions, source hash, diff, reason and correlation, not secrets/content.
 
-## Native CLI Policy management requirements
+<a id="native-cli-policy-management-requirements"></a>
 
-The native CLI ships Platform and Project reads, revision history, and export.
-Export verifies the canonical hash and writes the complete artifact to a new
-file. It preserves advanced modules and prints metadata, not source bytes.
-The [Platform CLI guide](../guide/cli.md#read-validate-and-apply-platform-policy)
-and [Project CLI guide](../guide/cli.md#read-project-policy-sources) document
-the available operations. Use one .NET `agentweaver policy` tree over the
-canonical API, with no separate Node runner. Egress convenience commands edit
-the same document at its expected revision, with no second writable mode or
-allowlist.
-
-Show stored scope, revision, hash, protected provenance, supported format, and
-actual enforcement state. Keep `Desired`, `Accepted`, `Enforced`, `Failed`,
-and `Unknown` distinct. Apply the [server authorization matrix](#authorization)
-to reads, exports, reports, and any approved future operation. Use bounded
-native artifact input, explicit scope, exact Policy ID and revision, reason and
-expected revision on writes, and safe machine-readable output where supported.
-Print bounded error reasons without secrets, prompts, arbitrary evaluator context, or exception
-text. Resolve uncertain writes through the durable receipt contract. The
-[open questions](#open-questions-and-follow-up) govern preview, rollback,
-and inherited or effective views. Keep exclusions visible in help, input, and reports.
-
-### Acceptance and tests
-
-Export the exact revision with its companion files and validate that export
-without changing Policy. Apply an authorized Platform edit at its expected
-revision. Read it through the API and confirm the same hash and decision.
-Try a stale revision, a foreign scope, revoked authority and a changed
-companion file; verify refusal without a change or foreign disclosure.
-Recover an uncertain write through the owner result rather than another
-edit. Test the supported operations through the native command tree. Keep
-the current Project scope separate from Platform apply; preview is outside
-the required command set.
+See the [native Policy command specification](./native-cli-policy-management.md#commands-by-scope)
+for the supported Platform and Project commands.
 
 ## Static governance checks and optional release report
 
@@ -513,8 +483,8 @@ independent of offline Python tooling.
   validation, export, and raw artifacts. Reject cross-project disclosure,
   secret-bearing diagnostics, or UI-only enforcement. Verify reported identity
   fields and status against their actual sources.
-- Use the [native API acceptance criteria](#native-cli-policy-management-requirements)
-  for the apphost journey. Keep static reports separate from product acceptance.
+- Use the [native Policy command checks](./native-cli-policy-management.md#acceptance)
+  for the command-line interface. Keep static reports separate from product acceptance.
   This scope adds no SRE kill switch, SLO, circuit breaker, chaos runtime, or
   live adversarial campaign.
 

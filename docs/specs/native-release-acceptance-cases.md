@@ -4,8 +4,9 @@ Run one model-backed workflow from team casting to task completion on one
 test project. The existing workflow generation and task completion cases
 exercise separate parts of this path. `full-flow-delivery` verifies that the
 completed work used the team, workflow, and plan the operator confirmed.
-[Provider and egress](./model-provider-egress-acceptance.md)
-and [numeric boundaries](#numeric-and-credit-boundaries) have separate cases.
+[Provider and egress](./model-provider-egress-acceptance.md),
+[numeric boundaries](#numeric-and-credit-boundaries), and
+[release tracking](#record-release-acceptance) are separate from this journey.
 
 ## Run the journey
 
@@ -14,8 +15,8 @@ Use the exact native Agentweaver executable, normal CLI commands or
 operator signs in normally. Use the existing administrator context for
 project administration and the current `projects.orchestrator` context
 bound to the exact project and run for execution. Check each context before
-its first protected action. Use one synthetic task and its accepted model
-selection.
+its first protected action. Use one synthetic task and run it with the
+selected model, not a fixture response.
 
 1. Generate a team-casting proposal in the case project. Confirm it and
    read back the proposal ID, saved revision and digest for the confirmed cast.
@@ -33,16 +34,9 @@ selection.
    and its digest to the project, run, task, claim, plan item, confirmed
    workflow revision, child session, accepted selection and execution fence.
 
-Record identifiers and digests, not model replies. Use the
-[workflow and task case contracts](../guide/api-acceptance-migration.md)
-for digest, owner usage, and cleanup reads. Match distinct receipt usage IDs
-with fully priced `byok.tokens` event counts, require zero unpriced events,
-and compare USD totals separately from the count. When the task case uses
-`maxRunUsd`, confirm before dispatch that the accepted run has exactly one
-run-level `byok.tokens` budget in `USD`. Its `hardLimit` and
-`reservePerDispatch` must be finite and positive, and `hardLimit` must be
-at most `maxRunUsd`. The fully priced usage total must be at most that
-accepted hard limit.
+Record identifiers and digests, not model replies. Match the generated
+workflow artifact ID and definition hash to the confirmed workflow. Match the
+stored reply hash to the completion evidence for each child result.
 
 ## Failures and acceptance
 
@@ -53,13 +47,15 @@ accepted hard limit.
   Reuse its idempotency key where the owner accepts replay; never create a
   replacement turn or task to conceal a missing result.
 - Exercise the full path and match every saved revision and owner receipt.
-  A wrong cast, plan, claim, child, usage ID or digest fails. Inject a
+  A wrong cast, plan, claim, child, or digest fails. Inject a
   prohibited plan step and observe zero dispatches.
 - Drop a write response and verify one durable result after reconciliation.
   Exercise missing sign-in and verify zero protected writes under the
   missing context.
-- Confirm each case-owned run is terminal and its runtime cleanup is
-  complete. Resolve and read back any pending case-owned proposals. Use
+- Use `readRunStatus` for each case-owned run. Confirm the run is terminal
+  and `runtimeCleanup` reports `state: "complete"`, no pending items, and
+  a completed count equal to the total. Resolve and read back any pending
+  case-owned proposals. Use
   `rejectProjectCastingProposal` for a pending casting proposal. Archive
   the case-owned project with `updateProject`, then read back the
   `Archived` state. Record cleanup separately from case completion.

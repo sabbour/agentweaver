@@ -18,6 +18,7 @@
     "docs/specs/canonical-platform-egress-rollout.md",
     "docs/specs/host-recovery-committed-effects.md",
     "docs/specs/native-cli-api-acceptance.md",
+    "docs/specs/native-cli-policy-management.md",
     "docs/specs/canonical-acs-policy-history-read-slice.md",
     "docs/specs/canonical-acs-project-policy-read-slice.md",
     "docs/specs/native-acs-composable-domains.md",
