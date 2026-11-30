@@ -132,7 +132,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal("project", json.RootElement.GetProperty("scope").GetString());
             Assert.Equal("project-card", json.RootElement.GetProperty("rate_card_id").GetString());
             Assert.Equal("3", json.RootElement.GetProperty("rate_card_version").GetString());
-            Assert.False(json.RootElement.GetProperty("has_api_key").GetBoolean());
+            Assert.False(json.RootElement.TryGetProperty("has_api_key", out _));
         }
 
         using (var list = await ownerClient.GetAsync(projectPath))
@@ -793,6 +793,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal("byok-" + createOperation.ToString("N"),
                 created.RootElement.GetProperty("id").GetString());
             Assert.Equal(1, created.RootElement.GetProperty("revision").GetInt64());
+            AssertPublicCredentialShape(created.RootElement);
         }
         using (var retry = SaveRequest("/api/platform/byok-providers", createBody))
         using (var response = await platformClient.SendAsync(retry))
@@ -802,6 +803,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal("byok-" + createOperation.ToString("N"),
                 replay.RootElement.GetProperty("id").GetString());
             Assert.Equal(1, replay.RootElement.GetProperty("revision").GetInt64());
+            AssertPublicCredentialShape(replay.RootElement);
         }
         Assert.Equal(1, await db.ModelProviderDraftRevisions.CountAsync(
             revision => revision.ProviderId == platformId));
@@ -820,6 +822,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal(HttpStatusCode.OK, read.StatusCode);
             using var item = JsonDocument.Parse(await read.Content.ReadAsStringAsync());
             Assert.Equal(platformId, item.RootElement.GetProperty("id").GetString());
+            AssertPublicCredentialShape(item.RootElement);
         }
         var updateOperation = Guid.NewGuid();
         using (var update = SaveRequest(
@@ -831,6 +834,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             using var saved = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             Assert.Equal(2, saved.RootElement.GetProperty("revision").GetInt64());
+            AssertPublicCredentialShape(saved.RootElement);
         }
 
         async Task<(HttpStatusCode Status, string Body)> ConcurrentUpdateAsync(string body)
@@ -868,6 +872,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             using var replay = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             Assert.Equal(3, replay.RootElement.GetProperty("revision").GetInt64());
+            AssertPublicCredentialShape(replay.RootElement);
         }
 
         var projectOperation = Guid.NewGuid();
@@ -881,6 +886,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal("project", created.RootElement.GetProperty("scope").GetString());
             Assert.Equal(project.ProjectId, created.RootElement.GetProperty("projectId").GetString());
             Assert.Equal(1, created.RootElement.GetProperty("revision").GetInt64());
+            AssertPublicCredentialShape(created.RootElement);
         }
         var projectId = "byok-" + projectOperation.ToString("N");
         using (var read = await projectClient.GetAsync(projectPath + "/" + projectId))
@@ -888,13 +894,28 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal(HttpStatusCode.OK, read.StatusCode);
             using var item = JsonDocument.Parse(await read.Content.ReadAsStringAsync());
             Assert.Equal(projectId, item.RootElement.GetProperty("id").GetString());
+            AssertPublicCredentialShape(item.RootElement);
         }
+        var projectUpdateOperation = Guid.NewGuid();
+        var projectUpdateBody = SaveDraftBody(projectUpdateOperation, 1, "Project updated");
         using (var update = SaveRequest(
             projectPath + "/" + projectId,
-            SaveDraftBody(Guid.NewGuid(), 1, "Project updated"),
+            projectUpdateBody,
             HttpMethod.Put))
         using (var response = await projectClient.SendAsync(update))
+        {
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var saved = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            AssertPublicCredentialShape(saved.RootElement);
+        }
+        using (var replayUpdate = SaveRequest(
+            projectPath + "/" + projectId, projectUpdateBody, HttpMethod.Put))
+        using (var response = await projectClient.SendAsync(replayUpdate))
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var replay = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            AssertPublicCredentialShape(replay.RootElement);
+        }
 
         using (var wrongScope = await projectClient.GetAsync(projectPath + "/" + platformId))
             Assert.Equal(HttpStatusCode.NotFound, wrongScope.StatusCode);
@@ -911,6 +932,8 @@ public sealed partial class ProjectsConfigPostgresTests
             using var page = JsonDocument.Parse(await projectPage.Content.ReadAsStringAsync());
             Assert.Equal([projectId], page.RootElement.GetProperty("providers").EnumerateArray()
                 .Select(item => item.GetProperty("id").GetString()!).ToArray());
+            Assert.All(page.RootElement.GetProperty("providers").EnumerateArray(),
+                AssertPublicCredentialShape);
             Assert.Null(page.RootElement.GetProperty("nextAfterProviderId").GetString());
         }
 
@@ -963,6 +986,7 @@ public sealed partial class ProjectsConfigPostgresTests
             var rows = page.RootElement.GetProperty("providers").EnumerateArray().ToArray();
             Assert.Equal(100, rows.Length);
             Assert.All(rows, row => Assert.Equal("Repeated name", row.GetProperty("name").GetString()));
+            Assert.All(rows, AssertPublicCredentialShape);
             var cursor = page.RootElement.GetProperty("nextAfterProviderId").GetString();
             Assert.Equal($"{pagePrefix}-100", cursor);
             Assert.Equal(Enumerable.Range(1, 100)
@@ -982,8 +1006,15 @@ public sealed partial class ProjectsConfigPostgresTests
             var nextRows = next.RootElement.GetProperty("providers").EnumerateArray().ToArray();
             Assert.Equal([$"{pagePrefix}-101"],
                 nextRows.Select(row => row.GetProperty("id").GetString()!).ToArray());
+            Assert.All(nextRows, AssertPublicCredentialShape);
             Assert.Null(next.RootElement.GetProperty("nextAfterProviderId").GetString());
         }
+    }
+
+    private static void AssertPublicCredentialShape(JsonElement row)
+    {
+        Assert.False(row.TryGetProperty("has_api_key", out _));
+        Assert.Equal(JsonValueKind.False, row.GetProperty("hasCredential").ValueKind);
     }
 
     private static HttpClient CreateDraftEndpointClient(

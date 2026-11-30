@@ -233,7 +233,6 @@ export interface ProjectModelProviderDraft {
   state: 'Draft' | 'Available';
   revision: number;
   configurationHash: string;
-  has_api_key: boolean;
   is_active: boolean;
   hasCredential: boolean;
   egress?: ModelProviderEgressStatus | null;

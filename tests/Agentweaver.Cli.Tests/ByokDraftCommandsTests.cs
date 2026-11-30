@@ -2403,7 +2403,6 @@ public sealed class ByokDraftCommandsTests
             ["state"] = "Draft",
             ["revision"] = revision,
             ["configurationHash"] = "abc123",
-            ["has_api_key"] = false,
             ["is_active"] = false,
             ["hasCredential"] = false,
             ["api_key"] = secret,

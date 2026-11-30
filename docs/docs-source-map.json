@@ -28,6 +28,7 @@
     "docs/specs/installer-egress-policy-cutover.md",
     "docs/specs/session-material-persistence-and-recovery.md",
     "docs/specs/project-switcher-storage-failures.md",
+    "docs/specs/byok-provider-response-field-cleanup.md",
     "docs/architecture/decisions/0003-events-owned-session-material.md",
     "docs/guide/find-cli-commands.md",
     "docs/index.md",

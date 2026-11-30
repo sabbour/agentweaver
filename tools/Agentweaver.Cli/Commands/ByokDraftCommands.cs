@@ -506,12 +506,12 @@ internal static class ByokDraftCommands
             "ModelProviderDraft" => new(
                 ["id", "name", "type", "base_url", "model", "wire_api", "azure_api_version",
                     "reasoning_efforts", "prompt_capacity_tokens", "scope", "projectId", "state", "revision",
-                    "configurationHash", "has_api_key", "is_active", "hasCredential", "reference",
+                    "configurationHash", "is_active", "hasCredential", "reference",
                     "rate_card_id", "rate_card_version", "egress"],
                 ["id", "name", "type", "base_url", "model", "wire_api", "azure_api_version",
                     "reasoning_efforts", "prompt_capacity_tokens", "scope", "projectId", "state", "revision",
                     "configurationHash", "rate_card_id", "rate_card_version",
-                    "has_api_key", "is_active", "hasCredential"]),
+                    "is_active", "hasCredential"]),
             "ModelProviderEgressStatus" => new(
                 ["host", "port", "destinationState", "canApprove", "deliveryStatus",
                     "requestId", "approvalStatus", "preparationId", "policyRevision"],
@@ -697,7 +697,6 @@ internal static class ByokDraftCommands
                 RequireType(properties, "reference", "string");
                 RequireArrayType(properties, "reasoning_efforts", "string");
                 RequireType(properties, "revision", "integer");
-                RequireType(properties, "has_api_key", "boolean");
                 RequireType(properties, "is_active", "boolean");
                 RequireType(properties, "hasCredential", "boolean");
                 RequireNullableReference(properties, "egress", "ModelProviderEgressStatus");

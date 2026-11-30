@@ -1444,7 +1444,6 @@ describe('Broker refresh coordination', () => {
       state: 'Draft' as const,
       revision: 1,
       configurationHash: 'a'.repeat(64),
-      has_api_key: false,
       is_active: false,
       hasCredential: false,
       egress: {

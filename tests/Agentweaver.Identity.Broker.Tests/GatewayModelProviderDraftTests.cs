@@ -387,6 +387,9 @@ public sealed class GatewayModelProviderDraftTests
             string.Join(", ", schemas.EnumerateObject().Select(schema => schema.Name)));
         Assert.False(draftSchema
             .GetProperty("additionalProperties").GetBoolean());
+        Assert.False(draftSchema.GetProperty("properties").TryGetProperty("has_api_key", out _));
+        Assert.DoesNotContain("has_api_key", draftSchema.GetProperty("required")
+            .EnumerateArray().Select(value => value.GetString()));
         Assert.Equal("string", draftSchema.GetProperty("properties").GetProperty("reference")
             .GetProperty("type").GetString());
         Assert.DoesNotContain("reference", draftSchema.GetProperty("required")
@@ -437,7 +440,7 @@ public sealed class GatewayModelProviderDraftTests
         var key = new RsaSecurityKey(rsa);
         var bearer = CreateToken(key);
         const string body =
-            """{"id":"provider-a","name":"Customer model","type":"azure","base_url":"https://provider.example","model":"deployment-1","wire_api":null,"azure_api_version":null,"reasoning_efforts":["low"],"prompt_capacity_tokens":null,"scope":"platform","projectId":null,"state":"Available","revision":2,"configurationHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","has_api_key":false,"is_active":false,"hasCredential":true}""";
+            """{"id":"provider-a","name":"Customer model","type":"azure","base_url":"https://provider.example","model":"deployment-1","wire_api":null,"azure_api_version":null,"reasoning_efforts":["low"],"prompt_capacity_tokens":null,"scope":"platform","projectId":null,"state":"Available","revision":2,"configurationHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","is_active":false,"hasCredential":true}""";
         await using var gateway = await GatewayResourceServer.StartAsync(
             key,
             () => new DraftOwnerHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
@@ -465,7 +468,7 @@ public sealed class GatewayModelProviderDraftTests
         var key = new RsaSecurityKey(rsa);
         var bearer = CreateToken(key);
         const string body =
-            """{"id":"provider-a","name":"Customer model","type":"openai","base_url":"https://api.openai.com/v1","model":"gpt-5","wire_api":null,"azure_api_version":null,"reasoning_efforts":["low"],"prompt_capacity_tokens":null,"rate_card_id":null,"rate_card_version":null,"scope":"project","projectId":"project-a","state":"Draft","revision":1,"configurationHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","has_api_key":false,"is_active":false,"hasCredential":false,"egress":{"host":"api.openai.com","port":443,"destinationState":"requested","canApprove":false,"deliveryStatus":"delivered"}}""";
+            """{"id":"provider-a","name":"Customer model","type":"openai","base_url":"https://api.openai.com/v1","model":"gpt-5","wire_api":null,"azure_api_version":null,"reasoning_efforts":["low"],"prompt_capacity_tokens":null,"rate_card_id":null,"rate_card_version":null,"scope":"project","projectId":"project-a","state":"Draft","revision":1,"configurationHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","is_active":false,"hasCredential":false,"egress":{"host":"api.openai.com","port":443,"destinationState":"requested","canApprove":false,"deliveryStatus":"delivered"}}""";
         await using var gateway = await GatewayResourceServer.StartAsync(
             key,
             () => new DraftOwnerHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)

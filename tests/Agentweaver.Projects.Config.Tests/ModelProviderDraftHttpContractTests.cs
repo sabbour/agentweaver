@@ -203,7 +203,13 @@ public sealed class ModelProviderDraftHttpContractTests
             "configuration-hash");
         var response = ModelProviderDraftEndpoints.Project(new ModelProviderDraft(ModelProviderDraftState.Draft, binding));
         var json = JsonSerializer.Serialize(response, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-        Assert.Contains("\"has_api_key\":false", json);
+        var properties = JsonDocument.Parse(json).RootElement.EnumerateObject()
+            .Select(item => item.Name).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(
+            ["azure_api_version", "base_url", "configurationHash", "hasCredential", "id", "is_active", "model",
+                "name", "projectId", "prompt_capacity_tokens", "rate_card_id", "rate_card_version",
+                "reasoning_efforts", "revision", "scope", "state", "type", "wire_api"],
+            properties);
         Assert.Contains("\"hasCredential\":true", json);
         Assert.DoesNotContain("credential-version-secret", json);
         Assert.Contains("\"rate_card_id\":\"rate-card-secret\"", json);
@@ -215,6 +221,33 @@ public sealed class ModelProviderDraftHttpContractTests
             new JsonSerializerOptions(JsonSerializerDefaults.Web));
         Assert.Contains("\"rate_card_id\":\"rate-card-secret\"", platformJson);
         Assert.Contains("\"rate_card_version\":\"7\"", platformJson);
+        Assert.DoesNotContain("has_api_key", platformJson, StringComparison.Ordinal);
+        foreach (var scopeBinding in new[] { binding, platform })
+        foreach (var credentialVersion in new[] { "credential-version-secret", null })
+        {
+            var projected = ModelProviderDraftEndpoints.Project(new ModelProviderDraft(
+                ModelProviderDraftState.Draft, scopeBinding with { CredentialVersion = credentialVersion }));
+            using var projectedJson = JsonDocument.Parse(JsonSerializer.Serialize(
+                projected, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            Assert.Equal(credentialVersion is not null,
+                projectedJson.RootElement.GetProperty("hasCredential").GetBoolean());
+            Assert.Equal(properties,
+                projectedJson.RootElement.EnumerateObject().Select(item => item.Name)
+                    .Order(StringComparer.Ordinal).ToArray());
+        }
+
+        var withOptionalMetadata = ModelProviderDraftEndpoints.Project(new ModelProviderDraft(
+            ModelProviderDraftState.Draft, binding)
+        {
+            Reference = "public-reference",
+            Egress = new("api.openai.com", 443, "requested", false, "delivered"),
+        });
+        using var optionalJson = JsonDocument.Parse(JsonSerializer.Serialize(
+            withOptionalMetadata, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        Assert.Equal("public-reference", optionalJson.RootElement.GetProperty("reference").GetString());
+        Assert.Equal("api.openai.com", optionalJson.RootElement.GetProperty("egress")
+            .GetProperty("host").GetString());
+        Assert.False(optionalJson.RootElement.TryGetProperty("has_api_key", out _));
         Assert.Equal("Available", ModelProviderDraftEndpoints.Project(
             new ModelProviderDraft(ModelProviderDraftState.Available, binding)).State);
         Assert.Throws<ModelProviderDraftUnsafeMetadataException>(() =>
@@ -239,6 +272,7 @@ public sealed class ModelProviderDraftHttpContractTests
         Assert.Contains("\"activeProviderRevision\":null", projectPageJson);
         Assert.Contains("\"settingsRevision\":null", projectPageJson);
         Assert.DoesNotContain("credentialVersion", projectPageJson);
+        Assert.DoesNotContain("has_api_key", projectPageJson, StringComparison.Ordinal);
     }
 
     private static Task<ModelProviderDraftSaveBody?> ParseAsync(string json)
