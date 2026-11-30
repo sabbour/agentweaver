@@ -94,7 +94,7 @@ See the [checked-in Web client reference](../reference/web.md).
 
 - `apps/web/src/v1/PlatformModelProviders.tsx` and
   `apps/web/src/v1/ProjectModelProviderDrafts.tsx` implement provider dialogs,
-  status chips, and write-only key entry against the v1 Gateway routes.
+  status labels, and write-only key entry through the v1 Gateway routes.
 - `apps/web/src/v1/DeploymentByokBindings.tsx` shows deployment-managed
   bindings as read-only.
 - Project model-provider operations use an Identity Broker token bound to the
@@ -127,10 +127,10 @@ preserves the original `reference`, and returns stable `providerId` values.
 ### Existing CLI contracts
 
 Use the generated Draft `providerId` as the stable CLI key. A mutable display
-name remains display text, not a second stable reference. The Project CLI path
-uses the project-bound, runless `projects.admin` token and checks current Owner
-or PlatformAdmin authority on the exact project. Keep Platform Draft
-list, show, add, and update separate from Project commands and their token flow.
+name serves as display text. Project CLI commands use a `projects.admin` token
+bound to the project, with no run. Check current Owner or PlatformAdmin
+authority on that project. Keep Platform Draft list, show, add, and update
+separate from Project commands and their tokens.
 
 - For platform and project `byok set-key`, resolve the published HTTPS operation, target, and authority before reading stdin. Use `--from-stdin`, `--expected-revision`, and `--operation-id`; bind project writes to `--project-id` with runless project credentials. Read one bounded, nonempty key from redirected stdin. Strip one final LF or CRLF and preserve the other bytes. Keep secrets out of output, logs, and CLI evidence. On an uncertain write, report the IDs and use server status and recovery instead of resending the key.
 

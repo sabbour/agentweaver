@@ -125,7 +125,7 @@ and shell callbacks.
 
 The unified profile rejects unknown fields, duplicate keys and rules, additional
 files, changed templates, unsupported stages, free-form approval settings, and
-budget facts. Guardrails data may add the bounded
+budget facts. Guardrails data supports the optional, bounded
 `guardrails-escalation-v1` rule. A rule names one exact normalized
 check/code/severity tuple. Hard blocked findings win over escalation. A
 non-blocked escalated finding produces a native `Escalate` verdict.
@@ -171,7 +171,8 @@ once. The handoff does not authorize another operation or a sibling turn.
 `Agentweaver.Policy.Acs` owns the profile, its validation, domain selection,
 and native evaluation. Environment owns composed egress-candidate compilation.
 Projects & Config uses Project-scoped validation for submitted artifacts.
-That route does not create a Policy write or an admitted enforcement snapshot.
+That route validates artifacts without writing Policy or admitting an
+enforcement snapshot.
 The Project network domain is not selected. A future consumer must select
 Platform network from the Platform scope and apply hard-deny precedence.
 The current evaluator rejects a Project artifact with omitted network data.
@@ -282,9 +283,10 @@ Budgets remain outside Policy and retain their independent enforcement. See the
 ### Authorization and attribution
 
 Apply the [Policy role and scope matrix](./canonical-acs-policy-api-source-slice.md#authorization). Lower scopes cannot loosen Platform denials, mandatory checks,
-or approval requirements. Accepted run snapshots stay immutable with fresh
-restrictions before effects. Raw, facade, validate, rollback, and preview
-paths enforce current authority server-side.
+or approval requirements. Keep accepted run snapshots immutable and apply
+current restrictions before effects. Enforce current authority on the
+server for raw, facade, and validation paths. The same rule applies to any
+future rollback or preview path.
 
 Use the [existing ACS identities](./canonical-acs-policy-api-source-slice.md#identity-and-typed-evaluation). `envelope.agent.id` is
 `RuntimeOwnerContext.AgentId`, not a DID or human identity alias. Do not infer
@@ -413,7 +415,7 @@ bindings, containment, and provider gates.
 Apply the [Policy authorization matrix](./canonical-acs-policy-api-source-slice.md#authorization)
 for each kind, scope, and operation. A run-bound Orchestrator executes accepted
 snapshots and never edits source. Recheck roles and source restrictions
-server-side. Scoped raw and preview paths must not leak other resources. Link
+server-side. Scoped raw paths and any future preview path must not leak other resources. Link
 redacted execution evidence to the exact canonical revision, hash, and native
 request.
 

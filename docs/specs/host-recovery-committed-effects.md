@@ -51,9 +51,8 @@ The matching `source_control_pull_request_operations` row must:
 - have no changed request or result hash.
 
 Admission checks this evidence before it advances the run fence. Any missing,
-pending, uncertain, mismatched, or unsupported effect keeps the existing
-fail-closed behavior. It does not create a recovery operation or advance the
-fence.
+pending, uncertain, mismatched, or unsupported effect blocks admission. The
+run keeps its original fence and gains no recovery operation.
 
 After recovery, dispatch verifies that the checkpoint's recovery lineage points
 to the saved checkpoint and that the current selection, pin, plan, step, and
@@ -66,11 +65,10 @@ identical.
 The Source Control owner validates the transient request and current runtime
 authority. It accepts a changed owner-request and authorization fingerprint
 only when the existing operation is `committed` and the effect fingerprint
-matches exactly. It does not change the stored request, authorization, or
-result fingerprints. It reads the stored pull request number; it does not call
-the create path. It checks the returned result against the stored result
-fingerprint. It does not run the operation-completion update for a result that
-is already committed.
+matches exactly. Preserve the stored request, authorization, and result
+fingerprints. Read the stored pull request number instead of creating a pull
+request. Check the returned result against the stored result fingerprint.
+Leave the committed operation unchanged.
 
 The Source Control pin remains bound to its original fence and keeps its
 original pin ID. For this replay only, the owner validates the old pin's
@@ -93,8 +91,8 @@ records the receipt and terminal checkpoint transition.
 The public execution-recovery projection reports this saved case as
 `reconcileCommitted`, not `complete`. It uses the persisted recovery lineage
 that was written only after the committed operation passed admission. Recovery
-readiness does not mean the workflow step or run is complete. A later exact
-dispatch retry must record the terminal receipt. A stale Host cannot use the
+readiness leaves the workflow step and run incomplete. A later exact dispatch
+retry must record the terminal receipt. A stale Host cannot use the
 old run binding.
 
 ## Contracts and boundaries

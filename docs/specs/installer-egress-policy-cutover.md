@@ -9,15 +9,16 @@ For a target using canonical Policy, pass deploy-time destinations as
 provider input rather than editing a second writable policy. Use
 `Environment__PlatformEgress__DeploymentDestinations__<n>` for that input.
 Retain the last verified restrictions through preparation and handoff.
-Prove the replacement's exact rules independently of the old grant. A
-successful request through the old policy cannot prove the replacement.
+Prove that the replacement enforces the exact rules without relying on access
+granted by the old policy.
 Expose new non-System grants after authorized commit and matching
 enforcement proof. If inspection, application or readback fails, stop
 cutover, retain the last verified restrictions and preserve pre-existing
 objects. Resume against the same intended policy.
 
-**Acceptance:** Test missing and existing objects and a partial apply.
-Evaluate the replacement's exact rules without crediting the old grant.
+**Acceptance:** Test missing objects, existing objects, and a partial apply.
+Evaluate the replacement's exact rules without counting access granted by the
+old policy.
 Probe a newly proposed host during preparation and observe denial. After
 handoff, read back the effective policy and probe an approved and an
 unapproved host. On failure, verify the last verified restrictions remain

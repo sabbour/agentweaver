@@ -200,8 +200,8 @@ Allow one active validation per Projects & Config process, with no waiting
 queue. Return `429` when an actor reaches the rate limit and `503` when the
 process is busy. Key the rate limit by the existing issuer and actor ID; do not
 derive an Entra object ID. Apply the same limits to both validation and write
-routes. These are source-level per-process bounds; the final acceptance phase
-must check them against the deployed replica count and CPU limits.
+routes. During exact-image acceptance, compare these per-process bounds
+with the deployed and supported replica counts and CPU limits.
 
 The shared validator runs two OPA passes in sequence: its source-fact inspection
 is limited to 5,000 ms, and the pinned native validator has a separate
@@ -285,10 +285,9 @@ and deployment as separate evidence.
 
 ## Open questions and follow-up
 
-- Check the source-level rate and concurrency bounds against supported Projects
-  & Config replica counts and CPU limits during exact-image acceptance.
-- Policy `preview` and `rollback` are not implemented. Their remaining design and
-  v1.1.0 scope are open. Preview needs simulated context, verified identity
+- Policy `preview` and `rollback` are not implemented. Preview is outside the
+  required command set. Its future design and the scope of rollback remain
+  open. A future preview needs simulated context, verified identity
   inputs, no effects, and limits against unauthorized inference. Any eventual
   rollback must check current authority and append an audited revision, never
   delete history. A stored revision or validation result grants no activation.
