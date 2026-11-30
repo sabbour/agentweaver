@@ -74,9 +74,7 @@ dedicated project and one synthetic task.
 2. Before using the live target, approve its deployment separately.
 3. Before running preflight, approve the exact apphost separately.
 4. Before checking the identity, approve the actor separately.
-5. Before controlled validation uses a fixture, approve the exact fixture
-   separately. A fixture is controlled test data used to validate the case
-   runner.
+5. Approve the exact test data (fixture) separately before controlled validation.
 6. Check the two caller contexts before any write. Require the unbound
    `projects.admin` context and the `projects.orchestrator` context bound to
    the exact project and each execution-run identifier. Check the issuer,
@@ -95,10 +93,8 @@ dedicated project and one synthetic task.
    `outcomeConfirmation`, `generatedWorkflowConfirmation`, and
    `workPlanConfirmation`. Approve each gate with its request identifier,
    current decision version, and stable idempotency key before the next step.
-12. After the model generates the plan, inspect every item before dispatch.
-   Reject the case if any item contains a command, tool, or write step. The
-   runner cannot force the model to produce a model-only plan; it enforces the
-   safety boundary by rejecting a non-model-only plan.
+12. Inspect every generated plan item before dispatch. Reject the case if any
+   item contains a command, tool, or write step.
 13. Capture, ready, and claim one task before dispatch. Dispatch the exact
    approved plan and version. Poll through owner reads until the task reaches
    completion.
@@ -110,8 +106,7 @@ dedicated project and one synthetic task.
     `byok.tokens` events. Require zero unpriced events. Check totals and
     existing hard run limits against the approved case input.
 
-The case keeps identifiers and cryptographic digests. It does not retain the
-model reply text.
+Keep identifiers and cryptographic digests, not model reply text.
 
 ## Contracts and boundaries
 

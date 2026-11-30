@@ -1,8 +1,7 @@
 # Specification: Admit canonical Platform Policy and cut over AgentHost egress
 
-For v1.1.0, implement AgentHost egress on clean targets that operators
-explicitly opt in to `Allowlist` mode. This specification is for maintainers of
-Projects & Config, Environment, and Kubernetes deployment.
+Control which destinations AgentHost can reach. For v1.1.0, enable
+`Allowlist` only on clean, new targets that an operator explicitly opts in.
 
 ## Problem and goals
 
@@ -10,17 +9,17 @@ Use the canonical Agent Control Specification (ACS) Platform Policy in Projects
 & Config to authorize AgentHost egress without widening the effective network
 policy.
 
-Reuse the provider-only split, finite compiler, private policy source and
-client, durable preparation journal, exact preparation read, full-policy
-evaluator, reservation fence, proof receipts, and read-only Environment
-ledger grants. Admit eligible Policy, enroll clean targets, and return each
-target's receipt to Projects & Config before commit.
+Keep the provider separate from the Policy source. Read Policy over the
+private service path and compile only supported rules. Reuse the saved
+preparation record and exact readback, target reservation, full-policy check,
+and proof receipts. Keep Environment ledger access read-only where specified
+below. Return a current receipt for every affected target before Projects &
+Config saves the Policy change.
 
 ## Non-goals
 
 - Do not migrate, enroll, or change existing targets in v1.1.0.
-- Do not enable `PublicHttps` in v1.1.0. The minimum viable product (MVP)
-  supports `Allowlist` only.
+- Keep `PublicHttps` disabled in v1.1.0. Support `Allowlist` only.
 - Do not treat source policy, Kubernetes admission, or packet-level
   verification as the same control.
 - Do not duplicate the deployment bootstrap and cutover procedure owned by
@@ -56,6 +55,8 @@ target's receipt to Projects & Config before commit.
    use stale readiness. Keep the effective restrictions during failure and
    recovery.
 
+See the [owner decision on enrollment, service identity, and proof](https://github.com/sabbour/agentweaver/issues/2659#issuecomment-6962272399).
+
 ## Contracts and boundaries
 
 - Raw, form, and compatibility edits use the same revision and idempotency
@@ -65,7 +66,8 @@ target's receipt to Projects & Config before commit.
   policy source. Preserve current authorization, exact-host and private-range
   checks, and System exemptions.
 - Preflight accepts only matching `Accepted` or `Enforced` state. `Accepted`
-  means provider acceptance and leaves Policy commit to the receipt barrier.
+  means the provider accepted the request. Projects & Config still needs a
+  current receipt from every affected target before it saves Policy.
 - Keep the shared `identity-broker` Gateway as a System destination:
   `agentweaver-gateway`,
   `gateway.networking.k8s.io/gateway-name=identity-broker`, TCP 443. Do not
@@ -73,7 +75,7 @@ target's receipt to Projects & Config before commit.
   [System destinations](https://github.com/sabbour/agentweaver/blob/v1/docs/architecture/environment-egress.md#full-policy-set-proof).
 - Keep authored ACS network denial separate from Cilium deny rules used in the
   provider proof.
-- The MVP uses three Pods: a read-only reader, a writer, and an isolated
+- Use three Pods: a read-only reader, a writer, and an isolated
   preparation worker. Give each Pod its own Kubernetes service account,
   short-lived projected token, and identity check. Keep each token in its own
   Pod.
@@ -108,6 +110,9 @@ target's receipt to Projects & Config before commit.
 | Criterion | How to verify |
 | --- | --- |
 | Clean-target opt-in admits `Allowlist`, refuses existing targets, and leaves `PublicHttps` disabled. | Enrollment and provider admission tests |
+| Target enrollment and removal cannot change the affected target set during a Policy commit. | Race each registry change against a Policy commit and verify that the affected target set stays fixed until the commit finishes. |
+| Environment authenticates Projects & Config before accepting or processing a prepared Policy. | Send a prepared Policy without the Projects & Config identity. Verify rejection before preparation or provider work. |
+| A target cannot start a Sandbox before it is ready. | Try to start a Sandbox on an enrolled target that is not ready. Verify the start is blocked. |
 | Preparation, reservation, proof, and receipt bind the same target and generation. | Unit, database, and service tests |
 | Missing or stale receipts, authority and revision races, and restart replay cannot commit. | Failure-path and recovery tests |
 | Unsupported semantics and any effective widening fail closed. | Compiler, full-policy evaluator, and end-to-end admission tests |
@@ -122,7 +127,7 @@ Add focused docs and a changeset with the implementation.
 v1.1.0 leaves current targets on their existing path. Operators must create a
 clean target, install the deployment prerequisites, and explicitly opt
 that target into `Allowlist`. No migration or in-place conversion is part of
-the MVP.
+this release.
 
 Limit the deployment integration for Policy admission to making the
 deploy-time model-host grant available before clean-target enrollment.
@@ -133,9 +138,12 @@ Use the [deployment bootstrap and installer design](https://github.com/sabbour/a
 for the role-based access control (RBAC) bundle, rollback procedure, and
 provider installer cutover.
 
-## Open questions and decisions
+<a id="open-questions-and-decisions"></a>
 
-- Define the authenticated Projects-to-Environment receipt handoff and its
-  durable retry and authority checks.
-- Define the clean-target enrollment record and the commit barrier across all
-  affected opted-in targets.
+## Open design questions
+
+- How will Environment return receipts to Projects & Config over the
+  authenticated service path, retry an interrupted handoff, and let
+  Projects & Config recheck current authority before commit?
+- What must Environment record at enrollment to keep the target set fixed
+  while Projects & Config waits for every current receipt?

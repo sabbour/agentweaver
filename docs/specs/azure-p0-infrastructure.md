@@ -17,7 +17,7 @@ before an effect can reach a different subscription or an unapproved resource.
 Native Bicep defines dedicated AKS, workload identity, PostgreSQL, Key Vault,
 Blob, and Azure Monitor resources. Kustomize defines a namespace, quotas,
 default-deny network policies, DNS egress, a reserved `foundation-probe`
-ServiceAccount, and the source-only Identity runtime Deployment with its HTTPS
+ServiceAccount, and the Identity runtime Deployment definition with its HTTPS
 ClusterIP Service and scoped egress. The migration Job has its own opt-in
 Kustomize target.
 
@@ -39,19 +39,19 @@ explicit approval for the dedicated target and each owned write effect.
 
 ### Dedicated target
 
-The existing P0 path requires the `agentweaver` naming convention, which does not prove isolation.
+Use the `agentweaver` naming convention. Check target isolation separately.
 Every live tooling route queries the selected account with `--subscription`.
 The actual enabled account and tenant must match the selected target.
 Every subsequent Azure command also includes the explicit subscription.
 
 The resource group must already exist after separately approved bootstrap.
 Its full resource ID and ownership tags must match the target.
-The target preflight checks the selected enabled account, tenant, dedicated
-resource-group ID and name, ownership tags, and configured Key Vault name. It
-on the existing P0 path does not enumerate existing resources or compare their post-deployment
-properties. Every Azure command explicitly binds the selected subscription.
-Access denied, malformed JSON, unapproved null tags, and missing groups block execution.
-No failed lookup permits creation or fallback to the default subscription.
+Before deployment, check the enabled account, tenant, dedicated resource-group
+ID and name, ownership tags, and Key Vault name. For an existing foundation,
+this check covers target identity, not resource inventory or post-deployment
+properties. Stop on access denial, invalid JSON, unapproved null tags, or a
+missing group. Never create resources or use the default subscription after a
+failed lookup.
 
 The separate first-foundation path requires `--new-foundation` and an empty,
 already tagged resource group with no deployment history. It rejects existing
@@ -61,10 +61,10 @@ two matching what-if results, but these do not prove all provider effects.
 The path retains the existing Monitor add-on step. The inventory checks do not
 lock the target; concurrent writers can race with deployment.
 
-Custom DNS resource IDs are validated as deployment inputs. The selected
-deployment is still checked against its exact source SHA/tree/input-hash
-receipt; older deployment records do not need retrofitted source outputs or
-successful-create-operation collections.
+Validate custom DNS resource IDs as deployment inputs. Match the selected
+deployment to its exact receipt using `sourceSha`, `sourceTree`, and
+`sourceHash`. Older deployment records need no added source outputs or
+records of successful resource creation.
 The roots are `privatelink.vaultcore.azure.net`,
 `privatelink.blob.core.windows.net`, `privatelink.monitor.azure.com`,
 `privatelink.oms.opinsights.azure.com`, `privatelink.ods.opinsights.azure.com`,
@@ -85,9 +85,11 @@ region; no cross-region database subnet is created.
 
 ## Exact-source route
 
-The tooling requires a clean full HEAD commit equal to the locally fetched
-admitted `origin/v1` tip. An unreviewed descendant does not pass.
-It accepts only tracked `infra/bicep/main.bicep` or
+Require a clean checkout at the exact revision most recently fetched from
+the approved upstream v1 branch. Reject any other revision, including a newer
+unreviewed one. See the [source revision guard](../../scripts/azure/lib/git.mjs)
+and [Azure deployment guide](../guide/deploy-to-azure.md#3-provision-the-azure-foundation).
+Accept only tracked `infra/bicep/main.bicep` or
 `infra/bicep/aks-redeploy.bicep` and their dedicated tracked JSON parameters
 beneath `infra/bicep/parameters`. Use the full foundation template only for an
 approved full-foundation deployment. The target preflight does not check
@@ -97,8 +99,8 @@ federated credentials. It does not PUT AKS or change cluster configuration,
 routing DNS, or external data, network, DNS, or monitoring resources.
 Select the AKS-only route with `--template infra\bicep\aks-redeploy.bicep` and
 `--parameters infra\bicep\parameters\p0-aks-redeploy.approved.json`.
-The deploy guard requires a clean HEAD equal to the fetched admitted
-`origin/v1` tip rather than a caller-supplied expected SHA.
+The deployment guard compares the checkout to the fetched revision, not an
+expected value supplied by the caller.
 Untracked, ignored, changed, outside-repository, and 0.x inputs fail closed.
 The source hash covers all tracked infrastructure inputs.
 The existing dependency-free release validator checks manifest compatibility.
@@ -113,10 +115,10 @@ The deployment uses supported Bicep `sourceSha`, `sourceTree`, and `sourceHash` 
 and outputs. It never uses unsupported `az deployment group create --tags`.
 A guarded what-if precedes Incremental deployment.
 The tooling revalidates source inputs after what-if and before create.
-The returned receipt binds the successful deployment ID, subscription,
-tenant, resource group, source SHA, Git tree SHA, and input hash.
-The Git tree SHA has 40 hexadecimal characters.
-It is not the 64-character SHA-256 infrastructure input hash.
+The receipt binds the successful deployment ID, subscription, tenant, resource
+group, and the three source fields. `sourceSha` identifies the exact revision.
+`sourceTree` is the 40-character hexadecimal Git file-tree ID. `sourceHash` is
+the separate 64-character SHA-256 hash of the infrastructure inputs.
 
 Neither deployment path accepts an operator object ID for AKS access, creates,
 requires, or verifies a human Azure Kubernetes Service RBAC Cluster Admin
@@ -418,7 +420,6 @@ another password. There is no periodic password cache, synchronous provider,
 ambient/default credential, Azure CLI fallback, or alternate credential path.
 Cancellation and authentication errors propagate.
 The current locked foundations use Npgsql 10.0.3 and Azure.Identity 1.17.1.
-No live token exchange, role creation, or database migration was performed.
 
 ## Acceptance evidence
 
@@ -426,23 +427,23 @@ No live token exchange, role creation, or database migration was performed.
 report. Configuration and runtime proof have separate scopes. The report passes
 only when the exact source-bound deployment and observed AKS configuration pass
 and the external consumer validates every required runtime observation. This
-source change does not run the consumer against a live target or close the full
-foundation shipping checklist.
+validation step is separate from the live check and the full foundation
+acceptance checklist.
 
 Required runtime evidence includes:
 
-- The exact source SHA, generated nonce, pod UID, and immutable image digest
+- The exact `sourceSha`, generated nonce, pod UID, and immutable image digest
 - Verified token exchange with the exact issuer, subject, and audience
 - Redemption of the exact Key Vault version without secret values in evidence
 - Owned PostgreSQL state, outbox, inbox, and recovery effects
 - Owned Blob generation, conditional create, readback, and conditional cleanup
-- Fresh Azure Monitor evidence with the same source SHA and nonce.
+- Fresh Azure Monitor evidence with the same `sourceSha` and nonce.
 
 Issuer presence and exact federation configuration are not token exchange.
 The operator CLI is not workload-identity proof.
 Caller digest strings or caller JSON that says `verified: true` cannot satisfy the gate.
 The Monitor query has no custom-query override. It requires a fresh start time,
-SHA, nonce, and matching returned row fields.
+the exact `sourceSha` and nonce, and matching returned row fields.
 The query uses `AppDependencies` and `AppRequests` with `Name == "foundation-probe"`.
 `OperationId` matches the trace ID, and `Id` matches the span ID.
 The properties are `probe.source_sha`, `probe.source_tree`, and `probe.nonce`.
@@ -476,10 +477,11 @@ receipt cannot prove pod identity, pulled image, or process exit.
 
 After the completed Job is observed, the consumer queries the exact Monitor
 workspace for fresh `AppDependencies` and `AppRequests` evidence correlated by
-trace, span, SHA, tree, and nonce. Exporter flush and Cilium resource presence
-are not proof of stored telemetry or effective egress enforcement. The route
-does not create resources or run commands inside a pod. Missing, stale, failed,
-or mismatched observations keep acceptance blocked and exit nonzero.
+trace, span, source revision, file-tree ID, and nonce. Verify stored telemetry
+and effective egress separately from exporter flush and Cilium object checks.
+Use this route only to read evidence. It creates no resources and runs no
+commands inside a pod. Missing, stale, failed, or mismatched evidence blocks
+acceptance and returns a nonzero exit code.
 
 The optional operator Blob diagnostic is not runtime acceptance.
 It requires separate authorization for write effects.
@@ -531,13 +533,27 @@ Vendor documentation supports the definitions. It is not deployed proof.
 
 ## AgentHost flow audit
 
-Flow ingestion, the Run history **Egress** view, and live attribution proof are in v1.1.0 scope. Keep the existing foundation acceptance scope unchanged.
+For v1.1.0, collect flows, show them in the Run history **Egress** view, and
+verify live attribution separately from the foundation acceptance checks.
 
-Finish ingesting Cilium AgentHost flow logs from Azure Monitor. Collection defaults to `off`. Before creating an AgentHost Pod, commit its owner-to-run mapping in `sandbox_owner_runs`. Reject a fingerprint that already maps to a different owner. Use `agentweaver.dev/sandbox-owner` to attribute each flow to its exact run. Store missing or unmatched owners as unattributed and exclude those flows from run results.
+Collect Cilium AgentHost flow logs from Azure Monitor. Collection defaults to
+`off`. Before creating an AgentHost Pod, commit its owner-to-run mapping in
+`sandbox_owner_runs`. Reject a fingerprint that already maps to a different
+owner. Use `agentweaver.dev/sandbox-owner` to match each flow to its run.
+Store flows with a missing or unmatched owner as unattributed. Exclude them
+from run results.
 
-Commit flow rows before advancing the ingestion cursor. If a write fails, fail the batch and retry from the same cursor. Keep records append-only and grant Environment only the required reads and inserts. Test mapping durability after lifecycle cleanup, unattributed writes, and failed writes before cursor advance. See the [reviewed persistence design](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962346297).
+Commit the flow rows before moving the cursor, which records where collection
+will resume. If a write fails, fail the batch and retry from the same cursor.
+Keep records append-only. Grant Environment only the required reads and
+inserts. Test that mappings survive cleanup, flows without an owner stay
+unattributed, and a failed write leaves the cursor unchanged. See the
+[flow persistence design](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962346297).
 
-Deploy the exact source commit to an approved Azure Kubernetes Service target. Verify that real workload logs retain distinct owner labels, and use the native `agentweaver run egress` command to confirm a flow appears for its own run and not another run. Do not use k3s diagnostics for acceptance.
+Deploy the exact reviewed revision to an approved Azure Kubernetes Service
+target. Check that real workload logs keep distinct owner labels. Use
+`agentweaver run egress` to confirm that a flow appears for its own run and
+not for another run. Use k3s diagnostics for troubleshooting, not acceptance.
 
 Defer automatic expiry and cleanup until the platform defines a durable
 run-expiry source. See the [flow retention decision](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962322840).

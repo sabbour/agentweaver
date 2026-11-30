@@ -2,9 +2,9 @@
 
 # Specification: Canonical ACS Policy API
 
-For v1.1.0, define the canonical Policy source and its consumers. The Platform
-and Project source contracts are available. Runtime activation, migration, and
-the listed open decisions are separate from source storage.
+The Platform and Project APIs provide one Policy source for their respective
+rules. This spec defines how to store, validate, and use Policy in v1.1.0.
+Runtime activation and migration are separate decisions.
 
 ## Problem and goals
 
@@ -16,10 +16,10 @@ The Platform API supports a bounded read, validation, and
 compare-and-swap (CAS) write. CAS requires the expected revision to match the
 current head. Storing an artifact leaves runtime activation separate.
 
-Use one artifact and one head per
-scope; each artifact contains every policy domain. Scope and domain selection
-remain server-owned. [Policy consumer requirements](#policy-consumer-requirements)
-govern evaluation and rollout.
+Store one complete artifact per scope, with one current revision (the head).
+Each artifact contains every policy domain. The server selects scope and
+domain. See the [Policy consumer requirements](#policy-consumer-requirements)
+for evaluation and rollout.
 
 ## Non-goals
 
@@ -45,8 +45,8 @@ govern evaluation and rollout.
   bytes, the artifact to 1,048,576 bytes, files to 64 at 262,144 bytes each,
   diagnostics to 32, nesting to 64 levels, and OPA parse work to 5,000 ms.
   It requires an absolute OPA path.
-- The pinned upstream `AgentControlSpecification` validator runs a second OPA
-  validation pass with a 10-second total timeout
+- The pinned upstream `AgentControlSpecification` validator runs a second
+  Open Policy Agent (OPA) check with a 10-second total timeout
   ([upstream validator implementation](https://github.com/microsoft/agent-governance-toolkit/blob/48f04e5ad1efd4f2e5692d4b67def2e0f99a6870/policy-engine/core/src/artifact_validation.rs)).
 - `NativeAcsPolicyStore` keeps immutable artifact revisions, a current head,
   actor-scoped idempotency, append-only audit and outbox records, and a
@@ -104,11 +104,10 @@ at `/{projectId}` supports `GET`, guarded `PUT`, `GET` on `/decisions`,
 `/baseline-approvals`, and `/baseline-approvals/{baselineId}/revoke`.
 
 The route selects the Platform scope. The service sets scope ID `default`. It
-finds the one existing head for that scope and keeps its `PolicyId`. An older
-database can have a head with a different ID; the API keeps that ID. Only an
-empty scope gets the server-owned ID `canonical`. The request cannot supply a
-scope, policy ID, domain, or policy kind. The artifact contains all domains. A
-later egress edit must use this same artifact and head.
+keeps the existing `PolicyId`, even when it differs from `canonical`. Assign
+the server-owned ID `canonical` only when the scope has no policy. Do not let
+the caller supply a scope, policy ID, domain, or policy kind. The artifact
+contains all domains. Egress edits use this same artifact and head.
 
 `GET` returns the exact manifest bytes, all relative file bytes, the content
 hash, and the current revision. It returns `404` when no head exists. It checks
@@ -233,8 +232,7 @@ Runtime consumers need their own supported-profile and enforcement evidence.
 | --- | --- | --- |
 | Malformed request body or query parameter | `400` | None |
 | Invalid, unsupported, or hash-mismatched artifact | `422` with bounded diagnostics | None |
-| Rego validation exceeds either OPA deadline | `503` dependency failure | None |
-| Missing or unusable native/OPA asset, or `ACS_OPA_PATH` not set | `503` dependency failure | None |
+| Native or OPA dependency fails or is unavailable, including an unset `ACS_OPA_PATH` or either OPA deadline expiring | `503` `native_acs_dependency_unavailable` | None |
 | Head writes are disabled (default) | `503` `native_acs_policy_writes_unavailable` | None |
 | Missing head on read | `404` | None |
 | Stale expected revision or idempotency-key conflict | `409` | None |
@@ -242,7 +240,6 @@ Runtime consumers need their own supported-profile and enforcement evidence.
 | Request exceeds the JSON body limit | `413` | None |
 | Per-caller validation limit is reached | `429` | None |
 | Validation concurrency is full | `503` with retry guidance | None |
-| Native or OPA dependency is unavailable | `503` | None |
 
 A retry with the same idempotency key and request returns the saved receipt only
 after current authority passes. This happens before the write setting and
@@ -262,6 +259,8 @@ separate evidence.
 | Head writes default to off. A lost-response retry returns the saved receipt while writes or validation are unavailable. | PostgreSQL API tests |
 | Projects & Config starts without `ACS_OPA_PATH`; validation returns a dependency failure. | API tests without a registered validator |
 | Reads return complete, hash-verified bytes to unbound PlatformAdmins with `api.read` without requiring `projects.admin`. | Projects & Config API tests |
+| The private Environment read rejects a wrong certificate DNS subject alternative name (SAN), an unpinned leaf certificate, or unavailable revocation status with no valid cached list. Environment cannot read Project Policy on that path. | Test each condition separately and verify that no Policy artifact is returned. |
+| Conflicting tenant assertions and multiple `X-Agentweaver-Tenant` headers are rejected. | Route tests verify that neither request returns Policy data or writes a revision. |
 | Invalid Rego returns `422`; unavailable, crashed, ambiguous, or timed-out OPA/native dependencies return typed `503`. Neither case writes rows. | Shared validator, endpoint, and PostgreSQL tests |
 | CAS races, idempotent retry, current-authority recheck, audit, and outbox preserve atomicity. | PostgreSQL tests |
 | Owner and Gateway body and response bounds agree. Rate and concurrency limits reject excess work without a queue. | Route boundary and limiter tests |
@@ -478,7 +477,8 @@ independent of offline Python tooling.
   paid model calls and do not upload prompts. Reports bind the exact input
   bytes and digest, source provenance and path, owner revision, applicable
   policy revision, scanner and vector versions, timestamp, status, and sanitized
-  findings. Record the source revision and resolved commit for Git sources.
+  findings. For Git inputs, record the source reference and the exact revision
+  it resolves to.
 - The owner runs the scan or verifies its evidence. Reject caller assertions.
   Generic Skill preview and import require a current passing scan for all but
   existing built-in Skills. Treat absent, unknown, and caller-supplied source
