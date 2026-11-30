@@ -23,6 +23,8 @@
     "docs/specs/native-acs-composable-domains.md",
     "docs/specs/native-release-acceptance-cases.md",
     "docs/specs/runtime-byok-provider-management.md",
+    "docs/specs/model-provider-egress-acceptance.md",
+    "docs/specs/installer-egress-policy-cutover.md",
     "docs/specs/session-material-persistence-and-recovery.md",
     "docs/architecture/decisions/0003-events-owned-session-material.md",
     "docs/guide/find-cli-commands.md",

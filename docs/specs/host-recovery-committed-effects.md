@@ -191,19 +191,11 @@ tests. Keep owned cleanup evidence with the live case. If the live case
 cannot reliably observe the period after the effect completes and before the
 checkpoint records it, mark that case **Blocked** in the tracker.
 
-### Deferred test interruption and scope limits
+### Recovery evidence
 
-The feature does not need a way to stop a run at a known point for a test.
-Defer that work until it has a separate reviewed design and an approved test
-target outside production. This specification grants no production access or
-permission to interrupt production.
-
-Use the normal recovery operation. Do not add acceptance-only recovery routes
-or a broad fault-control API. Do not edit SQL data or fabricate receipts.
-The recovery scope grants no broad cluster mutation, pod command execution,
-deployment, or model spend. It adds no storage or cache format. Keep
-[snapshot and resume work](https://github.com/sabbour/agentweaver/issues/1410)
-and [full workflow delivery](./native-release-acceptance-cases.md) separate.
+Use the normal recovery operation and owner receipts. A controlled restart
+at a saved boundary can prove replay without a new production interrupt
+operation.
 
 Reuse a restart observation for numeric acceptance when it proves the same
 no-duplicate condition. Keep numeric and credit-boundary results in the

@@ -231,6 +231,9 @@ Add no Policy forms or writes. Keep the default API profile behavior.
 
 ## Native model use, guardrails, and approvals
 
+See [spend and runtime limits](#spend-and-runtime-limits) for what an
+approval cannot override.
+
 For v1.1.0, use the [bounded native Policy profile](./canonical-acs-policy-api-source-slice.md#native-image-authorization-and-migration-requirements).
 Reuse the current model-use gate and one-turn `model.turn` approval.
 Migration and rollout remain open.
@@ -290,35 +293,50 @@ outside this scope.
 
 ### Acceptance checks
 
-Verify these requirements. The checked cases cover the current model-turn
-implementation. Migration and the remaining cross-scope checks are open.
+- Deny a model action despite an enabled binding. Verify zero model sends
+  and no fallback to another provider.
+- Time out a required classifier or fail its evidence write. Verify that
+  the turn does not send and an inactive optional check stays distinct.
+- Suspend `model.turn`, then resume after restart. Resolve the saved action
+  against the original approval, then check current authority and rules.
+  Try a different action, wrong scope, expired grant, replayed approval and
+  later hard denial. Verify zero sends for each.
+- Approve an otherwise eligible turn after it reaches a hard cap. Verify
+  zero sends. A soft warning alone does not stop the next turn.
 
-- [ ] In-scope native document migration/roundtrip for model-use, current guardrail and approval requirements; no budget/cost/limit input, counter/module or projection. Existing budget settings are unchanged and independent budget no-send behavior still holds after ACS Allow.
-- [x] Model denied despite enabled binding, unsupported capability or later restrictive update; no silent model/provider fallback.
-- [x] Required classifier timeout, unavailability, or journal failure withholds the turn; an inactive optional check stays distinct. Only source-verified wired stages count as enforced.
-- [x] For `model.turn`, suspend/restart with a changed current timestamp and unchanged arguments resolves against the retained evaluation, then rechecks fresh authority and restrictions. Wrong action, arguments, source, approver, expired or replayed grant, or later hard denial cannot execute.
-- [x] Missing, stale, or wrong-scope approval, role revocation, and uncertain-response retry preserve zero-or-one effect. Human approval cannot bypass independent budget guards, and no budget state enters ACS.
-- [ ] Full current-role/scoped API matrix, including raw/facade/rollback/preview, accurate existing IDs, inherited reads and no hidden independent in-scope writer.
-- [ ] Existing built-in Skills retain their exemption; new or updated third-party revisions follow the [Skill trust rules](https://github.com/sabbour/agentweaver/issues/2667). No score creates role, tool, or network permission.
+## Spend and runtime limits
 
-### Docs, changesets and release
+`runLimits.spendBudgets` remains product configuration. Each budget limits
+one meter source and unit at run, agent, or project scope. A project
+period includes its start and excludes its end. A project configuration
+can narrow, but cannot remove or widen, a platform budget.
 
-Update affected native examples, boundaries, migration and recovery text, and
-the source map. Add changesets without manual versions. Run the focused
-model, Guardrail, decision, budget-guard, build, docs, link, and diagram
-checks. Preserve existing classifier and decision owners. No live acceptance,
-publication, or deployment is claimed or authorized.
+- When committed priced spend reaches a soft limit, record one notification
+  per budget bucket, accounting period and budget revision. A soft limit
+  does not block dispatch.
+- A hard spend limit blocks dispatch when committed priced spend plus
+  outstanding exposure plus the new dispatch's reserve **exceeds** the
+  limit. Exactly equal exposure fits. Unpriced usage in the bucket and
+  missing or stale spend evidence block dispatch under a hard spend limit.
+- The separate Copilot credit guard blocks the next model send when observed
+  credits **equal or exceed** its hard cap. An admitted turn can finish
+  above the cap. Under a hard cap, an unpriced quote or unpriced whole-run
+  usage blocks the next send. So does an earlier dispatch in the same root
+  session that is sending, awaiting accounting, or indeterminate.
+  A Policy allow or approval grants no additional credit,
+  spend, tool reservations or model turn reservations.
 
-[Tool-call approval resume](#native-tools-outbound-mcp-and-sandbox-permissions)
-has its own restart proof. Use the [model-turn approval decision](https://github.com/sabbour/agentweaver/issues/2657#issuecomment-7096568750)
-for the model-turn contract.
+See the [spend admission code](../../services/orchestrator/Agentweaver.Orchestrator/SpendBudgetExposureStore.cs),
+[credit guard](../../services/orchestrator/Agentweaver.Orchestrator/RuntimeUsageSourceStore.cs),
+and [budget configuration](../guide/configure-providers.md#spend-budget-rules).
 
 ## Native tools, outbound MCP, and sandbox permissions
 
-Reuse the current pre-tool and permission hooks and outbound MCP catalog
-checks. Implement exact native-call approval resume after restart. Keep
-production continuation disabled until the pinned Linux `strace` check passes.
-The authorization and source-limit checks below also remain open.
+Native recovery currently sets `ContinuePendingWork = false`: reopening a
+session does not continue its pending native work. For exact approved-call
+recovery, reuse the current pre-tool and permission hooks and outbound MCP
+catalog checks. Resume the saved call under current authority. A different
+call needs its own decision.
 
 ### Shared policy controls
 
@@ -363,8 +381,7 @@ Actual outbound send and response scanning requires the v1.4.0
 Scan Skills as content, not as MCP tool definitions.
 
 Use the [exact-input approval-resume contract](#native-model-use-guardrails-and-approvals)
-for a native tool call. Current hard denial still wins. Require the pinned
-restart and `strace` proof below.
+for a native tool call. Current hard denial still wins.
 
 ### Deliverable
 
@@ -410,14 +427,10 @@ work after approval, roles, paths, and limits.
 - [x] Known and unknown tools, wrong tool, action, or catalog, call-identity mismatch, concurrent callbacks, secondary permission, read-only turns, cancellation, stale policy, registration or fence, and dependency or evidence failure deny as required.
 - [x] File traversal, outside-root paths, sibling-prefix paths, symlink escape, multi-hunk escape, missing exec working directory, disabled shell, bypass flags, and unsupported callback shapes fail closed. ACS `Allow` cannot bypass each local check.
 - [x] Policy evidence and errors do not leak credentials or raw content. A native effect does not begin after denial or required evidence failure.
-- [ ] **Required restart proof:** On the pinned Linux runtime image, use the pinned
-  `strace` tracer to prove that the exact approved native `view` call resumes
-  after restart and runs exactly once. Production continuation stays disabled
-  (`ContinuePendingWork = false`) until this proof passes. See the
-  [Linux proof requirement](https://github.com/sabbour/agentweaver/issues/2660#issuecomment-7150615864),
-  [tool policy and approval split](https://github.com/sabbour/agentweaver/issues/2660#issuecomment-7095342957),
-  and [outbound MCP design](https://github.com/sabbour/agentweaver/issues/2660#issuecomment-7097091611).
-  Offline capability evidence is not production recovery.
+- Restart with an approved native `view` call pending. Observe one actual
+  file read for the saved call and no second read on replay. In separate
+  cases, change the call arguments or revoke authority before recovery and
+  observe zero file reads.
 
 Source checks:
 

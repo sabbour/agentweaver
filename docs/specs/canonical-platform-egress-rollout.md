@@ -1,7 +1,10 @@
 # Specification: Admit canonical Platform Policy and cut over AgentHost egress
 
-Control which destinations AgentHost can reach. For v1.1.0, enable
-`Allowlist` only on clean, new targets that an operator explicitly opts in.
+Control AgentHost destinations through the canonical Platform Policy.
+Keep existing shared Gateway access and its access checks. Prove safe
+admission, enforcement and recovery for each affected target. See the
+[installer cutover](./installer-egress-policy-cutover.md) for deployment
+integration.
 
 ## Problem and goals
 
@@ -16,21 +19,10 @@ and proof receipts. Keep Environment ledger access read-only where specified
 below. Return a current receipt for every affected target before Projects &
 Config saves the Policy change.
 
-## Non-goals
-
-- Do not migrate, enroll, or change existing targets in v1.1.0.
-- Keep `PublicHttps` disabled in v1.1.0. Support `Allowlist` only.
-- Do not treat source policy, Kubernetes admission, or packet-level
-  verification as the same control.
-- Do not duplicate the deployment bootstrap and cutover procedure owned by
-  [the deployment bootstrap and installer design](https://github.com/sabbour/agentweaver/issues/2640).
-- Do not add per-node proof, a separate general Kubernetes proxy, or numeric
-  budget behavior to this specification.
-
 ## Intended behavior and requirements
 
-1. Enroll a target only when an operator opts in before the target starts its
-   first Sandbox. Refuse enrollment for an existing target.
+1. Apply canonical Policy on targets configured to use it. Leave other
+   targets on their current enforcement path.
 2. Environment owns the active-target registry. Serialize target enrollment and
    removal with Policy commits. Freeze the affected target inventory for each
    Policy change.
@@ -41,21 +33,22 @@ Config saves the Policy change.
    Kubernetes calls outside database transactions. Reserve each target apply.
    A proof hold must name the current reservation for the same target. Reject a
    replacement reservation while that hold owns the target.
-5. Apply the `Allowlist` candidate, then prove the combined Kubernetes and
-   Cilium policy for the full admitted AgentHost population. Require
-   default-deny egress across that population. A narrower Cilium deny does not
-   cancel a wider allow. Fail closed on unsupported policy semantics.
+5. Prepare the candidate without granting new non-System traffic. Prove the
+   candidate's exact rules and the combined Kubernetes and Cilium policy for
+   the full admitted AgentHost population. Require default-deny egress across
+   that population. A narrower Cilium deny does not cancel a wider allow.
+   Fail closed on unsupported policy semantics.
 6. Read back the named System-only Kubernetes object. Match target, generation,
    object UID, and `resourceVersion`. The Environment receipt must also bind
    the preparation, target, reservation, and complete proof.
 7. Return the receipt to Projects & Config over the authenticated service path.
    Projects & Config rechecks current authority and commits only after every
    affected target has a matching current receipt.
-8. Keep Sandbox starts closed until the target is ready. A revoked host cannot
-   use stale readiness. Keep the effective restrictions during failure and
-   recovery.
-
-See the [owner decision on enrollment, service identity, and proof](https://github.com/sabbour/agentweaver/issues/2659#issuecomment-6962272399).
+8. Expose a new non-System grant only after the authorized commit and
+   matching enforcement proof for the target and revision. Verify effective
+   policy after activation. Keep Sandbox starts closed until the target is
+   ready. A revoked host cannot use stale readiness. Retain the last verified
+   restrictions during failure and recovery.
 
 ## Contracts and boundaries
 
@@ -75,18 +68,8 @@ See the [owner decision on enrollment, service identity, and proof](https://gith
   [System destinations](https://github.com/sabbour/agentweaver/blob/v1/docs/architecture/environment-egress.md#full-policy-set-proof).
 - Keep authored ACS network denial separate from Cilium deny rules used in the
   provider proof.
-- Use three Pods: a read-only reader, a writer, and an isolated
-  preparation worker. Give each Pod its own Kubernetes service account,
-  short-lived projected token, and identity check. Keep each token in its own
-  Pod.
-- The worker uses exactly two private calls: **Read evidence** calls the reader
-  for inventory and independent readback; **Apply saved operation** calls the
-  writer for the guarded reserved update or abort marker. Add no separate
-  service layer or general Kubernetes proxy.
-- Before enrollment, add the required administrator-signed cluster-to-guard
-  mapping, registry-pinned public key, and Kubernetes admission enforcement.
-  These are design requirements, not current source behavior. Preserve the
-  mutual TLS service contract.
+- Preserve the mutual TLS service contract and the permissions of each
+  identity that reads, applies, or proves the policy.
 
 ## Failure and recovery
 
@@ -109,14 +92,14 @@ See the [owner decision on enrollment, service identity, and proof](https://gith
 
 | Criterion | How to verify |
 | --- | --- |
-| Clean-target opt-in admits `Allowlist`, refuses existing targets, and leaves `PublicHttps` disabled. | Enrollment and provider admission tests |
+| The exact-host allowlist authorizes no other host. | Evaluate the combined policy and probe the allowed host and an unapproved host. |
 | Target enrollment and removal cannot change the affected target set during a Policy commit. | Race each registry change against a Policy commit and verify that the affected target set stays fixed until the commit finishes. |
 | Environment authenticates Projects & Config before accepting or processing a prepared Policy. | Send a prepared Policy without the Projects & Config identity. Verify rejection before preparation or provider work. |
 | A target cannot start a Sandbox before it is ready. | Try to start a Sandbox on an enrolled target that is not ready. Verify the start is blocked. |
 | Preparation, reservation, proof, and receipt bind the same target and generation. | Unit, database, and service tests |
 | Missing or stale receipts, authority and revision races, and restart replay cannot commit. | Failure-path and recovery tests |
 | Unsupported semantics and any effective widening fail closed. | Compiler, full-policy evaluator, and end-to-end admission tests |
-| The three-Pod design exposes exactly two private worker calls. | Kubernetes manifest and transport-contract tests |
+| Preparation cannot expose a new non-System grant. | Probe traffic during preparation, after a failed or stale proof, and after the matching proof and commit. Observe denial until both are in place and verify the resulting effective policy. |
 | Revoked hosts, private addresses, and non-approved hosts stay blocked while approved exact hosts pass. | Provider and [Kata exact-host probes](../architecture/environment-egress.md#platform-egress-provider-and-reconciler) |
 | Each opted-in target passes its install check once. | Run the [install smoke check](../guide/deploy-to-azure.md#8-verify-the-installation) during deployment |
 
@@ -124,26 +107,14 @@ Add focused docs and a changeset with the implementation.
 
 ## Rollout and compatibility
 
-v1.1.0 leaves current targets on their existing path. Operators must create a
-clean target, install the deployment prerequisites, and explicitly opt
-that target into `Allowlist`. No migration or in-place conversion is part of
-this release.
-
-Limit the deployment integration for Policy admission to making the
-deploy-time model-host grant available before clean-target enrollment.
-`stampAgentHostModelEgress` writes those hosts to
-`Environment__PlatformEgress__DeploymentDestinations__<n>`. That configuration
-is an input, not a second policy writer.
-Use the [deployment bootstrap and installer design](https://github.com/sabbour/agentweaver/issues/2640)
-for the role-based access control (RBAC) bundle, rollback procedure, and
-provider installer cutover.
+Deploy-time model hosts enter the provider as configuration, not as a second
+policy writer. Use the [installer cutover specification](./installer-egress-policy-cutover.md)
+to preserve effective protection during a transition.
 
 <a id="open-questions-and-decisions"></a>
 
 ## Open design questions
 
-- How will Environment return receipts to Projects & Config over the
-  authenticated service path, retry an interrupted handoff, and let
-  Projects & Config recheck current authority before commit?
-- What must Environment record at enrollment to keep the target set fixed
-  while Projects & Config waits for every current receipt?
+The first rollout cohort and any wider network mode are separate from
+implementation of admission for the existing exact-host allowlist. Neither
+is needed to exercise the exact-host admission and recovery contract.
