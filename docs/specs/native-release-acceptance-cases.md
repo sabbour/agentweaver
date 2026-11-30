@@ -1,9 +1,9 @@
 # Specification: Verify the full native workflow delivery journey
 
-**Status:** Proposed.
+Add one Agentweaver 1.x native API acceptance case that proves the full
+workflow delivery journey.
 
-Use this design to add one native API acceptance case for the Agentweaver 1.x
-full workflow delivery journey.
+See the [approved full-flow delivery design](https://github.com/sabbour/agentweaver/issues/2604#issuecomment-7083183035).
 
 ## Problem and goals
 
@@ -15,16 +15,15 @@ Prove the complete model-backed delivery journey on one project:
 4. Dispatch at least one task and complete a real model turn.
 
 The existing workflow-generation and task-model-completion cases cover the
-second and fourth paths separately. They are shipped baselines. Neither case
-proves the links among all four steps.
+second and fourth stages separately. The full case must verify the links
+among all four stages.
 
-Related provider/egress acceptance remains in
-[#2641](https://github.com/sabbour/agentweaver/issues/2641).
+Use the separate [provider and egress journeys](https://github.com/sabbour/agentweaver/issues/2641)
+for provider acceptance.
 
 <a id="numeric-and-credit-boundaries"></a>
-Related numeric and credit-boundary acceptance remains in
-[#2716](https://github.com/sabbour/agentweaver/issues/2716). Those issues are
-not gates for the full workflow delivery case.
+Use the separate [numeric and credit-boundary cases](https://github.com/sabbour/agentweaver/issues/2716)
+for numeric proof. Neither related case gates the full workflow case.
 
 ## Non-goals
 
@@ -40,14 +39,12 @@ not gates for the full workflow delivery case.
 
 ## Intended behavior and requirements
 
-### Source baseline
+### Existing checks to reuse
 
 The [native API acceptance guide](../guide/api-acceptance-migration.md)
-documents the shipped workflow-generation and task-model-completion cases.
-Both Gateway route groups are shipped, and the critical-path inventory's
-`knownGaps` list is empty.
-
-The full-flow case must reuse the shipped checks for:
+documents the workflow-generation and task-model-completion cases. Both
+Gateway route groups exist, and their critical-path inventory records no
+`knownGaps`. Reuse these checks in the full-flow case:
 
 - task dispatch and completion;
 - owner-derived usage;
@@ -162,8 +159,7 @@ digest mismatch, missing usage, cleanup failure, or revision conflict fails
 the case. A missing route, authority, approved model, or required sign-in
 blocks the case.
 
-The shipped cleanup-completion checks and guarded terminal-cancel behavior
-are the baseline. For this case, also:
+Reuse cleanup-completion checks and guarded terminal cancellation. Also:
 
 1. Reject pending owned casting proposals.
 2. Delete owned tasks only when they remain unclaimed. Retain claimed task
@@ -181,8 +177,8 @@ Report full-flow and cleanup results separately.
 
 ## Acceptance and validation
 
-Keep the case **Proposed** until the `full-flow-delivery` runner exists and
-passes controlled tests. Validate the proposal with the following checks:
+The `full-flow-delivery` runner is ready when it passes all controlled tests
+below:
 
 1. The case completes the four-step journey on one dedicated project and links
    its casting, execution, workflow, task, claim, child, and usage evidence.
@@ -214,18 +210,13 @@ state. Keep the existing workflow-generation and task-model-completion cases
 and inputs intact.
 
 Use the existing native command and Gateway operation mappings. Record proposed
-mappings during implementation, then use shipped public operations for live
+mappings during implementation, then use available public operations for live
 acceptance.
 
 Add documentation and diagram changes with the runner. Keep provider and
-numeric/credit evidence in [#2641](https://github.com/sabbour/agentweaver/issues/2641)
-and [#2716](https://github.com/sabbour/agentweaver/issues/2716) rather than
-duplicating it here.
+numeric and credit evidence in their separate acceptance cases.
 
 ## Open questions and decisions
 
-The full-flow runner does not exist. Implementation must confirm the final
-native command mappings and the minimum contract-derived fixture set.
-
-The source baseline for the journey is the
-[reviewed #2604 design](https://github.com/sabbour/agentweaver/issues/2604#issuecomment-7083183035).
+Confirm the final native command mappings and the smallest fixture set that
+uses the actual owner and Gateway contracts.

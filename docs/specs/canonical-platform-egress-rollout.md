@@ -1,12 +1,8 @@
 # Specification: Admit canonical Platform Policy and cut over AgentHost egress
 
-**Status:** The source contains the preparation, evaluation, reservation, proof,
-and read-only ledger pieces. The v1.1.0 admission, enrollment, and receipt
-handoff remain to be implemented.
-
-This specification is for maintainers of Projects & Config, Environment, and
-Kubernetes deployment. Its v1.1.0 scope is AgentHost egress on clean targets
-that operators explicitly opt in to the `Allowlist` mode.
+For v1.1.0, implement AgentHost egress on clean targets that operators
+explicitly opt in to `Allowlist` mode. This specification is for maintainers of
+Projects & Config, Environment, and Kubernetes deployment.
 
 ## Problem and goals
 
@@ -14,12 +10,11 @@ Use the canonical Agent Control Specification (ACS) Platform Policy in Projects
 & Config to authorize AgentHost egress without widening the effective network
 policy.
 
-The source now provides the provider-only split, finite compiler, private policy
-source and client, durable preparation journal, exact preparation read,
-full-policy evaluator, reservation fence, proof receipts, and read-only
-Environment ledger grants and cutover (#2933, #3046, #3075, #2966, #3090).
-The remaining work is to admit an eligible Policy, enroll clean targets, and
-return each target's receipt to Projects & Config before commit.
+Reuse the provider-only split, finite compiler, private policy source and
+client, durable preparation journal, exact preparation read, full-policy
+evaluator, reservation fence, proof receipts, and read-only Environment
+ledger grants. Admit eligible Policy, enroll clean targets, and return each
+target's receipt to Projects & Config before commit.
 
 ## Non-goals
 
@@ -29,7 +24,7 @@ return each target's receipt to Projects & Config before commit.
 - Do not treat source policy, Kubernetes admission, or packet-level
   verification as the same control.
 - Do not duplicate the deployment bootstrap and cutover procedure owned by
-  [#2640](https://github.com/sabbour/agentweaver/issues/2640).
+  [the deployment bootstrap and installer design](https://github.com/sabbour/agentweaver/issues/2640).
 - Do not add per-node proof, a separate general Kubernetes proxy, or numeric
   budget behavior to this specification.
 
@@ -110,47 +105,33 @@ return each target's receipt to Projects & Config before commit.
 
 ## Acceptance and validation
 
-1. **Criterion:** Clean-target opt-in admits `Allowlist`, refuses existing
-   targets, and leaves `PublicHttps` disabled. **How to verify:** Enrollment
-   and provider admission tests. **State or evidence:** Planned.
-2. **Criterion:** Preparation, reservation, proof, and receipt bind the same
-   target and generation. **How to verify:** Unit, database, and service tests.
-   **State or evidence:** Planned.
-3. **Criterion:** Missing or stale receipts, authority and revision races, and
-   restart replay cannot commit. **How to verify:** Failure-path and recovery
-   tests. **State or evidence:** Planned.
-4. **Criterion:** Unsupported semantics and any effective widening fail
-   closed. **How to verify:** Compiler and full-policy evaluator tests.
-   **State or evidence:** Partial source coverage; end-to-end admission
-   remains planned.
-5. **Criterion:** The three-Pod design exposes exactly the two private worker
-   calls. **How to verify:** Kubernetes manifest and transport-contract tests.
-   **State or evidence:** Planned.
-6. **Criterion:** Revoked hosts, private addresses, and non-approved hosts
-   remain blocked while approved exact hosts pass. **How to verify:** Provider
-   and [Kata exact-host probes](../architecture/environment-egress.md#platform-egress-provider-and-reconciler).
-   **State or evidence:** Planned.
-7. **Criterion:** Each opted-in target passes its install check once.
-   **How to verify:** The canonical [install smoke check](../guide/deploy-to-azure.md#8-verify-the-installation).
-   **State or evidence:** Run during deployment.
+| Criterion | How to verify |
+| --- | --- |
+| Clean-target opt-in admits `Allowlist`, refuses existing targets, and leaves `PublicHttps` disabled. | Enrollment and provider admission tests |
+| Preparation, reservation, proof, and receipt bind the same target and generation. | Unit, database, and service tests |
+| Missing or stale receipts, authority and revision races, and restart replay cannot commit. | Failure-path and recovery tests |
+| Unsupported semantics and any effective widening fail closed. | Compiler, full-policy evaluator, and end-to-end admission tests |
+| The three-Pod design exposes exactly two private worker calls. | Kubernetes manifest and transport-contract tests |
+| Revoked hosts, private addresses, and non-approved hosts stay blocked while approved exact hosts pass. | Provider and [Kata exact-host probes](../architecture/environment-egress.md#platform-egress-provider-and-reconciler) |
+| Each opted-in target passes its install check once. | Run the [install smoke check](../guide/deploy-to-azure.md#8-verify-the-installation) during deployment |
 
 Add focused docs and a changeset with the implementation.
 
 ## Rollout and compatibility
 
 v1.1.0 leaves current targets on their existing path. Operators must create a
-clean target, install the #2640 deployment prerequisites, and explicitly opt
+clean target, install the deployment prerequisites, and explicitly opt
 that target into `Allowlist`. No migration or in-place conversion is part of
 the MVP.
 
-The #2659-specific deployment integration is limited to making the deploy-time
-model-host grant available before clean-target enrollment.
+Limit the deployment integration for Policy admission to making the
+deploy-time model-host grant available before clean-target enrollment.
 `stampAgentHostModelEgress` writes those hosts to
 `Environment__PlatformEgress__DeploymentDestinations__<n>`. That configuration
 is an input, not a second policy writer.
-Follow [#2640](https://github.com/sabbour/agentweaver/issues/2640) for the
-deployment bootstrap, RBAC bundle, rollback procedure, and provider installer
-cutover.
+Use the [deployment bootstrap and installer design](https://github.com/sabbour/agentweaver/issues/2640)
+for the role-based access control (RBAC) bundle, rollback procedure, and
+provider installer cutover.
 
 ## Open questions and decisions
 
