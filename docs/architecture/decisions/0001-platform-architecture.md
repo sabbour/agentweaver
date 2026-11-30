@@ -218,7 +218,7 @@ flowchart TB
 | Sandbox | Environment manager | agent-sandbox on AKS | OpenSandbox; Agent Substrate after AKS proof; post-cutover Container Apps Sandboxes evaluation |
 | Storage | Environment manager | Azure Files | Elastic SAN deferred outside parity and cutover scope; filesystem providers for agents when ready |
 | Memory | Knowledge | Native Postgres | Cosmos and Redis providers for parity, behind the same Memory contract |
-| Policy | Orchestrator/core enforcement | AGT .NET kernel with YAML rules | No second decision kernel planned |
+| Policy | Orchestrator/Core enforcement | Legacy AGT .NET YAML adapter; opt-in native ACS [artifact contract](../../specs/native-acs-composable-domains.md) | With [native Policy runtime registration](../design/provider-seams.md#native-policy-runtime-registration) and evaluation configured, the model-turn user-input gate uses native model-use and Guardrails checks. Broader Guardrails coverage is proposed. |
 | Guardrails | Orchestrator/core enforcement | Azure AI Content Safety Prompt Shields for parity | Purview DLP; other classifiers |
 | Network Policy | Environment manager | Cilium L3/L4; Agentweaver Tool & MCP gateway for L7 | Kubernetes NetworkPolicy where applicable; post-cutover agentgateway evaluation |
 | Cost | Events & Sessions | Copilot AI-credit pricing | Azure BYOK for parity; priced third-party meter sources |
@@ -458,7 +458,7 @@ the design contains the failure mode.
 | R3 | AKS pod snapshot/restore is pre-preview; Blob end-to-end, Kata virtual machine (VM) v2, node pinning, warm-pool restore, and latency are unproven. | Gated | Suspend works without snapshots. Adopt only after public preview, Azure Blob end-to-end success, warm-pool claim restore, and capture/restore within the AgentHost startup budget; switch to Kata v2 then. |
 | R4 | Pod snapshots exclude workspace volume data. | Mitigated | Record and validate storage generation separately in a consistency manifest. |
 | R5 | User-level BYOK expands the credential boundary. | Decided | Keep platform and project settings only. |
-| R6 | AGT 5.0 policy language support lacks .NET parity. | Decided | Use the AGT .NET kernel with YAML rules as in 0.x; consider Rego/Cedar later without changing contracts. |
+| R6 | AGT 5.0 policy language support lacks .NET parity. | Decided | The legacy AGT .NET adapter uses YAML rules as in 0.x. The [native ACS artifact contract](../../specs/native-acs-composable-domains.md) defines reviewed Rego modules. |
 | R7 | Optional upstream memory and session libraries are previews. | Decided | Native implementations remain defaults. Cosmos and Redis Memory providers are in parity scope behind conformance gates; AgentSessions is an optional Sessions provider, and the native journal stays the default. Its write and capture support remains post-cutover work. No preview library is mandatory. |
 | R8 | Agent Substrate has beta APIs, uncertain AKS viability, and no Blob snapshot store. | Gated | Require post-cutover conformance and an AKS proof of VM-level isolation; leave snapshots off until Azure Blob support. |
 | R9 | Messages cross service boundaries and may duplicate. | Decided | At-least-once outbox, idempotency keys, consumer deduplication, per-thread sequence numbers. |

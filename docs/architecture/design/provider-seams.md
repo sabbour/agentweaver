@@ -692,11 +692,12 @@ preview toolkit or remote Python service is required
 ## Policy
 
 **Owner:** Orchestrator, with gates in every calling core service. **Cardinality:** platform-singleton.
-The Orchestrator Core source includes the in-process `agt.dotnet-yaml` adapter, which resolves and pins
-through the shared provider catalog. AGT's .NET kernel evaluates agent actions against platform rules and
-project rules that may only narrow the result. YAML rules are the baseline. Other rule languages are
-configuration of the same kernel only after verified .NET parity, not an independent Policy provider
-([R6](../decisions/0001-platform-architecture.md#risk-register)).
+The legacy action-policy path resolves and pins the in-process `agt.dotnet-yaml`
+adapter through the shared provider catalog. The Agent Governance Toolkit (AGT)
+.NET kernel evaluates agent actions against platform and project rules.
+Project rules cannot broaden the platform decision. The
+[native ACS Policy contract](../../specs/native-acs-composable-domains.md)
+defines a separate artifact and evaluation path.
 
 The adapter requires at least one valid platform policy with `default_action: deny`, and accepts only
 unambiguous `allow` and `deny` rules. Deny-overrides applies to matching rules within each document, and
@@ -753,21 +754,28 @@ model input/output, MCP discovery, structured results, and non-text content requ
 on every check in the accepted stage pin. Permission metadata and MCP annotations are provenance only and
 never grant tool authority.
 
-The opt-in native `model-use` and `guardrails` Policy domains replace only the
-legacy normalized finding decision at the model-turn user-input gate. They do
-not replace the catalog resolver, classifiers, action authorization, model
-permission, or dispatch guards. Model use receives only the validated model
-pin. Guardrails receives exact check pins and normalized findings plus an
+At the implemented model-turn user-input gate, the opt-in native `model-use`
+domain checks the validated model pin and native `guardrails` owns the
+normalized finding decision. The catalog resolver, classifiers, action
+authorization, model permission, and dispatch guards retain their own checks.
+Guardrails receives exact check pins and normalized findings plus an
 owner-verified turn ID and argument digest. The profile rejects auto-approval,
-`require_approval`, and `on_timeout: allow`.
+`require_approval`, and `on_timeout: allow`. Broader Guardrails coverage is
+proposed; the list of stage capabilities does not define active runtime gates.
 
 An allowed-to-escalate finding suspends the exact turn before a coordinator
 approval gate opens. The suspension stores the retained native evaluation and
 binds it to the turn and digest. A retry after a restart recovers the same gate.
 An approved retry resolves the retained native result, validates current
 authority and restrictions, and consumes one grant. A pending different gate is
-a collision. The service hosts do not register the source or approval store in
-this source-only slice.
+a collision.
+
+### Native Policy runtime registration
+
+When Orchestrator enables runtime registration through its
+Environment owner address, it registers the native Policy source and gate.
+It registers the approval store when the native gate is registered. The native
+evaluator registration requires an absolute `ACS_OPA_PATH`.
 
 <a id="p2-runtime-gate-for-model-turn-user-input"></a>
 
