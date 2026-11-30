@@ -200,8 +200,8 @@ Allow one active validation per Projects & Config process, with no waiting
 queue. Return `429` when an actor reaches the rate limit and `503` when the
 process is busy. Key the rate limit by the existing issuer and actor ID; do not
 derive an Entra object ID. Apply the same limits to both validation and write
-routes. During exact-image acceptance, compare these per-process bounds
-with the deployed and supported replica counts and CPU limits.
+routes. Keep the exact-image evaluator and these process-level resource bounds;
+do not add a separate replica or CPU comparison.
 
 The shared validator runs two OPA passes in sequence: its source-fact inspection
 is limited to 5,000 ms, and the pinned native validator has a separate
@@ -328,8 +328,11 @@ must preserve advanced modules. Egress edits use that same head.
 two clients support the same write, compare the saved artifact, hash and
 result. Include an advanced module and verify an edit preserves it.
 Try a stale revision and an unauthorized project. Observe no write or
-disclosure. Apply an allowed Policy decision at the hard runtime cap and
-verify that the turn does not send.
+disclosure. Reuse the exact approved-turn hard-cap no-send evidence from the
+model-use policy and the Copilot-credit limit case only when the Policy
+approval receipt is linked to the same denied turn and dispatch. Without that
+link, the approved-turn evidence remains `Blocked`. Do not run a duplicate
+turn for the same result.
 
 See the [egress rollout specification](./canonical-platform-egress-rollout.md)
 and [native domain specification](./native-acs-composable-domains.md). Consumer
@@ -466,9 +469,10 @@ independent of offline Python tooling.
   Report optional or inactive observations as `Unknown`, not `Passed`.
   They do not block an exempt built-in. Keep .NET coverage separate from any
   optional pinned Python `agt red-team` scan; their vector suites differ.
-  Policy-authored scan thresholds and required-check rules are open design
-  items. Any such rules belong in the canonical artifact, not a second Policy
-  format or writer.
+  Keep the implemented `minimumScore` and `requireCompletedEvidence` Skills
+  settings. Broader configurable scan thresholds and required-check rules are
+  deferred. Any later rules belong in the canonical artifact, not a second
+  Policy format or writer.
 
 ### Acceptance and validation
 
@@ -490,9 +494,10 @@ independent of offline Python tooling.
 
 ### Optional release report
 
-Running `agt --json verify --evidence` is optional. Attach a generated
-report to the release tracker. Keep lint and prompt and Skill scans under
-**Static checks**. The report never gates a release or replaces native product
-acceptance. Keep failed and unsupported checks visible. Treat
+Running `agt --json verify --evidence` is optional. If the verifier runs,
+attach its generated report to the release tracker. No `not_run` bookkeeping
+is required. Keep lint and prompt and Skill scans under **Static checks**. The
+report never gates a release or replaces native product acceptance. Keep
+generated failed and unsupported checks visible. Treat
 `attestation_hash` as a digest, not a signature. See the
 [release acceptance runbook](../../releases/README.md#release-acceptance).

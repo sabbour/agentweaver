@@ -612,7 +612,7 @@ retain matching evidence; it does not prove that the attempt did not occur.
 The route is a read, not a live acceptance test.
 See [runtime observation contracts](../reference/contracts.md#runtime-observation-v2)
 for the response fields and limits.
-The [numeric runtime observation case](./numeric-runtime-observation-acceptance.md)
+The [spending, credit, and tool-use limit case](./numeric-runtime-observation-acceptance.md)
 checks retained child-session tool and hard-credit denials through both
 `api invoke` and `rest`. The child hard-credit case preserves exact decimal
 number tokens and does not claim a native no-send witness. Its root model-turn

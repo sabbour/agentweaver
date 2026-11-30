@@ -1390,6 +1390,8 @@ test('hard-credit case passes when an earlier denial has no no-send fact and a l
   const summary = validateObservation(caseInput, [body], exact, restExact);
   assert.equal(summary.dispatchId, later.dispatchId);
   assert.equal(summary.denialFactId, later.factId);
+  assert.equal(summary.approvedTurnEvidence.status, 'blocked');
+  assert.match(summary.approvedTurnEvidence.reason, /Policy approval receipt/);
 });
 
 test('hard-credit case ignores denial, no-send, and guard facts outside the current authority', () => {

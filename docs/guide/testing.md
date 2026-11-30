@@ -1443,7 +1443,7 @@ The API case scripts exercise normal CLI commands through the exact native appho
 
 Follow [Run a read-only CLI API case](./api-acceptance-migration.md) for the approved target, case input, exact apphost, dry run, and evidence results. Use only an explicitly approved non-production target. The successful dry run validates local inputs only and creates no evidence. A passing case does not prove full API or P1 acceptance.
 
-Use the [numeric runtime observation case](./numeric-runtime-observation-acceptance.md)
+Use the [spending, credit, and tool-use limit case](./numeric-runtime-observation-acceptance.md)
 to inspect complete v2 history and a recorded native tool-permission denial
 through normal CLI commands and `rest`. The case reads an existing child
 session. It does not create a run or call a model. The same script has a pinned
@@ -1555,7 +1555,7 @@ The API tests cover the checked-in case scripts and launcher contracts with loca
 
 ## Test runtime observation v2
 
-The [numeric runtime observation case](./numeric-runtime-observation-acceptance.md)
+The [spending, credit, and tool-use limit case](./numeric-runtime-observation-acceptance.md)
 checks the public CLI and `rest` reads against an existing child session. Its
 child hard-credit case checks one existing preparation attempt for equality or
 overshoot without claiming native no-send evidence. Its root model-turn and
@@ -1570,7 +1570,7 @@ Gateway or model:
 node --test scripts\acceptance\api\tests\numeric-runtime-observation.test.mjs scripts\acceptance\api\tests\numeric-admitted-completion.test.mjs
 ```
 
-The numeric observation tests check a valid cross-page two-slot reservation
+The limit-observation tests check a valid cross-page two-slot reservation
 pair with a sequence gap. They also check zero counts, duplicate attempts,
 stale or foreign facts, invalid or out-of-bound watermarks and sequences, and
 reversed page or sequence order. These failures block only the
@@ -1619,7 +1619,7 @@ and [MCP harness guide](https://github.com/sabbour/agentweaver/blob/v1/scripts/m
 
 Use [Run a read-only CLI API case](./api-acceptance-migration.md) for the
 read-only discovery case. Use the
-[numeric runtime observation case](./numeric-runtime-observation-acceptance.md)
+[spending, credit, and tool-use limit case](./numeric-runtime-observation-acceptance.md)
 to inspect existing tool-denial, root model-turn, and hard-credit evidence.
 Keep controlled test results
 separate from live target evidence.

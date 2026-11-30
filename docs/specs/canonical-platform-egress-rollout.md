@@ -102,9 +102,12 @@ Config saves the Policy change.
 | Unsupported semantics and any effective widening fail closed. | Compiler, full-policy evaluator, and end-to-end admission tests |
 | Preparation cannot expose a new non-System grant. | Probe traffic during preparation, after a failed or stale proof, and after the matching proof and commit. Observe denial until both are in place and verify the resulting effective policy. |
 | Revoked hosts, private addresses, and non-approved hosts stay blocked while approved exact hosts pass. | Provider and [Kata exact-host probes](../architecture/environment-egress.md#platform-egress-provider-and-reconciler) |
-| Each opted-in target passes its install check once. | Run the [install smoke check](../guide/deploy-to-azure.md#8-verify-the-installation) during deployment |
+| Each opted-in target passes its install check once. | Run the [install check](../guide/deploy-to-azure.md#8-verify-the-installation) during deployment. Reuse one shared proof result; do not repeat a check that observes the same target, revision, and ledger state. |
 
 Add focused docs and a changeset with the implementation.
+Reuse merged proof-identity and ledger regressions. Target-specific install,
+effective-readback, revocation, and recovery evidence remain required for
+every affected target.
 
 ## Rollout and compatibility
 

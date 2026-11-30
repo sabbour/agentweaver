@@ -11,7 +11,6 @@
     "projectConfigurationRevision": 1,
     "modelSelectionReference": "MODEL_SELECTION_REFERENCE",
     "modelId": "BYOK_MODEL_ID",
-    "maxRunUsd": 5.0,
     "runLimits": {
       "maxModelTurns": 1,
       "maxToolCalls": 0,

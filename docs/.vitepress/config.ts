@@ -75,7 +75,7 @@ export default defineConfig({
           items: [
             { text: 'Testing', link: '/guide/testing' },
             { text: 'Read-only CLI API case', link: '/guide/api-acceptance-migration' },
-            { text: 'Numeric runtime observation case', link: '/guide/numeric-runtime-observation-acceptance' },
+            { text: 'Spending, credit, and tool-use limit evidence', link: '/guide/numeric-runtime-observation-acceptance' },
             { text: 'Observe checkpoint recovery', link: '/guide/checkpoint-recovery-observation-acceptance' },
             { text: 'Plan issues and releases', link: '/guide/release-planning' },
             { text: 'Environment Sandbox testing', link: '/guide/environment-sandbox-testing' },

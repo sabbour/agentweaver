@@ -18,8 +18,8 @@ Do not create a second pull request.
 - Do not recover BuildTest, Merge, Scribe, review, RubberDuck, generic tool, or
   other external-effect history.
 - Do not retry an unresolved or uncertain operation.
-- Use existing storage. The committed pull request contract adds no test
-  interruption mechanism or live acceptance case.
+- Use existing storage. The committed pull request contract adds no production
+  interruption mechanism or new live acceptance case.
 
 ## Intended behavior and requirements
 
@@ -193,8 +193,18 @@ checkpoint records it, mark that case **Blocked** in the tracker.
 
 Use the normal recovery operation and owner receipts. A controlled restart
 at a saved boundary can prove replay without a new production interrupt
-operation.
+operation. If that live interval is unavailable, keep the case `Blocked`.
 
-Reuse a restart observation for numeric acceptance when it proves the same
-no-duplicate condition. Keep numeric and credit-boundary results in the
-[numeric acceptance design](./native-release-acceptance-cases.md#numeric-and-credit-boundaries).
+For v1.1.0, defer only the unavailable live committed-effect interval. It is
+not a required release gate for this version. Retain the `Blocked` history
+and controlled recovery checks. Pending-gate recovery, child-join recovery,
+retired-Host rejection, exact replay, and duplicate-effect protection remain
+in scope.
+
+Reuse a restart observation for spending, Copilot-credit, model-turn, or
+tool-use acceptance when it proves the same
+no-duplicate condition. Keep spending, Copilot-credit, model-turn, and tool-use
+results in the
+[spending and limit-acceptance design](./native-release-acceptance-cases.md#numeric-and-credit-boundaries).
+Preserve the Blocked result and its earlier evidence; do not waive the live
+case as passed.

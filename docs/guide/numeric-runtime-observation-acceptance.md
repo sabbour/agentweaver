@@ -1,9 +1,10 @@
-# Check numeric runtime evidence
+# Check spending, credit, and tool-use limit evidence
 
 Use this case to inspect a workflow-bound child session that already has a
-numeric tool-call or hard-credit denial. The case reads status, usage, and
+tool-call or hard-Copilot-credit denial. The case reads status, usage, and
 runtime-observation data through the native CLI. It does not create a run, send
-a message, or call a model. To check root model-turn or hard-credit evidence, see
+a message, or call a model. To check root model-turn or hard-Copilot-credit
+evidence, see
 [Check root model-turn and hard-credit no-send evidence](#check-root-model-turn-and-hard-credit-no-send-evidence).
 
 This case checks source behavior through a configured non-production target.
@@ -119,7 +120,7 @@ directory. A `passed` result means the actor and tenant match the input; the
 CLI authorization context matches the selected actor, tenant, project, and run;
 the child session is bound to the selected run and current execution fence; the
 accepted tool-call limit and reservation count match the input; and the
-complete history contains an admitted tool reservation and a numeric
+complete history contains an admitted tool reservation and a limit-denial
 `toolPermissionRejected` fact. The reservation and rejection must match the
 child session's current execution fence and accepted selection. Every history
 page and both exact responses must carry the selected project, run, session,
@@ -138,7 +139,7 @@ events from other sessions. This row remains `blocked` for a one-slot run
 because a positive count cannot represent `0`.
 
 The rejection fact means the runtime recorded a rejection decision after the
-owner confirmed the numeric denial. It does not prove that the SDK received
+owner confirmed the denial. It does not prove that the SDK received
 the decision or that the tool did not run. The script does not treat an
 unavailable no-send or tool-execution section as proof that no tool ran.
 Usage totals are context only; they do not prove that a tool did not run.
@@ -271,6 +272,12 @@ A `passed` result for `numeric-hard-credit-no-send` means:
 - The exact `api invoke` and `rest` lookups return the same `nativeNoSend`
   fact.
 
+`approvedTurnEvidence` is `blocked` because the current limit-evidence
+response does not expose a Policy approval receipt. Approved-turn evidence
+requires the same receipt to link the denied turn's exact `attemptId` and
+`dispatchId` with the no-send result. Do not infer that link from the owner
+denial receipt.
+
 This result does not prove the exact spend of other model turns.
 
 For all three cases, each result that is not a pass is `blocked`, and the
@@ -278,7 +285,9 @@ script exits with code `2`. Read the `reason` field to see the failed check.
 An unavailable or unknown section is never treated as proof that nothing was
 sent.
 
-## Read numeric boundary coverage
+<a id="read-numeric-boundary-coverage"></a>
+
+## Read spending, credit, and tool-use limit coverage
 
 Each result includes `numericMatrix`. The rows in
 `scripts/acceptance/api/numeric-cases.json` compare reservations and denials
@@ -290,13 +299,13 @@ or incomplete reservation pair blocks only `tool-below-cap`; it does not
 change the existing case, at-cap, denial, or replay rows.
 
 The matrix marks exact reservation replay in the tool case as blocked because
-its exact lookup returns the rejection, not the reservation. It also keeps
-prompt capacity, full native enforcement, and child native no-send proof
-blocked while the public observation route lacks those facts. Only the
+its exact lookup returns the rejection, not the reservation. For v1.1.0,
+prompt capacity, full native enforcement, and child native no-send proof are
+deferred and are not release gates; their rows retain `Blocked` status. Only the
 dedicated `workflow-generation-credit-zero` case in
 [Verify zero-credit workflow generation and cleanup](./api-acceptance-migration.md#verify-zero-credit-workflow-generation-and-cleanup)
 can promote `credit-zero` to `passed` after preflight, saved job proof, and
-verified cleanup; other numeric cases keep `credit-zero` blocked even if they
+verified cleanup; other limit cases keep `credit-zero` blocked even if they
 supply `passed`. The admitted-completion case replays the same generation request with
 the same idempotency key. It checks that the Gateway returns the same
 completion and that the reservation identity and total stay the same before
@@ -353,7 +362,7 @@ root-session reservation and checks the accepted model-turn total through
 `api invoke` and `rest`. The exact reads before and after the same-key replay
 return the same reservation and total. The script rejects the generated
 proposal, then reads it back to confirm the rejected state.
-`numericMatrix` stays `blocked` while any required boundary or unavailable
+`numericMatrix` stays `blocked` while any required limit or unavailable
 proof row lacks evidence. This case does not drive a denial or complete N1
 coverage.
 

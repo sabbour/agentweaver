@@ -321,9 +321,11 @@ authorized follow-up.
 ## Run task model completion
 
 The `task-model-completion` case dispatches an already claimed task through the
-public Gateway. It checks the accepted model selection and hard budget,
-owner-derived task completion, the matching child receipt, the stored assistant
-reply, priced usage, and disposable-run cleanup.
+public Gateway. It checks the accepted model selection, run limits,
+owner-derived task completion, the matching child receipt, the
+stored assistant reply, priced usage, and disposable-run cleanup. When the
+accepted selection contains a matching USD budget, the case records it as
+evidence.
 
 The case sends a model request and cancels the named run after it confirms the
 run identity. Use an approved non-production Gateway and a disposable run.
@@ -336,7 +338,6 @@ source commit you want to test. Prepare a disposable run with:
 - An accepted root session and a claimed task.
 - A confirmed one-item WorkPlan for that task.
 - A BYOK model selection pinned to the expected model.
-- A run-level hard budget for `byok.tokens` in `USD`.
 - Run limits that match the case input.
 
 Sign in as the expected actor and tenant with two CLI identities:
@@ -363,17 +364,20 @@ local JSON file outside the repository. Replace the example values:
 - `expectedDecisionStateVersion`: the current decision-state version for the
   confirmed plan.
 - `expectedSelection`: the exact project configuration revision, model
-  selection reference, model ID, maximum USD spend, and run limits.
+  selection reference, model ID, and run limits.
 - `expectedTask`: the task ID and revision, claim ID, WorkPlan ID, workflow ID
   and revision, and the task's WorkPlan association ID.
 - `target`: the Gateway origin, Broker issuer, client ID, API audience, tenant,
   project, run, and root session IDs.
 
-Set `expectedSelection.maxRunUsd` to the approved spending cap, up to USD 5.
-The accepted selection must contain one run-scoped `byok.tokens` budget in
-`USD` with a positive hard limit that does not exceed `maxRunUsd`. The
-`reservePerDispatch` value must also be positive. The case input accepts only
-its documented fields. Do not add credentials, tokens, prompts, or task content.
+If the accepted selection has a run-scoped `byok.tokens` budget in `USD`, the
+case records its hard limit and `reservePerDispatch` as evidence. A missing
+budget does not block this case. The product applies its configured admission
+and credit controls before dispatch; the runner adds no test spending cap.
+An admitted turn can settle above a reserve, so the runner checks that usage
+is priced and bound to the completed turn instead of comparing final settled
+usage to a hard limit. The case input accepts only its documented fields. Do
+not add credentials, tokens, prompts, or task content.
 
 ### Validate and run the case
 
@@ -421,8 +425,11 @@ its documented fields. Do not add credentials, tokens, prompts, or task content.
 
    The case calls `dispatchCoordinatorExecution` at
    `POST /api/v1/projects/{projectId}/runs/{runId}/coordination/sessions/{sessionId}/actions/dispatch`.
-   The Gateway and native CLI use a ten-minute deadline for each dispatch
-   request. The case retries the same request while child startup is pending.
+   Each dispatch request keeps the existing ten-minute subprocess limit, or
+   the remaining accepted run wall-time plus polling grace when less time
+   remains. The case does not start a request or sleep at the deadline and
+   rejects completion received at or after it. The case retries the same
+   request while child startup is pending.
    A terminal dispatch failure stops retries. Before dispatch, the case checks
    that the apphost supports `--turn-content-sha256`. It uses `api describe`
    to check the Gateway turn read's required inputs and HTTP 200 JSON response.
@@ -439,14 +446,18 @@ its documented fields. Do not add credentials, tokens, prompts, or task content.
    `commands.jsonl` records command steps, timing, and exit status. It does
    not record arguments, standard output, or standard error. `result.json`
    records the selected model, task and completion hashes, verified turn IDs
-   and hash, usage totals, and cleanup result.
+   and hash, separately retained receipt usage IDs, run-level usage totals,
+   and cleanup result. The runner does not match each receipt usage ID to an
+   individual run-usage amount.
 
 ### Verify the result
 
 The evidence directory contains `commands.jsonl` and `result.json`. A
 `passed` result (exit code `0`) requires matching task-completion evidence and
-child receipt, a matching stored reply hash, fully priced BYOK usage within the
-accepted hard limit, and a cancelled run with complete runtime cleanup.
+child receipt, a matching stored reply hash, fully priced BYOK run totals,
+and a cancelled run with complete runtime cleanup. Any accepted product
+spending limit remains enforced by the product before dispatch; the runner
+does not compare settled usage with a test-created limit.
 
 A missing sign-in, missing apphost capability or operation, caller mismatch,
 selection mismatch, or non-dispatchable decision is `blocked` (exit code `2`). A dispatch error,
@@ -563,6 +574,6 @@ code `1`) with a static allowlisted `errorCode`.
 Use the [Testing guide](./testing.md) to choose other checks and understand
 their limits. The read-only case does not prove a live model; the
 workflow-generation case exercises one model-backed Gateway flow but does not
-prove full P1 acceptance. To inspect an existing numeric tool-denial, root
+prove full P1 acceptance. To inspect an existing tool-use, root
 model-turn, or hard-credit observation through normal CLI commands and `rest`, use the
-[numeric runtime observation case](./numeric-runtime-observation-acceptance.md).
+[spending, credit, and tool-use limit case](./numeric-runtime-observation-acceptance.md).

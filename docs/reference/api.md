@@ -2105,7 +2105,7 @@ and the exact current registration, proof, action, turn, or receipt binding.
 | POST | `/actions/authorize-content` | Authorize a model turn with its exact UTF-8 text so the ordered Guardrails checks can run. Native escalation returns `409 runtime_native_policy_approval_pending` after the exact turn suspension and coordinator gate are durable. The text is never stored. |
 | POST | `/actions/verify` | Revalidate action proof. |
 | POST | `/actions/credit-denials/read` | Read action credit denial. |
-| POST | `/actions/numeric-denials/read` | Read an immutable numeric-limit denial by attempt. |
+| POST | `/actions/numeric-denials/read` | Read an immutable model-turn or tool-call limit denial by attempt. |
 | POST | `/execution/replacements/compare` | Validate a current owner-bound setup or Core invocation and read matching dispatch, checkpoint, and result facts; remain blocked until required Environment and Host/Events evidence is available. |
 | POST | `/remote-tool-results/verify` | Verify reviewed remote result proof. |
 | GET | `/sources/{runtimeInstanceId:guid}` | Read current native usage source. |
@@ -2136,7 +2136,7 @@ cursor receipt, and the read writes no success receipt.
 | POST | `/resume/require-current` | Validate current resume. |
 | POST | `/resume/require-bootstrap-current` | Validate current resume bootstrap. |
 
-Numeric-denial writes and reads require migration 039. During an accepted
+Limit-denial writes and reads require migration 039. During an accepted
 pre-migration rollout, these routes fail with `database_update_pending` (503);
 they do not return or persist a denial receipt without the append-only ledger.
 

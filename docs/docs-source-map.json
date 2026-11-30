@@ -260,7 +260,7 @@
       ]
     },
     {
-      "name": "Numeric runtime observation",
+      "name": "Spending, credit, and tool-use limit evidence",
       "sourcePrefixes": [
         "scripts/acceptance/api/numeric-",
         "scripts/acceptance/api/examples/numeric-",
