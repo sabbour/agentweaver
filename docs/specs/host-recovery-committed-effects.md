@@ -1,38 +1,39 @@
 # Specification: Recover a committed pull request effect
 
-**Status:** Proposed. Focused local design review complete.
+**Status:** Recovery at a pending gate, at a pending child join, and after a
+committed pull request lost its acknowledgment is in `v1`. The D4 test seam
+is deferred. [#2714](https://github.com/sabbour/agentweaver/issues/2714)
+tracks live acceptance.
 
-This specification covers PR2b3 of [#2748](https://github.com/sabbour/agentweaver/issues/2748).
-It targets Agentweaver v1. The source baseline is `origin/v1` at
-`90da05454e71044e3aa450e27f0b41e1b6762ed5`. This is a source design, not
-live-acceptance, release, or deployment evidence.
+This specification covers [#2748](https://github.com/sabbour/agentweaver/issues/2748).
+The first sections describe the shipped PR2b3 committed-pull-request slice.
+The [three-case recovery baseline](#recovery-at-pending-gates-child-joins-and-committed-effects)
+records the broader scope.
 
 ## Problem and goals
 
-Child-join recovery rejects every OpenPullRequest intent. This also rejects a
-run where the Source Control owner committed the original pull request, but the
-checkpoint did not record its receipt before the Host stopped.
+Before PR2b3, child-join recovery rejected every OpenPullRequest intent.
+This included runs where the Source Control owner committed the pull request
+but the checkpoint did not record its receipt before the Host stopped.
 
 Allow that recovery only when the existing Source Control operation proves the
 same pull request was committed. Keep the operation ID, request, provider pin,
 and result fingerprint. Reconcile the original result under current run
 authority. Do not create a second pull request.
 
-## Non-goals
+## PR2b3 non-goals
 
 - Do not add a new recovery boundary or public recovery route.
 - Do not recover OpenPullRequest when there is no child-join history.
 - Do not recover BuildTest, Merge, Scribe, review, RubberDuck, generic tool, or
   other external-effect history.
 - Do not retry an unresolved or uncertain operation.
-- Do not add a fault-injection seam, live-acceptance case, or new storage
-  format.
-- Do not change #2604 delivery requirements, #2714 release acceptance, or
-  other v1.1 milestone work.
+- PR2b3 added no fault-injection seam, live acceptance case, or storage format.
 
-## Source-backed baseline
+## Source before PR2b3
 
-At the source SHA above:
+These observations describe `origin/v1` at
+`90da05454e71044e3aa450e27f0b41e1b6762ed5`, before PR2b3:
 
 - `CoordinationOwnerStore.RequireNoChildJoinPlatformHistory` rejects all
   OpenPullRequest intents and receipts. `RequireGateCheckpointBoundary` also
@@ -53,9 +54,9 @@ At the source SHA above:
   request has a new owner-request fingerprint even though it has the same
   effect fingerprint.
 - `SourceControlOwnerStore.BeginOpenPullRequestOperationAsync` currently
-  rejects a changed owner-request or authorization fingerprint. The endpoint
-  also calls the operation-completion update after it reads a saved result.
-  Recovery must change both behaviors for the committed-result path.
+  rejected a changed owner-request or authorization fingerprint. The endpoint
+  also called the operation-completion update after it read a saved result.
+  PR2b3 changed both behaviors for the committed-result path.
 - The stored Source Control pin is bound to the old fence. Normal pin reads
   reject that pin after recovery advances the fence. Reconciliation therefore
   needs a narrow read-only path that uses the old pin under current run
@@ -63,16 +64,15 @@ At the source SHA above:
 - `MafExecutionCheckpointStore.AppendRecoveryCheckpointInTransactionAsync`
   preserves checkpoint work and records the source checkpoint hash and
   recovery lineage while it advances the state revision and decision version.
-- `MafExecutionRecoveryProjector` currently reports an intent without a
+- `MafExecutionRecoveryProjector` reported an intent without a
   terminal receipt as `mayRepeat`.
 
 The matching v0.x `OpenPullRequestWorkflowTests` cover ordinary request
-handling and provider failure. They do not prove durable commit-before-ack
-recovery. The v1 operation ledger and checkpoint tests are the relevant prior
-art. PR2b2 parts A, B, C, D1, D2, and D3 are already merged in #2771–#2776 and
+handling and provider failure. The v1 operation ledger and checkpoint tests
+are the relevant prior art. PR2b2 parts A, B, C, D1, D2, and D3 merged in #2771–#2776 and
 are not part of this change.
 
-## Intended behavior and requirements
+## Shipped PR2b3 behavior and requirements
 
 The existing child-join recovery path may proceed only when all normal
 child-join checks pass, the checkpoint has exactly one platform-effect history
@@ -139,7 +139,7 @@ effect. Do not copy it into a second effect ledger. The checkpoint recovery
 lineage and current run authorization permit only a read and import of that
 same result. They do not authorize a new create.
 
-No public route or request schema changes are planned. Existing recovery,
+PR2b3 changed no public route or request schema. Existing recovery,
 execution-recovery status, and ordinary dispatch operations remain the user
 surface. The changed component is `Agentweaver.Orchestrator`.
 
@@ -154,19 +154,21 @@ surface. The changed component is `Agentweaver.Orchestrator`.
 - Other effect types remain unsupported and do not become safe through
   conversation or journal restoration.
 
-## Acceptance and validation
+## PR2b3 controlled validation
 
-| Criterion | How to verify | State or evidence |
-| --- | --- | --- |
-| Admit only a committed, exact OpenPullRequest operation | Controlled checkpoint and Source Control owner regressions | PostgreSQL regression added and compiled; hosted PostgreSQL CI is required to run it. |
-| Reject missing, pending, indeterminate, changed, and unsupported effect history before fence advance | Focused recovery regressions | PostgreSQL rejection regressions added and compiled. Local boundary tests passed; hosted PostgreSQL CI is required. |
-| Reauthorize with transient current request and pin bindings without changing the saved effect, pin, or original owner-request and authorization fingerprints | Owner operation and dispatch regressions | PostgreSQL owner and dispatch regressions added and compiled; hosted PostgreSQL CI is required. |
-| Concurrent retries read one result and record one terminal receipt | Controlled executor/checkpoint regression and hosted PostgreSQL CI | Concurrent replay regression added and compiled; hosted PostgreSQL CI is required. |
-| Keep other platform effects blocked and report the committed effect as pending reconciliation | Recovery projector and boundary regressions | The focused non-PostgreSQL recovery tests passed locally. |
-| Update recovery guidance and the maintained recovery diagram | Documentation build, links, diagram checks | Documentation build, link check, diagram checks, and diagram tests passed locally. |
+| Criterion | How to verify |
+| --- | --- |
+| Admit only a committed, exact OpenPullRequest operation | Controlled checkpoint and Source Control owner regressions |
+| Reject missing, pending, indeterminate, changed, and unsupported effect history before fence advance | Focused recovery regressions |
+| Reauthorize with transient current request and pin bindings without changing the saved effect, pin, or original owner-request and authorization fingerprints | Owner operation and dispatch regressions |
+| Concurrent retries read one result and record one terminal receipt | Controlled executor/checkpoint regression |
+| Keep other platform effects blocked and report the committed effect as pending reconciliation | Recovery projector and boundary regressions |
+| Keep recovery guidance and the maintained recovery diagram current | Documentation build, links, diagram checks |
 
-No live acceptance, real-model call, deployment, package publication, or
-production/cluster operation is in scope.
+The earlier PR2b3 review compiled the database-backed tests locally and
+specified hosted PostgreSQL continuous integration (CI) for execution. These
+checks cover the source slice. Live acceptance, real-model calls, deployment, package
+publication, and production or cluster operations were outside PR2b3.
 
 ## Rollout and compatibility
 
@@ -183,27 +185,61 @@ contract before they can be added.
 
 ## Recovery at pending gates, child joins, and committed effects
 
-The existing slice above is limited to recovering a committed pull request. The broader design requires three separate cases: pending gate, pending child join, and committed effect before acknowledgment. A source comparison or read-only observer records state, not the live interruption or the physical effect count. Ordinary replacement starts from a completed coordinator-root turn without successful or failed tools. Keep that guard unless the recovery path supplies the required checks.
+The shipped owner-authorized recovery path handles these three cases separately:
 
-### Acceptance and validation
+- **Pending gate:** Preserve the logical run, accepted plan, and pending gate or
+  question. Recovery neither answers nor resets the gate.
+- **Pending child join:** Preserve the outstanding child set and saved child
+  results. Recovery cannot complete the join early.
+- **Committed effect before acknowledgment:** Reconcile the original durable
+  OpenPullRequest operation. Exact retries and concurrent callbacks reuse its
+  result without a second physical effect or duplicate terminal transition.
+  Reject changed payload or result hashes.
 
-- [ ] Provide the smallest normal owner-authorized recovery capability for a Host lost at a pending gate, pending child join, or committed-effect-before-ack checkpoint. Extend existing recovery/replacement where safe; document actual eligibility instead of weakening the completed-turn guard without replacement checks.
-- [ ] Preserve the logical run, accepted plan, pending gate/question, outstanding child set and stable effect identity. A restart must not answer/reset a gate or complete a join early.
-- [ ] Reconcile the original durable external-effect operation after lost acknowledgment. Exact retry and concurrent callbacks must reuse its result without a second physical effect or duplicate terminal transition. Changed payload/result hashes are rejected.
-- [ ] The retired Host/registration/placement cannot authorize new work. Apply the real owner/registration/provider fence transitions; do not assume recovery and ordinary replacement have identical fence rules.
-- [ ] Reuse supported native cache or authenticated journal recovery. Missing/incompatible required material and unresolved effects remain explicit failures or blocked recovery, not fabricated successful reconstruction.
-- [ ] Expose normal recovery status and evidence through public API discovery, ordinary CLI commands and `agentweaver rest`. Pending/uncertain operations are not reported as complete. Exact retry uses the same durable operation.
-- [ ] Add focused controlled regressions for all three interruption states, stale-owner rejection, retry/concurrency, and physical-effect duplication. Write live acceptance as normal CLI/`rest` scripts with the separately approved one-run interruption (D4), before/after observations and verified owned cleanup. If a deterministic effect/ack boundary is not available, retain that case as Blocked.
-- [ ] Update affected runtime/API/CLI documentation and diagrams, add a component changeset, and run focused regressions and required checks. Keep source/controlled results separate from later live acceptance.
+The retired Host, its registration, and its placement cannot authorize new
+work. Use the actual owner, registration, and provider fence transitions for
+the selected path. Ordinary replacement still requires a completed
+coordinator-root turn with no successful or failed tools. Recovery at a saved
+boundary applies its own eligibility checks.
 
-### Recovery contracts
+Reuse supported native cache or authenticated journal recovery from #2351.
+Block recovery or return an explicit failure when required material is missing
+or incompatible, or when an effect is unresolved. Use normal public API
+discovery and the command line, including `agentweaver rest`, for recovery
+status and evidence. Keep pending or uncertain operations incomplete. An exact
+retry uses the same durable operation.
 
-The read-only execution-plan endpoint is separate from the recovery-proof comparison. Use a separate response schema with required, nullable `buildTestCommand`. Keep `buildTestCommand` absent from the shared workflow-selection request schema. Test that a request without the field still passes and a response without the field fails validation.
+### Controlled validation and live acceptance
 
-The D4 test-only interruption seam defaults to off. An operator can enable any of the three named boundaries on a target. Before interrupting, require a one-use, expiring permit for one named test run and persist an audit record. See the [interruption decision](https://github.com/sabbour/agentweaver/issues/2748#issuecomment-6961765680) and [execution-plan schema decision](https://github.com/sabbour/agentweaver/issues/2748#issuecomment-6968867173).
+Keep controlled regressions for the three saved states, stale-Host rejection,
+exact and concurrent retries, and duplicate-effect prevention. The
+[#3042 test-host restart](https://github.com/sabbour/agentweaver/issues/2748#issuecomment-7170717713)
+covered reuse of a committed pull request and one completion checkpoint after
+a lost reply. Keep runtime, API, command-line documentation, diagrams, and
+component changeset coverage aligned with recovery changes.
 
-### Exclusions and related work
+Use the [checkpoint recovery observation guide](../guide/checkpoint-recovery-observation-acceptance.md)
+to compare recorded state before and after recovery. Keep all three cases
+distinct. The observer records saved state; the
+[#2714 release acceptance tracker](https://github.com/sabbour/agentweaver/issues/2714)
+owns live interruption and physical-effect counts separately from controlled
+tests. Keep owned cleanup evidence with the live case. If the live case
+cannot observe a deterministic commit-before-acknowledgment boundary, record
+that case as **Blocked** in the tracker.
 
-No acceptance-only recovery recipe routes, general fault-control API, SQL edits, fake receipts, P2 snapshot/suspend/resume (#1410), new storage/cache format, or expansion of the full-flow delivery requirements in #2604. #2351 delivered narrower native material recovery and must be reused, not repeated. The one-run fault approval does not grant broad cluster mutation, pods/exec, production access, deployment or model spend.
+### Deferred interruption seam and scope limits
 
-Use the [checkpoint recovery observation guide](../guide/checkpoint-recovery-observation-acceptance.md) for read-only evidence. Keep all three proof cases distinct. Reuse one restart observation for #2716 when it proves the same no-duplicate condition. Keep numeric and credit-boundary results in the [numeric acceptance design](./native-release-acceptance-cases.md#numeric-and-credit-boundaries).
+The D4 test seam, a way to interrupt a run at a known point, is outside the
+minimum feature scope and is not required for feature completion. Any seam
+needs a separate reviewed design and an approved non-production target. This
+specification authorizes no production interruption or access.
+
+Use the normal recovery operation. Do not add acceptance-only recovery routes
+or a broad fault-control API. Do not edit SQL data or fabricate receipts.
+The recovery scope grants no broad cluster mutation, pod command execution,
+deployment, or model spend. It adds no storage or cache format and leaves P2
+snapshot and resume work (#1410) and full workflow delivery (#2604) separate.
+
+Reuse a restart observation for #2716 when it proves the same no-duplicate
+condition. Keep numeric and credit-boundary results in the
+[numeric acceptance design](./native-release-acceptance-cases.md#numeric-and-credit-boundaries).
