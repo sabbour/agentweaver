@@ -153,10 +153,9 @@ does not resolve DNS or approve runtime egress.
 A saved row contains `id`, `name`, `type`, `base_url`, `model`, `wire_api`,
 `azure_api_version`, `reasoning_efforts`, `prompt_capacity_tokens`, `scope`,
 nullable `projectId`, `state`, `revision`, and `configurationHash`. It also
-contains `has_api_key: false`, `is_active: false`, and `hasCredential`, which
-is true when the current revision has a published credential version. The
-response omits the credential version, rate-card references, and audit
-identities.
+contains `is_active` and `hasCredential`. `hasCredential` is true when the
+current revision has a published credential version. The response omits the
+credential version, rate-card references, and audit identities.
 A save returns the immutable revision written by that operation. An exact
 retry returns the same revision, including after a later edit.
 

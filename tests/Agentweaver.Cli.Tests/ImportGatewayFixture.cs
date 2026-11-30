@@ -100,8 +100,8 @@ internal sealed class ImportGatewayFixture : HttpMessageHandler, ICliAuthenticat
             .Select(item => (JsonNode?)JsonValue.Create(item)).ToArray()),
         ["prompt_capacity_tokens"] = request["prompt_capacity_tokens"]?.DeepClone(),
         ["scope"] = "platform", ["projectId"] = null, ["state"] = "Draft", ["revision"] = 1,
-        ["configurationHash"] = new string('a', 64), ["has_api_key"] = false, ["is_active"] = false,
-        ["hasCredential"] = false, ["reference"] = request["reference"]!.DeepClone(),
+        ["configurationHash"] = new string('a', 64), ["is_active"] = false, ["hasCredential"] = false,
+        ["reference"] = request["reference"]!.DeepClone(),
         ["rate_card_id"] = null, ["rate_card_version"] = null,
     };
 
