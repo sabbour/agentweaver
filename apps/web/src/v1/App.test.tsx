@@ -4351,7 +4351,7 @@ describe('v1 web project scoping', () => {
         wire_api: 'responses', azure_api_version: null, reasoning_efforts: [],
         prompt_capacity_tokens: null, rate_card_id: 'card-2', rate_card_version: '1',
         scope: 'platform', projectId: null, state: 'Draft', revision: 1,
-        configurationHash: 'hash', has_api_key: false, is_active: false, hasCredential: false,
+        configurationHash: 'hash', is_active: false, hasCredential: false,
       };
     });
     window.history.replaceState({}, '', '/platform-settings');

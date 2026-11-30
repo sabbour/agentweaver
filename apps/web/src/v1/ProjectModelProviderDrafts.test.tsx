@@ -72,7 +72,6 @@ function provider(overrides: Record<string, unknown> = {}) {
     state: 'Draft',
     revision: 1,
     configurationHash: 'a'.repeat(64),
-    has_api_key: false,
     is_active: false,
     hasCredential: false,
     ...overrides,
@@ -174,7 +173,7 @@ describe('Project BYOK provider drafts', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Customer model' }));
 
     expect(await screen.findByText('provider-stable-id')).toBeTruthy();
-    expect(screen.queryByText(/hasCredential|has_api_key|credentialVersion/i)).toBeNull();
+    expect(screen.queryByText(/hasCredential|credentialVersion/i)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Edit metadata' }));
     fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), {
       target: { value: 'Renamed model' },

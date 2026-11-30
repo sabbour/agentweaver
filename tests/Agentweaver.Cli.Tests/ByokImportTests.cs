@@ -337,7 +337,6 @@ public sealed class ByokImportTests : IDisposable
     [InlineData("state")]
     [InlineData("revision")]
     [InlineData("configurationHash")]
-    [InlineData("has_api_key")]
     [InlineData("is_active")]
     [InlineData("hasCredential")]
     [InlineData("reference")]
@@ -349,7 +348,7 @@ public sealed class ByokImportTests : IDisposable
         var context = await WriteContextAsync();
         using var gateway = new ImportGatewayFixture();
         var properties = gateway.Document["components"]!["schemas"]!["ModelProviderDraft"]!["properties"]!;
-        properties[field] = new JsonObject { ["type"] = field is "has_api_key" or "is_active" or "hasCredential" ? "string" : "boolean" };
+        properties[field] = new JsonObject { ["type"] = field is "is_active" or "hasCredential" ? "string" : "boolean" };
         var result = await RunImportAsync(gateway, path, context);
         Assert.Equal(1, result.Code);
         Assert.Equal("import_target_unavailable", JsonNode.Parse(result.Output)!["stop"]!["code"]!.GetValue<string>());
@@ -372,7 +371,6 @@ public sealed class ByokImportTests : IDisposable
     [InlineData("state")]
     [InlineData("revision")]
     [InlineData("configurationHash")]
-    [InlineData("has_api_key")]
     [InlineData("is_active")]
     [InlineData("hasCredential")]
     [InlineData("reference")]
@@ -387,9 +385,29 @@ public sealed class ByokImportTests : IDisposable
         properties[field] = new JsonObject
         {
             ["anyOf"] = new JsonArray(properties[field]!.DeepClone(),
-                new JsonObject { ["type"] = field is "revision" or "has_api_key" or "is_active" or "hasCredential" ? "string" : "boolean" }),
+                new JsonObject { ["type"] = field is "revision" or "is_active" or "hasCredential" ? "string" : "boolean" }),
         };
         var result = await RunImportAsync(gateway, path, context);
+        Assert.Equal(1, result.Code);
+        Assert.Equal("import_target_unavailable", JsonNode.Parse(result.Output)!["stop"]!["code"]!.GetValue<string>());
+        Assert.Empty(gateway.PostBodies);
+        Assert.Empty(gateway.Receipts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiscoveryRejectsLegacyReceiptPropertyBeforeAnyPost(bool required)
+    {
+        var path = await WriteOverlayAsync();
+        var context = await WriteContextAsync();
+        using var gateway = new ImportGatewayFixture();
+        var schema = gateway.Document["components"]!["schemas"]!["ModelProviderDraft"]!.AsObject();
+        schema["properties"]!["has_api_key"] = new JsonObject { ["type"] = "boolean" };
+        if (required) schema["required"]!.AsArray().Add("has_api_key");
+
+        var result = await RunImportAsync(gateway, path, context);
+
         Assert.Equal(1, result.Code);
         Assert.Equal("import_target_unavailable", JsonNode.Parse(result.Output)!["stop"]!["code"]!.GetValue<string>());
         Assert.Empty(gateway.PostBodies);
@@ -752,7 +770,7 @@ public sealed class ByokImportTests : IDisposable
              "azure_api_version":null,"reasoning_efforts":["high","low"],"prompt_capacity_tokens":1000,
              "scope":"platform","projectId":null,"state":"Draft","revision":1,
              "configurationHash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-             "has_api_key":false,"is_active":false,"hasCredential":false,"reference":"Zulu",
+             "is_active":false,"hasCredential":false,"reference":"Zulu",
              "rate_card_id":null,"rate_card_version":null}
             """)!.AsObject();
         using var fixture = new ImportGatewayFixture { Provider = receipt };
@@ -786,12 +804,96 @@ public sealed class ByokImportTests : IDisposable
             altered[field] = value;
             Assert.Null(ByokImportContract.Receipt(JsonNode.Parse(altered.ToJsonString()), binding, operation));
         }
+        foreach (var legacyValue in new JsonNode?[]
+        {
+            null,
+            JsonValue.Create("false"),
+            JsonValue.Create(0),
+            new JsonArray(),
+            new JsonObject(),
+            JsonValue.Create(true),
+        })
+        {
+            var legacy = receipt.DeepClone().AsObject();
+            legacy["has_api_key"] = legacyValue?.DeepClone();
+            Assert.Null(ByokImportContract.Receipt(legacy, binding, operation));
+        }
+        var compatibleLegacy = receipt.DeepClone().AsObject();
+        compatibleLegacy["has_api_key"] = false;
+        Assert.NotNull(ByokImportContract.Receipt(compatibleLegacy, binding, operation));
         var missing = receipt.DeepClone().AsObject();
         missing.Remove("is_active");
+        Assert.Null(ByokImportContract.Receipt(missing, binding, operation));
+        missing = receipt.DeepClone().AsObject();
+        missing.Remove("hasCredential");
         Assert.Null(ByokImportContract.Receipt(missing, binding, operation));
         var extra = receipt.DeepClone().AsObject();
         extra["api_key"] = "secret-canary";
         Assert.Null(ByokImportContract.Receipt(extra, binding, operation));
+    }
+
+    [Fact]
+    public async Task InvalidMixedVersionReceiptAfterCommitIsUnknownAndReplayable()
+    {
+        using var gateway = new ImportGatewayFixture();
+        var overlay = await WriteOverlayAsync();
+        var context = await WriteContextAsync();
+        gateway.AfterCreate = (count, _, response) =>
+        {
+            if (count != 1) return response;
+            var body = JsonNode.Parse(response.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!.AsObject();
+            body["has_api_key"] = true;
+            response.Dispose();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+        };
+
+        var first = await RunImportAsync(gateway, overlay, context);
+        var firstResult = JsonNode.Parse(first.Output)!;
+        Assert.Equal(1, first.Code);
+        Assert.Equal("import_result_unknown", firstResult["stop"]!["code"]!.GetValue<string>());
+        Assert.Equal("Alpha", firstResult["stop"]!["reference"]!.GetValue<string>());
+        Assert.Equal(gateway.PostBodies[0]["operationId"]!.GetValue<string>(),
+            firstResult["stop"]!["operationId"]!.GetValue<string>());
+        Assert.Equal("byok-" + Guid.Parse(firstResult["stop"]!["operationId"]!.GetValue<string>()).ToString("N"),
+            firstResult["stop"]!["expectedProviderId"]!.GetValue<string>());
+        Assert.Empty(firstResult["completed"]!.AsArray());
+        Assert.Single(gateway.PostBodies);
+        Assert.Single(gateway.Receipts);
+        var original = gateway.PostBodies[0].ToJsonString();
+
+        gateway.AfterCreate = null;
+        var retry = await RunImportAsync(gateway, overlay, context);
+        Assert.Equal(0, retry.Code);
+        Assert.Equal(original, gateway.PostBodies[1].ToJsonString());
+        Assert.Equal(2, gateway.Receipts.Count);
+        Assert.Equal(2, JsonNode.Parse(retry.Output)!["completed"]!.AsArray().Count);
+    }
+
+    [Fact]
+    public async Task ImportAcceptsLegacyFalseReceiptFromOldOwner()
+    {
+        using var gateway = new ImportGatewayFixture();
+        var overlay = await WriteOverlayAsync();
+        var context = await WriteContextAsync();
+        gateway.AfterCreate = (_, _, response) =>
+        {
+            var body = JsonNode.Parse(response.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!.AsObject();
+            body["has_api_key"] = false;
+            response.Dispose();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+        };
+
+        var result = await RunImportAsync(gateway, overlay, context);
+
+        Assert.Equal(0, result.Code);
+        Assert.Equal(2, JsonNode.Parse(result.Output)!["completed"]!.AsArray().Count);
+        Assert.Equal(2, gateway.Receipts.Count);
     }
 
     [Fact]
