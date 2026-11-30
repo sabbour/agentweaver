@@ -143,7 +143,7 @@ export function validateInput(value) {
     || !isIdentifier(value.target.projectId)
     || !isIdentifier(value.target.runId)
     || !isIdentifier(value.target.sessionId)) {
-    throw new Error('The case input does not match the numeric runtime observation schema.');
+    throw new Error('The case input does not match the spending, credit, model-turn, and tool-use limit-evidence schema.');
   }
   const target = {
     ...value.target,
@@ -748,6 +748,10 @@ function validateHardCreditObservation(input, pages, exact, restExact) {
     observedCreditsNanoAiu: evidence.denial.observedValue,
     creditGuardFacts: evidence.guards.length,
     softWarningObserved: evidence.guards.some(fact => fact.softWarningEmitted === true),
+    approvedTurnEvidence: {
+      status: 'blocked',
+      reason: 'The numeric observation contract does not expose a Policy approval receipt linked to this denied turn and dispatch.',
+    },
     numericMatrix: buildNumericMatrix({
       'credit-below': evidence.guards.some(fact => fact.unit === 'nanoAiu'
         && fact.scope === 'copilotRun'

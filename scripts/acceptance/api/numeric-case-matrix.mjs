@@ -27,27 +27,27 @@ export function buildNumericMatrix(statuses = {}, options = {}) {
 export function validateNumericMatrix(rows, options = {}) {
   const sourceCaseId = options?.sourceCaseId ?? null;
   if (!Array.isArray(rows) || rows.length !== matrix.requiredRows.length) {
-    throw new Error('The numeric case matrix is missing required rows.');
+    throw new Error('The limit-evidence matrix is missing required rows.');
   }
   const expected = new Set(matrix.requiredRows.map(row => row.id));
   const seen = new Set();
   for (const row of rows) {
     if (!expected.has(row?.id) || seen.has(row.id)) {
-      throw new Error('The numeric case matrix has an unknown or duplicate row.');
+      throw new Error('The limit-evidence matrix has an unknown or duplicate row.');
     }
     if (!validStatuses.has(row.status)) {
-      throw new Error(`The numeric case matrix row ${row.id} has an invalid status.`);
+      throw new Error(`The limit-evidence matrix row ${row.id} has an invalid status.`);
     }
     const required = matrix.requiredRows.find(item => item.id === row.id);
     if (required.fixedStatus && row.status !== required.fixedStatus) {
-      throw new Error(`The numeric case matrix row ${row.id} cannot claim ${row.status}.`);
+      throw new Error(`The limit-evidence matrix row ${row.id} cannot claim ${row.status}.`);
     }
     if (required.dedicatedOnly && row.status === 'passed' && sourceCaseId !== required.caseId) {
-      throw new Error(`The numeric case matrix row ${row.id} cannot claim ${row.status}.`);
+      throw new Error(`The limit-evidence matrix row ${row.id} cannot claim ${row.status}.`);
     }
     seen.add(row.id);
   }
-  if (seen.size !== expected.size) throw new Error('The numeric case matrix is missing required rows.');
+  if (seen.size !== expected.size) throw new Error('The limit-evidence matrix is missing required rows.');
   return {
     status: rows.every(row => row.status === 'passed') ? 'complete' : 'blocked',
     complete: rows.every(row => row.status === 'passed'),

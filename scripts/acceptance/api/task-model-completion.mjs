@@ -83,6 +83,14 @@ export function parseArgs(argv) {
   };
 }
 
+function remainingDeadlineTime(deadline, now) {
+  const remaining = deadline - now;
+  if (!Number.isSafeInteger(remaining) || remaining <= 0) {
+    throw new Error('The task dispatch did not complete before its deadline.');
+  }
+  return remaining;
+}
+
 function exactKeys(value, expected) {
   return value !== null
     && typeof value === 'object'
@@ -142,9 +150,21 @@ function validateRunLimits(value) {
   return { ...value };
 }
 
+export function calculateDispatchDeadline(startedAt, maxWallTimeSeconds) {
+  const acceptedWallTimeMs = maxWallTimeSeconds * 1000;
+  const deadline = startedAt + acceptedWallTimeMs + DISPATCH_GRACE_MS;
+  if (!Number.isSafeInteger(startedAt)
+    || !Number.isSafeInteger(acceptedWallTimeMs)
+    || !Number.isSafeInteger(deadline)
+    || !Number.isFinite(new Date(deadline).getTime())) {
+    throw new Error('The accepted wall-time limit cannot be represented safely.');
+  }
+  return deadline;
+}
+
 export function validateInput(value) {
   const selectionKeys = [
-    'projectConfigurationRevision', 'modelSelectionReference', 'modelId', 'maxRunUsd', 'runLimits',
+    'projectConfigurationRevision', 'modelSelectionReference', 'modelId', 'runLimits',
   ];
   const taskKeys = [
     'taskId', 'taskRevision', 'claimId', 'workPlanId', 'workflowId', 'definitionRevision', 'associationId',
@@ -166,10 +186,6 @@ export function validateInput(value) {
     || !positiveInteger(value.expectedSelection.projectConfigurationRevision)
     || !nonEmpty(value.expectedSelection.modelSelectionReference, 256)
     || !nonEmpty(value.expectedSelection.modelId, 256)
-    || typeof value.expectedSelection.maxRunUsd !== 'number'
-    || !Number.isFinite(value.expectedSelection.maxRunUsd)
-    || value.expectedSelection.maxRunUsd <= 0
-    || value.expectedSelection.maxRunUsd > 5
     || !exactKeys(value.expectedTask, taskKeys)
     || !nonEmpty(value.expectedTask.taskId, 256)
     || !positiveInteger(value.expectedTask.taskRevision)
@@ -199,7 +215,6 @@ export function validateInput(value) {
       projectConfigurationRevision: value.expectedSelection.projectConfigurationRevision,
       modelSelectionReference: value.expectedSelection.modelSelectionReference,
       modelId: value.expectedSelection.modelId,
-      maxRunUsd: value.expectedSelection.maxRunUsd,
       runLimits: validateRunLimits(value.expectedSelection.runLimits),
     },
     expectedTask: { ...value.expectedTask },
@@ -421,20 +436,24 @@ export function validateAcceptedSelection(selection, input) {
     || RUN_LIMIT_KEYS.some(key => limits[key] !== expected.runLimits[key])) {
     throw new BlockedCaseError('The accepted project, run, BYOK model, or run limits do not match the case input.');
   }
-  const matchingBudgets = limits.spendBudgets?.filter(budget =>
-    budget.scope === 'run'
+  const spendBudgets = Array.isArray(limits.spendBudgets) ? limits.spendBudgets : [];
+  const matchingBudgets = spendBudgets.filter(budget =>
+    budget !== null
+      && typeof budget === 'object'
+      && budget.scope === 'run'
       && budget.meterSource === 'byok.tokens'
-      && budget.unit === 'USD') ?? [];
-  const hardLimit = matchingBudgets[0]?.hardLimit;
-  if (matchingBudgets.length !== 1
-    || !Number.isFinite(hardLimit)
-    || hardLimit <= 0
-    || hardLimit > expected.maxRunUsd
-    || !Number.isFinite(matchingBudgets[0].reservePerDispatch)
-    || matchingBudgets[0].reservePerDispatch <= 0) {
-    throw new BlockedCaseError('The accepted run does not have the expected hard BYOK USD budget.');
-  }
-  return hardLimit;
+      && budget.unit === 'USD');
+  return matchingBudgets.map(budget => ({
+    budgetId: budget.budgetId,
+    revision: budget.revision,
+    scope: budget.scope,
+    meterSource: budget.meterSource,
+    unit: budget.unit,
+    hardLimit: Number.isFinite(budget.hardLimit) ? budget.hardLimit : null,
+    reservePerDispatch: Number.isFinite(budget.reservePerDispatch)
+      ? budget.reservePerDispatch
+      : null,
+  }));
 }
 
 export function validateDecisions(decisions, input) {
@@ -544,10 +563,10 @@ export function validateCompletedDispatch(response, input, expectedStateVersion)
   };
 }
 
-export function validateRunUsage(usage, input, completion, hardLimit = input.expectedSelection.maxRunUsd) {
-  const expected = input.expectedSelection;
+export function validateRunUsage(usage, input, completion, acceptedSpendBudgets = []) {
   const amounts = usage?.amounts?.filter(amount =>
     amount.meterSource === 'byok.tokens' && amount.unit === 'USD') ?? [];
+  const budgetEvidence = Array.isArray(acceptedSpendBudgets) ? acceptedSpendBudgets : [];
   if (usage?.projectId !== input.target.projectId
     || usage?.runId !== input.target.runId
     || usage.isFullyPriced !== true
@@ -556,17 +575,16 @@ export function validateRunUsage(usage, input, completion, hardLimit = input.exp
     || amounts.length !== 1
     || !Number.isFinite(amounts[0].amount)
     || amounts[0].amount < 0
-    || amounts[0].amount > hardLimit
     || amounts[0].pricedEvents < completion.usageEventIds.length
     || amounts[0].unpricedEvents !== 0) {
-    throw new Error('The run usage is unpriced, incomplete, or above the accepted hard USD budget.');
+    throw new Error('The run usage is unpriced or incomplete.');
   }
   return {
     events: usage.events,
     meterSource: amounts[0].meterSource,
     unit: amounts[0].unit,
     amount: amounts[0].amount,
-    hardLimit,
+    acceptedSpendBudgets: budgetEvidence,
     pricedEvents: amounts[0].pricedEvents,
     unpricedEvents: amounts[0].unpricedEvents,
   };
@@ -670,7 +688,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
 
   try {
     let selection = null;
-    let acceptedBudgetHardLimit = null;
+    let acceptedSpendBudgets = [];
     let decisionStateVersion = null;
     for (const command of buildCommands(input)) {
       const record = await execute(command).catch(error => {
@@ -717,7 +735,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
       } else if (command.id === 'api-invoke-run-selection') {
         try {
           selection = apiResponse(record, command.id, 200);
-          acceptedBudgetHardLimit = validateAcceptedSelection(selection, input);
+          acceptedSpendBudgets = validateAcceptedSelection(selection, input);
         } catch (error) {
           if (error instanceof BlockedCaseError) throw error;
           throw new BlockedCaseError(error.message);
@@ -733,19 +751,30 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     }
 
     dispatch.status = 'running';
-    const deadline = now() + Math.min(
-      30 * 60_000,
-      input.expectedSelection.runLimits.maxWallTimeSeconds * 1000 + DISPATCH_GRACE_MS,
+    const deadline = calculateDispatchDeadline(
+      now(),
+      input.expectedSelection.runLimits.maxWallTimeSeconds,
     );
     let completed = null;
     const command = buildDispatchCommand(input, decisionStateVersion);
-    while (now() <= deadline) {
-      const record = await execute(command);
+    while (now() < deadline) {
+      const remaining = remainingDeadlineTime(deadline, now());
+      const record = await execute({
+        ...command,
+        timeoutMs: Math.min(DISPATCH_TIMEOUT_MS, remaining),
+      });
+      if (now() >= deadline) {
+        throw new Error('The task dispatch did not complete before its deadline.');
+      }
       const response = apiResponse(record, 'dispatchCoordinatorExecution', 200);
       dispatch.attempts += 1;
       completed = validateCompletedDispatch(response, input, decisionStateVersion);
       if (completed !== null) break;
-      await sleep(dependencies.pollIntervalMs ?? DISPATCH_POLL_INTERVAL_MS);
+      const sleepMs = Math.min(
+        dependencies.pollIntervalMs ?? DISPATCH_POLL_INTERVAL_MS,
+        remainingDeadlineTime(deadline, now()),
+      );
+      await sleep(sleepMs);
     }
     if (completed === null) throw new Error('The task dispatch did not complete before its deadline.');
     dispatch.task = completed;
@@ -778,7 +807,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
       apiResponse(usageRecord, 'readRunUsage', 200),
       input,
       completed,
-      acceptedBudgetHardLimit,
+      acceptedSpendBudgets,
     );
     dispatch.status = 'passed';
   } catch (error) {

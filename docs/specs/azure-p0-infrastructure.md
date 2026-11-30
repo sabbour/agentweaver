@@ -544,7 +544,7 @@ back the required settings.
 Collect AgentHost network flows from Azure Monitor and show them in the
 existing Run history **Egress** view. Before creating an AgentHost Pod,
 commit its owner-to-run mapping in
-`sandbox_owner_runs`. Reject a fingerprint that already maps to a different
+`environment.sandbox_owner_mappings`. Reject a fingerprint that already maps to a different
 owner. Use `agentweaver.dev/sandbox-owner` to match each flow to its run.
 Store flows with a missing or unmatched owner as unattributed. Exclude them
 from run results.

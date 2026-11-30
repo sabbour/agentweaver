@@ -9,6 +9,7 @@ import {
   buildCommands,
   buildDispatchCommand,
   buildRunUsageCommand,
+  calculateDispatchDeadline,
   childEnvironment,
   parseArgs,
   resolveCliPath,
@@ -51,7 +52,7 @@ function acceptedSelection(input, options = {}) {
         scope: 'run',
         meterSource: 'byok.tokens',
         unit: 'USD',
-        hardLimit: options.hardLimit ?? input.expectedSelection.maxRunUsd,
+        hardLimit: options.hardLimit ?? 5,
         reservePerDispatch: 0.5,
       }],
     },
@@ -131,7 +132,7 @@ function runUsage(input, options = {}) {
     amounts: [{
       meterSource: 'byok.tokens',
       unit: 'USD',
-      amount: options.amount ?? (options.overBudget ? input.expectedSelection.maxRunUsd + 1 : 1.75),
+      amount: options.amount ?? (options.overBudget ? 6 : 1.75),
       pricedEvents: 1,
       unpricedEvents: options.unpriced === true ? 1 : 0,
     }],
@@ -188,8 +189,8 @@ function fakeApphost(input, options = {}) {
   const calls = [];
   let dispatchCount = 0;
   let cleanupReadCount = 0;
-  const runner = (_cliPath, args, env) => {
-    calls.push({ args, env });
+  const runner = (_cliPath, args, env, timeoutMs) => {
+    calls.push({ args, env, timeoutMs });
     const operation = args[0] === 'api' && args[1] === 'invoke' ? args[2] : null;
     if (args[0] === '--version') return { ...ok({}), stdout: '1.1.0\n' };
     if (args[0] === '--help') {
@@ -339,12 +340,19 @@ function fakeApphost(input, options = {}) {
 async function runFake(context, options = {}) {
   const apphost = fakeApphost(context.caseInput, options);
   let fakeTime = Date.now();
+  const baseRunner = apphost.runner;
   const exitCode = await runCase(
     { inputPath: context.casePath, outputPath: context.outputPath, dryRun: false },
     context.env,
     {
-      runCommand: apphost.runner,
-      pollIntervalMs: 0,
+      runCommand: (...args) => {
+        if (args[1][2] === 'dispatchCoordinatorExecution'
+          && options.dispatchDurationsMs?.length > 0) {
+          fakeTime += options.dispatchDurationsMs.shift();
+        }
+        return baseRunner(...args);
+      },
+      pollIntervalMs: options.pollIntervalMs ?? 0,
       cleanupPollIntervalMs: 2_000,
       now: () => fakeTime,
       sleep: async milliseconds => { fakeTime += milliseconds; },
@@ -355,18 +363,14 @@ async function runFake(context, options = {}) {
   return { exitCode, result, commands, calls: apphost.calls };
 }
 
-test('case input requires an approved disposable run, BYOK model, budget, task and native target', () => {
+test('case input requires an approved disposable run, BYOK model, task and native target', () => {
   const parsed = validateInput(example);
   assert.equal(parsed.caseId, 'task-model-completion');
   assert.throws(() => validateInput({ ...example, approvedDisposableRun: false }), /schema/);
   assert.throws(() => validateInput({ ...example, bearerToken: 'do-not-log-this' }), /schema/);
   assert.throws(() => validateInput({
     ...example,
-    expectedSelection: { ...example.expectedSelection, maxRunUsd: 0 },
-  }), /schema/);
-  assert.throws(() => validateInput({
-    ...example,
-    expectedSelection: { ...example.expectedSelection, maxRunUsd: 5.01 },
+    expectedSelection: { ...example.expectedSelection, maxRunUsd: 5 },
   }), /schema/);
   assert.throws(() => validateInput({
     ...example,
@@ -382,18 +386,34 @@ test('case input requires an approved disposable run, BYOK model, budget, task a
   assert.throws(() => parseArgs(['--input', 'case.json', '--output', 'evidence', '--token', 'secret']), /Use --input/);
 });
 
-test('preflight requires the accepted BYOK model, hard run budget, and dispatchable decision version', () => {
+test('preflight records optional accepted spend evidence without requiring a budget', () => {
   const input = validateInput(example);
-  assert.equal(validateAcceptedSelection(acceptedSelection(input), input), input.expectedSelection.maxRunUsd);
-  assert.equal(validateAcceptedSelection(acceptedSelection(input, { hardLimit: 4 }), input), 4);
+  assert.deepEqual(validateAcceptedSelection(acceptedSelection(input), input), [{
+    budgetId: 'byok-run',
+    revision: 1,
+    scope: 'run',
+    meterSource: 'byok.tokens',
+    unit: 'USD',
+    hardLimit: 5,
+    reservePerDispatch: 0.5,
+  }]);
+  const noBudget = acceptedSelection(input);
+  noBudget.runLimits.spendBudgets = [];
+  assert.deepEqual(validateAcceptedSelection(noBudget, input), []);
+  const nullBudgetEntry = acceptedSelection(input);
+  nullBudgetEntry.runLimits.spendBudgets = [null];
+  assert.deepEqual(validateAcceptedSelection(nullBudgetEntry, input), []);
+  nullBudgetEntry.runLimits.spendBudgets = null;
+  assert.deepEqual(validateAcceptedSelection(nullBudgetEntry, input), []);
+  const malformedBudget = acceptedSelection(input);
+  malformedBudget.runLimits.spendBudgets[0].hardLimit = null;
+  malformedBudget.runLimits.spendBudgets[0].reservePerDispatch = null;
+  assert.equal(validateAcceptedSelection(malformedBudget, input)[0].hardLimit, null);
+  assert.equal(validateAcceptedSelection(malformedBudget, input)[0].reservePerDispatch, null);
   assert.throws(() => validateAcceptedSelection({
     ...acceptedSelection(input),
     modelSelection: { ...acceptedSelection(input).modelSelection, sourceMode: 'hostedCopilot' },
   }, input), /BYOK model/);
-  assert.throws(() => validateAcceptedSelection({
-    ...acceptedSelection(input),
-    runLimits: { ...acceptedSelection(input).runLimits, spendBudgets: [] },
-  }, input), /hard BYOK USD budget/);
   assert.equal(validateDecisions({
     stateVersion: input.expectedDecisionStateVersion,
     canDispatch: true,
@@ -429,7 +449,7 @@ test('task completion needs a matching receipt and the selected BYOK model', () 
   ), /task-completion evidence/);
 });
 
-test('usage must be fully priced in BYOK USD and stay below the hard limit', () => {
+test('usage is fully priced in BYOK USD and records optional budget evidence without gating settlement', () => {
   const input = validateInput(example);
   const completion = validateCompletedDispatch(
     completedDispatch(input),
@@ -438,8 +458,51 @@ test('usage must be fully priced in BYOK USD and stay below the hard limit', () 
   );
   assert.equal(validateRunUsage(runUsage(input), input, completion).amount, 1.75);
   assert.throws(() => validateRunUsage(runUsage(input, { unpriced: true }), input, completion), /unpriced/);
-  assert.throws(() => validateRunUsage(runUsage(input, { overBudget: true }), input, completion), /above/);
-  assert.throws(() => validateRunUsage(runUsage(input, { amount: 4.5 }), input, completion, 4), /above/);
+  assert.equal(validateRunUsage(runUsage(input, { overBudget: true }), input, completion, [{
+    hardLimit: 5,
+  }]).amount, 6);
+  assert.deepEqual(
+    validateRunUsage(runUsage(input, { amount: 4.5 }), input, completion, null).acceptedSpendBudgets,
+    [],
+  );
+  assert.equal(calculateDispatchDeadline(1_700_000_000_000, 300),
+    1_700_000_000_000 + 300_000 + 120_000);
+  assert.throws(() => calculateDispatchDeadline(Date.now(), Number.MAX_SAFE_INTEGER),
+    /wall-time limit/);
+  assert.equal(
+    calculateDispatchDeadline(1_700_000_000_000, 2_400)
+      - 1_700_000_000_000,
+    2_520_000,
+  );
+});
+
+test('dispatch retry just before the accepted deadline uses only the remaining request time', async () => {
+  await withScratch(async context => {
+    const durations = [418_999, 0];
+    const { exitCode, result, calls } = await runFake(context, {
+      pendingFirst: true,
+      pollIntervalMs: 1_000,
+      dispatchDurationsMs: durations,
+    });
+    assert.equal(exitCode, 0);
+    assert.equal(result.dispatch.attempts, 2);
+    const dispatches = calls.filter(call => call.args[2] === 'dispatchCoordinatorExecution');
+    assert.equal(dispatches.length, 2);
+    assert.equal(dispatches[0].timeoutMs, 420_000);
+    assert.equal(dispatches[1].timeoutMs, 1);
+  });
+});
+
+test('dispatch completion received at or after the deadline is rejected', async () => {
+  await withScratch(async context => {
+    const { exitCode, result, calls } = await runFake(context, {
+      dispatchDurationsMs: [420_000],
+    });
+    assert.equal(exitCode, 1);
+    assert.equal(result.dispatch.status, 'failed');
+    assert.match(result.dispatch.failure, /before its deadline/);
+    assert.equal(calls.filter(call => call.args[2] === 'dispatchCoordinatorExecution').length, 1);
+  });
 });
 
 test('case retries the same dispatch, checks completion and usage, then cancels the disposable run', async () => {
@@ -581,6 +644,19 @@ test('case retries the same dispatch, checks completion and usage, then cancels 
   });
 });
 
+test('accepted wall time above thirty minutes drives the request timeout without a real wait', async () => {
+  await withScratch(async context => {
+    const changed = JSON.parse(await readFile(context.casePath, 'utf8'));
+    changed.expectedSelection.runLimits.maxWallTimeSeconds = 2_400;
+    context.caseInput = validateInput(changed);
+    await writeFile(context.casePath, JSON.stringify(changed));
+    const { exitCode, calls } = await runFake(context);
+    assert.equal(exitCode, 0);
+    const dispatch = calls.find(call => call.args[2] === 'dispatchCoordinatorExecution');
+    assert.equal(dispatch.timeoutMs, 600_000);
+  });
+});
+
 test('terminal incomplete dispatch stops retry and cleanup still runs', async () => {
   await withScratch(async context => {
     const { exitCode, result, calls } = await runFake(context, { terminalFailure: true });
@@ -614,15 +690,27 @@ test('cleanup fails when runtime work remains pending until its deadline', async
   });
 });
 
-test('model or budget mismatch blocks dispatch and cleanup failure remains visible', async () => {
+test('model mismatch blocks dispatch and cleanup failure remains visible', async () => {
   await withScratch(async context => {
     const selection = acceptedSelection(context.caseInput);
-    selection.runLimits.spendBudgets[0].hardLimit = 6;
+    selection.modelSelection.modelBindingPin.modelId = 'other-model';
     const { exitCode, result, calls } = await runFake(context, { selection, cleanupFailed: true });
     assert.equal(exitCode, 1);
     assert.equal(result.dispatch.status, 'blocked');
     assert.equal(result.cleanup.status, 'failed');
     assert.equal(calls.some(call => call.args[2] === 'dispatchCoordinatorExecution'), false);
+  });
+});
+
+test('a valid accepted selection without a matching budget still dispatches and records priced usage', async () => {
+  await withScratch(async context => {
+    const selection = acceptedSelection(context.caseInput);
+    selection.runLimits.spendBudgets = [];
+    const { exitCode, result } = await runFake(context, { selection });
+    assert.equal(exitCode, 0);
+    assert.equal(result.dispatch.status, 'passed');
+    assert.deepEqual(result.dispatch.usage.acceptedSpendBudgets, []);
+    assert.equal(result.dispatch.usage.amount, 1.75);
   });
 });
 

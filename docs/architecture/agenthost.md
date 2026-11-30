@@ -109,7 +109,7 @@ the companion is stored; missing, stale, incomplete, or conflicting proof
 fails closed and never reaches SDK `Send`.
 
 This companion proves only the no-send interval for that persisted root
-attempt. Child pre-dispatch numeric denials and tool-call denials inside an
+attempt. Child pre-dispatch credit-limit denials and tool-call denials inside an
 admitted turn remain owner-only; they do not have this empty-range evidence.
 This slice does not establish restart recovery or duplicate-send prevention.
 
@@ -442,7 +442,9 @@ An exact message replay shares the original completion; changed content under th
 Completed responses remain available for the configured host lifetime, independent of the pending-turn limit.
 The configured pending-turn limit rejects excess work explicitly.
 
-### Numeric budget boundaries
+<a id="numeric-budget-boundaries"></a>
+
+### Spending, credit, model-turn, and tool-use limits
 
 For workflow-bound registrations, `MaxModelTurns` bounds owner-admitted native sends across the whole run.
 For coordinator-root casting generation, it also counts root model-turn grants and workflow dispatches together,

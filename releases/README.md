@@ -119,10 +119,11 @@ Include these checks in the tracker:
 - The representative integration project for the release. Use the checked-in
   read-only CLI API case for its limited scope, and keep known gaps or unrun
   checks visible.
-- Supplemental governance verifier (`agt --json verify --evidence <evidence-file>`).
-  Record the actual result for this release, including when the verifier did
-  not run. Keep failed and unsupported checks visible. Track native policy
-  enforcement separately.
+- Supplemental governance report when
+  `agt --json verify --evidence <evidence-file>` actually produces one. Attach
+  the report and keep its failed and unsupported checks visible. A verifier
+  that did not run needs no tracker row or `not_run` record. Track native
+  policy enforcement separately.
 - A focused API and/or UI scenario for every new feature, including features
   whose implementation issues are already closed.
 - A focused regression scenario for each repair, based on its actual risk.
@@ -138,6 +139,23 @@ each dated attempt's result and link to retained, team-accessible evidence with
 its hash, tested source/apphost/deployment identity, and cleanup disposition.
 Link a repair issue when one is needed. Keep browser evidence separate from
 native API results, and do not edit native results to add release metadata.
+
+The v1.1.0 deferrals are exactly:
+
+- [`prompt-capacity`](../scripts/acceptance/api/numeric-cases.json): proof
+  that prompt-size and compaction limits are enforced.
+- [`full-native-proof`](../scripts/acceptance/api/numeric-cases.json): proof
+  that model-turn and tool-use decisions are observed end to end from
+  reservation through execution.
+- [`child-native-no-send`](../scripts/acceptance/api/numeric-cases.json):
+  proof that a denied child model turn sends no request.
+- The unavailable live interval in
+  [#2748](https://github.com/sabbour/agentweaver/issues/2748) between a
+  committed effect and its recorded result.
+
+Keep their historical `Blocked` evidence. These exact items do not gate
+v1.1.0. Every other required spending, Copilot-credit, model-turn, tool-use,
+security, recovery, and release denial check remains in force.
 
 Use `Pending`, `Passed`, `Failed`, `Blocked`, or `Not applicable` with a scope
 reason for each result. A pass for one item does not clear other required

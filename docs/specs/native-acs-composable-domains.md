@@ -303,8 +303,12 @@ outside this scope.
   against the original approval, then check current authority and rules.
   Try a different action, wrong scope, expired grant, replayed approval and
   later hard denial. Verify zero sends for each.
-- Approve an otherwise eligible turn after it reaches a hard cap. Verify
-  zero sends. A soft warning alone does not stop the next turn.
+- Approve an otherwise eligible turn after it reaches a hard cap. Reuse the
+  exact approved-turn no-send observation from the Copilot-credit limit case;
+  the Policy approval receipt must match that denied turn and dispatch.
+  Without that link, keep approved-turn evidence `Blocked`; do not run
+  another turn for the same result. A soft warning alone does not stop the
+  next turn.
 
 ## Spend and runtime limits
 

@@ -5,7 +5,7 @@ test project. The existing workflow generation and task completion cases
 exercise separate parts of this path. `full-flow-delivery` verifies that the
 completed work used the team, workflow, and plan the operator confirmed.
 [Provider and egress](./model-provider-egress-acceptance.md),
-[numeric boundaries](#numeric-and-credit-boundaries), and
+[spending, Copilot-credit, model-turn, and tool-use limits](#numeric-and-credit-boundaries), and
 [release tracking](#record-release-acceptance) are separate from this journey.
 
 ## Run the journey
@@ -60,10 +60,12 @@ stored reply hash to the completion evidence for each child result.
   the case-owned project with `updateProject`, then read back the
   `Archived` state. Record cleanup separately from case completion.
 
-## Numeric and credit boundaries
+<a id="numeric-and-credit-boundaries"></a>
 
-The [numeric matrix](../../scripts/acceptance/api/numeric-cases.json) and
-[native observation cases](../guide/numeric-runtime-observation-acceptance.md)
+## Check spending, credit, model-turn, and tool-use limits
+
+The [limit-evidence matrix](../../scripts/acceptance/api/numeric-cases.json) and
+[spending, credit, model-turn, and tool-use observation cases](../guide/numeric-runtime-observation-acceptance.md)
 define the evidence for each row. Match each observation to the exact current
 project, run, session, accepted limit, selection and execution fence. Use the
 same accepted native CLI path and target rules as the full workflow case.
@@ -87,6 +89,11 @@ same accepted native CLI path and target rules as the full workflow case.
 - Match each admitted send and completion to its own receipt. A reservation
   records a slot, not a native send or tool execution. Keep unsupported rows
   blocked. Reuse a checkpoint observation for the specific result it shows.
+
+  For v1.1.0, defer only these three proof producers: `prompt-capacity`,
+  `full-native-proof`, and `child-native-no-send`. They are not required
+  release gates for this version.   Keep their limit-evidence rows and existing
+  evidence `Blocked`; do not mark them `Passed`.
 
 **Acceptance:** Wrong run, selection, fence or stale authority rejects the
 evidence. Missing completion receipts keep the row incomplete. Observe denial

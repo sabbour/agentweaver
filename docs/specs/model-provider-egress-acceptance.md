@@ -23,5 +23,4 @@ The existing `cp-runtime-byok-egress` entry in the
 [critical-path fixture](../../tests/fixtures/critical-paths.json) remains
 read-only. It covers `listPlatformEgressDestinations` under
 `/platform/egress/destinations`. If a separate runner implements these journeys,
-map its exercised operations in a separate fixture entry. Record the reason
-for an uncovered operation within that entry's route scope in `outOfPath`.
+list its exercised operations in that runner's case documentation or evidence.

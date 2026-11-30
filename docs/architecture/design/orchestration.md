@@ -202,14 +202,14 @@ remote read, so revocation can race with the later Core commit; no distributed
 lock or current-at-commit revocation guarantee is claimed. See the
 [current binding contract](../../reference/api.md#current-p1-invocation-binding).
 
-Orchestrator numeric-capacity denials bind the attempted request/hash, accepted
+Orchestrator model-turn and tool-call denials bind the attempted request/hash, accepted
 limit and run-wide count, current registration/source/action-grant/fence/owner
 revisions, and dispatch/checkpoint identity where present. The admission
 transaction must first roll back. A fresh owner-locked transaction then
 revalidates the accepted limit/count and requires both the persisted dispatch
 and outbox send state to be absent and its before/after fingerprint unchanged;
-otherwise it returns the denial without storing a receipt. A receipt can be
-read by attempt through `/internal/runtime/actions/numeric-denials/read`.
+otherwise it returns the denial without storing a receipt. A stored limit
+denial is read by attempt through `/internal/runtime/actions/numeric-denials/read`.
 Hard-credit denial and no-send receipts retain their existing contract.
 
 `/internal/runtime/execution/replacements/compare` currently returns an explicit

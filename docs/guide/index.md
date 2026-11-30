@@ -84,8 +84,8 @@ command and understand its limits. Use the
 page. Use the
 [read-only CLI API case](./api-acceptance-migration.md) to check API discovery
 and authorization context through normal CLI commands. Use the
-[numeric runtime observation case](./numeric-runtime-observation-acceptance.md)
-to inspect existing numeric denial evidence.
+[spending, credit, and tool-use limit case](./numeric-runtime-observation-acceptance.md)
+to inspect existing limit-denial evidence.
 
 <a id="find-reference-information"></a>
 
