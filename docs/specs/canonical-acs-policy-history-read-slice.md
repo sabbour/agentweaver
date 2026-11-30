@@ -1,28 +1,14 @@
-# Specification: Platform Policy history and exact revision reads
+# Platform Policy history and exact revision reads
 
 **Status:** Implemented in source. Target: v1.1.0.
 
-This specification defines two read-only Platform Policy operations for
-Projects & Config and their finite Gateway routes. It does not enable writes
-or enforcement.
+Projects & Config serves the current Platform Policy head, paginated revision
+metadata, and the complete artifact for an exact retained revision. Use
+history to select a revision, then fetch that revision to read its source.
 
-Project-scoped source, head, history, and list reads are defined in the
-[Project Policy read slice](./canonical-acs-project-policy-read-slice.md).
+For Project scope, see [Project Policy source and revision reads](./canonical-acs-project-policy-read-slice.md).
 
-## Problem and goals
-
-The current Policy API returns only the head. Authorized callers need bounded
-revision metadata and the complete bytes for one retained revision. The reads
-must preserve immutable history and use current Platform authority.
-
-## Non-goals
-
-This slice adds no project Policy routes, rollback or other writes, validation,
-activation, CLI command, browser feature, decision-audit API, schema change, or
-runtime consumer. It does not change policy enforcement or the v4 Policy path.
-`NativeAcsPolicy:HeadWritesEnabled` remains unchanged.
-
-## Intended behavior and requirements
+## Platform revision reads
 
 The owner exposes:
 
@@ -47,11 +33,28 @@ change an active traversal.
 Exact reads accept a canonical positive decimal Int64 revision and no query
 values. Invalid input returns `400 native_acs_policy_revision_request_invalid`.
 No head or a revision beyond the head returns `404 native_acs_policy_not_found`.
-The owner reads the exact retained revision and all relative file bytes,
-orders files by path, recomputes the artifact hash, and returns the original
-creation time. Missing committed source or a hash mismatch returns
+The owner reads the exact retained revision and recomputes its
+[canonical artifact hash](#canonical-artifact-hash). The response includes
+the original creation time. Missing committed source or a hash mismatch returns
 `500 native_acs_policy_corrupt`; it never returns partial bytes or substitutes
 the current head.
+
+### Canonical artifact hash
+
+[`NativeAcsArtifactHash.Compute`](../../packages/Agentweaver.Abstractions/NativeAcsContracts.cs)
+hashes the complete artifact with SHA-256:
+
+1. Write the fixed UTF-8 bytes `agentweaver-native-acs-artifact-v1` followed
+   by one NUL byte. This prefix has no length field.
+2. Write the raw manifest bytes as one field.
+3. Sort files by relative path using ordinal string comparison
+   (`StringComparer.Ordinal`). For each file, write its relative path in strict
+   UTF-8 as one field and its raw contents as the next field.
+
+Precede each field with its byte count as a four-byte big-endian integer.
+Encode the digest as lowercase hexadecimal.
+
+### Authority and Gateway forwarding
 
 Both operations require `api.read`, an active membership, an unbound request,
 and current PlatformAdmin authority. They do not require `projects.admin`.
@@ -91,7 +94,8 @@ ACS and unchanged.
 | Missing or stale Platform authority, conflicting tenant selector, or bound token | Existing safe authorization denial with no Policy data. |
 | Invalid history selector or cursor | `400 native_acs_policy_history_request_invalid`. |
 | Invalid exact revision or query value | `400 native_acs_policy_revision_request_invalid`. |
-| No head or future exact revision | Empty history or `404 native_acs_policy_not_found`. |
+| No head | Empty history on the first page; exact reads return `404 native_acs_policy_not_found`. |
+| Exact revision beyond the head | `404 native_acs_policy_not_found`. |
 | Missing committed revision or corrupt bytes | `500 native_acs_policy_corrupt`; retain records for separately reviewed recovery. |
 | Database availability failure | `503 native_acs_policy_source_unavailable`, without provider details. |
 | Request cancellation | Propagate cancellation. |
@@ -100,24 +104,9 @@ ACS and unchanged.
 Reads commit no changes. Repeat the same cursor or exact revision after a lost
 response. No state repair or fallback to another revision occurs.
 
-## Acceptance and validation
+## Tests
 
-| Criterion | How to verify | State |
-| --- | --- | --- |
-| Strict selectors and cursor bounds | Database-free Projects & Config request tests | Implemented |
-| Gateway finite routes, OpenAPI, and actual request forwarding | Controlled Gateway host tests | Implemented |
-| Older artifact bytes, stable lineage, snapshot paging, and source failures | PostgreSQL API tests | Hosted CI |
-| Existing writes and enforcement remain unchanged | Existing Policy tests and source review | Hosted CI |
-| Documentation links, build, and diagrams | Repository documentation checks | Candidate validation |
-
-## Rollout and compatibility
-
-The routes are additive. No migration, runtime grant, release activation, or
-deployment is required by this specification. Removing the routes leaves
-retained data, existing routes, and the write gate unchanged.
-
-## Open questions and decisions
-
-The resource remains one complete artifact and one head per scope. The next
-state-changing slice must define its domain profile and mutation gates before
-project writes or checked rollback are enabled.
+Projects & Config request tests cover selectors and cursor bounds. Gateway
+host tests cover the finite routes, OpenAPI, and forwarding. PostgreSQL API
+tests cover retained artifact bytes, stable lineage, snapshot paging, and
+source failures. Existing Policy tests cover writes and enforcement.

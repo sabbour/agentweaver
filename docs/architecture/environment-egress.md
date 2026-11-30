@@ -16,7 +16,8 @@ it calls the Sandbox provider, Environment commits a mapping from the Sandbox
 owner fingerprint to the tenant, project, run, and Environment IDs. The
 fingerprint is the first 40 lowercase hexadecimal characters of the
 SHA-256 hash of those four IDs, separated by NUL characters. It matches the
-fingerprint in the AgentSandbox label.
+fingerprint in the AgentSandbox label `agentweaver.dev/sandbox-owner`.
+A conflicting owner mapping stops provisioning.
 
 Environment stores each flow with a stable ID. A flow whose `WorkloadRef`
 matches a saved owner fingerprint goes to
@@ -30,11 +31,28 @@ its source cursor only after that commit succeeds. A failed write returns an
 error, so the same flow can be retried. The runtime role has `SELECT, INSERT`
 on the three audit tables. It cannot update, delete, or truncate their rows.
 
-This slice does not collect flows from Cilium or Log Analytics. It defines no
-retention period or automatic expiry. The application does not delete these
-records.
+Audit records are append-only and have no automatic expiry.
+
+## Flow collection and ingestion
+
+Deploy-time configuration enables the Azure Monitor `ContainerNetworkLog`
+collector and forwarding of AgentHost flow logs to Log Analytics. Collection
+defaults to `off`. See the [deployment settings](https://github.com/sabbour/agentweaver/blob/v1/deploy/k8s/README.md#agenthost-egress-audit).
+
+Importing those logs into Environment is proposed. The ingestion worker would
+set the flow's `WorkloadRef` to the value of the `agentweaver.dev/sandbox-owner`
+label and advance its source cursor after Environment commits the flow. The
+current [run egress read](#read-stored-run-egress) returns stored attributed flows with
+`coverage: "Unavailable"`, even when the collector is enabled.
 
 ## Platform egress snapshot compiler
+
+The [canonical egress conversion decision](https://github.com/sabbour/agentweaver/issues/2631#issuecomment-6754767134)
+uses the native Platform Policy as the source for egress mode and approved
+destinations. Conversion preserves the deployment's effective egress policy.
+Widening access to `PublicHttps` requires authorized activation of that Policy.
+Separately, [importing model bindings](../guide/manage-model-providers.md#import-model-bindings-as-drafts)
+creates inactive provider Drafts.
 
 The Platform Policy write gate is disabled by default. When
 `NativeAcsPolicy:HeadWritesEnabled` is true, `PUT /api/policies/platform`
@@ -809,25 +827,6 @@ artifact through the production client, then checks candidate compilation.
 Reconciler tests use a fake policy source and a fake Kubernetes store. They
 include a conformance kit that every `IPlatformEgressProvider` must pass.
 Datapath enforcement requires separate live-network evidence.
-
-## Sandbox egress audit persistence
-
-Environment stores each Sandbox owner fingerprint with its tenant, project,
-run, and Environment IDs. The fingerprint uses the same first 40 lowercase
-SHA-256 characters as the AgentSandbox provider label. Environment commits
-this mapping before it calls the Sandbox provider. A conflicting mapping stops
-provisioning.
-
-Environment stores a flow as attributed when its `WorkloadRef` matches a saved
-fingerprint. It stores unknown references as unattributed records. It commits
-each flow before the store returns, so a reader advances its source cursor only
-after a successful write. A write error propagates and leaves the source cursor
-available for retry.
-
-This slice adds persistence only; it does not collect Cilium or Log Analytics
-flow logs. It defines no retention period or automatic expiry. The runtime
-database role has `SELECT` and `INSERT` access to these tables and no
-`UPDATE`, `DELETE`, or `TRUNCATE` access.
 
 ## Trade-offs and limits
 
