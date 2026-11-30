@@ -18,6 +18,7 @@
     "docs/specs/canonical-acs-project-policy-read-slice.md",
     "docs/specs/native-acs-composable-domains.md",
     "docs/specs/session-material-persistence-and-recovery.md",
+    "docs/specs/byok-provider-response-field-cleanup.md",
     "docs/architecture/decisions/0003-events-owned-session-material.md",
     "docs/guide/find-cli-commands.md",
     "docs/index.md",

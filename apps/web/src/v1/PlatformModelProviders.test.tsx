@@ -73,7 +73,6 @@ function provider(overrides: Record<string, unknown> = {}) {
     state: 'Available',
     revision: 4,
     configurationHash: 'hash',
-    has_api_key: false,
     is_active: true,
     hasCredential: true,
     ...overrides,
@@ -560,7 +559,7 @@ describe('PlatformModelProviders', () => {
   it('points a saved-key Draft to the documented recheck after pricing saves', async () => {
     const draft = provider({
       id: 'provider-2', name: 'Saved key', state: 'Draft', is_active: false,
-      hasCredential: true, has_api_key: true,
+      hasCredential: true,
       rate_card_id: null, rate_card_version: null, revision: 4,
     });
     const saved = {
@@ -593,7 +592,7 @@ describe('PlatformModelProviders', () => {
   it('points a saved-key Draft to Set pricing after clearing its rate card', async () => {
     const draft = provider({
       id: 'provider-2', name: 'Clear prices', state: 'Draft', is_active: false,
-      hasCredential: true, has_api_key: true,
+      hasCredential: true,
       rate_card_id: 'old-card', rate_card_version: '1', revision: 4,
     });
     const cleared = provider({
@@ -720,7 +719,7 @@ describe('PlatformModelProviders', () => {
   it('rechecks a saved Draft key after pricing is corrected without another key upload', async () => {
     const savedDraft = provider({
       id: 'provider-2', name: 'Saved Draft', state: 'Draft', revision: 1,
-      is_active: false, has_api_key: true, hasCredential: true,
+      is_active: false, hasCredential: true,
     });
     api.listPlatformByokProviderDrafts
       .mockResolvedValueOnce({
@@ -950,7 +949,7 @@ describe('PlatformModelProviders', () => {
   it('stores exact expectedCredentialRevision >= 1 on recheckSavedKey failure and replays without apiKey, stopping on 409 conflict', async () => {
     const savedDraft = provider({
       id: 'provider-2', name: 'Saved Draft', state: 'Draft', revision: 2,
-      is_active: false, has_api_key: true, hasCredential: true,
+      is_active: false, hasCredential: true,
     });
     setPage({ activeProviderId: null, providers: [savedDraft] });
     api.createPlatformByokProviderDraft.mockResolvedValue({ ...savedDraft, revision: 1 });

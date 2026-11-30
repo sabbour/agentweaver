@@ -18,7 +18,7 @@ internal static class ByokImportContract
     [
         "id", "name", "type", "base_url", "model", "wire_api", "azure_api_version",
         "reasoning_efforts", "prompt_capacity_tokens", "scope", "projectId", "state",
-        "revision", "configurationHash", "has_api_key", "is_active", "hasCredential",
+        "revision", "configurationHash", "is_active", "hasCredential",
         "reference", "rate_card_id", "rate_card_version",
     ];
     private static readonly string[] RequestFields =
@@ -101,7 +101,7 @@ internal static class ByokImportContract
             var type = field switch
             {
                 "revision" or "prompt_capacity_tokens" => "integer",
-                "has_api_key" or "is_active" or "hasCredential" => "boolean",
+                "is_active" or "hasCredential" => "boolean",
                 "reasoning_efforts" => "array",
                 "egress" => "object",
                 _ => "string",
@@ -124,8 +124,8 @@ internal static class ByokImportContract
                     .Select(e => (JsonNode?)JsonValue.Create(e)).ToArray()),
                 ["prompt_capacity_tokens"] = binding.Capacity,
                 ["scope"] = "platform", ["projectId"] = null, ["state"] = "Draft", ["revision"] = 1,
-                ["configurationHash"] = new string('a', 64), ["has_api_key"] = false,
-                ["is_active"] = false, ["hasCredential"] = false, ["reference"] = binding.Reference,
+                ["configurationHash"] = new string('a', 64), ["is_active"] = false,
+                ["hasCredential"] = false, ["reference"] = binding.Reference,
                 ["rate_card_id"] = null, ["rate_card_version"] = null,
             };
             if (!Allows(document, receiptSchema, receipt)) throw Invalid();
@@ -352,13 +352,15 @@ internal static class ByokImportContract
         {
             if (body is not JsonObject receipt ||
                 !ReceiptFields.All(receipt.ContainsKey) ||
-                receipt.Any(item => !ReceiptFields.Contains(item.Key, StringComparer.Ordinal) && item.Key != "egress") ||
+                receipt.Any(item => !ReceiptFields.Contains(item.Key, StringComparer.Ordinal) &&
+                    item.Key is not ("egress" or "has_api_key")) ||
+                receipt.TryGetPropertyValue("has_api_key", out var legacyApiKey) && !False(legacyApiKey) ||
                 GatewayContract.String(receipt, "id") != "byok-" + operationId.ToString("N") ||
                 GatewayContract.String(receipt, "reference") != binding.Reference ||
                 GatewayContract.String(receipt, "scope") != "platform" || receipt["projectId"] is not null ||
                 GatewayContract.String(receipt, "state") != "Draft" ||
                 receipt["revision"] is not JsonValue revision || !revision.TryGetValue<long>(out var number) || number != 1 ||
-                !False(receipt["is_active"]) || !False(receipt["has_api_key"]) || !False(receipt["hasCredential"]) ||
+                !False(receipt["is_active"]) || !False(receipt["hasCredential"]) ||
                 receipt["rate_card_id"] is not null || receipt["rate_card_version"] is not null ||
                 GatewayContract.String(receipt, "name") != binding.Reference[..Math.Min(binding.Reference.Length, 128)] ||
                 GatewayContract.String(receipt, "type") != binding.Type ||
