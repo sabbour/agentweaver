@@ -533,12 +533,12 @@ Vendor documentation supports the definitions. It is not deployed proof.
 
 ## AgentHost flow audit
 
-Flow ingestion, the Run history **Egress** view, and live attribution proof are in v1.1.0 scope. The web view displays the exact UTC timestamps the API returns, including fractional seconds. Keep the existing foundation acceptance scope unchanged.
+Flow ingestion, the Run history **Egress** view, and live attribution proof are in v1.1.0 scope. Keep the existing foundation acceptance scope unchanged.
 
 Finish ingesting Cilium AgentHost flow logs from Azure Monitor. Collection defaults to `off`. Before creating an AgentHost Pod, commit its owner-to-run mapping in `sandbox_owner_runs`. Reject a fingerprint that already maps to a different owner. Use `agentweaver.dev/sandbox-owner` to attribute each flow to its exact run. Store missing or unmatched owners as unattributed and exclude those flows from run results.
 
-Commit flow rows before advancing the ingestion cursor. If a write fails, fail the batch and retry from the same cursor. Keep records append-only and grant Environment only the required reads and inserts. Test mapping durability after lifecycle cleanup, unattributed writes, and failed writes before cursor advance. See the [reviewed persistence design](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962346297) and the [web timestamp design](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-7153597289).
+Commit flow rows before advancing the ingestion cursor. If a write fails, fail the batch and retry from the same cursor. Keep records append-only and grant Environment only the required reads and inserts. Test mapping durability after lifecycle cleanup, unattributed writes, and failed writes before cursor advance. See the [reviewed persistence design](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962346297).
 
 Deploy the exact source commit to an approved Azure Kubernetes Service target. Verify that real workload logs retain distinct owner labels, and use the native `agentweaver run egress` command to confirm a flow appears for its own run and not another run. Do not use k3s diagnostics for acceptance.
 
-Defer automatic cleanup until the platform defines a durable run-expiry source. This slice adds no automatic expiry, cleanup job, or cleanup principal. Keep delete permission out of the running Environment service. The future retention design keeps records until run expiry plus 24 hours for late logs. A separate restricted principal performs that future cleanup. See the [retention decision](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962322840).
+The [owner decision](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962322840) defers automatic expiry and cleanup until the platform defines a durable run-expiry source.
