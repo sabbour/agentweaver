@@ -1,87 +1,231 @@
-# Specification: Verify native workflow, provider, and numeric release cases
+# Specification: Verify the full native workflow delivery journey
 
 **Status:** Proposed.
 
-Use this design when maintaining native API acceptance cases for v1.1.0.
+Use this design to add one native API acceptance case for the Agentweaver 1.x
+full workflow delivery journey.
 
 ## Problem and goals
 
-Prove three distinct outcomes: complete model-backed workflow delivery, full provider and egress behavior, and the numeric and credit boundaries of actual runtime work.
+Prove the complete model-backed delivery journey on one project:
+
+1. Generate and confirm a team-casting proposal.
+2. Generate and confirm a workflow.
+3. Create and approve a work plan.
+4. Dispatch at least one task and complete a real model turn.
+
+The existing workflow-generation and task-model-completion cases cover the
+second and fourth paths separately. They are shipped baselines. Neither case
+proves the links among all four steps.
+
+Related provider/egress acceptance remains in
+[#2641](https://github.com/sabbour/agentweaver/issues/2641).
+
+<a id="numeric-and-credit-boundaries"></a>
+Related numeric and credit-boundary acceptance remains in
+[#2716](https://github.com/sabbour/agentweaver/issues/2716). Those issues are
+not gates for the full workflow delivery case.
 
 ## Non-goals
 
-Use the [release runbook](../../releases/README.md#release-acceptance) for candidate selection, publication, deployment, and acceptance records. These cases do not grant live authority or replace the release tracker. A targeted result stays with its own case.
+- Do not add provider-management or egress journeys to this case.
+- Do not add numeric or credit-boundary journeys to this case.
+- Do not add a new spend limit. Preserve product limits and existing case
+  inputs, including the task-completion case's existing USD 5 input where that
+  input applies.
+- Do not add pause and resume state.
+- Do not treat this specification as live-run authorization.
+- Do not replace the [release runbook](../../releases/README.md#release-acceptance),
+  release tracker, deployment approval, or publication process.
 
-## Full workflow delivery
+## Intended behavior and requirements
 
-### Intended behavior and requirements
+### Source baseline
 
-On one test project, the journey does these steps:
+The [native API acceptance guide](../guide/api-acceptance-migration.md)
+documents the shipped workflow-generation and task-model-completion cases.
+Both Gateway route groups are shipped, and the critical-path inventory's
+`knownGaps` list is empty.
 
-1. Generates a team-casting proposal (formulate or analyze) and confirms it.
-2. Generates a blueprint (workflow).
-3. Creates tasks.
-4. Runs at least one task to completion with a real model turn.
+The full-flow case must reuse the shipped checks for:
 
-For each step, it records evidence, such as receipts, usage, and the stored turn text hash. Then it cleans up and verifies the cleanup.
+- task dispatch and completion;
+- owner-derived usage;
+- child completion;
+- workflow-generation digest verification; and
+- disposable-run cleanup.
 
-### Inputs, authority, and source baseline
+The new case adds checks for:
 
-- The [native CLI acceptance guide](https://github.com/sabbour/agentweaver/blob/v1/docs/guide/api-acceptance-migration.md) documents the separate workflow-generation and task-model completion cases. Neither establishes completion of the full journey.
-- The journey takes the model binding and spend limit (for example, USD 5 per run) from the normal case input. Obtain separate approval for the live model run. The journey must not replace the Host.
-- Identify any Gateway routes that are missing for these steps; the [web UI parity reference](../reference/web-ui-parity.md) lists some workflow-definition gaps.
-- Review the design before implementation. When the case uses bring-your-own-key (BYOK) credentials, the design depends on [provider setup](./runtime-byok-provider-management.md#provider-resources-in-projects-and-config).
+- the casting-turn digest;
+- links between the casting run, execution run, workflow revision, task,
+  claim, and child; and
+- equality between distinct receipt usage identifiers and fully priced
+  `byok.tokens` event counts.
 
-### Reviewed sequence and evidence
+`byok.tokens` means usage tokens produced by a bring-your-own-key (BYOK)
+model binding. The case uses the accepted BYOK model binding from the run
+selection. Runtime provider-management setup is not a prerequisite.
 
-Implement `full-flow-delivery` with the exact native apphost and `agentweaver api invoke` on one dedicated project and one synthetic task. Before a live run, obtain separate approval for the target, deployment, apphost, actor, fixture, and model run. Keep the existing safety checks and budget inputs. The [owner withdrew the proposed new USD 10 ceiling](https://github.com/sabbour/agentweaver/issues/2604#issuecomment-7148591388) as a release criterion. The existing reservation and the maximum provider charge are different quantities.
+### Full-flow sequence
 
-1. The preauthorized actor signs in outside the runner with unbound `projects.admin`, then `projects.orchestrator` bound to the exact project and each new run ID. Before each send, check issuer, actor, tenant, current grant, exact binding, and selection. Save progress and pause when sign-in is required. The runner opens no browser and accepts no credentials.
-2. Start the casting run at the original revision. Accept the root without a startup message. Formulate with the canonical prompt, confirm the exact revision, and read back the cast.
-3. Start the execution run at the confirmed revision. Verify its selection pins the new cast and approved model. Generate at decision version 1. Read the exact job and definition. Use one model-only work item with no command, tool, or write step. Capture, ready, and claim one task before writing any decision.
-4. Propose the outcome, select the exact generated workflow, and propose one plan. Approve each step before the next. Match the exact candidates for `outcomeConfirmation`, `generatedWorkflowConfirmation`, and `workPlanConfirmation`. Call `approveGate` with the matching request ID, current decision version, and stable idempotency key.
-5. Dispatch the same approved plan and version until the owner reports completion. Bind the receipt to the task, claim, workflow revision, plan item, child, checkpoint, selection, and fence. Match receipt bindings to the Events text SHA-256 for casting, generation, and the child. Keep IDs and hashes, not text. Compare the count of distinct receipt usage IDs with the count of fully priced `byok.tokens` events. Require zero unpriced events. Check the USD totals and existing hard run limits separately against the existing approved case input.
+Implement a case named `full-flow-delivery`. Run it through the exact native
+Agentweaver executable and the normal `agentweaver api invoke` command. Use one
+dedicated project and one synthetic task.
 
-Save case-owned IDs, request keys, and intent before writes. Bound retries and polls. Reconcile uncertain replies with owner reads. Do not start a replacement run, job, plan, or turn to resolve an uncertain reply.
+1. Before contacting a live target, approve the target separately.
+2. Before using the live target, approve its deployment separately.
+3. Before running preflight, approve the exact apphost separately.
+4. Before checking the identity, approve the actor separately.
+5. Before controlled validation uses a fixture, approve the exact fixture
+   separately. A fixture is controlled test data used to validate the case
+   runner.
+6. Check the two caller contexts before any write. Require the unbound
+   `projects.admin` context and the `projects.orchestrator` context bound to
+   the exact project and each execution-run identifier. Check the issuer,
+   actor, tenant, current grant, exact binding, and selected model.
+7. Before the first model-backed request, approve the live model run
+   separately.
+8. Start the casting run at the original revision. Accept its root without a
+   startup message. Generate a casting proposal with the canonical prompt,
+   confirm the exact revision, and read back the confirmed cast.
+9. Start the execution run at the confirmed revision. Require its accepted
+   selection to pin the confirmed cast and approved model.
+10. Generate the workflow at decision version 1. Read the exact job and
+   definition. Store the workflow revision and generation digest.
+11. Propose the outcome, select the exact generated workflow, and propose one
+   work plan. Match the generated candidates for
+   `outcomeConfirmation`, `generatedWorkflowConfirmation`, and
+   `workPlanConfirmation`. Approve each gate with its request identifier,
+   current decision version, and stable idempotency key before the next step.
+12. After the model generates the plan, inspect every item before dispatch.
+   Reject the case if any item contains a command, tool, or write step. The
+   runner cannot force the model to produce a model-only plan; it enforces the
+   safety boundary by rejecting a non-model-only plan.
+13. Capture, ready, and claim one task before dispatch. Dispatch the exact
+   approved plan and version. Poll through owner reads until the task reaches
+   completion.
+14. Bind the completion receipt to the task, claim, workflow revision, plan
+   item, child, checkpoint, selection, and execution fence. Match those
+   bindings to the Events text digests for casting, workflow generation, and
+   the child.
+15. Compare distinct receipt usage identifiers with the count of fully priced
+    `byok.tokens` events. Require zero unpriced events. Check totals and
+    existing hard run limits against the approved case input.
 
-### Cleanup and validation
+The case keeps identifiers and cryptographic digests. It does not retain the
+model reply text.
 
-Cancel active owned runs and verify the terminal state and fence. For an already terminal run, require guarded `alreadyTerminal` with unchanged state and fence. Require `runtimeCleanup.state` to be `complete`, `complete` to equal `total` and cover observed starts, and `pending` to be zero. Verify that a never-started run created no runtime. Reject pending owned proposals and delete unclaimed owned tasks. Retain claimed history. Archive the dedicated project with a revision check and read back its state. Report journey and cleanup results separately.
+## Contracts and boundaries
 
-Add the case, input example, critical-path entry, CLI fixture tests, testing and case guide updates, and acceptance diagram. Mutate binding, gate order, workflow, claim, receipt, Events hash, usage, replay, and cleanup evidence in focused tests. The source change leaves services and release state unchanged. See the [reviewed journey design](https://github.com/sabbour/agentweaver/issues/2604#issuecomment-7083183035) for its source baseline and the owner decision above for the superseded spending condition.
+The case composes the existing owner and Gateway contracts. It does not add a
+second client, a generic request runner, or direct owner calls.
 
-## Provider and egress journey
+Build controlled test fixtures from responses captured from the actual owner
+and Gateway contracts. Reject hand-written response shapes. Focused tests must
+mutate:
 
-### Source baseline and scope
-The [checked-in pending host-request case](../guide/api-acceptance-migration.md#read-back-a-pending-byok-provider-host-request) provides the source baseline.
+- project, run, actor, tenant, cast, and model bindings;
+- gate order and decision version;
+- workflow revision and digest;
+- task claim and plan linkage;
+- completion receipt and child linkage;
+- casting, generation, and Events text digests;
+- distinct usage identifiers and priced-event counts;
+- idempotent replay and uncertain replies; and
+- cleanup state and readback.
 
-The [reviewed journeys in section 7 of the provider and egress design](https://github.com/sabbour/agentweaver/issues/2631#:~:text=Oracle%20E2E) define these sequences. Run both against an approved non-production target as scriptable sequences of normal `agentweaver` CLI commands or `agentweaver rest` through the native executable.
+If the live runner finds that either required identity is not signed in, stop
+the case with a `blocked` result. Clean up case-owned state that exists, then
+exit. Do not pause or save resumable state. After an operator completes normal
+sign-in outside the runner, start a new run from the beginning.
 
-1. Platform-provider journey (`runtime-byok-provider`): An administrator adds a platform provider, sets its key from a test vault reference, approves the host inline, and waits for `Converged`. Select the provider in a project with a budget. Run one turn and check priced usage. Disable the provider, revoke the host, and check the audit.
-2. After-the-fact project-provider journey: A project owner adds and selects a project provider. Confirm the run stops with `egress_blocked` and its blocked attempt appears in the list. An administrator approves the attempt. Wait for `Converged` and verify the retried run succeeds.
+## Failure and recovery
 
-### Acceptance
+Save case-owned identifiers, request keys, intent, and the expected state
+before each write. Use bounded retries and polling.
 
-The critical-path check for `cp-runtime-byok-egress` passes. Watch `/platform/byok-providers`, `/projects/{projectId}/byok-providers`, and `/platform/egress`. Cover each watched Gateway operation or list it in `outOfPath` with a reason. Attach evidence from a live run on an approved target.
+After an uncertain response, reconcile the exact request through owner reads
+and stable idempotency keys. Do not create a replacement:
 
-The [reviewed pending-readback design](https://github.com/sabbour/agentweaver/issues/2641#issuecomment-7170583098) covers the shipped subset. The sequences and outcomes above are reviewed. Keep exact native command and Gateway operation mappings open where the review did not select them.
+- casting run;
+- execution run;
+- generation job;
+- approval;
+- work plan;
+- task or claim;
+- child; or
+- model turn.
 
-## Numeric and credit boundaries
+A stale binding, mismatched candidate, rejected model plan, receipt mismatch,
+digest mismatch, missing usage, cleanup failure, or revision conflict fails
+the case. A missing route, authority, approved model, or required sign-in
+blocks the case.
 
-Retain the missing proof producers from #1860, #2130, and #1855 for release rows A-1860, A-2130, and A-1855. Use the existing runtime and test owners.
+The shipped cleanup-completion checks and guarded terminal-cancel behavior
+are the baseline. For this case, also:
 
-### Current coverage
-The [numeric observation guide](https://github.com/sabbour/agentweaver/blob/v1/docs/guide/numeric-runtime-observation-acceptance.md) documents scoped no-send and admitted-turn completion cases. The [checkpoint recovery observation guide](https://github.com/sabbour/agentweaver/blob/v1/docs/guide/checkpoint-recovery-observation-acceptance.md) identifies evidence the public reads cannot supply. Keep uncovered limits and restart or no-duplicate evidence open. The [Host checkpoint recovery specification](./host-recovery-committed-effects.md#recovery-at-pending-gates-child-joins-and-committed-effects) owns product recovery. The full delivery journey is a separate case.
+1. Reject pending owned casting proposals.
+2. Delete owned tasks only when they remain unclaimed. Retain claimed task
+   history.
+3. Cancel active owned runs and verify their terminal state and unchanged
+   execution fence where the run was already terminal.
+4. Verify `runtimeCleanup.state` is `complete`, `complete` equals `total`, and
+   `pending` is zero. Confirm that a run that never started created no
+   runtime.
+5. Use the Gateway `updateProject` operation to send the exact current
+   `expectedRevision`, the project name, and `state: "archived"`. Read the
+   project back and require `state: "archived"` and an advanced revision.
 
-### Required source outcome
+Report full-flow and cleanup results separately.
 
-- Design and implement scriptable acceptance cases using normal product operations to collect the supported owner/native evidence needed for the retained numeric/credit boundary and checkpoint restart/no-duplicate criteria. Use the actual admitted SDK send and completion boundaries.
-- Bind before/after evidence to exact current authority, project/run/session, native cursor, fences, source and supported owner receipts. At or above the configured hard-credit limit, deny the next dispatch. Let a turn already in flight finish, even if its usage takes the run above the limit. Use durable accounting for soft warnings: verify the warning transition and subsequent increases in the usage floor, ledger event count, and owner revision. For pending child joins or gates, interrupted or repeated effects, and stale-fence rejection, reuse the matching restart evidence from the Host recovery case. Keep the numeric and credit-boundary result separate.
-- Keep missing supported fault/restart or authority boundaries explicitly Blocked. Do not fabricate receipts, add a capture-only permanent run latch, weaken hard-credit guards, add a generic arbitrary-REST runner, or substitute P2 suspend/resume.
-- Add focused controlled regressions that fail for incomplete joins, stale or foreign bindings, duplicate effects, and missing receipts. Reuse matching Host recovery regressions instead of adding a second test for the same condition. Update affected source-backed docs/diagrams and release intent under the normal reviewed-source process.
+## Acceptance and validation
 
-### Acceptance and safety
+Keep the case **Proposed** until the `full-flow-delivery` runner exists and
+passes controlled tests. Validate the proposal with the following checks:
 
-Source/controlled tests are not live evidence. Later API acceptance must use scriptable sequences of normal `agentweaver` CLI commands and/or `agentweaver rest` through the exact native .NET apphost, with approved case inputs and fresh evidence output. It needs separate non-production target, identity, model/spend, Host-replacement/fault, fixture and cleanup authority. Retain redacted raw results and verified owned cleanup; do not reuse historical uncertain fixtures. This issue authorizes no live test, target access, publication, deployment, IAM or SQL mutation.
+1. The case completes the four-step journey on one dedicated project and links
+   its casting, execution, workflow, task, claim, child, and usage evidence.
+2. Existing dispatch, usage, child, generation-digest, cleanup-completion, and
+   guarded terminal-cancel checks continue to pass.
+3. The casting digest, cross-run linkage, and receipt-usage-to-priced-event
+   comparison pass.
+4. The runner rejects a generated plan that contains a command, tool, or write
+   step before dispatch.
+5. An uncertain response produces reconciliation reads and the same stable
+   retry. It produces no replacement run, job, plan, task, child, or turn.
+6. A missing sign-in stops as `blocked`, performs owned cleanup, and requires a
+   new run from the start. The runner has no pause and resume path.
+7. Cleanup rejects pending proposals, deletes unclaimed tasks, retains claimed
+   history, completes runtime cleanup, and updates and reads back the archived
+   project state.
+8. Controlled fixtures come from actual owner and Gateway contract responses.
+   Tests fail when the response shape is hand-written or mutated outside the
+   contract.
+9. The case has an input example, critical-path entry, focused fixture tests,
+   testing-guide and case-guide updates, and an acceptance diagram.
 
-Reuse the reviewed observations for [saved-plan and checkpoint identity](https://github.com/sabbour/agentweaver/issues/2716#issuecomment-7094616136), [completed child receipts](https://github.com/sabbour/agentweaver/issues/2716#issuecomment-7148145163), [child hard-credit denial](https://github.com/sabbour/agentweaver/issues/2716#issuecomment-7158063345), [distinct tool reservations below and at the cap](https://github.com/sabbour/agentweaver/issues/2716#issuecomment-7158348408), and [zero-credit workflow generation and cleanup](https://github.com/sabbour/agentweaver/issues/2716#issuecomment-7169094280).
+Controlled fixtures and a successful dry run validate only local behavior.
+
+## Rollout and compatibility
+
+Add the case without changing existing services, product limits, or release
+state. Keep the existing workflow-generation and task-model-completion cases
+and inputs intact.
+
+Use the existing native command and Gateway operation mappings. Record proposed
+mappings during implementation, then use shipped public operations for live
+acceptance.
+
+Add documentation and diagram changes with the runner. Keep provider and
+numeric/credit evidence in [#2641](https://github.com/sabbour/agentweaver/issues/2641)
+and [#2716](https://github.com/sabbour/agentweaver/issues/2716) rather than
+duplicating it here.
+
+## Open questions and decisions
+
+The full-flow runner does not exist. Implementation must confirm the final
+native command mappings and the minimum contract-derived fixture set.
+
+The source baseline for the journey is the
+[reviewed #2604 design](https://github.com/sabbour/agentweaver/issues/2604#issuecomment-7083183035).
