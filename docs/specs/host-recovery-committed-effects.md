@@ -1,9 +1,8 @@
 # Specification: Recover a committed pull request effect
 
-This specification defines the existing recovery paths after a Host stops at
-a saved boundary. They cover pending gates, pending child joins, and a pull request committed
-before the checkpoint records its receipt. Live proof and the deferred test
-interruption mechanism have separate scope.
+Recover a run when its Host stops while waiting for a decision or child work,
+or after opening a pull request but before saving its receipt. Use saved run
+state for all three cases. Verify live recovery separately.
 
 ## Problem and goals
 
@@ -39,7 +38,7 @@ owner request, not the effect fingerprint. A recovery checkpoint preserves
 saved work and records the source checkpoint hash and recovery lineage while
 advancing the state revision and decision version.
 
-The pending-gate recovery path continues to reject platform-effect history.
+Reject recovery at a pending gate when the run history records platform effects.
 For a committed pull request, admit child-join recovery when all normal
 child-join checks pass, the checkpoint has exactly one platform-effect history
 item (one OpenPullRequest intent and no receipt), and its step is `Running`.
@@ -189,15 +188,15 @@ distinct. The observer records saved state; the
 [release acceptance tracker](https://github.com/sabbour/agentweaver/issues/2714)
 owns live interruption and physical-effect counts separately from controlled
 tests. Keep owned cleanup evidence with the live case. If the live case
-cannot observe a deterministic commit-before-acknowledgment boundary, record
-that case as **Blocked** in the tracker.
+cannot reliably observe the period after the effect completes and before the
+checkpoint records it, mark that case **Blocked** in the tracker.
 
-### Deferred interruption seam and scope limits
+### Deferred test interruption and scope limits
 
-The deferred test interruption mechanism, a way to stop a run at a known point, is outside the
-minimum feature scope and is not required for feature completion. Any seam
-needs a separate reviewed design and an approved non-production target. This
-specification authorizes no production interruption or access.
+The feature does not need a way to stop a run at a known point for a test.
+Defer that work until it has a separate reviewed design and an approved test
+target outside production. This specification grants no production access or
+permission to interrupt production.
 
 Use the normal recovery operation. Do not add acceptance-only recovery routes
 or a broad fault-control API. Do not edit SQL data or fabricate receipts.

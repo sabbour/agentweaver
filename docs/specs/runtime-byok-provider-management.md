@@ -6,7 +6,9 @@ used by the Web app and command line.
 
 ## Problem and goals
 
-Use the existing provider store to manage runtime model bindings and integrate provider host requests without mixing credential ownership and network approval.
+Use the existing provider store to manage which providers and models a run
+can use. Request network access to provider hosts separately. Keep credentials
+and network approval under separate owners.
 
 ## Non-goals
 
@@ -25,9 +27,15 @@ Follow the [Projects & Config architecture for provider credentials](../architec
   and update providers at `/api/v1/platform/byok-providers` and
   `/api/v1/projects/{projectId}/byok-providers`. Activate and deactivate routes
   apply to the platform provider resource only.
-- Per-provider immutable revisions and configuration hash. Project `modelSelection` names a `providerId`. At run start, the current `Available` revision and binding go into the immutable run selection.
-- Saving a provider requests its host from Environment. Response has the `egress` object.
-- Provider stays `Draft` without a rate card or key. Before setting `Available`, Projects & Config verifies the exact immutable rate card and its provenance through an authorized read from Events. A caller-supplied rate-card ID or version cannot establish availability.
+- Keep immutable revisions and a configuration hash for each provider. Project
+  `modelSelection` names a `providerId`. At run start, save the current
+  `Available` revision and binding in the immutable run selection.
+- When a user saves a provider, request its host from Environment. Return the
+  `egress` object in the response.
+- Keep the provider in `Draft` without a rate card or key. Before setting it
+  to `Available`, Projects & Config must read the exact immutable rate card
+  from Events with current authority and verify its provenance. Do not trust
+  a rate-card ID or version from the caller alone.
 - Deploy-time bindings show as "Managed by deployment" (read-only).
 
 ### Proposed provider removal contract
@@ -35,13 +43,22 @@ Follow the [Projects & Config architecture for provider credentials](../architec
 Add `DELETE` on the platform and project provider item routes. Require a
 nonempty UUID `operationId`, a positive `expectedRevision` with room for one
 increment, and current authorization, including on replay. Check the current
-revision for a new operation. Compare the full saved request fingerprint for
-a replay and reject a mismatch with `409`.
+revision for a new operation and return `409` if it is stale. Compare the
+full saved request fingerprint for a replay and reject a mismatch with `409`.
 
-Return `202` with the operation ID and `status: "pending"` while Identity Broker settlement is pending. Return `204` for the same operation after settlement and Projects finalization. While pending, block new run selections and credential writes. Already-accepted runs keep their stored selection and exact pinned credential redemption.
+Return `202` with the operation ID and `status: "pending"` while Identity
+Broker finishes its removal work. Return `204` for the same operation after
+Broker settlement and Projects finalization. While removal is pending, block
+new run selections and credential writes. Runs already accepted keep their
+saved selection and can redeem the exact pinned credential version.
 
 ### Failure, recovery, and acceptance
 
+- Save a provider. Verify that Projects & Config requests its host from
+  Environment and returns `egress` in the response.
+- For the proposed removal contract, submit a new operation with a stale
+  `expectedRevision` and verify `409`. While removal is pending, verify that
+  new run selections and credential writes are blocked.
 - Replay the exact pending request with its original operation ID and expected revision. Require `202` with the same operation ID before settlement, and `204` after finalization even though the revision advanced. Verify changed requests or revoked authority cannot replay, and already-accepted runs still redeem the exact pinned credential.
 - Tests: authorization matrix, per-provider revisions, resolution to current revision, no key or secret name in responses.
 - Changeset.

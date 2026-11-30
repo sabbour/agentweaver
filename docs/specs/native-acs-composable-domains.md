@@ -1,12 +1,10 @@
 # Specification: Composable native ACS domains
 
-This specification defines native policy composition for v1.1.0. It also
-sets the rollout limits for model and tool approvals.
-
-This specification defines fixed composition profiles for the native ACS
-library. The first profile combines reviewed action and platform-network
-rules. The second profile also carries exact model-use and Guardrails rules.
-The profiles do not activate ACS or add a production Policy source consumer.
+Combine Policy domains in one artifact without mixing their rules or inputs.
+For v1.1.0, use fixed profiles in the native Agent Control Specification (ACS)
+library. The first combines reviewed action and platform-network rules. The
+second also includes exact model-use and Guardrails rules. Neither enables
+production enforcement or adds a production Policy consumer.
 
 ## Problem and goals
 
@@ -15,16 +13,16 @@ The action policy uses a separate adapter. A future complete artifact needs a
 fixed way to carry both domains without allowing one domain's data or input
 facts to affect the other.
 
-The profile must keep unqualified validation and evaluation unchanged. A
-caller must select a domain through a typed native-library entrypoint.
+Keep validation and evaluation unchanged when a caller does not select a
+domain. To select a domain, the caller uses the typed native library method.
 
 ## Non-goals
 
-The library accepts only reviewed rule patterns. The service hosts do not
-register the `RuntimeNativePolicyGate` source composition. Projects & Config
-keeps its current write default. Production enforcement and service topology
-remain unchanged. Approval flow support is limited to one exact native
-Guardrails escalation and the existing coordinator approval gate.
+The library accepts only reviewed rule patterns. Adding a composition
+profile does not activate production enforcement or change service topology.
+Projects & Config keeps its current write default. Approval flow support is
+limited to one exact native Guardrails escalation and the existing
+coordinator approval gate.
 
 ## Intended behavior and requirements
 
@@ -182,8 +180,9 @@ The conservative owner defaults are:
 
 1. Use fixed reviewed rule patterns. Do not accept authored rules or share
    data between domains.
-2. Register the runtime source and admission store with the runtime owner.
-   A missing evaluator, source, or binding denies native tool callbacks.
+2. For runtime activation, register the Policy source and admission store with
+   the runtime owner. A missing evaluator, source, or binding denies native
+   tool callbacks.
 
 The owner can override these defaults before later domain additions.
 
@@ -221,16 +220,14 @@ pass. A Windows skip is not acceptance evidence.
 
 ## Rollout and compatibility
 
-Production registers the runtime Policy source and admission store. Native tool
-callbacks use the composed profile before owner approval release. No API route
-accepts a new Policy form, and no Policy write is added. Existing unqualified
-APIs retain their current profile behavior.
-
-## Open questions and decisions
-
 Activation needs the separately approved exact-scope Policy source, durable
-admission fence, owner receipt link, and compatible native assets. Approval
-syntax is accepted only when the pinned Linux native resolver test passes.
+admission fence, owner receipt link, and compatible native assets. When
+activating production enforcement, register the runtime Policy source and
+admission store. Native tool callbacks must use the composed profile before
+the owner releases approval. Accept approval syntax only after the pinned
+Linux native resolver test passes.
+
+Add no Policy forms or writes. Keep the default API profile behavior.
 
 ## Native model use, guardrails, and approvals
 
@@ -405,9 +402,9 @@ request.
 
 ### Acceptance and tests
 
-The checked cases cover the current tool and catalog controls. Verify the
-remaining approval-resume, role, path, and limit requirements before
-completion.
+Checked cases cover the tool and catalog controls already in use.
+Before marking this work complete, verify all requirements for resuming tool
+work after approval, roles, paths, and limits.
 
 - [x] Configurable tool and sandbox permissions originate only from canonical native documents; forms, raw APIs, and facades cannot create another writer.
 - [x] Known and unknown tools, wrong tool, action, or catalog, call-identity mismatch, concurrent callbacks, secondary permission, read-only turns, cancellation, stale policy, registration or fence, and dependency or evidence failure deny as required.
