@@ -233,99 +233,210 @@ syntax is accepted only when the pinned Linux native resolver test passes.
 
 ## Native model use, guardrails, and approvals
 
-Parent: #2653. [Native model-use, guardrail, and approval specification](https://github.com/sabbour/agentweaver/blob/v1/docs/specs/native-acs-composable-domains.md#opt-in-model-use-and-guardrails-profile). Depends on #2655 native ACS profile. Target: v1.1.0. The native model gate and one-turn approval have shipped; this issue still tracks migration and rollout.
+Parent: #2653. [Native model-use, guardrail, and approval specification](https://github.com/sabbour/agentweaver/blob/v1/docs/specs/native-acs-composable-domains.md#opt-in-model-use-and-guardrails-profile). Depends on #2655 native ACS profile. Target: v1.1.0.
+
+**Status:** The #2657 G1 model-use gate (`73f5d66bd`) and one-turn `model.turn`
+approval (#3002) have shipped. Migration and rollout remain tracked by #2657.
 
 ### Scope
 
-Use canonical native ACS documents for **model/provider-use permission, current guardrail requirements/finding decisions, and approval/unattended requirements**. In-scope legacy fields become same-source facades/read-only projections, never another policy writer.
+Use canonical native ACS documents for **model/provider-use permission, current guardrail requirements/finding decisions, and approval/unattended requirements**. In-scope legacy fields become same-source facades or read-only projections, never another policy writer.
 
-**Budget has no impact or presence in a policy.** All platform/project/run cost budgets, numeric model/tool/token limits, periods, reserves, accounting/pricing and soft/hard warning/stop settings remain in their current settings/API/CLI/UI and independent owner enforcement. No budget field, rule, fact, module, migration, projection or AGT compatibility/release gate. Do not replace budget settings with a Policy editor or add accounting work to this issue.
+Budgets remain outside Policy and retain their independent enforcement. See the
+canonical [#2653](https://github.com/sabbour/agentweaver/issues/2653) budget
+rules.
 
 ### Deliverable
 
-- Model-use permission narrows existing model/provider capabilities and immutable pins. Enabled binding, credential availability and native model availability never override ACS denial. No silent model/provider fallback. Permission is not spend authority; existing independent dispatch/budget guards remain mandatory and do not call ACS to decide budgets.
-- Use #2655's supported native manifest/Rego artifact and budget-free host context. No custom policy format or legacy editor fallback. Exact packages/native/linux-x64 container availability remains #2655's rollout gate, with its explicit deferred-rollout fallback.
-- The **model-turn user-input gate** is the shipped guardrail stage. Count only individually verified runtime call sites as enforced. Classifiers retain supported stage/content/order and durable withholding. Native policy defines required checks/finding decisions. Optional inactive checks differ from unavailable required checks. Declared output/tool-response stages are separate from runtime enforcement; ordered expansion stays #1928 at its existing v1.4.0 milestone.
-- Map only ACS escalation/liftable deny to existing decision owners/inbox. Legacy .NET has RequireApproval, but the current Agentweaver adapter rejects it; do not invent a literal require_approval verdict or a new approval owner. Hard deny never resolves. Reject on_timeout: allow and auto-approve configuration; missing resolver/timeout/error/outage blocks or durably suspends without a long HTTP request or database wait.
-- ACS action identity binds COMPLETE policy input. Retain the exact suspended evaluation and owner request binding under existing protected material rules, not raw audit content. If safe exact retention/reconstruction is unavailable, the approval shape stays unsupported. Resolve against that retained evaluation, then check fresh restrictions separately; never replace the approved digest with a rebuilt timestamp-bearing snapshot. Changed action/arguments/approval-bound policy or catalog requires a new owner decision.
-- Existing current approver, tenant/project/run, call/request, artifact/revision, expiry and one-time grant checks remain. Approval cannot waive hard policy, containment, grants or independent dispatch guards. Replay/retry cannot repeat an uncertain effect.
-- #2666 supplies versioned local prompt/eligible third-party Skills scan evidence; #2667 supplies trust evidence for newly added/updated third-party Skills only. Existing built-in Skills are exempt from these new trust gates, not from normal permission/integrity/containment checks.
+- **Shipped:** G1 model-use permission narrows existing model/provider
+  capabilities and immutable pins. Binding, credentials, or native model
+  availability cannot override an ACS deny, and the runtime performs no silent
+  fallback. Permission is not spend authority; existing dispatch and budget
+  guards remain mandatory.
+- Use [#2655](https://github.com/sabbour/agentweaver/issues/2655)'s supported
+  native artifact and rollout gate. Do not add a custom format or permissive
+  legacy fallback.
+- **Shipped:** The `model.turn` user-input guardrail stage. Count only
+  individually verified runtime call sites as enforced. Native policy defines
+  required checks and finding decisions; an optional inactive check stays
+  distinct from an unavailable required check. Output and tool-response
+  enforcement remains #1928 at the v1.4.0 milestone.
+- **Shipped for `model.turn`:** Route only ACS escalation or liftable deny to
+  existing decision owners. Do not invent a `require_approval` verdict or a
+  new owner. Hard deny never resolves. Reject `on_timeout: allow` and
+  auto-approval. A resolver, timeout, journal, or availability failure blocks
+  or durably suspends without a long HTTP or database wait.
+- The canonical approval-resume contract binds the complete policy input,
+  retains the exact suspended evaluation and owner-request binding, and
+  resolves against that evaluation before checking fresh restrictions. Do not
+  replace the approved digest with a rebuilt timestamp-bearing snapshot.
+  Changed action, arguments, approval-bound policy, or catalog requires a new
+  decision. If safe exact retention is unavailable, reject the approval shape.
+- Existing approver, tenant/project/run, call/request, artifact/revision,
+  expiry, and one-time grant checks remain. Approval cannot waive hard policy,
+  containment, grants, or dispatch guards. Replay or retry cannot repeat an
+  uncertain effect.
+- #2666 and #2667 define Skills evidence and trust rules. Their built-in
+  exemption never removes normal permission, integrity, containment, or
+  network checks.
 
 ### Authorization and attribution
 
-Implement #2653's existing matrix: PlatformAdmin for platform documents; eligible Owner/TenantAdmin for own-project narrowing; Contributor/Viewer read only; exact bound Orchestrator plus owner-issued authority for run decisions. No implicit PlatformAdmin project access or Owner run authority. Lower scopes cannot loosen platform denials, mandatory checks or approval requirements. Accepted run snapshots stay immutable with fresh restrictions before effects. Raw/facade/validate/rollback/preview paths enforce current authority server-side.
+Apply the [#2653](https://github.com/sabbour/agentweaver/issues/2653) role and
+scope matrix. Lower scopes cannot loosen Platform denials, mandatory checks,
+or approval requirements. Accepted run snapshots stay immutable with fresh
+restrictions before effects. Raw, facade, validate, rollback, and preview
+paths enforce current authority server-side.
 
-The current implementation is ACS-only using existing IDs. AGT has optional AgentMesh identities; adoption and mapping are undecided and outside this scope unless later approved. Use verified human Entra oid/tenant and existing run/agent/role IDs as attributes/audit, per #2655. envelope.agent.id is existing RuntimeOwnerContext.AgentId, not a DID or a human identity alias. Do not infer oid from Broker sub.
+Use the existing ACS identities and the [#2655](https://github.com/sabbour/agentweaver/issues/2655)
+identity rules. `envelope.agent.id` is
+`RuntimeOwnerContext.AgentId`, not a DID or human identity alias. Do not infer
+an Entra object ID from Broker `sub`. AgentMesh adoption and mapping remain
+outside this scope.
 
 ### Acceptance checks
 
 - [ ] In-scope native document migration/roundtrip for model-use, current guardrail and approval requirements; no budget/cost/limit input, counter/module or projection. Existing budget settings are unchanged and independent budget no-send behavior still holds after ACS Allow.
-- [ ] Model denied despite enabled binding, unsupported capability or later restrictive update; no silent model/provider fallback.
-- [ ] Required classifier timeout/unavailable/journal failure withholds; inactive optional check stays distinct. Only source-verified wired stages count as enforced.
-- [ ] Native suspend/restart with changed current timestamp and unchanged arguments resolves against retained evaluation, then rechecks fresh authority/restrictions. Wrong action/arguments/source/catalog/approver, expired/replayed grant or later hard denial cannot execute.
-- [ ] Missing/stale/wrong-scope approval, role revoke and uncertain-response retry preserve zero-or-one effect. Human approval cannot bypass independent budget guards, but no budget state enters ACS.
+- [x] Model denied despite enabled binding, unsupported capability or later restrictive update; no silent model/provider fallback.
+- [x] Required classifier timeout, unavailability, or journal failure withholds the turn; an inactive optional check stays distinct. Only source-verified wired stages count as enforced.
+- [x] For `model.turn`, suspend/restart with a changed current timestamp and unchanged arguments resolves against the retained evaluation, then rechecks fresh authority and restrictions. Wrong action, arguments, source, approver, expired or replayed grant, or later hard denial cannot execute.
+- [x] Missing, stale, or wrong-scope approval, role revocation, and uncertain-response retry preserve zero-or-one effect. Human approval cannot bypass independent budget guards, and no budget state enters ACS.
 - [ ] Full current-role/scoped API matrix, including raw/facade/rollback/preview, accurate existing IDs, inherited reads and no hidden independent in-scope writer.
 - [ ] Existing built-in Skills do not need new trust evidence; newly added/updated third-party revisions follow #2667. No score creates role/tool/network permission.
 
 ### Docs, changesets and release
 
-Update native examples, model-use/current guardrail/approval boundaries, plain ID context, existing budget-settings exclusion, permissions, migration/recovery and diagrams/source map. Follow docs/authoring. Add changesets for affected Projects/Orchestrator/runtime/shared behavior, not an accounting migration; no manual versions. Run focused existing AGT/action/model/guardrail/decision tests and the small existing independent-budget guard regression where touched, plus required builds/docs/link/drift/diagram checks. Native API acceptance uses the exact self-contained apphost and an approved non-production target. No live acceptance/publication/deployment is claimed or authorized. Preserve existing classifier and decision owners.
+Update affected native examples, boundaries, migration and recovery text, and
+the source map. Add changesets without manual versions. Run the focused
+model, Guardrail, decision, budget-guard, build, docs, link, and diagram
+checks. Preserve existing classifier and decision owners. No live acceptance,
+publication, or deployment is claimed or authorized.
 
-The [reviewed source slice](https://github.com/sabbour/agentweaver/issues/2657#issuecomment-6996189905) starts with model and provider narrowing and the existing model-turn user-input gate in a fixture-backed Orchestrator owner path. Leave production composition and writes unchanged. Keep native approval shapes unsupported until the owner can prove exact retained inputs and owner-bound resolution. See the [guardrails and one-turn approval design](https://github.com/sabbour/agentweaver/issues/2657#issuecomment-7096568750).
+The [reviewed source slice](https://github.com/sabbour/agentweaver/issues/2657#issuecomment-6996189905)
+and [Guardrails and one-turn approval design](https://github.com/sabbour/agentweaver/issues/2657#issuecomment-7096568750)
+document the shipped G1 and one-turn `model.turn` approval. Tool-call approval
+is separate #2660 T2b work.
 
 ## Native tools, outbound MCP, and sandbox permissions
 
+**Status:** #2660 T1 (#2930), T2a (#3001), and T3 (#3003) have shipped. T2b
+is the remaining implementation slice: exact native-call approval resume after
+restart, with the pinned Linux `strace` proof as its gate. Source-check items
+listed below remain open separately. Production continuation stays disabled
+until the T2b gate passes.
+
 ### Owner scope answers — 2026-11-09
 
-Use #2655's low-level native ACS evaluation with a typed budget-free projection, NOT a wholesale RuntimeOwnerContext serialization or stock AGT snapshot profile that requires budget counters. Existing budget/cost/numeric-limit settings and no-send owners stay independent; no budget fields/facts/modules/projections or gate migration.
+Use #2655's low-level native ACS evaluation with a typed, budget-free
+projection. Do not serialize `RuntimeOwnerContext` wholesale or use a stock
+AGT snapshot profile. Budget settings and no-send owners remain outside ACS.
 
-For agent-backed evaluation, envelope.agent.id = RuntimeOwnerContext.AgentId verbatim and session.id = its SessionId. RunId and accepted role/assignment IDs are plain protected attributes. Human actors use verified existing Entra oid/tenant; never derive it from Broker sub. Optional AgentMesh adoption/mapping is undecided and outside this ACS-only scope unless later approved; the new ACS adapter uses the existing runtime AgentId, not the old adapter-internal constant; this does not decide optional AgentMesh adoption. Keep historical receipt identities.
+Apply the [#2655](https://github.com/sabbour/agentweaver/issues/2655) identity
+contract. The new ACS adapter uses the existing runtime AgentId, not the old
+adapter-internal constant, and preserves historical receipt identities.
 
-#2655's exact .NET/linux-x64 service/AgentHost image package/native/OPA verification gates rollout. If unavailable, defer the new capability and retain only current verified deployed behavior; no alternate format or permissive fallback, and never v4 against an ACS store.
+Use the #2655 image, package, native ACS, and OPA verification gate. Do not
+allow an alternate format or permissive fallback.
 
-Existing built-in Skills do not need new trust evidence from #2666/#2667. Only newly added/updated third-party revisions are eligible. Bind classification to owner provenance, not a tool/Skill name or client flag. The exemption must preserve this issue's native call/grant/readonly/source-integrity/containment/network controls. Add focused typed-projection/ID and exemption-versus-ordinary-denial tests; preserve current docs/changeset and actual-transport milestone limits.
+For the #2666/#2667 Skills exemption, bind classification to owner provenance,
+not a tool or Skill name or client flag. The exemption does not remove call,
+grant, read-only, integrity, containment, or network controls.
 
 ### Reviewed ACS amendment: native hooks and MCP findings
 
-Depends on #2655 native ACS profile. Record the pinned Copilot runtime and SDK used for acceptance. See the [AgentHost architecture](https://github.com/sabbour/agentweaver/blob/v1/docs/architecture/agenthost.md#L16-L24).
+Depends on #2655 native ACS profile. Record the pinned Copilot runtime and SDK
+used for acceptance. See the [AgentHost architecture](https://github.com/sabbour/agentweaver/blob/v1/docs/architecture/agenthost.md#L16-L24).
 
-Do NOT install @microsoft/agent-governance-copilot-cli as-is: its separate policy.json, bundled/minimal defaults and experimental config discovery conflict with one canonical source. Keep discovery disabled. Evaluate ACS inside existing AgentRuntime pre-tool/permission hooks; reuse compatible detectors only where needed. Unsupported callbacks/missing structured facts deny. Preserve readonly/active-turn/call binding, grants/fences/cancellation and durable evidence. Reuse 0.x AGT AND unconditional direct containment, not direct-executor bypasses or old tool-name assumptions.
+**Shipped:** T1 and T2a evaluate ACS in existing AgentRuntime pre-tool and
+permission hooks. Do not install `@microsoft/agent-governance-copilot-cli`:
+its separate `policy.json` and configuration discovery would create another
+policy writer. Unsupported callbacks or missing structured facts deny.
+Preserve read-only, active-turn, call, grant, cancellation, fence, and durable
+evidence checks, plus unconditional direct containment.
 
-Use .NET MCP scanner primitives for heuristic poisoning, hidden instructions/Unicode, typosquatting, schema/description drift and cross-server collisions. WithGovernance(IMcpServerBuilder) is an inbound server wrapper, NOT outbound protection. Do not add independent McpGatewayConfig allow/deny/auto-approval writers. Compare metadata BEFORE RegisterTool replaces its fingerprint; persist the accepted connection/server/catalog/tool/schema/description/transport baseline across restarts. Required missing/stale/error scans block relevant admission; optional observations stay Unknown.
+**Shipped:** T3 uses .NET MCP scanner primitives and persists the accepted
+outbound metadata baseline. `WithGovernance(IMcpServerBuilder)` is inbound
+protection, not outbound protection. Do not add independent
+`McpGatewayConfig` allow, deny, or approval writers. Compare metadata before
+`RegisterTool` replaces its fingerprint. Missing, stale, or errored required
+scans block admission; optional observations remain `Unknown`.
 
-v1.1 covers current hooks/catalog evidence, not new remote execution. Actual outbound send/response scanning remains behind #1925/#1929 trusted-call/transport admission at their current v1.4.0 milestone. Skills use content scanners from #2666/#2667, not fake MCP tool definitions. Existing scope guards still apply.
+v1.1 covers current hooks and catalog evidence, not new remote execution.
+Actual outbound send and response scanning remains behind #1925 and #1929 at
+the v1.4.0 milestone. Skills use the #2666/#2667 content scanners, not fake
+MCP tool definitions.
 
-ACS liftable-deny resume retains the exact suspended evaluation/action identity under current protected material rules, then checks fresh restrictions separately. Timestamp/counter changes must not replace the approved digest. Changed action/arguments or approval-bound policy/catalog identity needs a new decision; current hard denial still wins. Coordinate #2657; add suspend/restart/replay/late-tightening tests. Update affected docs/changesets; no new policy engine beyond the reviewed ACS adapter.
-
+T2b follows the canonical exact-input approval-resume contract in the #2657
+section above. Current hard denial still wins. Its acceptance gate is the
+pinned restart and `strace` proof below.
 
 ### Deliverable
 
-Use canonical native AGT documents for configurable native tool/MCP and sandbox file/exec permissions at real v1 call sites. Do not retain a second tool or sandbox policy format. Policy permission is additional to current grants, call bindings, containment, and provider gates.
+Use canonical native AGT documents for configurable native tool, MCP, and
+sandbox file or exec permissions at real v1 call sites. Do not retain a second
+tool or sandbox format. Policy permission is additional to grants, call
+bindings, containment, and provider gates.
 
-- Bind trusted policy facts to exact native tool/action/call ID/active turn/current registration and, for outbound MCP, connection/catalog/tool/transport revision and managed gateway state.
-- Preserve existing RuntimeCopilotToolCallAuthorization hook/permission matching, readonly generation restrictions, cancellation, grants/fences, durable evidence, and fresh verification.
-- Reuse compatible 0.x SandboxGovernance/SandboxPolicyBackend containment behavior and tests. Keep local canonical path/symlink containment, patch-hunk validation, working-directory checks, mounted workspace and Kata/SDK isolation unconditional. Do not copy direct-executor bypasses or old tool names.
-- Policy contains configurable permissions; local validators supply facts and enforce hard bounds. AGT Allow must not skip local checks or justify shell-text parsing as arbitrary-command containment. Unsupported native permission shape, missing structured facts, bypass request, unknown tool, outside root, or evaluator failure denies.
-- Remote MCP configuration/discovery/consent is not execution permission. Keep current Identity audience/purpose/consent and Environment gateway/transport authorization. Do not enable a retained but unwired product MCP surface or weaken connection CRUD checks.
+- **Shipped:** Bind trusted facts to the exact native tool, action, call ID,
+  active turn, and registration. For outbound MCP, also bind the connection,
+  catalog, tool, transport revision, and gateway state.
+- **Shipped:** Preserve `RuntimeCopilotToolCallAuthorization` matching,
+  read-only restrictions, cancellation, grants, fences, durable evidence, and
+  fresh verification.
+- **Shipped:** Keep path and symlink containment, patch-hunk validation,
+  working-directory checks, mounted-workspace isolation, and Kata or SDK
+  isolation unconditional. Do not add direct-executor bypasses or old
+  tool-name assumptions.
+- **Shipped:** Policy holds configurable permissions; local validators supply
+  facts and enforce hard bounds. ACS `Allow` cannot skip local checks.
+  Unsupported shape, missing facts, bypass requests, unknown tools, paths
+  outside the root, or evaluator failure deny.
+- **Shipped:** Remote MCP configuration, discovery, or consent is not
+  execution permission. Keep Identity and Environment authorization, and do
+  not enable an unwired product MCP surface.
 
 ### Authorization and audit
 
-Apply #2653's kind/scope/operation matrix with existing roles. PlatformAdmin authors platform policy; eligible Owner/TenantAdmin authors own-project narrowing; Contributor/Viewer read only. PlatformAdmin alone grants no project access; Owner alone grants no run-Orchestrator authority. Run-bound Orchestrator executes accepted snapshots, never edits source. Recheck roles and source restrictions server-side; scoped raw/preview paths must not leak other resources. Link redacted execution evidence to exact canonical source revision/hash and current native request.
+Apply the [#2653](https://github.com/sabbour/agentweaver/issues/2653)
+kind, scope, and operation matrix. A run-bound Orchestrator executes accepted
+snapshots and never edits source. Recheck roles and source restrictions
+server-side. Scoped raw and preview paths must not leak other resources. Link
+redacted execution evidence to the exact canonical revision, hash, and native
+request.
 
 ### Acceptance and tests
 
-See the [native Policy specification](https://github.com/sabbour/agentweaver/blob/v1/docs/specs/native-acs-composable-domains.md#contracts-and-boundaries).
+The baseline checks below cover T1, T2a, and T3. The final item is the canonical
+T2b gate. The role/API matrix and path/limit claims require source checks before
+completion.
 
-- [ ] Configurable tool/sandbox permissions originate only from canonical native documents; forms/raw/facades cannot create another writer.
-- [ ] Known/unknown tools, wrong tool/action/catalog, call identity mismatch, concurrent callbacks, secondary permission, readonly turns, cancellation, replay after revoke, stale policy/registration/fence, and dependency/evidence failure.
-- [ ] File traversal, absolute outside-root, sibling-prefix, symlink escape, multi-hunk escape, missing exec cwd, shell-disabled, bypass flags, unsupported callback shape. AGT Allow cannot bypass each mandatory local check.
-- [ ] No credential or raw-content leak in policy evidence/errors. Native effect never begins after denial/required evidence failure.
-- [ ] Show that the approved native tool call resumes after restart without repeating the effect. Do not treat offline capability evidence as production recovery.
-- [ ] Parameterized platform/project/run authorization includes wrong tenant, dual roles, role revocation, raw export/preview, and API rejection regardless of UI state.
-- [ ] State exact tool/MCP/SDK paths and limits actually enforced; do not claim every declared callback/stage or a new inbound product MCP surface.
+- [x] Configurable tool and sandbox permissions originate only from canonical native documents; forms, raw APIs, and facades cannot create another writer.
+- [x] Known and unknown tools, wrong tool, action, or catalog, call-identity mismatch, concurrent callbacks, secondary permission, read-only turns, cancellation, stale policy, registration or fence, and dependency or evidence failure deny as required.
+- [x] File traversal, outside-root paths, sibling-prefix paths, symlink escape, multi-hunk escape, missing exec working directory, disabled shell, bypass flags, and unsupported callback shapes fail closed. ACS `Allow` cannot bypass each local check.
+- [x] Policy evidence and errors do not leak credentials or raw content. A native effect does not begin after denial or required evidence failure.
+- [ ] **Open T2b gate:** On the pinned Linux runtime image, use the pinned
+  `strace` tracer to prove that the exact approved native `view` call resumes
+  after restart and runs exactly once. Production continuation stays disabled
+  (`ContinuePendingWork = false`) until this proof passes. See the
+  [Linux proof requirement](https://github.com/sabbour/agentweaver/issues/2660#issuecomment-7150615864),
+  [tool policy and approval split](https://github.com/sabbour/agentweaver/issues/2660#issuecomment-7095342957),
+  and [outbound MCP design](https://github.com/sabbour/agentweaver/issues/2660#issuecomment-7097091611).
+  Offline capability evidence is not production recovery.
+
+Source checks:
+
+- Apply the parameterized platform/project/run authorization checks from
+  [#2655](https://github.com/sabbour/agentweaver/issues/2655). Preview,
+  rollback, and inherited-route coverage remain unresolved.
+- State only the exact tool, MCP, and SDK paths and limits verified in source.
+  Do not claim every declared callback, every stage, or a new inbound product
+  MCP surface.
 
 ### Docs, changeset, release
 
-Update native policy examples, tool/MCP/sandbox limits and denial/recovery tasks, relevant runtime architecture/diagrams/source map. Follow docs/authoring and reuse existing guides. Add affected runtime/Orchestrator/Environment/shared-package changesets; no manual versions. Run focused existing RuntimeCopilotToolCallAuthorization, action guard, remote MCP, and containment regressions plus affected builds/docs/link/drift/diagram checks from #2653. Native API acceptance uses the exact self-contained apphost and an approved non-production target. Controlled tests cover the paths listed above. Live containment requires separate, approved acceptance evidence. Target v1.1.0. No new executor, sandbox framework, role system, or additional policy engine beyond the reviewed shared ACS adapter.
-
-The Linux proof requires a separately authorized run on the pinned runtime image with the pinned `strace` tracer. Verify that the native `view` call resumes after restart and runs exactly once. See the [Linux proof requirement](https://github.com/sabbour/agentweaver/issues/2660#issuecomment-7150615864), the [tool policy and approval split](https://github.com/sabbour/agentweaver/issues/2660#issuecomment-7095342957), and the [outbound MCP design](https://github.com/sabbour/agentweaver/issues/2660#issuecomment-7097091611).
+Update affected examples, tool/MCP/sandbox limits, denial and recovery tasks,
+runtime architecture, diagrams, and the source map. Add affected changesets
+without manual versions. Run focused tool authorization, action guard, remote
+MCP, containment, build, docs, link, and diagram checks. Live containment needs
+separate, approved acceptance evidence. No new executor, sandbox framework,
+role system, or policy engine is in scope beyond the reviewed ACS adapter.
