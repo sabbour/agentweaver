@@ -1,8 +1,10 @@
-# Specification: Canonical ACS Policy API source slice
+<a id="specification-canonical-acs-policy-api-source-slice"></a>
 
-**Status:** The original Platform source slice and later source increments are in `v1`. The remaining design and rollout decisions are open.
+# Specification: Canonical ACS Policy API
 
-**Target:** v1.1.0, issue [#2655](https://github.com/sabbour/agentweaver/issues/2655).
+For v1.1.0, define the canonical Policy source and its consumers. The Platform
+and Project source contracts are available. Runtime activation, migration, and
+the listed open decisions are separate from source storage.
 
 ## Problem and goals
 
@@ -10,19 +12,19 @@ Projects & Config owns the complete native Agent Control Specification (ACS)
 artifact and its immutable revisions. Use that canonical source for later
 Policy consumers, including egress. Do not add a second writable egress policy.
 
-The original Platform API delivers a bounded read, validation, and
+The Platform API supports a bounded read, validation, and
 compare-and-swap (CAS) write. CAS requires the expected revision to match the
 current head. Storing an artifact leaves runtime activation separate.
 
-The resource boundary follows the owner decision: one artifact and one head per
+Use one artifact and one head per
 scope; each artifact contains every policy domain. Scope and domain selection
-remain server-owned. [Consumer rules](#overall-policy-requirements-beyond-the-original-source-slice) govern evaluation and rollout.
+remain server-owned. [Policy consumer requirements](#policy-consumer-requirements)
+govern evaluation and rollout.
 
 ## Non-goals
 
-- The original Platform slice excluded Project routes, list, history,
-  exact-revision reads, preview, rollback, CLI, UI, and runtime activation.
-  The baseline below identifies later increments separately.
+- Policy source operations store and return artifacts. Runtime activation is
+  separate. Preview and rollback remain open design items.
 - Keep budget, cost, quota, and numeric limits on their existing independent
   platform, project, and run settings and API/CLI/UI surfaces. Exclude these
   semantics from ACS documents, projections, context, decision payloads, and
@@ -33,29 +35,30 @@ remain server-owned. [Consumer rules](#overall-policy-requirements-beyond-the-or
   compatibility is not a release gate.
 - This specification grants no live acceptance, package or image publication,
   or deployment authority. The [migration and recovery design](#migration-and-recovery-open)
-  remains unresolved; the original slice leaves the v4 path and data unchanged.
+  remains unresolved. Source storage leaves the v4 path and data unchanged.
 
-## Source-backed baseline
+## Source storage and validation requirements
 
-- PR #2721 added `NativeAcsArtifact`, the native artifact validator and
-  evaluator in `packages/Agentweaver.Policy.Acs`. The validator checks the
+- Use `NativeAcsArtifact` and the native validator and evaluator in
+  `packages/Agentweaver.Policy.Acs`. The validator checks the
   complete artifact and its content hash. It limits the manifest to 65,536
   bytes, the artifact to 1,048,576 bytes, files to 64 at 262,144 bytes each,
   diagnostics to 32, nesting to 64 levels, and OPA parse work to 5,000 ms.
   It requires an absolute OPA path.
 - The pinned upstream `AgentControlSpecification` validator runs a second OPA
   validation pass with a 10-second total timeout
-  ([source at the pinned commit](https://github.com/microsoft/agent-governance-toolkit/blob/48f04e5ad1efd4f2e5692d4b67def2e0f99a6870/policy-engine/core/src/artifact_validation.rs)).
-- PR #2740 added immutable artifact revisions, a current head, actor-scoped
-  idempotency, append-only audit and outbox records, and a serializable CAS
-  write in `NativeAcsPolicyStore`. The store rechecks current authority and
+  ([upstream validator implementation](https://github.com/microsoft/agent-governance-toolkit/blob/48f04e5ad1efd4f2e5692d4b67def2e0f99a6870/policy-engine/core/src/artifact_validation.rs)).
+- `NativeAcsPolicyStore` keeps immutable artifact revisions, a current head,
+  actor-scoped idempotency, append-only audit and outbox records, and a
+  serializable CAS write. The store rechecks current authority and
   membership/role revisions before commit. The current schema enforces one
   head per scope.
 - Platform and Project APIs serve persisted heads, history, and exact
   revisions. Project listing filters for visible Projects with saved heads.
   Validation uses the shared native validator. The guarded first Project write
-  creates Skills-only revision 1 from a pinned, approved baseline; it cannot
-  edit the Platform egress baseline. See the [Project read design](./canonical-acs-project-policy-read-slice.md).
+  creates Skills-only revision 1 from a pinned, approved policy reference.
+  The Project write cannot change the Platform egress policy used as its
+  reference. See the [Project read design](./canonical-acs-project-policy-read-slice.md).
 - `ProjectConfigEndpoints` maps owner routes. `GatewayRouteCatalog` maps
   public v1 routes and sets request and response limits. The Gateway does not
   infer policy scope from request data.
@@ -68,25 +71,24 @@ remain server-owned. [Consumer rules](#overall-policy-requirements-beyond-the-or
   requires access to the issuer's revocation endpoints. See the
   [Environment read boundary](../architecture/projects-config.md#environment-policy-source-read).
 - The [shared native profile and final-image probes](#package-and-exact-image-verification-gate)
-  are in source. Asset verification and stored Policy alone leave consumer
-  activation, v4 migration, and live acceptance separate.
-- The v0.x `/api/sandbox-policy` GET/PUT pair is only a route-shape precedent.
-  It reads and updates repository settings through a different store. It does
-  not provide v1 authorization, immutable revisions, CAS, native validation,
-  or a policy migration path.
+  define evaluator verification. Verify consumer activation, v4 migration,
+  and live acceptance separately.
+- Keep the v0.x `/api/sandbox-policy` GET/PUT repository settings separate.
+  The v1 resource needs its own authorization, immutable revisions, CAS, and
+  native validation. The v0.x route is not a migration path.
 - `ProjectsConfigService.EnsurePlatformAdminAsync` currently requires
-  `projects.admin` for both platform-default reads and writes. The binding
-  #2653 matrix requires that scope for writes. Do not copy the stricter helper
-  for Policy reads.
+  `projects.admin` for both platform-default reads and writes. Require that
+  scope for Policy writes and use the
+  [Policy read authorization](#authorization) for reads.
 
-Binding decisions: the [#2653 design and owner answers](https://github.com/sabbour/agentweaver/issues/2653#issuecomment-6756973283)
-and the [#2655 resource-boundary clarification](https://github.com/sabbour/agentweaver/issues/2655#issuecomment-6865210000).
+Related decisions: the [Policy roles and scope](https://github.com/sabbour/agentweaver/issues/2653#issuecomment-6756973283)
+and the [canonical resource boundary](https://github.com/sabbour/agentweaver/issues/2655#issuecomment-6865210000).
 
-## Original Platform API contract
+## Platform and Project API contract
 
 ### Resource and routes
 
-The original Platform slice exposes these routes:
+The Platform resource exposes these routes:
 
 | Public route | Owner route | Behavior |
 | --- | --- | --- |
@@ -94,7 +96,7 @@ The original Platform slice exposes these routes:
 | `POST /api/v1/policies/platform/validate` | `POST /api/policies/platform/validate` | Validate a supplied artifact without reading or writing policy state. |
 | `PUT /api/v1/policies/platform` | `PUT /api/policies/platform` | Validate and append a complete artifact at the expected revision. |
 
-Later source increments add `GET` on `/decisions`, `/revisions`, and
+The Platform resource also supports `GET` on `/decisions`, `/revisions`, and
 `/revisions/{revision}` under the Platform resource. Under
 `/api/v1/policies/projects`, `GET` lists visible heads. A Project resource
 at `/{projectId}` supports `GET`, guarded `PUT`, `GET` on `/decisions`,
@@ -250,7 +252,7 @@ to get the saved receipt. Do not return an allow token or use validation as an e
 
 ## Acceptance and validation
 
-Preserve these focused checks for the original Platform contract and its
+Preserve these focused checks for the Platform contract and its
 exact-image gate. Source regressions, image probes, and live acceptance are
 separate evidence.
 
@@ -263,7 +265,7 @@ separate evidence.
 | Invalid Rego returns `422`; unavailable, crashed, ambiguous, or timed-out OPA/native dependencies return typed `503`. Neither case writes rows. | Shared validator, endpoint, and PostgreSQL tests |
 | CAS races, idempotent retry, current-authority recheck, audit, and outbox preserve atomicity. | PostgreSQL tests |
 | Owner and Gateway body and response bounds agree. Rate and concurrency limits reject excess work without a queue. | Route boundary and limiter tests |
-| The Platform source slice leaves runtime consumers, v4 data, and activation unchanged. | Source diff and focused regression tests |
+| Platform source operations leave runtime consumers, v4 data, and activation unchanged. | Source diff and focused regression tests |
 
 ## Rollout and compatibility
 
@@ -286,27 +288,29 @@ and deployment as separate evidence.
 
 - Check the source-level rate and concurrency bounds against supported Projects
   & Config replica counts and CPU limits during exact-image acceptance.
-- Policy `preview` and `rollback` are unshipped. Their remaining design and
+- Policy `preview` and `rollback` are not implemented. Their remaining design and
   v1.1.0 scope are open. Preview needs simulated context, verified identity
   inputs, no effects, and limits against unauthorized inference. Any eventual
   rollback must check current authority and append an audited revision, never
   delete history. A stored revision or validation result grants no activation.
 - Inherited and effective Policy views are open design items. Current reads and
   exports cover stored, authorized scope data. A future inherited view must
-  show only relevant authorized slices, not raw global policy.
+  show only the relevant parts of Policy the caller is authorized to see, not raw
+  global policy.
 - [Migration and recovery](#migration-and-recovery-open) and
   [scan thresholds](#static-governance-checks-and-optional-release-report)
   remain unresolved.
 
-## Overall Policy requirements beyond the original source slice
+<a id="overall-policy-requirements-beyond-the-original-source-slice"></a>
+
+## Policy consumer requirements
 
 Use one Policy resource for network egress, agent actions, tools and MCP,
 sandbox file and execution permissions, model and provider use, guardrails,
 and approvals. The API, native `agentweaver policy` CLI, and Policies UI use the
 same artifact. Preserve the
 same revision, hash, and decision across API, CLI, forms, and raw edits. Forms
-must preserve advanced modules. Egress edits use that same head. Platform reads,
-parts of the CLI, and the Platform raw editor shipped in #2963, #2946, and #2931.
+must preserve advanced modules. Egress edits use that same head.
 
 ### Consumer rules
 
@@ -329,12 +333,13 @@ activation and domain rollout are separate from source delivery.
 
 ## Native image, authorization, and migration requirements
 
-### Native artifact and evaluator baseline
+<a id="native-artifact-and-evaluator-baseline"></a>
 
-The shared validator and native evaluator implement the bounded ACS profile
-from [#2721](https://github.com/sabbour/agentweaver/pull/2721). The manifest
-uses `agent_control_specification_version: 0.4.0-alpha.1`; the inspected
-engine is `agent-control-spec =0.4.0-alpha.4`. Package, engine, and manifest
+### Native artifact and evaluator requirements
+
+Use the same bounded ACS profile in the shared validator and evaluator. The
+manifest uses `agent_control_specification_version: 0.4.0-alpha.1`; the
+pinned engine is `agent-control-spec =0.4.0-alpha.4`. Package, engine, and manifest
 versions are independent. Use the separate .NET AgentControlSpecification
 host, not the legacy Microsoft.AgentGovernance PolicyEngine or 0.5 annotator
 chaining.
@@ -353,16 +358,15 @@ dispatchers, network-capable OPA builtins, and unsupported resource use.
 
 ### Package and exact-image verification gate
 
-The accepted [local NuGet feed](../../eng/acs/README.md#package-provenance) uses
-Microsoft AGT source at `48f04e5ad1efd4f2e5692d4b67def2e0f99a6870` to
+The local NuGet feed uses the pinned Microsoft AGT source revision documented
+in the [native package provenance](../../eng/acs/README.md#package-provenance) to
 supply `AgentControlSpecification` `0.4.0-beta.0` and its Linux-x64 native
 library. Locked restores and hash verification cover provenance. Image builds
 verify OPA `0.70.0`, install it at `/app/opa`, and set `ACS_OPA_PATH=/app/opa`
-and `LD_LIBRARY_PATH=/app`. The current AgentHost and Orchestrator image proof
-[shipped in #2693](https://github.com/sabbour/agentweaver/issues/2655#issuecomment-6789488110).
-The Projects & Config Dockerfile also runs the shared artifact probe in its
-final image. The probe loads the image's native library, validates a complete
-artifact, and checks OPA allow, deny, error denial, and timeout denial.
+and `LD_LIBRARY_PATH=/app`. Reuse the final-image probes for AgentHost,
+Orchestrator, and Projects & Config. The probe loads the image's native
+library, validates a complete artifact, and checks OPA allow, deny, error
+denial, and timeout denial.
 
 For each new evaluator image, verify the pinned package, native C ABI, OPA,
 provenance and locks, and evaluation in the exact Linux-x64 image, including
@@ -429,11 +433,11 @@ The native CLI ships Platform and Project reads, revision history, and export.
 Export verifies the canonical hash and writes the complete artifact to a new
 file. It preserves advanced modules and prints metadata, not source bytes.
 The [Platform CLI guide](../guide/cli.md#read-validate-and-apply-platform-policy)
-and [Project CLI guide](../guide/cli.md#read-project-policy-sources) document shipped
-operations. This is one .NET `agentweaver policy` tree over the canonical API,
-with no separate Node runner. Coordinate egress conveniences with #2639:
-edit the same document at its expected revision, with no second writable mode
-or allowlist.
+and [Project CLI guide](../guide/cli.md#read-project-policy-sources) document
+the available operations. Use one .NET `agentweaver policy` tree over the
+canonical API, with no separate Node runner. Egress convenience commands edit
+the same document at its expected revision, with no second writable mode or
+allowlist.
 
 Show stored scope, revision, hash, protected provenance, supported format, and
 actual enforcement state. Keep `Desired`, `Accepted`, `Enforced`, `Failed`,
@@ -452,17 +456,16 @@ and inherited or effective views. Keep exclusions visible in help, input, and re
 - [ ] Self-contained apphost tests cover scoped list/show, native export, validation and apply where supported, history, bounded input, reason/expected revision, errors, safe output, and machine-readable contracts. Keep preview/rollback tests tied to any approved implementation.
 - [ ] Controlled API tests cover current roles, wrong scope/purpose/run-bound tokens, revocation, conflicts, idempotency/restart/response loss, unsupported native rules and enforcement capability, and effect-free validation. Any approved preview needs effect-free tests as well.
 - [ ] Egress conveniences use the same source and preserve the [provider state distinctions](../architecture/environment-egress.md#platform-egress-provider-and-reconciler).
-- [ ] #2656 owns the native API acceptance journey: a scriptable sequence of normal `agentweaver` CLI commands or `agentweaver rest` through the exact source-published or distribution apphost against an explicitly approved non-production target. The case input selects the target; get authorization before using a browser. A successful dry run uses no network or authentication and creates no evidence. Partial command sequences and unit or static scan tests cover narrower results.
+- [ ] Verify native API acceptance with a scriptable sequence of normal `agentweaver` CLI commands or `agentweaver rest` through the exact source-published or distribution apphost against an explicitly approved non-production target. The case input selects the target; get authorization before using a browser. A successful dry run uses no network or authentication and creates no evidence. Partial command sequences and unit or static scan tests cover narrower results.
 
 ## Static governance checks and optional release report
 
-#2666 R1–R3 shipped: [R1 isolated ACS lint](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6946012334),
-[R2 local prompt and content scanning](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6953459820),
-and [R3 owner-side Skill scan admission](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6974173120).
-The API, CLI, and editor share the native validator. Native validation and
-protected .NET execution do not depend on offline Python tooling.
+Use three static controls: isolated ACS lint, local prompt and content scans,
+and owner-side Skill scan admission. The API, command line, and editor share
+the native validator. Native validation and protected .NET execution remain
+independent of offline Python tooling.
 
-### Static checks baseline and invariants
+### Static check requirements
 
 - Run isolated `agt lint-policy` in CI against explicit exported manifests and
   their pinned references, not every YAML or JSON file. Use the locked offline
@@ -481,8 +484,8 @@ protected .NET execution do not depend on offline Python tooling.
   existing built-in Skills. Treat absent, unknown, and caller-supplied source
   metadata as third-party. A marketplace suggestion is not a built-in
   attestation. Keep existing source, content, permission, containment, and
-  network checks for all content. Apply #2667's separate trust rules to new
-  or updated third-party revisions. See the [scan admission decision](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6961767488).
+  network checks for all content. Apply the [third-party Skill trust rules](https://github.com/sabbour/agentweaver/issues/2667)
+  to new or updated third-party revisions. See the [scan admission decision](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6961767488).
 - Missing, stale, invalid, or failed required evidence blocks eligible
   admission. Content or policy changes invalidate applicable evidence.
   Report optional or inactive observations as `Unknown`, not `Passed`.
@@ -505,12 +508,12 @@ protected .NET execution do not depend on offline Python tooling.
   validation, export, and raw artifacts. Reject cross-project disclosure,
   secret-bearing diagnostics, or UI-only enforcement. Verify reported identity
   fields and status against their actual sources.
-- Use [#2656's native API acceptance criteria](#native-cli-policy-management-requirements)
+- Use the [native API acceptance criteria](#native-cli-policy-management-requirements)
   for the apphost journey. Keep static reports separate from product acceptance.
   This scope adds no SRE kill switch, SLO, circuit breaker, chaos runtime, or
   live adversarial campaign.
 
-### Optional release report (R4)
+### Optional release report
 
 Running `agt --json verify --evidence` is optional. Record the verifier
 disposition in the release tracker, including `not_run`.
@@ -520,5 +523,5 @@ acceptance. Keep failed and unsupported checks visible. Python import and
 legacy deny-key checks do not count as passed .NET ACS controls. Treat
 `attestation_hash` as a digest, not a signature. Do not add fake legacy policy
 fields, suppress failures, or claim compliance. See the
-[reviewed R4 design](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-7260495088)
+[supplemental verifier design](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-7260495088)
 and the [release acceptance runbook](../../releases/README.md#release-acceptance).

@@ -1,9 +1,8 @@
 # Specification: Manage runtime model providers from the API, Web app, and CLI
 
-**Status:** Proposed.
-
-This specification is for contributors who maintain bring-your-own-key (BYOK)
-model-provider management in Agentweaver v1.
+This specification defines runtime bring-your-own-key (BYOK) model-provider
+management in Agentweaver v1, including provider removal and the contracts
+used by the Web app and command line.
 
 ## Problem and goals
 
@@ -20,32 +19,38 @@ applies network policy.
 
 Follow the [Projects & Config architecture for provider credentials](../architecture/projects-config.md#byok-credential-publication).
 
-### Existing baseline
+### Provider resource contract
 
-- The provider and revision store, platform settings, and list, read, create,
-  and update routes exist at `/api/v1/platform/byok-providers` and
+- Use the provider and revision store and platform settings. List, read, create,
+  and update providers at `/api/v1/platform/byok-providers` and
   `/api/v1/projects/{projectId}/byok-providers`. Activate and deactivate routes
-  exist only for the platform provider resource.
+  apply to the platform provider resource only.
 - Per-provider immutable revisions and configuration hash. Project `modelSelection` names a `providerId`. At run start, the current `Available` revision and binding go into the immutable run selection.
 - Saving a provider requests its host from Environment. Response has the `egress` object.
 - Provider stays `Draft` without a rate card or key. Before setting `Available`, Projects & Config verifies the exact immutable rate card and its provenance through an authorized read from Events. A caller-supplied rate-card ID or version cannot establish availability.
 - Deploy-time bindings show as "Managed by deployment" (read-only).
 
-### Provider removal contract
+### Proposed provider removal contract
 
-On the platform and project provider item routes, `DELETE` requires a nonempty UUID `operationId`, a positive `expectedRevision` with room for one increment, and current authorization, including on replay. Check the current revision for a new operation. Compare the full saved request fingerprint for a replay and reject a mismatch with `409`.
+Add `DELETE` on the platform and project provider item routes. Require a
+nonempty UUID `operationId`, a positive `expectedRevision` with room for one
+increment, and current authorization, including on replay. Check the current
+revision for a new operation. Compare the full saved request fingerprint for
+a replay and reject a mismatch with `409`.
 
 Return `202` with the operation ID and `status: "pending"` while Identity Broker settlement is pending. Return `204` for the same operation after settlement and Projects finalization. While pending, block new run selections and credential writes. Already-accepted runs keep their stored selection and exact pinned credential redemption.
 
-### Acceptance and validation
+### Failure, recovery, and acceptance
 
 - Replay the exact pending request with its original operation ID and expected revision. Require `202` with the same operation ID before settlement, and `204` after finalization even though the revision advanced. Verify changed requests or revoked authority cannot replay, and already-accepted runs still redeem the exact pinned credential.
 - Tests: authorization matrix, per-provider revisions, resolution to current revision, no key or secret name in responses.
 - Changeset.
 
-See [reviewed provider removal](https://github.com/sabbour/agentweaver/issues/2635#issuecomment-7248236602), [active revision and safe refresh](https://github.com/sabbour/agentweaver/issues/2635#issuecomment-7191232126), and [availability wiring](https://github.com/sabbour/agentweaver/issues/2635#issuecomment-7187589695).
+See the [full provider removal contract](https://github.com/sabbour/agentweaver/issues/2635#issuecomment-7248236602), [active revision and safe refresh](https://github.com/sabbour/agentweaver/issues/2635#issuecomment-7191232126), and [rate-card availability checks](https://github.com/sabbour/agentweaver/issues/2635#issuecomment-7187589695).
 
-## Web model-provider baseline
+<a id="web-model-provider-baseline"></a>
+
+## Web model-provider controls
 
 See the [checked-in Web client reference](../reference/web.md).
 
@@ -59,17 +64,23 @@ See the [checked-in Web client reference](../reference/web.md).
   current project Owner or PlatformAdmin authority for that project on every
   request.
 
-## Native CLI model-provider baseline
+<a id="native-cli-model-provider-baseline"></a>
+
+## Native CLI model-provider commands
 
 ### Outcome
 
-Native provider metadata commands and `models byok import-context` and
-`models byok import` are available in source. Import creates inactive Drafts,
+Use the native provider metadata commands, `models byok import-context`,
+and `models byok import`. Import creates inactive Drafts,
 preserves the original `reference`, and returns stable `providerId` values.
 
 ### Existing CLI contracts
 
-Use the generated Draft `providerId` as the stable CLI key. A mutable display name remains display text, not a second stable reference. The Project CLI path uses the project-bound, runless `projects.admin` token and checks current Owner or PlatformAdmin authority on the exact project. Keep the original platform Draft list/show/add/update slice separate from the project token flow and project commands.
+Use the generated Draft `providerId` as the stable CLI key. A mutable display
+name remains display text, not a second stable reference. The Project CLI path
+uses the project-bound, runless `projects.admin` token and checks current Owner
+or PlatformAdmin authority on the exact project. Keep Platform Draft
+list, show, add, and update separate from Project commands and their token flow.
 
 - For platform and project `byok set-key`, resolve the published HTTPS operation, target, and authority before reading stdin. Use `--from-stdin`, `--expected-revision`, and `--operation-id`; bind project writes to `--project-id` with runless project credentials. Read one bounded, nonempty key from redirected stdin. Strip one final LF or CRLF and preserve the other bytes. Keep secrets out of output, logs, and CLI evidence. On an uncertain write, report the IDs and use server status and recovery instead of resending the key.
 
@@ -77,5 +88,6 @@ Use the generated Draft `providerId` as the stable CLI key. A mutable display na
 
 The [platform egress rollout](./canonical-platform-egress-rollout.md) releases
 `Allowlist` on clean targets that explicitly opt in and does not migrate
-existing targets. Issues #2638 and #2639 track Web and CLI egress work
-separately from the #2714 release acceptance.
+existing targets. Keep the [Web controls](https://github.com/sabbour/agentweaver/issues/2638)
+and [command-line controls](https://github.com/sabbour/agentweaver/issues/2639)
+separate from [release acceptance](https://github.com/sabbour/agentweaver/issues/2714).

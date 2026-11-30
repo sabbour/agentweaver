@@ -1,8 +1,8 @@
 # Specification: Dedicated Azure foundation infrastructure
 
-**Status:** Infrastructure definitions and validation tooling in source.
-This specification does not attest a particular deployment or completed smoke
-acceptance.
+This specification defines the Azure foundation, its deployment controls, and
+the proof required for acceptance. Validate each deployment and run its smoke
+checks separately.
 
 ## Problem and goals
 
@@ -27,14 +27,13 @@ The `foundation-probe` principal belongs to the acceptance-only
 [foundation probe Job](foundation-probe.md), not the operator CLI.
 The probe owns its executable .NET code, its image receipt, and its scoped Job
 egress. Identity runtime and migration have their own separate UAMIs and
-federated ServiceAccounts. No Azure resource, principal, PostgreSQL role, or
-Kubernetes workload was created by these source definitions.
+federated ServiceAccounts. Creating Azure resources, principals, PostgreSQL
+roles, or Kubernetes workloads requires the corresponding approved operation.
 
 ## Non-goals
 
-The source definitions do not provision resources or prove runtime behavior.
-Cloud operations require separate explicit approval for the dedicated target
-and each owned write effect.
+The definitions describe infrastructure. Run cloud operations separately with
+explicit approval for the dedicated target and each owned write effect.
 
 ## Intended behavior and requirements
 
@@ -184,11 +183,10 @@ establish a deployed FQDN policy or prove enforcement. Runtime Kubernetes must
 be 1.29 or later. The template leaves `kubernetesVersion` empty so AKS selects
 its currently supported default instead of pinning an older release.
 
-ACNS has per-node/hour charges with a cluster-wide effect, and security-only is
-not documented as free. This is a source-only setting: no cluster was changed
-or ACNS feature activated, and source CI cannot claim cluster enforcement.
-Applying it requires separate explicit approval for the exact target and cost,
-a current regional quote, and a guarded, reviewed update.
+ACNS has per-node/hour charges with a cluster-wide effect. Get a current
+regional quote for the security-only setting. Apply it through a guarded,
+reviewed update with separate explicit approval for the exact target and cost.
+Verify enforcement on the deployed cluster.
 
 Key Vault and Blob retain Private Endpoints and private DNS.
 PostgreSQL uses its dedicated delegated subnet and private DNS.
@@ -455,7 +453,7 @@ The returned timestamp must fall within the fresh observation window.
 Key Vault Secrets User permits exact-version redemption, not fixture creation, deletion, or purge.
 The fixture requires separate approved preparation.
 The executable probe must use that read-only fixture.
-This slice does not broaden Key Vault RBAC or disable purge protection.
+Do not grant additional Key Vault permissions. Keep purge protection enabled.
 
 The final runtime receipt uses camelCase and has no `kind` or `schemaVersion`.
 Only the image receipt uses `kind: "foundation-probe-image"` and `schemaVersion: 1`.
@@ -541,4 +539,5 @@ Commit flow rows before advancing the ingestion cursor. If a write fails, fail t
 
 Deploy the exact source commit to an approved Azure Kubernetes Service target. Verify that real workload logs retain distinct owner labels, and use the native `agentweaver run egress` command to confirm a flow appears for its own run and not another run. Do not use k3s diagnostics for acceptance.
 
-The [owner decision](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962322840) defers automatic expiry and cleanup until the platform defines a durable run-expiry source.
+Defer automatic expiry and cleanup until the platform defines a durable
+run-expiry source. See the [flow retention decision](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962322840).
