@@ -533,11 +533,18 @@ Vendor documentation supports the definitions. It is not deployed proof.
 
 ## AgentHost flow audit
 
-For v1.1.0, collect flows, show them in the Run history **Egress** view, and
-verify live attribution separately from the foundation acceptance checks.
+The current installer defaults `agentHostEgressAudit` to `off`. Change the
+normal install path to enable and retain the Azure Monitor add-on, container
+logs, Advanced Container Networking Services (ACNS) forwarding to
+`ContainerNetworkLogs`, and the AgentHost `ContainerNetworkLog` collector.
+Apply the same defaults when the installer uses an existing Azure Kubernetes
+Service (AKS) cluster. Reuse working monitoring settings and reconcile
+missing components. Report failure if the installer cannot enable or read
+back the required settings.
 
-Collect Cilium AgentHost flow logs from Azure Monitor. Collection defaults to
-`off`. Before creating an AgentHost Pod, commit its owner-to-run mapping in
+Collect AgentHost network flows from Azure Monitor and show them in the
+existing Run history **Egress** view. Before creating an AgentHost Pod,
+commit its owner-to-run mapping in
 `sandbox_owner_runs`. Reject a fingerprint that already maps to a different
 owner. Use `agentweaver.dev/sandbox-owner` to match each flow to its run.
 Store flows with a missing or unmatched owner as unattributed. Exclude them
@@ -547,13 +554,13 @@ Commit the flow rows before moving the cursor, which records where collection
 will resume. If a write fails, fail the batch and retry from the same cursor.
 Keep records append-only. Grant Environment only the required reads and
 inserts. Test that mappings survive cleanup, flows without an owner stay
-unattributed, and a failed write leaves the cursor unchanged. See the
-[flow persistence design](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962346297).
+unattributed, and a failed write leaves the cursor unchanged.
 
-Deploy the exact reviewed revision to an approved Azure Kubernetes Service
-target. Check that real workload logs keep distinct owner labels. Use
-`agentweaver run egress` to confirm that a flow appears for its own run and
-not for another run. Use k3s diagnostics for troubleshooting, not acceptance.
-
-Defer automatic expiry and cleanup until the platform defines a durable
-run-expiry source. See the [flow retention decision](https://github.com/sabbour/agentweaver/issues/2642#issuecomment-6962322840).
+On an approved AKS target, run the default install without audit options.
+Cover both a new cluster and an existing cluster with missing monitoring
+settings. Verify the add-on, forwarding, and AgentHost collector. Generate
+distinct flows in two runs and observe their records in `ContainerNetworkLogs`.
+Verify that each flow appears only in its own run in the Web view and
+`agentweaver run egress`, and that a caller without access receives no records.
+Interrupt a failed write and confirm that replay from the saved cursor
+retains the flow once. Keep current retention behavior.

@@ -81,8 +81,8 @@ for evaluation and rollout.
   scope for Policy writes and use the
   [Policy read authorization](#authorization) for reads.
 
-Related decisions: the [Policy roles and scope](https://github.com/sabbour/agentweaver/issues/2653#issuecomment-6756973283)
-and the [canonical resource boundary](https://github.com/sabbour/agentweaver/issues/2655#issuecomment-6865210000).
+See [authorization](#authorization) for the roles that can read or change
+each resource.
 
 ## Platform and Project API contract
 
@@ -321,10 +321,16 @@ must preserve advanced modules. Egress edits use that same head.
 - Project users with write access can request Platform egress; a current
   unbound PlatformAdmin approves or revokes the request. Track provider
   `Accepted` separately from `Enforced`.
-- Under the [owner-approved admission design](https://github.com/sabbour/agentweaver/issues/2653#issuecomment-6924751120),
-  a newer head awaiting admission interrupts non-System traffic even when it
-  changes another domain. Require a real revision fence before packet rules
-  take effect; a second read leaves a race.
+- Use a revision fence before changing packet rules; a read alone cannot
+  prevent a concurrent update. See the [admission contract](./canonical-platform-egress-rollout.md)
+  for authorized targets and enforcement readback.
+
+**Acceptance:** Read the same revision through the API, Web and CLI. Where
+two clients support the same write, compare the saved artifact, hash and
+result. Include an advanced module and verify an edit preserves it.
+Try a stale revision and an unauthorized project. Observe no write or
+disclosure. Apply an allowed Policy decision at the hard runtime cap and
+verify that the turn does not send.
 
 See the [egress rollout specification](./canonical-platform-egress-rollout.md)
 and [native domain specification](./native-acs-composable-domains.md). Consumer
@@ -404,16 +410,10 @@ block rollout if that path requires budget semantics.
 
 ### Migration and recovery (open)
 
-The v4-to-ACS migration, cutover, and recovery scope remain unresolved. Keep
-these gates for any reviewed plan: compare actual v4 action semantics,
-default-deny, protected facts, priorities, and bounds with conversion goldens.
-Verify the .NET string-condition dialect separately from the Python one-way
-migrator. Dry-run copied or exported artifacts and stop on unsupported
-conversion. Preserve old bytes, reports, and historical receipt identities as
-evidence. Drain, finish, or stop v4 runs and approvals before activation. Stage
-the consumers and hold protected admission until migration completes. Do not
-allow cross-engine approval or dual writers/evaluators. Stop admission for
-data or binary recovery. These gates do not select a migration or rollback route.
+Canonical source and network admission do not require converting existing
+v4 policies. Retain the current enforcement path for those policies. Any
+future conversion must preserve deny behavior, protected facts, and historical
+receipts; an unsupported conversion leaves the original policy intact.
 
 ### Acceptance checks
 
@@ -422,7 +422,9 @@ data or binary recovery. These gates do not select a migration or rollback route
 - [ ] Exact linux-x64 image/package/native/OPA provenance and evaluation checks, including missing/tampered assets and error/timeout denial. Unavailable assets exercise the explicit deferred-rollout fallback.
 - [ ] Agent/session/run/role attributes use existing IDs; verified human oid is not inferred from Broker sub. Missing required attributes deny. Verify budget-free typed snapshots through the actual native path before enabling a consumer.
 - [ ] Relevant scope/kind selection, deny precedence, no widening, omitted/empty, unknown facts/actions, duplicate rules, parser/resource bounds and unsupported hook/transform rejection.
-- [ ] Full current-role matrix: dual roles, wrong tenant/project/run, bound/purpose tokens, revoked membership, raw/facade/module/report/export/aggregate disclosure and preview-oracle rejection.
+- [ ] Check current roles and bound tokens for supported reads, exports,
+  validation and platform apply. Cover dual roles, wrong tenant, project
+  or run, revoked membership, and disclosure through supported operations.
 - [ ] Concurrent edits, idempotency conflict, response loss/restart, outbox durability, audit failure, source outage, restrictive-head enforcement, interrupted cutover and one-way recovery.
 - [ ] Runtime/migration authority stays separate; runtime cannot UPDATE/DELETE audit history. Audit includes existing actor IDs/verified human oid where available, role revisions, source hash, diff, reason and correlation, not secrets/content.
 
@@ -451,11 +453,15 @@ and inherited or effective views. Keep exclusions visible in help, input, and re
 
 ### Acceptance and tests
 
-- [ ] CLI/API/forms/raw document reads and edits share canonical revision/hash/decision; no duplicate policy representation.
-- [ ] Self-contained apphost tests cover scoped list/show, native export, validation and apply where supported, history, bounded input, reason/expected revision, errors, safe output, and machine-readable contracts. Keep preview/rollback tests tied to any approved implementation.
-- [ ] Controlled API tests cover current roles, wrong scope/purpose/run-bound tokens, revocation, conflicts, idempotency/restart/response loss, unsupported native rules and enforcement capability, and effect-free validation. Any approved preview needs effect-free tests as well.
-- [ ] Egress conveniences use the same source and preserve the [provider state distinctions](../architecture/environment-egress.md#platform-egress-provider-and-reconciler).
-- [ ] Verify native API acceptance with a scriptable sequence of normal `agentweaver` CLI commands or `agentweaver rest` through the exact source-published or distribution apphost against an explicitly approved non-production target. The case input selects the target; get authorization before using a browser. A successful dry run uses no network or authentication and creates no evidence. Partial command sequences and unit or static scan tests cover narrower results.
+Export the exact revision with its companion files and validate that export
+without changing Policy. Apply an authorized Platform edit at its expected
+revision. Read it through the API and confirm the same hash and decision.
+Try a stale revision, a foreign scope, revoked authority and a changed
+companion file; verify refusal without a change or foreign disclosure.
+Recover an uncertain write through the owner result rather than another
+edit. Test the supported operations through the native command tree. Keep
+the current Project scope separate from Platform apply; preview is outside
+the required command set.
 
 ## Static governance checks and optional release report
 
@@ -485,7 +491,7 @@ independent of offline Python tooling.
   metadata as third-party. A marketplace suggestion is not a built-in
   attestation. Keep existing source, content, permission, containment, and
   network checks for all content. Apply the [third-party Skill trust rules](https://github.com/sabbour/agentweaver/issues/2667)
-  to new or updated third-party revisions. See the [scan admission decision](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-6961767488).
+  to new or updated third-party revisions.
 - Missing, stale, invalid, or failed required evidence blocks eligible
   admission. Content or policy changes invalidate applicable evidence.
   Report optional or inactive observations as `Unknown`, not `Passed`.
@@ -515,13 +521,9 @@ independent of offline Python tooling.
 
 ### Optional release report
 
-Running `agt --json verify --evidence` is optional. Record the verifier
-disposition in the release tracker, including `not_run`.
-Attach the report when generated. Keep lint and prompt and Skill scans under
+Running `agt --json verify --evidence` is optional. Attach a generated
+report to the release tracker. Keep lint and prompt and Skill scans under
 **Static checks**. The report never gates a release or replaces native product
-acceptance. Keep failed and unsupported checks visible. Python import and
-legacy deny-key checks do not count as passed .NET ACS controls. Treat
-`attestation_hash` as a digest, not a signature. Do not add fake legacy policy
-fields, suppress failures, or claim compliance. See the
-[supplemental verifier design](https://github.com/sabbour/agentweaver/issues/2666#issuecomment-7260495088)
-and the [release acceptance runbook](../../releases/README.md#release-acceptance).
+acceptance. Keep failed and unsupported checks visible. Treat
+`attestation_hash` as a digest, not a signature. See the
+[release acceptance runbook](../../releases/README.md#release-acceptance).
