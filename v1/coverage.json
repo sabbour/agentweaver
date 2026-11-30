@@ -1,14 +1,14 @@
 {
-  "sha": "419490bc44e97bdf91cddfe7b0bfb6d33cdd492c",
+  "sha": "b6b8e6075ff963555e25b555630a323a5c9ca4f4",
   "ref": "v1",
-  "runUrl": "https://github.com/sabbour/agentweaver/actions/runs/43874879034",
-  "artifact": "v1-coverage-419490bc44e97bdf91cddfe7b0bfb6d33cdd492c-1",
-  "measuredAt": "2026-11-16T13:38:02.549Z",
+  "runUrl": "https://github.com/sabbour/agentweaver/actions/runs/46463290798",
+  "artifact": "v1-coverage-b6b8e6075ff963555e25b555630a323a5c9ca4f4-1",
+  "measuredAt": "2026-11-30T16:54:48.678Z",
   "surfaces": {
     "dotnet": {
-      "covered": 185591,
-      "total": 219610,
-      "pct": 84.5,
+      "covered": 294807,
+      "total": 332180,
+      "pct": 88.7,
       "gaps": [
         {
           "name": "Agentweaver.AgentHost: Agentweaver.AgentHost.BuildTestOutputCollectorProgram",
@@ -16,13 +16,6 @@
           "total": 674,
           "pct": 0,
           "missed": 674
-        },
-        {
-          "name": "Agentweaver.Projects.Config: Program",
-          "covered": 0,
-          "total": 276,
-          "pct": 0,
-          "missed": 276
         },
         {
           "name": "Agentweaver.Knowledge: Agentweaver.Knowledge.CosmosMemoryDocumentStore",
@@ -39,6 +32,13 @@
           "missed": 199
         },
         {
+          "name": "Agentweaver.Orchestrator: Agentweaver.Orchestrator.ReviewedRemoteToolResultVerifier",
+          "covered": 0,
+          "total": 188,
+          "pct": 0,
+          "missed": 188
+        },
+        {
           "name": "Agentweaver.Abstractions: Agentweaver.Abstractions.GeneratedApplicationPublicationSourceBinding",
           "covered": 0,
           "total": 170,
@@ -48,9 +48,9 @@
       ]
     },
     "web": {
-      "covered": 6555,
-      "total": 7600,
-      "pct": 86.2,
+      "covered": 10748,
+      "total": 12371,
+      "pct": 86.8,
       "gaps": [
         {
           "name": "apps/web/src/v1/ProjectSettingsSections.tsx",
@@ -60,39 +60,39 @@
           "missed": 58
         },
         {
+          "name": "apps/web/src/v1/PlatformPolicyTextarea.tsx",
+          "covered": 42,
+          "total": 64,
+          "pct": 65.6,
+          "missed": 22
+        },
+        {
           "name": "apps/web/src/v1/api.ts",
-          "covered": 310,
-          "total": 414,
-          "pct": 74.8,
-          "missed": 104
+          "covered": 412,
+          "total": 543,
+          "pct": 75.8,
+          "missed": 131
         },
         {
           "name": "apps/web/src/v1/SkillsMarketplacePanel.tsx",
-          "covered": 517,
-          "total": 674,
-          "pct": 76.7,
-          "missed": 157
+          "covered": 549,
+          "total": 709,
+          "pct": 77.4,
+          "missed": 160
         },
         {
           "name": "apps/web/src/v1/App.tsx",
-          "covered": 1269,
-          "total": 1572,
-          "pct": 80.7,
-          "missed": 303
-        },
-        {
-          "name": "apps/web/src/v1/chiefOfStaff.ts",
-          "covered": 80,
-          "total": 97,
-          "pct": 82.4,
-          "missed": 17
+          "covered": 1316,
+          "total": 1611,
+          "pct": 81.6,
+          "missed": 295
         }
       ]
     },
     "node": {
-      "covered": 5339,
-      "total": 6003,
-      "pct": 88.9,
+      "covered": 7546,
+      "total": 8422,
+      "pct": 89.5,
       "gaps": [
         {
           "name": "scripts/release/measure-agenthost-image.mjs",
@@ -103,10 +103,10 @@
         },
         {
           "name": "scripts/release/preparation.mjs",
-          "covered": 145,
+          "covered": 143,
           "total": 239,
-          "pct": 60.6,
-          "missed": 94
+          "pct": 59.8,
+          "missed": 96
         },
         {
           "name": "scripts/release/runtime-list.mjs",

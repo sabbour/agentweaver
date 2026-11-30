@@ -6,11 +6,11 @@ instrumented scope. The surfaces are not combined into one percentage.
 
 | Surface | Line coverage | Covered / coverable lines |
 | --- | ---: | ---: |
-| .NET | 84.5% | 185591 / 219610 |
-| Web | 86.2% | 6555 / 7600 |
-| Node release tooling | 88.9% | 5339 / 6003 |
+| .NET | 88.7% | 294807 / 332180 |
+| Web | 86.8% | 10748 / 12371 |
+| Node release tooling | 89.5% | 7546 / 8422 |
 
-- Source: `419490bc44e97bdf91cddfe7b0bfb6d33cdd492c` on `v1`
-- Run: https://github.com/sabbour/agentweaver/actions/runs/43874879034
-- Artifact: `v1-coverage-419490bc44e97bdf91cddfe7b0bfb6d33cdd492c-1` (retained 30 days)
-- Measured: 2026-11-16T13:38:02.549Z
+- Source: `b6b8e6075ff963555e25b555630a323a5c9ca4f4` on `v1`
+- Run: https://github.com/sabbour/agentweaver/actions/runs/46463290798
+- Artifact: `v1-coverage-b6b8e6075ff963555e25b555630a323a5c9ca4f4-1` (retained 30 days)
+- Measured: 2026-11-30T16:54:48.678Z
