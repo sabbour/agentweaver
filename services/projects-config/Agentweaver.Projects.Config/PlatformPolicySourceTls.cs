@@ -24,6 +24,7 @@ internal static class PlatformPolicySourceTls
     internal const string PreparationRoutePattern = "/internal/policy-source/platform/preparations/{preparationId}";
     internal const string BackendCaFile = "/var/run/service-backend-ca/ca.crt";
     internal const string EnvironmentDnsName = "environment.agentweaver.svc.cluster.local";
+    internal const string HeadWorkerDnsName = "environment-platform-policy-worker.agentweaver.svc.cluster.local";
     internal const string PreparationWorkerDnsName = "environment-platform-egress-writer.agentweaver.svc.cluster.local";
 
     private const string PublicEndpointName = "ProjectsHttps";
@@ -55,10 +56,15 @@ internal static class PlatformPolicySourceTls
             .Concat(builder.Configuration
                 .GetSection($"{HttpEnvironmentHostRequestClient.SectionName}:PeerCertificateSha256Pins")
                 .GetChildren().Select(pin => pin.Value))
+            .Concat(builder.Configuration
+                .GetSection($"{HttpPlatformPolicyProofClient.SectionName}:PeerCertificateSha256Pins")
+                .GetChildren().Select(pin => pin.Value))
+            .Append(builder.Configuration[$"{HttpPlatformPolicyProofClient.SectionName}:LocalCertificateSha256"])
             .Append(builder.Configuration[$"{HostedModelCatalogPublicationTls.SectionName}:AgentHostCertificateSha256"])
             .Where(pin => pin is not null).ToArray();
         if (options.EnvironmentPins.Any(pin => otherPins.Contains(pin.Sha256, StringComparer.OrdinalIgnoreCase)) ||
             options.PreparationWorkerPins.Any(pin => otherPins.Contains(pin.Sha256, StringComparer.OrdinalIgnoreCase)) ||
+            options.HeadWorkerPins.Any(pin => otherPins.Contains(pin.Sha256, StringComparer.OrdinalIgnoreCase)) ||
             otherPins.Length != otherPins.Distinct(StringComparer.OrdinalIgnoreCase).Count())
             throw InvalidConfiguration();
 
@@ -118,6 +124,9 @@ internal static class PlatformPolicySourceTls
                     if (options.PreparationWorkerPins.Any(item =>
                             string.Equals(item.Sha256, pin, StringComparison.OrdinalIgnoreCase)))
                         return identity.AcceptPreparationWorkerClientCertificate(certificate, chain, errors);
+                    if (options.HeadWorkerPins.Any(item =>
+                            string.Equals(item.Sha256, pin, StringComparison.OrdinalIgnoreCase)))
+                        return identity.AcceptHeadWorkerClientCertificate(certificate, chain, errors);
                     if (options.EnvironmentPins.Any(item =>
                             string.Equals(item.Sha256, pin, StringComparison.OrdinalIgnoreCase)))
                         return identity.AcceptClientCertificate(certificate, chain, errors);
@@ -186,6 +195,7 @@ internal static class PlatformPolicySourceTls
             "Enabled",
             "BackendCaSha256",
             "EnvironmentPins",
+            "HeadWorkerPins",
             "PreparationWorkerPins",
         };
         if (section.GetChildren().Any(child => !allowedKeys.Contains(child.Key)))
@@ -196,27 +206,33 @@ internal static class PlatformPolicySourceTls
             throw InvalidConfiguration();
 
         var environmentPins = ReadLeafPins(section.GetSection("EnvironmentPins"), now);
+        var headWorkerPinSection = section.GetSection("HeadWorkerPins");
+        var headWorkerPins = IsPinSectionConfigured(configuration, headWorkerPinSection, $"{SectionName}:HeadWorkerPins")
+            ? ReadLeafPins(headWorkerPinSection, now)
+            : [];
         var workerPinSection = section.GetSection("PreparationWorkerPins");
-        var workerPins = IsPreparationWorkerPinsConfigured(configuration, workerPinSection)
+        var workerPins = IsPinSectionConfigured(configuration, workerPinSection, $"{SectionName}:PreparationWorkerPins")
             ? ReadLeafPins(workerPinSection, now)
             : [];
         if (workerPins.Any(workerPin => environmentPins.Any(envPin =>
-                string.Equals(envPin.Sha256, workerPin.Sha256, StringComparison.OrdinalIgnoreCase))))
+                string.Equals(envPin.Sha256, workerPin.Sha256, StringComparison.OrdinalIgnoreCase))) ||
+            headWorkerPins.Any(headPin => environmentPins.Any(envPin =>
+                string.Equals(envPin.Sha256, headPin.Sha256, StringComparison.OrdinalIgnoreCase))) ||
+            headWorkerPins.Any(headPin => workerPins.Any(workerPin =>
+                string.Equals(workerPin.Sha256, headPin.Sha256, StringComparison.OrdinalIgnoreCase))))
             throw InvalidConfiguration();
-        return new PlatformPolicySourceTlsOptions(caSha256!, environmentPins, workerPins);
+        return new PlatformPolicySourceTlsOptions(caSha256!, environmentPins, workerPins, headWorkerPins);
     }
 
-    private static bool IsPreparationWorkerPinsConfigured(
+    private static bool IsPinSectionConfigured(
         IConfiguration configuration,
-        IConfigurationSection workerPinSection)
+        IConfigurationSection pinSection,
+        string key)
     {
-        if (workerPinSection.Exists())
+        if (pinSection.Exists())
             return true;
         if (configuration is IConfigurationRoot root)
-        {
-            const string key = $"{SectionName}:PreparationWorkerPins";
             return root.Providers.Any(provider => provider.TryGet(key, out _));
-        }
         return false;
     }
 
@@ -270,7 +286,8 @@ internal sealed record PlatformPolicySourceLeafPin(string Sha256, DateTimeOffset
 internal sealed record PlatformPolicySourceTlsOptions(
     string BackendCaSha256,
     ImmutableArray<PlatformPolicySourceLeafPin> EnvironmentPins,
-    ImmutableArray<PlatformPolicySourceLeafPin> PreparationWorkerPins = default);
+    ImmutableArray<PlatformPolicySourceLeafPin> PreparationWorkerPins = default,
+    ImmutableArray<PlatformPolicySourceLeafPin> HeadWorkerPins = default);
 
 internal sealed class PlatformPolicySourceTlsIdentity
 {
@@ -285,6 +302,7 @@ internal sealed class PlatformPolicySourceTlsIdentity
     private readonly byte[] _backendCaDigest;
     private readonly ImmutableArray<(byte[] Digest, DateTimeOffset RetireAtUtc)> _pins;
     private readonly ImmutableArray<(byte[] Digest, DateTimeOffset RetireAtUtc)> _workerPins;
+    private readonly ImmutableArray<(byte[] Digest, DateTimeOffset RetireAtUtc)> _headWorkerPins;
     private readonly string _backendCaFile;
     private readonly TimeProvider _timeProvider;
     private readonly ConcurrentDictionary<string, ImmutableArray<byte[]>> _peerIntermediates =
@@ -305,6 +323,11 @@ internal sealed class PlatformPolicySourceTlsIdentity
         _workerPins = options.PreparationWorkerPins.IsDefault
             ? []
             : options.PreparationWorkerPins
+                .Select(pin => (Digest: Convert.FromHexString(pin.Sha256), pin.RetireAtUtc))
+                .ToImmutableArray();
+        _headWorkerPins = options.HeadWorkerPins.IsDefault
+            ? []
+            : options.HeadWorkerPins
                 .Select(pin => (Digest: Convert.FromHexString(pin.Sha256), pin.RetireAtUtc))
                 .ToImmutableArray();
 
@@ -337,10 +360,25 @@ internal sealed class PlatformPolicySourceTlsIdentity
         ValidatePeer(certificate, chain, errors, _timeProvider.GetUtcNow(), cacheIntermediates: true,
             _workerPins, PlatformPolicySourceTls.PreparationWorkerDnsName);
 
+    internal bool AcceptHeadWorkerClientCertificate(
+        X509Certificate2? certificate,
+        X509Chain? chain,
+        SslPolicyErrors errors) =>
+        !_headWorkerPins.IsDefaultOrEmpty &&
+        ValidatePeer(certificate, chain, errors, _timeProvider.GetUtcNow(), cacheIntermediates: true,
+            _headWorkerPins, PlatformPolicySourceTls.HeadWorkerDnsName);
+
     internal Task<bool> IsEnvironmentPeerAsync(
         X509Certificate2? certificate,
         CancellationToken cancellationToken) =>
         IsPinnedPeerAsync(certificate, _pins, PlatformPolicySourceTls.EnvironmentDnsName, cancellationToken);
+
+    internal Task<bool> IsHeadWorkerPeerAsync(
+        X509Certificate2? certificate,
+        CancellationToken cancellationToken) =>
+        _headWorkerPins.IsDefaultOrEmpty
+            ? Task.FromResult(false)
+            : IsPinnedPeerAsync(certificate, _headWorkerPins, PlatformPolicySourceTls.HeadWorkerDnsName, cancellationToken);
 
     internal Task<bool> IsPreparationWorkerPeerAsync(
         X509Certificate2? certificate,

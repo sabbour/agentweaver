@@ -339,17 +339,28 @@ public static class NativeAcsPolicyEndpoints
                     request.PreparationId);
                 NativeAcsPolicyStore.ValidateWriteMetadata(writeRequest);
                 NativeAcsPolicyStore.EnsureWriteAuthorized(caller, writeRequest);
-                var proofClient = context.RequestServices.GetService<IPlatformPolicyProofClient>();
-                // A retry of a committed request gets its receipt even when validation or writes are unavailable.
+                // A retry of a committed request gets its receipt even when validation, writes, or proof client are unavailable.
                 var replay = await policyStore.FindReplayAsync(caller, writeRequest, cancellationToken)
                     .ConfigureAwait(false);
                 if (replay is not null)
                 {
                     if (writeRequest.PreparationId is not null)
                     {
-                        await TryReconcileIfCurrentHeadAsync(
-                            proofClient, policyStore, replay, writeRequest.Artifact, cancellationToken)
-                            .ConfigureAwait(false);
+                        try
+                        {
+                            var replayProofClient = context.RequestServices.GetService<IPlatformPolicyProofClient>();
+                            await TryReconcileIfCurrentHeadAsync(
+                                replayProofClient, policyStore, replay, writeRequest.Artifact, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception)
+                        {
+                            // Replay receipt remains available even if proof client construction or reconcile fails.
+                        }
                     }
                     return Results.Ok(replay);
                 }
@@ -374,6 +385,15 @@ public static class NativeAcsPolicyEndpoints
                             validator, requestGate, request.Artifact, context, out _);
                         if (commitValidationError is not null)
                             return commitValidationError;
+                    }
+                    IPlatformPolicyProofClient? proofClient;
+                    try
+                    {
+                        proofClient = context.RequestServices.GetService<IPlatformPolicyProofClient>();
+                    }
+                    catch (Exception)
+                    {
+                        proofClient = null;
                     }
                     if (proofClient is null)
                     {

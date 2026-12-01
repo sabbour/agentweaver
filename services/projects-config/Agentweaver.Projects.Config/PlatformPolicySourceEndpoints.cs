@@ -143,14 +143,17 @@ internal static class PlatformPolicySourceEndpoints
         return !idSegment.IsEmpty && !idSegment.Contains('/');
     }
 
-    private static Task<bool> IsAuthorizedPeerAsync(
+    private static async Task<bool> IsAuthorizedPeerAsync(
         PlatformPolicySourceTlsIdentity tls,
         bool isPreparationRoute,
         System.Security.Cryptography.X509Certificates.X509Certificate2? certificate,
-        CancellationToken cancellationToken) =>
-        isPreparationRoute
-            ? tls.IsPreparationWorkerPeerAsync(certificate, cancellationToken)
-            : tls.IsEnvironmentPeerAsync(certificate, cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        if (isPreparationRoute)
+            return await tls.IsPreparationWorkerPeerAsync(certificate, cancellationToken).ConfigureAwait(false);
+        return await tls.IsEnvironmentPeerAsync(certificate, cancellationToken).ConfigureAwait(false) ||
+            await tls.IsHeadWorkerPeerAsync(certificate, cancellationToken).ConfigureAwait(false);
+    }
 
     internal static void MapPlatformPolicySource(this IEndpointRouteBuilder endpoints)
     {

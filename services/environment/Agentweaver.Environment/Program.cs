@@ -180,22 +180,6 @@ if (providerHostRequestEnabled)
         services.GetRequiredService<IHttpClientFactory>(),
         services.GetRequiredKeyedService<RuntimeServiceTlsIdentity>(
             HttpProjectsHostRequestProofClient.ChannelKey)));
-    builder.Services.AddScoped<CiliumPlatformEgressProvider>(services =>
-        new CiliumPlatformEgressProvider(
-            services.GetRequiredService<ICiliumPolicyResourceStore>(),
-            services.GetRequiredService<CiliumEgressProviderOptions>(),
-            services.GetRequiredService<CiliumPlatformEgressOptions>(),
-            services.GetRequiredService<TimeProvider>()));
-    builder.Services.AddScoped<IPlatformPolicyProofOrchestrator>(services =>
-        new PlatformPolicyProofOrchestrator(
-            services.GetRequiredService<CiliumPlatformEgressOptions>(),
-            services.GetRequiredService<IConfiguration>(),
-            services.GetService<PlatformPolicyProofStore>(),
-            services.GetService<PlatformPolicyProofCoordinator>(),
-            services.GetService<IPlatformPolicyReaderPeer>(),
-            services.GetService<IPlatformPolicyWriterPeer>(),
-            services.GetService<CiliumPlatformEgressProvider>(),
-            services.GetService<PlatformPolicySourceHttpClient>()));
 }
 else
 {
@@ -407,7 +391,6 @@ if (remoteMcpNativeCallDispatchEnabled)
     app.MapRemoteMcpNativeCallDispatch();
 app.MapProviderLifecycleReportEndpoints();
 app.MapProviderHostRequestInternalEndpoints(providerHostRequestEnabled);
-app.MapPlatformPolicyProofInternalEndpoints(providerHostRequestEnabled);
 app.MapLoopbackCrl(loopbackCrl);
 app.MapPlatformEgressDestinationEndpoints();
 app.Run();

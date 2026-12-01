@@ -422,10 +422,99 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal(HttpStatusCode.OK, staleReplayResp.StatusCode);
             Assert.Equal(2, reconcileAttempts);
             Assert.Equal([nextRevision], reconciledRevisions);
+
+            // 4. Even if proof client construction throws on replay, existing receipt still returns 200 OK.
+            using var brokenClientHost = await StartNativeAcsPolicyEndpointHostAsync(
+                isolated.DataSource,
+                opaPath: null,
+                headWritesEnabled: false,
+                guardedPlatformCommitEnabled: false,
+                configureServices: services => services.AddScoped<IPlatformPolicyProofClient>(_ =>
+                    throw new InvalidOperationException("Simulated TLS cert load failure.")));
+            using var brokenClientHttp = CreatePlatformPolicyWriter(brokenClientHost, subject, tenantId);
+            using var brokenClientReplay = await brokenClientHttp.PutAsJsonAsync("/api/policies/platform/", commitBody);
+            Assert.Equal(HttpStatusCode.OK, brokenClientReplay.StatusCode);
         }
         finally
         {
             await isolated.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public void ProjectsConfigRegistersDistinctProviderHostRequestAndWorkerProofChannels()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("proj-distinct-channels-");
+        try
+        {
+            using var caKey = RSA.Create(2048);
+            var caReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                "CN=distinct-ca", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            caReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(true, false, 0, true));
+            using var ca = caReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+
+            using var projKey = RSA.Create(2048);
+            var projReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                "CN=projects", projKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            projReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(false, false, 0, true));
+            projReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension(
+                new OidCollection { new Oid("1.3.6.1.5.5.7.3.2"), new Oid("1.3.6.1.5.5.7.3.1") }, true));
+            using var projCert = projReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+            var certPath = Path.Combine(tempDir.FullName, "proj.pem");
+            var keyPath = Path.Combine(tempDir.FullName, "proj.key");
+            File.WriteAllText(certPath, projCert.ExportCertificatePem());
+            File.WriteAllText(keyPath, projKey.ExportPkcs8PrivateKeyPem());
+            var projPin = Convert.ToHexString(SHA256.HashData(projCert.RawData)).ToLowerInvariant();
+            var envPin = new string('a', 64);
+            var workerPin = new string('b', 64);
+
+            var builder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder(
+                new Microsoft.AspNetCore.Builder.WebApplicationOptions { Args = [] });
+            builder.Configuration.Sources.Clear();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:LocalServiceName"] = "Projects",
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:LocalServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:LocalCertificatePemPath"] = certPath,
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:LocalPrivateKeyPemPath"] = keyPath,
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:LocalCertificateSha256"] = projPin,
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:ListenerPort"] = "18445",
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:PeerServiceName"] = "Environment",
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:PeerServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:PeerOwnerAddress"] = "https://environment.agentweaver.svc.cluster.local:8444/",
+                [$"{HttpEnvironmentHostRequestClient.SectionName}:PeerCertificateSha256Pins:0"] = envPin,
+                [$"{HttpPlatformPolicyProofClient.SectionName}:LocalServiceName"] = "Projects",
+                [$"{HttpPlatformPolicyProofClient.SectionName}:LocalServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                [$"{HttpPlatformPolicyProofClient.SectionName}:LocalCertificatePemPath"] = certPath,
+                [$"{HttpPlatformPolicyProofClient.SectionName}:LocalPrivateKeyPemPath"] = keyPath,
+                [$"{HttpPlatformPolicyProofClient.SectionName}:LocalCertificateSha256"] = projPin,
+                [$"{HttpPlatformPolicyProofClient.SectionName}:ListenerPort"] = "18446",
+                [$"{HttpPlatformPolicyProofClient.SectionName}:PeerServiceName"] = "PlatformPolicyWorker",
+                [$"{HttpPlatformPolicyProofClient.SectionName}:PeerServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                [$"{HttpPlatformPolicyProofClient.SectionName}:PeerOwnerAddress"] = "https://environment-platform-policy-worker.agentweaver.svc.cluster.local:8446/",
+                [$"{HttpPlatformPolicyProofClient.SectionName}:PeerCertificateSha256Pins:0"] = workerPin,
+            });
+            builder.Services.AddSingleton(TimeProvider.System);
+
+            Assert.True(Agentweaver.Identity.IssueSyncServiceTransport.AddChannel(
+                builder, HttpEnvironmentHostRequestClient.ChannelKey, HttpEnvironmentHostRequestClient.SectionName,
+                "Projects", "Environment", listener: false));
+            Assert.True(Agentweaver.Identity.IssueSyncServiceTransport.AddChannel(
+                builder, HttpPlatformPolicyProofClient.ChannelKey, HttpPlatformPolicyProofClient.SectionName,
+                "Projects", "PlatformPolicyWorker", listener: false));
+
+            using var sp = builder.Services.BuildServiceProvider();
+            var hostReqTls = sp.GetRequiredKeyedService<Agentweaver.Identity.RuntimeServiceTlsIdentity>(
+                HttpEnvironmentHostRequestClient.ChannelKey);
+            var proofTls = sp.GetRequiredKeyedService<Agentweaver.Identity.RuntimeServiceTlsIdentity>(
+                HttpPlatformPolicyProofClient.ChannelKey);
+
+            Assert.Equal("https://environment.agentweaver.svc.cluster.local:8444/", hostReqTls.PeerOwnerAddress!.AbsoluteUri);
+            Assert.Equal("https://environment-platform-policy-worker.agentweaver.svc.cluster.local:8446/", proofTls.PeerOwnerAddress!.AbsoluteUri);
+        }
+        finally
+        {
+            tempDir.Delete(recursive: true);
         }
     }
 

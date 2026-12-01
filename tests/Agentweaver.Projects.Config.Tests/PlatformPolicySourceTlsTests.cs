@@ -872,6 +872,12 @@ public sealed class PlatformPolicySourceTlsTests
                 clientAuthentication: true,
                 notAfter: null,
                 issuer: _ca);
+            HeadWorkerClient = CreateClient(
+                PlatformPolicySourceTls.HeadWorkerDnsName,
+                crlUri,
+                clientAuthentication: true,
+                notAfter: null,
+                issuer: _ca);
             ServerCertificate = CreateServer();
 
             var keyPath = Path.Combine(_fixtureDirectory, "server");
@@ -891,14 +897,18 @@ public sealed class PlatformPolicySourceTlsTests
         internal X509Certificate2 EnvironmentClient { get; }
         internal X509Certificate2 AgentHostClient { get; }
         internal X509Certificate2 PreparationWorkerClient { get; }
+        internal X509Certificate2 HeadWorkerClient { get; }
         internal X509Certificate2 ServerCertificate { get; }
         internal int CrlRequestCount => _crlServer.RequestCount;
         internal string EnvironmentPin => Fingerprint(EnvironmentClient);
         internal string AgentHostPin => Fingerprint(AgentHostClient);
         internal string PreparationWorkerPin => Fingerprint(PreparationWorkerClient);
+        internal string HeadWorkerPin => Fingerprint(HeadWorkerClient);
         internal string ServerPin => Fingerprint(ServerCertificate);
 
-        internal Dictionary<string, string?> Configuration(bool includePreparationWorkerPins = false)
+        internal Dictionary<string, string?> Configuration(
+            bool includePreparationWorkerPins = false,
+            bool includeHeadWorkerPins = false)
         {
             var values = new Dictionary<string, string?>
             {
@@ -916,6 +926,12 @@ public sealed class PlatformPolicySourceTlsTests
             {
                 values["ProjectsConfig:PolicySource:PreparationWorkerPins:0:Sha256"] = PreparationWorkerPin;
                 values["ProjectsConfig:PolicySource:PreparationWorkerPins:0:RetireAtUtc"] =
+                    DateTimeOffset.UtcNow.AddDays(2).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
+            }
+            if (includeHeadWorkerPins)
+            {
+                values["ProjectsConfig:PolicySource:HeadWorkerPins:0:Sha256"] = HeadWorkerPin;
+                values["ProjectsConfig:PolicySource:HeadWorkerPins:0:RetireAtUtc"] =
                     DateTimeOffset.UtcNow.AddDays(2).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
             }
             return values;

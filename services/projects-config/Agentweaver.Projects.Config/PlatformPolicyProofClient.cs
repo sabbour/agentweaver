@@ -53,6 +53,8 @@ internal sealed class HttpPlatformPolicyProofClient(
     IHttpClientFactory httpClientFactory,
     RuntimeServiceTlsIdentity tlsIdentity) : IPlatformPolicyProofClient
 {
+    internal const string ChannelKey = "PlatformPolicyProof";
+    internal const string SectionName = "ProjectsConfig:PlatformPolicyProof:Tls";
     private const int MaximumResponseBytes = 64 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -97,7 +99,7 @@ internal sealed class HttpPlatformPolicyProofClient(
                 Content = JsonContent.Create(payload, options: Json),
             };
             using var response = await httpClientFactory
-                .CreateClient(HttpEnvironmentHostRequestClient.ChannelKey)
+                .CreateClient(ChannelKey)
                 .SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 .ConfigureAwait(false);
 

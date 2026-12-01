@@ -118,6 +118,46 @@ public sealed class PlatformPolicySourceClientCompositionTests
             descriptor.ServiceType == typeof(PlatformPolicySourceClientTlsIdentity));
     }
 
+    [Fact]
+    public void WorkerSourceClientRequiresWorkerSanAndRejectsOrdinaryEnvOrPeerCerts()
+    {
+        using var certificates = new PlatformPolicySourceClientCertificateFixture();
+
+        // 1. Ordinary Environment certificate is rejected when Role == "Worker".
+        var envCertOnWorker = certificates.Configuration();
+        envCertOnWorker["Environment:PlatformPolicyProof:Role"] = "Worker";
+        var envBuilder = CreateBuilder(envCertOnWorker);
+        Assert.Throws<InvalidOperationException>(() =>
+            envBuilder.AddPlatformPolicySourceClient(new Uri("https://localhost/")));
+
+        // 2. Worker certificate reused as a peer local pin is rejected.
+        var workerPin = PlatformPolicySourceClientCertificateFixture.Fingerprint(certificates.HeadWorkerClient);
+        var reusedPeer = certificates.Configuration();
+        reusedPeer["Environment:PlatformPolicyProof:Role"] = "Worker";
+        reusedPeer["Environment:PlatformEgress:Source:Tls:ClientCertificatePemPath"] =
+            certificates.HeadWorkerFiles.CertificatePath;
+        reusedPeer["Environment:PlatformEgress:Source:Tls:ClientPrivateKeyPemPath"] =
+            certificates.HeadWorkerFiles.PrivateKeyPath;
+        reusedPeer["Environment:PlatformEgress:Source:Tls:ClientCertificateSha256"] = workerPin;
+        reusedPeer["Environment:PlatformPolicyProof:ReaderTls:LocalCertificateSha256"] = workerPin;
+        var reusedBuilder = CreateBuilder(reusedPeer);
+        Assert.Throws<InvalidOperationException>(() =>
+            reusedBuilder.AddPlatformPolicySourceClient(new Uri("https://localhost/")));
+
+        // 3. Dedicated Worker source certificate succeeds.
+        var validWorker = certificates.Configuration();
+        validWorker["Environment:PlatformPolicyProof:Role"] = "Worker";
+        validWorker["Environment:PlatformEgress:Source:Tls:ClientCertificatePemPath"] =
+            certificates.HeadWorkerFiles.CertificatePath;
+        validWorker["Environment:PlatformEgress:Source:Tls:ClientPrivateKeyPemPath"] =
+            certificates.HeadWorkerFiles.PrivateKeyPath;
+        validWorker["Environment:PlatformEgress:Source:Tls:ClientCertificateSha256"] = workerPin;
+        var validBuilder = CreateBuilder(validWorker);
+        Assert.True(validBuilder.AddPlatformPolicySourceClient(new Uri("https://localhost/")));
+        Assert.Contains(validBuilder.Services, descriptor =>
+            descriptor.ServiceType == typeof(PlatformPolicySourceHttpClient));
+    }
+
     [Theory]
     [InlineData("enabled")]
     [InlineData("")]

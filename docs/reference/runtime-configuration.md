@@ -1031,6 +1031,8 @@ are not stored in the two runtime ConfigMaps:
 | `Environment:NetworkPolicy:Cilium:AdditionalExcludedRanges` | Optional array of canonical CIDR ranges excluded from `PublicHttps` egress. |
 | `Environment:NetworkPolicy:Cilium:DeployTimeModelHosts` | Optional array of exact HTTPS hostnames (port 443) merged into `Allowlist` snapshots during post-commit reconciliation; excluded from pre-commit System-only proof. |
 | `Environment:PlatformPolicyProof:Attestation`, `AttestationFilePath` | Cluster-to-guard attestation JSON or absolute file path used when Environment freezes the enrolled target during `POST /internal/egress/platform-policy/prove`. |
+| `Environment:PlatformPolicyProof:ProjectsTls`, `Kestrel:Endpoints:PlatformPolicyProof:Url` | Dedicated mutual TLS profile and HTTPS listener for Projects & Config calls to `POST /internal/egress/platform-policy/prove` and `/reconcile`. Allowed only when `Environment:PlatformPolicyProof:Role` is `Worker`. |
+| `ProjectsConfig:PlatformPolicyProof:Tls` | Optional mutual TLS client profile (`RuntimeServiceTlsOptions`) used by Projects & Config to reach the Environment Worker proof and reconcile routes; separate from `ProjectsConfig:ProviderHostRequest:Tls`. |
 | `Environment:Storage:AzureFiles:OptionsRevision` | Required 1-128 character token using ASCII letters, digits, `.`, `_`, `-`, or `:`. Match the catalog registration. |
 
 `Environment:RuntimeBootstrap:DefaultSourceProfileId` is an optional global

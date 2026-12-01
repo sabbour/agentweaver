@@ -12,10 +12,17 @@ internal static class PlatformPolicySourceClientComposition
         if (!PlatformPolicySourceClientTls.IsEnabled(builder.Configuration))
             return false;
 
+        var expectedClientDnsName = string.Equals(
+            builder.Configuration["Environment:PlatformPolicyProof:Role"],
+            "Worker",
+            StringComparison.Ordinal)
+            ? PlatformPolicySourceClientTls.HeadWorkerDnsName
+            : PlatformPolicySourceClientTls.EnvironmentDnsName;
         var tlsIdentity = PlatformPolicySourceClientTls.CreateIdentity(
             builder.Configuration,
             projectsBaseAddress,
-            TimeProvider.System);
+            TimeProvider.System,
+            expectedClientDnsName);
         builder.Services.AddSingleton(tlsIdentity);
         builder.Services.AddSingleton(new PlatformPolicySourceHttpClient(projectsBaseAddress, tlsIdentity));
         return true;
