@@ -269,6 +269,14 @@ usage or when Orchestrator can't read the spend evidence. Configure a rate card
 for the meter source before you set a hard limit, for example the Azure rate
 card in [Understand source candidates](#understand-source-candidates).
 
+Orchestrator stops model turns on an unsuccessful project spend-budget read:
+`401` and `403` owner responses return `403 Forbidden`
+(`run_selection_permission_denied`), and invalid owner responses—including
+`404 Not Found`, a malformed body, or a missing `Cache-Control: no-store`
+header—return `502 Bad Gateway` (`projects_run_selection_contract_invalid`).
+Only a `200 OK` response with `Cache-Control: no-store` and an empty budget
+list means the project has no project-scope budgets.
+
 For the enforcement design and error codes, see
 [Scoped spend budgets and dispatch exposure](https://github.com/sabbour/agentweaver/blob/v1/docs/architecture/design/provider-seams.md#scoped-spend-budgets-and-dispatch-exposure).
 

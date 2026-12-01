@@ -282,6 +282,14 @@ public sealed partial class RuntimeNumericLimitsPostgresTests(CoordinationPostgr
         Assert.Equal(0, await CountRuntimeGrantsAsync());
         Assert.Equal(0, await CountModelTurnReservationFactsAsync());
         _projectsHandler.ProjectSpendBudgets = null;
+        _projectsHandler.ProjectSpendBudgetsStatusCode = HttpStatusCode.NotFound;
+        var missingBudgetRouteFailure = await Assert.ThrowsAsync<CoordinationException>(() =>
+            IssueAsync(0, modelRequest));
+        Assert.Equal("projects_run_selection_contract_invalid", missingBudgetRouteFailure.Code);
+        Assert.Equal(StatusCodes.Status502BadGateway, missingBudgetRouteFailure.StatusCode);
+        Assert.Equal(0, await CountRuntimeGrantsAsync());
+        Assert.Equal(0, await CountModelTurnReservationFactsAsync());
+        _projectsHandler.ProjectSpendBudgetsStatusCode = null;
         Assert.Equal("runtime_model_turn_admission_required",
             (await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
                 IssueAsync(0, modelRequest with { InputHash = new string('b', 64) }))).Code);
@@ -2613,6 +2621,7 @@ public sealed partial class RuntimeNumericLimitsPostgresTests(CoordinationPostgr
         public int AuthorizationCalls { get; set; }
         public Action<int>? AfterAuthorizationRead { get; set; }
         public CurrentProjectSpendBudgets? ProjectSpendBudgets { get; set; }
+        public HttpStatusCode? ProjectSpendBudgetsStatusCode { get; set; }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
@@ -2620,6 +2629,14 @@ public sealed partial class RuntimeNumericLimitsPostgresTests(CoordinationPostgr
             Assert.Equal("controlled-owner", request.Headers.Authorization?.Parameter);
             Assert.Equal("tenant-1", Assert.Single(request.Headers.GetValues("X-Agentweaver-Tenant")));
             var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/spend-budgets", StringComparison.Ordinal) &&
+                ProjectSpendBudgetsStatusCode is { } spendBudgetsStatusCode)
+            {
+                return Task.FromResult(new HttpResponseMessage(spendBudgetsStatusCode)
+                {
+                    RequestMessage = request
+                });
+            }
             var currentSelection = CurrentSelection;
             object body = path switch
             {
