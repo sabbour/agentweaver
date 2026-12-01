@@ -1500,7 +1500,8 @@ describe('Broker refresh coordination', () => {
 
     // Detail Refresh status hits 401 -> real AuthContext token refresh -> retries with new token.
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
-    expect(await screen.findByText('Pending')).toBeTruthy();
+    expect(await screen.findByText('Received by Environment')).toBeTruthy();
+    expect(screen.getByText('Approval status unavailable')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Refresh status' }) as HTMLButtonElement).disabled).toBe(false);
     expect((screen.getByRole('button', { name: 'Edit metadata' }) as HTMLButtonElement).disabled).toBe(false);
     expect(readDraft.mock.calls.slice(1, 3).map(([access]) => access)).toEqual([
