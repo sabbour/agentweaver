@@ -310,7 +310,7 @@ test('Only reviewed owner functions receive direct runtime EXECUTE', () => {
     'projects_config.register_verified_skill_release(uuid, text, text, text, text, text, text, text, timestamp with time zone)',
     'projects_config.lock_casting_authority(uuid, text, text, text, bigint, text, boolean)',
     'projects_config.lock_native_acs_policy_authority(uuid, text, text, text, bigint, text, text, uuid[], text[], text[], text[], bigint[])',
-    'projects_config.commit_guarded_platform_policy(uuid, text, text, text, bigint, uuid[], text[], text[], text[], bigint[], uuid, bigint, text, text, text, text, bigint, text, bytea, text[], bytea[], text, text, text, uuid, text, bigint, text, integer, uuid, uuid, timestamp with time zone)',
+    'projects_config.commit_guarded_platform_policy(uuid, text, text, text, bigint, uuid[], text[], text[], text[], bigint[], uuid, bigint, text, bigint, text, bytea, text[], bytea[], text, text, text, uuid, text, bigint, text, integer, uuid, uuid, timestamp with time zone)',
     'projects_config.lock_credential_publication_authority(uuid, text, text, text, bigint, uuid, bigint, text, text)',
     'projects_config.issue_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)',
     'projects_config.read_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)',
@@ -621,8 +621,8 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
     ['chief_of_staff_priority_links', ['SELECT', 'INSERT', 'DELETE']],
   ])
     assert.deepEqual(orchestrator.tables.find(item => item.table === table).privileges, privileges);
-  assert.deepEqual(plan.services.map(service => service.functions.length), [31, 11, 4, 4, 26]);
-  assert.equal(plan.services.flatMap(service => service.functions).length, 76);
+  assert.deepEqual(plan.services.map(service => service.functions.length), [32, 11, 4, 4, 26]);
+  assert.equal(plan.services.flatMap(service => service.functions).length, 77);
   assert.deepEqual(
     orchestrator.functions.find(item => item.signature === 'guard_terminal_cleanup_recovery()'),
     { signature: 'guard_terminal_cleanup_recovery()', execute: false });
@@ -743,6 +743,8 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
             ? [
                 'enforce_platform_policy_reservation_hold_fence()',
                 'enforce_platform_policy_hold_reservation_fence()',
+                'require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)',
+                'require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)',
               ]
             : []);
     assert.deepEqual([...new Set(functions)].sort(),

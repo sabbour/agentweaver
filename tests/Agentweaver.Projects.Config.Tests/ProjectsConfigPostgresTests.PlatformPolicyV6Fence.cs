@@ -16,26 +16,62 @@ namespace Agentweaver.Projects.Config.Tests;
 
 public sealed partial class ProjectsConfigPostgresTests
 {
-    private sealed class GuardedCommitOwnerScope(NpgsqlDataSource dataSource) : IAsyncDisposable
+    private static async Task<NpgsqlDataSource> MigrateEnvironmentAndApplyCanonicalGrantsAsync(
+        NpgsqlDataSource adminDataSource,
+        string connectionString)
     {
-        public async ValueTask DisposeAsync()
+        await using (var roleSetup = adminDataSource.CreateCommand(
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-p1-postgres-migration') THEN
+                    CREATE ROLE "agentweaver-id-p1-postgres-migration" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-environment') THEN
+                    CREATE ROLE "agentweaver-id-environment" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config') THEN
+                    CREATE ROLE "agentweaver-id-projects-config" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config-migration') THEN
+                    CREATE ROLE "agentweaver-id-projects-config-migration" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+                END IF;
+            END $$;
+            CREATE SCHEMA IF NOT EXISTS environment AUTHORIZATION "agentweaver-id-p1-postgres-migration";
+            """))
         {
-            await using var cmd = dataSource.CreateCommand(
-                """
-                ALTER FUNCTION projects_config.commit_guarded_platform_policy(
-                    uuid, text, text, text, bigint,
-                    uuid[], text[], text[], text[], bigint[],
-                    uuid, bigint, text, text, text, text, bigint, text, bytea,
-                    text[], bytea[], text, text, text,
-                    uuid, text, bigint, text, integer,
-                    uuid, uuid, timestamptz
-                ) OWNER TO "agentweaver-id-projects-config-migration";
-                """);
-            await cmd.ExecuteNonQueryAsync();
+            await roleSetup.ExecuteNonQueryAsync();
         }
-    }
 
-    private static GuardedCommitOwnerScope RestoreGuardedCommitOwner(NpgsqlDataSource dataSource) => new(dataSource);
+        var envMigConnectionString = new NpgsqlConnectionStringBuilder(connectionString)
+        {
+            Options = "-c role=agentweaver-id-p1-postgres-migration",
+        }.ConnectionString;
+        var envMigDataSource = NpgsqlDataSource.Create(envMigConnectionString);
+        var envDbOptions = new DbContextOptionsBuilder<Env.EnvironmentDbContext>()
+            .UseNpgsql(envMigConnectionString, npgsql =>
+                npgsql.MigrationsHistoryTable("__ef_migrations_history", Env.EnvironmentDbContext.Schema))
+            .Options;
+        await Env.EnvironmentMigrator.MigrateAsync(envMigDataSource, envDbOptions);
+
+        var planBytes = PlannedRuntimeGrants.ReadEmbeddedPlan();
+        var canonicalPlan = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            System.Text.Json.JsonDocument.Parse(planBytes).RootElement,
+            new System.Text.Json.JsonSerializerOptions
+            {
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            });
+        var planSha256 = Convert.ToHexString(SHA256.HashData(canonicalPlan)).ToLowerInvariant();
+        var envPlan = PlannedRuntimeGrants.Load(
+            "environment", "environment", "agentweaver-id-environment", planSha256,
+            Env.EnvironmentMigrator.SupportedVersions);
+        await using (var envMigConn = await envMigDataSource.OpenConnectionAsync())
+        {
+            await PlannedRuntimeGrants.ApplyAndVerifyAsync(envMigConn, envPlan);
+        }
+
+        return envMigDataSource;
+    }
 
     private static string V6Hash(string label) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(label))).ToLowerInvariant();
@@ -131,60 +167,25 @@ public sealed partial class ProjectsConfigPostgresTests
         var options = CreateDbContextOptions();
         var connectionString = fixture.ConnectionString;
 
-        await using var envDataSource = NpgsqlDataSource.Create(connectionString);
-        var envDbOptions = new DbContextOptionsBuilder<Env.EnvironmentDbContext>()
-            .UseNpgsql(connectionString, npgsql =>
-                npgsql.MigrationsHistoryTable("__ef_migrations_history", Env.EnvironmentDbContext.Schema))
-            .Options;
-        await Env.EnvironmentMigrator.MigrateAsync(envDataSource, envDbOptions);
+        await using var adminDataSource = NpgsqlDataSource.Create(connectionString);
+        await using var envDataSource = await MigrateEnvironmentAndApplyCanonicalGrantsAsync(
+            adminDataSource, connectionString);
 
-        await using (var roleSetup = envDataSource.CreateCommand(
+        // Verify commit_guarded_platform_policy is owned by the non-superuser Projects migration owner.
+        await using (var ownerCheck = adminDataSource.CreateCommand(
             """
-            DO $$
-            BEGIN
-                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-environment') THEN
-                    CREATE ROLE "agentweaver-id-environment" NOLOGIN;
-                END IF;
-                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config') THEN
-                    CREATE ROLE "agentweaver-id-projects-config" NOLOGIN;
-                END IF;
-                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config-migration') THEN
-                    CREATE ROLE "agentweaver-id-projects-config-migration" NOLOGIN;
-                END IF;
-            END $$;
-            GRANT USAGE ON SCHEMA projects_config TO "agentweaver-id-projects-config-migration";
-            GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA projects_config
-                TO "agentweaver-id-projects-config-migration";
-            GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA projects_config
-                TO "agentweaver-id-projects-config-migration";
-            ALTER FUNCTION projects_config.commit_guarded_platform_policy(
-                uuid, text, text, text, bigint,
-                uuid[], text[], text[], text[], bigint[],
-                uuid, bigint, text, text, text, text, bigint, text, bytea,
-                text[], bytea[], text, text, text,
-                uuid, text, bigint, text, integer,
-                uuid, uuid, timestamptz
-            ) OWNER TO CURRENT_USER;
+            SELECT r.rolname = 'agentweaver-id-projects-config-migration'
+               AND NOT r.rolsuper
+               AND NOT pg_catalog.pg_has_role('agentweaver-id-projects-config', 'agentweaver-id-projects-config-migration', 'MEMBER')
+               AND NOT pg_catalog.pg_has_role('agentweaver-id-projects-config', 'agentweaver-id-p1-postgres-migration', 'MEMBER')
+            FROM pg_catalog.pg_proc p
+            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
+            WHERE n.nspname = 'projects_config'
+              AND p.proname = 'commit_guarded_platform_policy'
             """))
         {
-            await roleSetup.ExecuteNonQueryAsync();
-        }
-
-        await using var ownerScope = RestoreGuardedCommitOwner(envDataSource);
-        var planBytes = PlannedRuntimeGrants.ReadEmbeddedPlan();
-        var canonicalPlan = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
-            System.Text.Json.JsonDocument.Parse(planBytes).RootElement,
-            new System.Text.Json.JsonSerializerOptions
-            {
-                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-            });
-        var planSha256 = Convert.ToHexString(SHA256.HashData(canonicalPlan)).ToLowerInvariant();
-        var envPlan = PlannedRuntimeGrants.Load(
-            "environment", "environment", "agentweaver-id-environment", planSha256,
-            Env.EnvironmentMigrator.SupportedVersions);
-        await using (var adminConn = await envDataSource.OpenConnectionAsync())
-        {
-            await PlannedRuntimeGrants.ApplyAndVerifyAsync(adminConn, envPlan);
+            Assert.True((bool)(await ownerCheck.ExecuteScalarAsync())!);
         }
 
         // Seed Platform admin caller in projects_config.
@@ -202,75 +203,35 @@ public sealed partial class ProjectsConfigPostgresTests
                 item.ScopeId == ProjectAuthorizationOwner.PlatformResourceId &&
                 item.PolicyId == "canonical");
         var expectedRevision = existingHead?.CurrentRevision;
-        string? expectedHash = null;
-        if (expectedRevision is not null)
-        {
-            expectedHash = await db.NativeAcsPolicyRevisions.AsNoTracking()
-                .Where(item =>
-                    item.ScopeType == NativeAcsPolicyScopeType.Platform &&
-                    item.ScopeId == ProjectAuthorizationOwner.PlatformResourceId &&
-                    item.PolicyId == "canonical" &&
-                    item.Revision == expectedRevision)
-                .Select(item => item.ContentSha256)
-                .SingleAsync();
-        }
         var nextRevision = checked((expectedRevision ?? 0) + 1);
-        var prepId = Guid.NewGuid();
         var artifact = CreateValidNativeAcsArtifact("v6-commit");
-        var writeRequest = new NativeAcsPolicyWriteRequest(
+        var policyStore = new NativeAcsPolicyStore(
+            new SimpleDbContextFactory(options), TimeProvider.System, DataProtectionProvider.Create("test"));
+        var prepWriteRequest = new NativeAcsPolicyWriteRequest(
             NativeAcsPolicyScopeType.Platform,
             ProjectAuthorizationOwner.PlatformResourceId,
             "canonical",
             ExpectedRevision: expectedRevision,
             artifact,
-            IdempotencyKey: "commit-" + suffix,
+            IdempotencyKey: "prep-" + suffix,
             Reason: "guarded commit",
             CorrelationId: "corr-" + suffix);
-        db.NativeAcsPolicyPreparations.Add(new NativeAcsPolicyPreparationRecord
+        var prepReceipt = await policyStore.PrepareAsync(caller, prepWriteRequest, CancellationToken.None);
+        var prepId = prepReceipt.PreparationId;
+        var writeRequest = prepWriteRequest with
         {
+            IdempotencyKey = "commit-" + suffix,
             PreparationId = prepId,
-            ScopeDigest = V6Hash("scope-" + suffix),
-            ScopeType = NativeAcsPolicyScopeType.Platform,
-            ScopeId = ProjectAuthorizationOwner.PlatformResourceId,
-            PolicyId = "canonical",
-            ActorIssuer = caller.Issuer,
-            ActorId = caller.ActorId,
-            MembershipId = caller.MembershipId,
-            MembershipRevision = caller.MembershipRevision,
-            RoleAssignmentId = Guid.NewGuid(),
-            RoleAssignmentRevision = 1,
-            IdempotencyKey = "prep-" + prepId.ToString("N"),
-            RequestDigest = NativeAcsPolicyStore.ComputeRequestDigest(writeRequest),
-            ExpectedHeadPolicyId = expectedRevision is null ? null : "canonical",
-            ExpectedHeadRevision = expectedRevision,
-            ExpectedHeadContentSha256 = expectedHash,
-            ProposedContentSha256 = artifact.ContentSha256,
-            ArtifactJson = System.Text.Json.JsonSerializer.Serialize(artifact, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)),
-            Reason = "guarded commit",
-            CorrelationId = "corr-" + suffix,
-            CreatedAt = DateTimeOffset.UtcNow,
-        });
-        await db.SaveChangesAsync();
-
-        var policyStore = new NativeAcsPolicyStore(
-            new SimpleDbContextFactory(options), TimeProvider.System, DataProtectionProvider.Create("test"));
+        };
 
         // Ensure clean enrollment/freeze singleton state for this test, and verify uninitialized enrollment fails closed.
-        await using (var resetEnv = envDataSource.CreateCommand(
+        await using (var resetEnv = adminDataSource.CreateCommand(
             """
             DELETE FROM environment.platform_policy_active_claims;
             DELETE FROM environment.platform_policy_abort_handoffs;
             DELETE FROM environment.platform_policy_freezes;
             DELETE FROM environment.platform_policy_enrolled_targets;
             UPDATE environment.platform_policy_coordination SET registry_revision = 0;
-            GRANT EXECUTE ON FUNCTION projects_config.commit_guarded_platform_policy(
-                uuid, text, text, text, bigint,
-                uuid[], text[], text[], text[], bigint[],
-                uuid, bigint, text, text, text, text, bigint, text, bytea,
-                text[], bytea[], text, text, text,
-                uuid, text, bigint, text, integer,
-                uuid, uuid, timestamptz
-            ) TO "agentweaver-id-projects-config";
             """))
         {
             await resetEnv.ExecuteNonQueryAsync();
@@ -374,15 +335,15 @@ public sealed partial class ProjectsConfigPostgresTests
             "11", "uid-1", claim.Reservation.Generation, validSnapshotJson,
             DateTimeOffset.UtcNow), CancellationToken.None);
 
-        // 3. Verify restricted roles: runtime role can read receipts, cannot retire claims, and environment role cannot execute either.
-        await using (var rtConn = await envDataSource.OpenConnectionAsync())
+        // 3. Verify restricted roles: runtime role has no Environment access; Projects owner has no direct table access; environment role cannot execute either.
+        await using (var rtConn = await adminDataSource.OpenConnectionAsync())
         await using (var rtTx = await rtConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
         {
             await using (var setRole = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-projects-config\"", rtConn, rtTx))
                 await setRole.ExecuteNonQueryAsync();
 
             await using (var checkCmd = new NpgsqlCommand(
-                "SELECT freeze_id, source_epoch, coordination_generation FROM environment.require_current_platform_policy_receipts(@p, @r, @pid, @nr, @h)",
+                "SELECT freeze_id, source_epoch, coordination_generation, registry_revision FROM environment.require_current_platform_policy_receipts(@p, @r, @pid, @nr, @h)",
                 rtConn, rtTx))
             {
                 checkCmd.Parameters.AddWithValue("p", prepId);
@@ -390,10 +351,17 @@ public sealed partial class ProjectsConfigPostgresTests
                 checkCmd.Parameters.AddWithValue("pid", "canonical");
                 checkCmd.Parameters.AddWithValue("nr", nextRevision);
                 checkCmd.Parameters.AddWithValue("h", artifact.ContentSha256);
-                await using var rdr = await checkCmd.ExecuteReaderAsync();
-                Assert.True(await rdr.ReadAsync());
-                Assert.Equal(freezeId, rdr.GetGuid(0));
+                var denied = await Assert.ThrowsAsync<PostgresException>(() => checkCmd.ExecuteReaderAsync());
+                Assert.Equal("42501", denied.SqlState);
             }
+            await rtTx.RollbackAsync();
+        }
+
+        await using (var rtConn = await adminDataSource.OpenConnectionAsync())
+        await using (var rtTx = await rtConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
+        {
+            await using (var setRole = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-projects-config\"", rtConn, rtTx))
+                await setRole.ExecuteNonQueryAsync();
 
             await using var denyCmd = new NpgsqlCommand(
                 "SELECT environment.retire_platform_policy_claims_on_commit(@f, @p, @r, @e, @g, @pid, @nr, @h, @a)",
@@ -412,8 +380,22 @@ public sealed partial class ProjectsConfigPostgresTests
             await rtTx.RollbackAsync();
         }
 
-        // Runtime role cannot directly write protected Platform Policy head or idempotency receipt.
-        await using (var rtConn = await envDataSource.OpenConnectionAsync())
+        await using (var migConn = await adminDataSource.OpenConnectionAsync())
+        await using (var migTx = await migConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
+        {
+            await using (var setMig = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-projects-config-migration\"", migConn, migTx))
+                await setMig.ExecuteNonQueryAsync();
+            await using var directRegistryDeny = new NpgsqlCommand(
+                "SELECT registry_revision FROM environment.platform_policy_enrolled_targets",
+                migConn, migTx);
+            var denied = await Assert.ThrowsAsync<PostgresException>(() => directRegistryDeny.ExecuteScalarAsync());
+            Assert.Equal("42501", denied.SqlState);
+            await migTx.RollbackAsync();
+        }
+
+        // Runtime role cannot directly write protected Platform Policy head, idempotency receipt, or Platform commit outbox event,
+        // while Project Policy outbox writes remain permitted.
+        await using (var rtConn = await adminDataSource.OpenConnectionAsync())
         await using (var rtTx = await rtConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
         {
             await using (var setRole = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-projects-config\"", rtConn, rtTx))
@@ -434,7 +416,7 @@ public sealed partial class ProjectsConfigPostgresTests
             await rtTx.RollbackAsync();
         }
 
-        await using (var rtConn = await envDataSource.OpenConnectionAsync())
+        await using (var rtConn = await adminDataSource.OpenConnectionAsync())
         await using (var rtTx = await rtConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
         {
             await using (var setRole = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-projects-config\"", rtConn, rtTx))
@@ -456,7 +438,46 @@ public sealed partial class ProjectsConfigPostgresTests
             await rtTx.RollbackAsync();
         }
 
-        await using (var envRoleConn = await envDataSource.OpenConnectionAsync())
+        await using (var rtConn = await adminDataSource.OpenConnectionAsync())
+        await using (var rtTx = await rtConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
+        {
+            await using (var setRole = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-projects-config\"", rtConn, rtTx))
+                await setRole.ExecuteNonQueryAsync();
+            await using (var directOutboxDeny = new NpgsqlCommand(
+                """
+                INSERT INTO projects_config.native_acs_policy_outbox
+                    (outbox_id, event_type, payload, created_at)
+                VALUES (@oid, 'native_acs.policy_revision_committed.v1', '{"scopeType":"Platform"}'::jsonb, now())
+                """,
+                rtConn, rtTx))
+            {
+                directOutboxDeny.Parameters.AddWithValue("oid", Guid.NewGuid());
+                var outboxDenied = await Assert.ThrowsAsync<PostgresException>(() => directOutboxDeny.ExecuteNonQueryAsync());
+                Assert.Equal("42501", outboxDenied.SqlState);
+            }
+            await rtTx.RollbackAsync();
+        }
+
+        await using (var rtConn = await adminDataSource.OpenConnectionAsync())
+        await using (var rtTx = await rtConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
+        {
+            await using (var setRole = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-projects-config\"", rtConn, rtTx))
+                await setRole.ExecuteNonQueryAsync();
+            await using (var projectOutboxAllow = new NpgsqlCommand(
+                """
+                INSERT INTO projects_config.native_acs_policy_outbox
+                    (outbox_id, event_type, payload, created_at)
+                VALUES (@oid, 'native_acs.policy_revision_committed.v1', '{"scopeType":"Project"}'::jsonb, now())
+                """,
+                rtConn, rtTx))
+            {
+                projectOutboxAllow.Parameters.AddWithValue("oid", Guid.NewGuid());
+                Assert.Equal(1, await projectOutboxAllow.ExecuteNonQueryAsync());
+            }
+            await rtTx.RollbackAsync();
+        }
+
+        await using (var envRoleConn = await adminDataSource.OpenConnectionAsync())
         await using (var envRoleTx = await envRoleConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
         {
             await using (var setEnv = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-environment\"", envRoleConn, envRoleTx))
@@ -474,7 +495,7 @@ public sealed partial class ProjectsConfigPostgresTests
             await envRoleTx.RollbackAsync();
         }
 
-        await using (var envRoleConn = await envDataSource.OpenConnectionAsync())
+        await using (var envRoleConn = await adminDataSource.OpenConnectionAsync())
         await using (var envRoleTx = await envRoleConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
         {
             await using (var setEnv = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-environment\"", envRoleConn, envRoleTx))
@@ -490,9 +511,32 @@ public sealed partial class ProjectsConfigPostgresTests
             await envRoleTx.RollbackAsync();
         }
 
+        await using (var envRoleConn = await adminDataSource.OpenConnectionAsync())
+        await using (var envRoleTx = await envRoleConn.BeginTransactionAsync(System.Data.IsolationLevel.Serializable))
+        {
+            await using (var setEnv = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-environment\"", envRoleConn, envRoleTx))
+                await setEnv.ExecuteNonQueryAsync();
+            await using (var freezeInsertCommitDeny = new NpgsqlCommand(
+                """
+                INSERT INTO environment.platform_policy_freezes
+                    (freeze_id, preparation_id, registry_revision, source_epoch, policy_id,
+                     next_revision, artifact_hash, state, coordination_generation, created_at)
+                VALUES (@f, @p, 1, 999, 'canonical', 1, @h, 'Committed', 1, now())
+                """,
+                envRoleConn, envRoleTx))
+            {
+                freezeInsertCommitDeny.Parameters.AddWithValue("f", Guid.NewGuid());
+                freezeInsertCommitDeny.Parameters.AddWithValue("p", Guid.NewGuid());
+                freezeInsertCommitDeny.Parameters.AddWithValue("h", artifact.ContentSha256);
+                var insertDenied = await Assert.ThrowsAsync<PostgresException>(() => freezeInsertCommitDeny.ExecuteNonQueryAsync());
+                Assert.Equal("42501", insertDenied.SqlState);
+            }
+            await envRoleTx.RollbackAsync();
+        }
+
         // 4. Drive guarded write using the runtime role (NO migration-role membership).
         var restrictedLogin = "v6_rt_" + suffix[..12];
-        await using (var loginCmd = envDataSource.CreateCommand(
+        await using (var loginCmd = adminDataSource.CreateCommand(
             $"""
             CREATE ROLE "{restrictedLogin}" LOGIN PASSWORD 'test-password-123' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
             GRANT "agentweaver-id-projects-config" TO "{restrictedLogin}";
@@ -557,64 +601,12 @@ public sealed partial class ProjectsConfigPostgresTests
         var options = CreateDbContextOptions();
         var connectionString = fixture.ConnectionString;
 
-        await using var envDataSource = NpgsqlDataSource.Create(connectionString);
-        var envDbOptions = new DbContextOptionsBuilder<Env.EnvironmentDbContext>()
-            .UseNpgsql(connectionString, npgsql =>
-                npgsql.MigrationsHistoryTable("__ef_migrations_history", Env.EnvironmentDbContext.Schema))
-            .Options;
-        await Env.EnvironmentMigrator.MigrateAsync(envDataSource, envDbOptions);
-
-        await using (var roleSetup = envDataSource.CreateCommand(
-            """
-            DO $$
-            BEGIN
-                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-environment') THEN
-                    CREATE ROLE "agentweaver-id-environment" NOLOGIN;
-                END IF;
-                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config') THEN
-                    CREATE ROLE "agentweaver-id-projects-config" NOLOGIN;
-                END IF;
-                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config-migration') THEN
-                    CREATE ROLE "agentweaver-id-projects-config-migration" NOLOGIN;
-                END IF;
-            END $$;
-            GRANT USAGE ON SCHEMA projects_config TO "agentweaver-id-projects-config-migration";
-            GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA projects_config
-                TO "agentweaver-id-projects-config-migration";
-            GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA projects_config
-                TO "agentweaver-id-projects-config-migration";
-            ALTER FUNCTION projects_config.commit_guarded_platform_policy(
-                uuid, text, text, text, bigint,
-                uuid[], text[], text[], text[], bigint[],
-                uuid, bigint, text, text, text, text, bigint, text, bytea,
-                text[], bytea[], text, text, text,
-                uuid, text, bigint, text, integer,
-                uuid, uuid, timestamptz
-            ) OWNER TO CURRENT_USER;
-            """))
-        {
-            await roleSetup.ExecuteNonQueryAsync();
-        }
-
-        await using var ownerScope = RestoreGuardedCommitOwner(envDataSource);
-        var planBytes = PlannedRuntimeGrants.ReadEmbeddedPlan();
-        var canonicalPlan = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
-            System.Text.Json.JsonDocument.Parse(planBytes).RootElement,
-            new System.Text.Json.JsonSerializerOptions
-            {
-                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-            });
-        var planSha256 = Convert.ToHexString(SHA256.HashData(canonicalPlan)).ToLowerInvariant();
-        var envPlan = PlannedRuntimeGrants.Load(
-            "environment", "environment", "agentweaver-id-environment", planSha256,
-            Env.EnvironmentMigrator.SupportedVersions);
-        await using (var adminConn = await envDataSource.OpenConnectionAsync())
-        {
-            await PlannedRuntimeGrants.ApplyAndVerifyAsync(adminConn, envPlan);
-        }
+        await using var adminDataSource = NpgsqlDataSource.Create(connectionString);
+        await using var envDataSource = await MigrateEnvironmentAndApplyCanonicalGrantsAsync(
+            adminDataSource, connectionString);
 
         // Ensure clean enrollment/freeze singleton state and seed enrolled target for registry_revision = 1.
-        await using (var resetEnv = envDataSource.CreateCommand(
+        await using (var resetEnv = adminDataSource.CreateCommand(
             """
             DELETE FROM environment.platform_policy_active_claims;
             DELETE FROM environment.platform_policy_abort_handoffs;
@@ -782,6 +774,138 @@ public sealed partial class ProjectsConfigPostgresTests
             "21", "uid-2", claim2.Reservation.Generation, validSnapshot2,
             DateTimeOffset.UtcNow), CancellationToken.None);
 
+        // Extra targets (t1 + t2) at the enrolled registry_revision fail closed and roll back.
+        await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            policyStore.WriteGuardedPlatformAsync(caller, commitRequest, prepReceipt.PreparationId, 1, CancellationToken.None));
+        Assert.Equal(baselineReceipt.Revision, (await policyStore.ReadPlatformHeadAsync(CancellationToken.None))!.Revision);
+
+        // Abort the multi-target freeze (verifies abort transition still works) and converge its handoffs.
+        await proofStore.AbortFreezeAsync(freezeId, CancellationToken.None);
+        await using (var convergeAbort = adminDataSource.CreateCommand(
+            """
+            UPDATE environment.platform_policy_abort_handoffs
+            SET state = 'Converged',
+                outcome = 'MarkerApplied',
+                observed_resource_version = '99',
+                converged_at = now()
+            WHERE state = 'Pending';
+            """))
+        {
+            await convergeAbort.ExecuteNonQueryAsync();
+        }
+
+        // Test a different fully proved target (t2 != enrolled t1) using a fresh preparation.
+        var wrongPrepRequest = prepRequest with { IdempotencyKey = "v6-drift-wrong-prep-" + suffix };
+        var wrongPrepReceipt = await policyStore.PrepareAsync(caller, wrongPrepRequest, CancellationToken.None);
+        var wrongCommitRequest = wrongPrepRequest with
+        {
+            IdempotencyKey = "v6-drift-wrong-commit-" + suffix,
+            PreparationId = wrongPrepReceipt.PreparationId,
+        };
+        var wrongTargetFreezeId = Guid.NewGuid();
+        var wrongTargetFreeze = await proofStore.FreezeOperationAsync(new Env.PlatformPolicyFreezeRequest(
+            wrongTargetFreezeId,
+            wrongPrepReceipt.PreparationId,
+            1,
+            baselineReceipt.PolicyId,
+            nextRevision,
+            proposedArtifact.ContentSha256,
+            [
+                new Env.PlatformPolicyFreezeTargetInput(
+                    t2, p2, "agentweaver", ns2, 1, V6Hash("g2"), V6Hash("pr2"), "uid-2", "20", 1, 0, "r2-only-" + suffix,
+                    PlatformEgressPolicy.Create(1, PlatformEgressMode.Allowlist,
+                        [new PlatformEgressDestination("api.openai.com", 443)], proposedArtifact.ContentSha256),
+                    new Env.PlatformPolicyClusterAttestation($"aks-{p2}", p2, "agentweaver", ns2, V6Hash("g2"), 1, V6Hash("pr2"), sig2),
+                    guardKey.ExportSubjectPublicKeyInfoPem()),
+            ]),
+            CancellationToken.None);
+        var wrongClaim = Assert.Single(wrongTargetFreeze.Claims);
+        var wrongHoldId = Guid.NewGuid();
+        await proofStore.AcquireHoldAsync(new Env.PlatformPolicyProofHoldRequest(
+            wrongHoldId, t2, p2, "agentweaver", ns2, 1, V6Hash("g2"), V6Hash("pr2"),
+            1, wrongPrepReceipt.PreparationId.ToString("D"), wrongClaim.Reservation.ReservationId), CancellationToken.None);
+        await proofStore.PinReservedPayloadAsync(
+            wrongTargetFreezeId, t2, wrongHoldId, V6Hash("pre2b"), V6Hash("req2b"), V6Hash("old2b"), CancellationToken.None);
+        await proofStore.PersistReceiptAsync(new Env.PlatformPolicyProofReceiptRequest(
+            Guid.NewGuid(), wrongHoldId, t2, wrongClaim.Reservation.ReservationId,
+            wrongTargetFreeze.SourceEpoch, nextRevision, baselineReceipt.PolicyId, proposedArtifact.ContentSha256,
+            wrongClaim.Reservation.Policy.IntentHash, Env.PlatformEgressAcsCompiler.CompilerVersion,
+            Env.SystemOnlyPolicySetEvaluation.Version, Env.SystemOnlyPolicyCeiling.Version,
+            V6Hash("pr2"), V6Hash("g2"), V6Hash("snap2"), V6Hash("spec2"),
+            "21", "uid-2", wrongClaim.Reservation.Generation, validSnapshot2,
+            DateTimeOffset.UtcNow), CancellationToken.None);
+
+        await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            policyStore.WriteGuardedPlatformAsync(caller, wrongCommitRequest, wrongPrepReceipt.PreparationId, 1, CancellationToken.None));
+        Assert.Equal(baselineReceipt.Revision, (await policyStore.ReadPlatformHeadAsync(CancellationToken.None))!.Revision);
+
+        await proofStore.AbortFreezeAsync(wrongTargetFreezeId, CancellationToken.None);
+        await using (var convergeWrongAbort = adminDataSource.CreateCommand(
+            """
+            UPDATE environment.platform_policy_abort_handoffs
+            SET state = 'Converged',
+                outcome = 'MarkerApplied',
+                observed_resource_version = '99',
+                converged_at = now()
+            WHERE state = 'Pending';
+            """))
+        {
+            await convergeWrongAbort.ExecuteNonQueryAsync();
+        }
+
+        // Freeze and prove ONLY the enrolled singleton t1 with a fresh preparation.
+        var singlePrepRequest = prepRequest with { IdempotencyKey = "v6-drift-single-prep-" + suffix };
+        prepReceipt = await policyStore.PrepareAsync(caller, singlePrepRequest, CancellationToken.None);
+        commitRequest = singlePrepRequest with
+        {
+            IdempotencyKey = "v6-drift-commit-" + suffix,
+            PreparationId = prepReceipt.PreparationId,
+        };
+        var singleFreezeId = Guid.NewGuid();
+        var singleFreeze = await proofStore.FreezeEnrolledTargetAsync(new Env.PlatformPolicyEnrolledFreezeRequest(
+            singleFreezeId,
+            prepReceipt.PreparationId,
+            1,
+            baselineReceipt.PolicyId,
+            nextRevision,
+            proposedArtifact.ContentSha256,
+            "uid-1",
+            "10",
+            1,
+            0,
+            "r1-only-" + suffix,
+            PlatformEgressPolicy.Create(1, PlatformEgressMode.Allowlist,
+                [new PlatformEgressDestination("api.openai.com", 443)], proposedArtifact.ContentSha256),
+            new Env.PlatformPolicyClusterAttestation($"aks-{p1}", p1, "agentweaver", ns1, V6Hash("g1"), 1, V6Hash("pr1"), sig1)),
+            CancellationToken.None);
+        var singleClaim = Assert.Single(singleFreeze.Claims);
+        var singleHoldId = Guid.NewGuid();
+        await proofStore.AcquireHoldAsync(new Env.PlatformPolicyProofHoldRequest(
+            singleHoldId, t1, p1, "agentweaver", ns1, 1, V6Hash("g1"), V6Hash("pr1"),
+            1, prepReceipt.PreparationId.ToString("D"), singleClaim.Reservation.ReservationId), CancellationToken.None);
+        await proofStore.PinReservedPayloadAsync(
+            singleFreezeId, t1, singleHoldId, V6Hash("pre1b"), V6Hash("req1b"), V6Hash("old1b"), CancellationToken.None);
+        await proofStore.PersistReceiptAsync(new Env.PlatformPolicyProofReceiptRequest(
+            Guid.NewGuid(), singleHoldId, t1, singleClaim.Reservation.ReservationId,
+            singleFreeze.SourceEpoch, nextRevision, baselineReceipt.PolicyId, proposedArtifact.ContentSha256,
+            singleClaim.Reservation.Policy.IntentHash, Env.PlatformEgressAcsCompiler.CompilerVersion,
+            Env.SystemOnlyPolicySetEvaluation.Version, Env.SystemOnlyPolicyCeiling.Version,
+            V6Hash("pr1"), V6Hash("g1"), V6Hash("snap1"), V6Hash("spec1"),
+            "11", "uid-1", singleClaim.Reservation.Generation, validSnapshot1,
+            DateTimeOffset.UtcNow), CancellationToken.None);
+
+        // Tampered manifest bytes (with matching contentSha256) and omitted provider binding fail closed inside owner function.
+        var tamperedArtifactRequest = commitRequest with
+        {
+            Artifact = commitRequest.Artifact with { ManifestBytes = Encoding.UTF8.GetBytes("{\"tampered\":true}").ToImmutableArray() },
+        };
+        await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            policyStore.WriteGuardedPlatformAsync(caller, tamperedArtifactRequest, prepReceipt.PreparationId, 1, CancellationToken.None));
+        var omittedProviderRequest = commitRequest with { ProviderHostRequest = null };
+        var omittedProviderEx = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            policyStore.WriteGuardedPlatformAsync(caller, omittedProviderRequest, prepReceipt.PreparationId, 1, CancellationToken.None));
+        Assert.Equal("provider_host_request_mismatch", omittedProviderEx.Code);
+
         // 2. Different actor cannot commit another actor's preparation.
         var actorDenied = await Assert.ThrowsAsync<ProjectConfigException>(() =>
             policyStore.WriteGuardedPlatformAsync(otherCaller, commitRequest, prepReceipt.PreparationId, 1, CancellationToken.None));
@@ -944,45 +1068,14 @@ public sealed partial class ProjectsConfigPostgresTests
         var options = CreateDbContextOptions();
         var connectionString = fixture.ConnectionString;
 
-        await using var envDataSource = NpgsqlDataSource.Create(connectionString);
-        var envDbOptions = new DbContextOptionsBuilder<Env.EnvironmentDbContext>()
-            .UseNpgsql(connectionString, npgsql =>
-                npgsql.MigrationsHistoryTable("__ef_migrations_history", Env.EnvironmentDbContext.Schema))
-            .Options;
-        await Env.EnvironmentMigrator.MigrateAsync(envDataSource, envDbOptions);
+        await using var adminDataSource = NpgsqlDataSource.Create(connectionString);
+        await using var envDataSource = await MigrateEnvironmentAndApplyCanonicalGrantsAsync(
+            adminDataSource, connectionString);
 
         var suffix = Guid.NewGuid().ToString("N");
         var runtimeLogin = "v6_http_rt_" + suffix[..12];
-        await using (var roleSetup = envDataSource.CreateCommand(
+        await using (var roleSetup = adminDataSource.CreateCommand(
             $"""
-            DO $$
-            BEGIN
-                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-environment') THEN
-                    CREATE ROLE "agentweaver-id-environment" NOLOGIN;
-                END IF;
-                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config') THEN
-                    CREATE ROLE "agentweaver-id-projects-config" NOLOGIN;
-                END IF;
-                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config-migration') THEN
-                    CREATE ROLE "agentweaver-id-projects-config-migration" NOLOGIN;
-                END IF;
-            END $$;
-            ALTER FUNCTION projects_config.commit_guarded_platform_policy(
-                uuid, text, text, text, bigint,
-                uuid[], text[], text[], text[], bigint[],
-                uuid, bigint, text, text, text, text, bigint, text, bytea,
-                text[], bytea[], text, text, text,
-                uuid, text, bigint, text, integer,
-                uuid, uuid, timestamptz
-            ) OWNER TO CURRENT_USER;
-            GRANT EXECUTE ON FUNCTION projects_config.commit_guarded_platform_policy(
-                uuid, text, text, text, bigint,
-                uuid[], text[], text[], text[], bigint[],
-                uuid, bigint, text, text, text, text, bigint, text, bytea,
-                text[], bytea[], text, text, text,
-                uuid, text, bigint, text, integer,
-                uuid, uuid, timestamptz
-            ) TO "agentweaver-id-projects-config";
             CREATE ROLE "{runtimeLogin}" LOGIN PASSWORD 'test-password-123' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
             GRANT "agentweaver-id-projects-config" TO "{runtimeLogin}";
             ALTER ROLE "{runtimeLogin}" SET ROLE "agentweaver-id-projects-config";
@@ -1099,7 +1192,6 @@ public sealed partial class ProjectsConfigPostgresTests
                 Username = runtimeLogin,
                 Password = "test-password-123",
             }.ConnectionString);
-        await using var ownerScope = RestoreGuardedCommitOwner(envDataSource);
 
         var commitBody = new NativeAcsPolicyWriteBody
         {
