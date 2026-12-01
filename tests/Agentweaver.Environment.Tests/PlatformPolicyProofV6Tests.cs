@@ -1333,18 +1333,25 @@ public sealed class PlatformPolicyProofV6Tests(EnvironmentPostgresFixture fixtur
                 CancellationToken.None));
         Assert.Equal("policy_fence_unavailable", uninitFreeze.Code);
 
+        long currentCoordRev;
+        await using (var revCmd = fixture.DataSource.CreateCommand(
+            "SELECT registry_revision FROM environment.platform_policy_coordination WHERE singleton_id = true"))
+        {
+            currentCoordRev = Convert.ToInt64(await revCmd.ExecuteScalarAsync());
+        }
+
         // 2. Invalid trust pin is rejected on enrollment.
         var (_, otherPublicKey) = CreateAttestation(
             physical, "agentweaver", nsUid, 1, Hash("guard"), Hash("profile"));
         var badPin = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             store.EnrollTargetAsync(new PlatformPolicyTargetEnrollmentRequest(
-                targetId, physical, "agentweaver", nsUid, attestation.ClusterId, 1, Hash("guard"), Hash("profile"),
+                targetId, physical, "agentweaver", nsUid, attestation.ClusterId, currentCoordRev, 1, Hash("guard"), Hash("profile"),
                 attestation, otherPublicKey, "workload-identity:t/c;pg:env-mig", "maint-operator"),
                 CancellationToken.None));
         Assert.Equal("policy_fence_unavailable", badPin.Code);
 
         // 2b. Trusted maintenance configuration derives cluster ID, namespace UID, pin, and authenticated principal
-        //     independently of operation JSON, and rejects unmapped fields in operation JSON.
+        //     independently of operation JSON, and rejects unmapped or missing expectedRegistryRevision in operation JSON.
         var maintConfig = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
@@ -1358,15 +1365,40 @@ public sealed class PlatformPolicyProofV6Tests(EnvironmentPostgresFixture fixtur
             Guid.NewGuid().ToString("D"),
             Guid.NewGuid().ToString("D"),
             Path.Combine(Directory.GetCurrentDirectory(), "token"));
-        var opJson = JsonSerializer.Serialize(new PlatformPolicyTargetEnrollmentOperationInput(
-            targetId, physical, "agentweaver", 1, Hash("guard"), Hash("profile"), attestation, "maint-operator"),
-            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var opJson = JsonSerializer.Serialize(new PlatformPolicyTargetEnrollmentOperationInput
+        {
+            TargetId = targetId,
+            PhysicalTarget = physical,
+            Namespace = "agentweaver",
+            ExpectedRegistryRevision = currentCoordRev,
+            SealEpoch = 1,
+            GuardDigest = Hash("guard"),
+            ProfileDigest = Hash("profile"),
+            Attestation = attestation,
+            ActorLabel = "maint-operator",
+        }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var derivedRequest = global::Program.BuildEnrollmentRequestFromMaintenanceConfig(maintConfig, maintConn, opJson);
         Assert.Equal(nsUid, derivedRequest.NamespaceUid);
         Assert.Equal(attestation.ClusterId, derivedRequest.InstalledClusterId);
+        Assert.Equal(currentCoordRev, derivedRequest.ExpectedRegistryRevision);
         Assert.Equal(publicKey, derivedRequest.PinnedGuardPublicKeyPem);
         Assert.StartsWith("workload-identity:", derivedRequest.AuthenticatedPrincipal, StringComparison.Ordinal);
         Assert.Equal("maint-operator", derivedRequest.ActorLabel);
+
+        var missingRevJson = $$"""
+            {
+              "targetId": "{{targetId}}",
+              "physicalTarget": "{{physical}}",
+              "namespace": "agentweaver",
+              "sealEpoch": 1,
+              "guardDigest": "{{Hash("guard")}}",
+              "profileDigest": "{{Hash("profile")}}",
+              "attestation": {{JsonSerializer.Serialize(attestation, new JsonSerializerOptions(JsonSerializerDefaults.Web))}},
+              "actorLabel": "maint-operator"
+            }
+            """;
+        Assert.Throws<JsonException>(() =>
+            global::Program.BuildEnrollmentRequestFromMaintenanceConfig(maintConfig, maintConn, missingRevJson));
 
         var untrustedJson = $$"""
             {
@@ -1374,6 +1406,7 @@ public sealed class PlatformPolicyProofV6Tests(EnvironmentPostgresFixture fixtur
               "physicalTarget": "{{physical}}",
               "namespace": "agentweaver",
               "namespaceUid": "spoofed-ns",
+              "expectedRegistryRevision": {{currentCoordRev}},
               "sealEpoch": 1,
               "guardDigest": "{{Hash("guard")}}",
               "profileDigest": "{{Hash("profile")}}",
@@ -1384,12 +1417,17 @@ public sealed class PlatformPolicyProofV6Tests(EnvironmentPostgresFixture fixtur
         Assert.Throws<JsonException>(() =>
             global::Program.BuildEnrollmentRequestFromMaintenanceConfig(maintConfig, maintConn, untrustedJson));
 
+        // 2c. Stale expected registry revision is rejected before any new enrollment write.
+        var staleEnroll = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            store.EnrollTargetAsync(derivedRequest with { ExpectedRegistryRevision = currentCoordRev + 5 }, CancellationToken.None));
+        Assert.Equal("policy_fence_conflict", staleEnroll.Code);
+
         // 3. Valid enrollment succeeds, records distinct principal and label, and sets registry_revision.
         var enrolled = await store.EnrollTargetAsync(derivedRequest, CancellationToken.None);
         Assert.Equal(targetId, enrolled.TargetId);
         Assert.Equal(derivedRequest.AuthenticatedPrincipal, enrolled.AuthenticatedPrincipal);
         Assert.Equal("maint-operator", enrolled.ActorLabel);
-        Assert.True(enrolled.RegistryRevision > 0);
+        Assert.Equal(currentCoordRev + 1, enrolled.RegistryRevision);
 
         // 3b. Exact same enrollment is a no-op and preserves registry_revision.
         var noopEnrolled = await store.EnrollTargetAsync(derivedRequest, CancellationToken.None);
@@ -1401,18 +1439,17 @@ public sealed class PlatformPolicyProofV6Tests(EnvironmentPostgresFixture fixtur
         var secondConflict = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             store.EnrollTargetAsync(new PlatformPolicyTargetEnrollmentRequest(
                 "other-" + targetId, "other-" + physical, "agentweaver", "other-" + nsUid, att2.ClusterId,
-                1, Hash("guard"), Hash("profile"), att2, pub2, derivedRequest.AuthenticatedPrincipal, "maint-operator"),
+                enrolled.RegistryRevision, 1, Hash("guard"), Hash("profile"), att2, pub2,
+                derivedRequest.AuthenticatedPrincipal, "maint-operator"),
                 CancellationToken.None));
         Assert.Equal("policy_fence_conflict", secondConflict.Code);
 
-        var (attEpoch2, _) = CreateAttestation(
-            physical, "agentweaver", nsUid, 2, Hash("guard"), Hash("profile"));
-        // Sign with the same key or test replacement with a distinct target/pin signed by its own key:
         var (attSameTargetNewPin, pubSameTargetNewPin) = CreateAttestation(
             physical, "agentweaver", nsUid, 2, Hash("guard"), Hash("profile"));
         var sameTargetDifferentEpoch = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             store.EnrollTargetAsync(derivedRequest with
             {
+                ExpectedRegistryRevision = enrolled.RegistryRevision,
                 SealEpoch = 2,
                 Attestation = attSameTargetNewPin with { ClusterId = derivedRequest.InstalledClusterId },
                 PinnedGuardPublicKeyPem = pubSameTargetNewPin,
@@ -1441,6 +1478,23 @@ public sealed class PlatformPolicyProofV6Tests(EnvironmentPostgresFixture fixtur
         Assert.Equal(enrolled.RegistryRevision, freeze.RegistryRevision);
         Assert.Equal(targetId, Assert.Single(freeze.Claims).TargetId);
         Assert.False(freeze.Replayed);
+
+        // 6b. Exact authorized prior enrollment recovers during an active freeze without advancing revision,
+        //     while unauthorized principal or stale revision during freeze is rejected.
+        var recoveredDuringFreeze = await store.EnrollTargetAsync(derivedRequest, CancellationToken.None);
+        Assert.Equal(enrolled.RegistryRevision, recoveredDuringFreeze.RegistryRevision);
+
+        var otherPrincipalDuringFreeze = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            store.EnrollTargetAsync(
+                derivedRequest with { AuthenticatedPrincipal = "workload-identity:other/other;pg:other" },
+                CancellationToken.None));
+        Assert.Equal("policy_fence_conflict", otherPrincipalDuringFreeze.Code);
+
+        var staleDuringFreeze = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            store.EnrollTargetAsync(
+                derivedRequest with { ExpectedRegistryRevision = enrolled.RegistryRevision + 5 },
+                CancellationToken.None));
+        Assert.Equal("policy_fence_conflict", staleDuringFreeze.Code);
 
         var replayedFreeze = await store.FreezeEnrolledTargetAsync(new PlatformPolicyEnrolledFreezeRequest(
             Guid.NewGuid(), freezePrepId, enrolled.RegistryRevision, "canonical", 1, Hash("art-enroll"),

@@ -101,15 +101,19 @@ public sealed record PlatformPolicyEnrolledTarget(
 
 [System.Text.Json.Serialization.JsonUnmappedMemberHandling(
     System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow)]
-public sealed record PlatformPolicyTargetEnrollmentOperationInput(
-    string TargetId,
-    string PhysicalTarget,
-    string Namespace,
-    long SealEpoch,
-    string GuardDigest,
-    string ProfileDigest,
-    PlatformPolicyClusterAttestation Attestation,
-    string ActorLabel);
+public sealed record PlatformPolicyTargetEnrollmentOperationInput
+{
+    public required string TargetId { get; init; }
+    public required string PhysicalTarget { get; init; }
+    public required string Namespace { get; init; }
+    [System.Text.Json.Serialization.JsonRequired]
+    public required long ExpectedRegistryRevision { get; init; }
+    public required long SealEpoch { get; init; }
+    public required string GuardDigest { get; init; }
+    public required string ProfileDigest { get; init; }
+    public required PlatformPolicyClusterAttestation Attestation { get; init; }
+    public required string ActorLabel { get; init; }
+}
 
 public sealed record PlatformPolicyTargetEnrollmentRequest(
     string TargetId,
@@ -117,6 +121,7 @@ public sealed record PlatformPolicyTargetEnrollmentRequest(
     string Namespace,
     string NamespaceUid,
     string InstalledClusterId,
+    long ExpectedRegistryRevision,
     long SealEpoch,
     string GuardDigest,
     string ProfileDigest,
@@ -878,6 +883,7 @@ public sealed partial class PlatformPolicyProofStore
         ValidateText(request.AuthenticatedPrincipal, 256, "authenticated principal");
         ValidateText(request.ActorLabel, 256, "actor label");
         if (string.IsNullOrWhiteSpace(request.PinnedGuardPublicKeyPem) ||
+            request.ExpectedRegistryRevision < 0 ||
             request.SealEpoch <= 0 || !IsSha256(request.GuardDigest) || !IsSha256(request.ProfileDigest))
             throw new PlatformPolicyProofException("policy_fence_unavailable", "The target enrollment parameters are invalid.");
 
@@ -905,8 +911,15 @@ public sealed partial class PlatformPolicyProofStore
                 IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
 
             await LockCoordinationRowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-            await EnsureNoActiveFreezeOrAbortHandoffAsync(connection, transaction, cancellationToken)
-                .ConfigureAwait(false);
+
+            long currentRegistryRevision;
+            await using (var revCmd = new NpgsqlCommand(
+                "SELECT registry_revision FROM environment.platform_policy_coordination WHERE singleton_id = true",
+                connection, transaction))
+            {
+                currentRegistryRevision = Convert.ToInt64(
+                    await revCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+            }
 
             var existing = await ReadEnrolledTargetCoreAsync(connection, transaction, cancellationToken)
                 .ConfigureAwait(false);
@@ -920,7 +933,10 @@ public sealed partial class PlatformPolicyProofStore
                     string.Equals(existing.GuardDigest, request.GuardDigest, StringComparison.Ordinal) &&
                     existing.SealEpoch == request.SealEpoch &&
                     string.Equals(existing.ProfileDigest, request.ProfileDigest, StringComparison.Ordinal) &&
-                    string.Equals(existing.PinnedGuardPublicKeyPem, request.PinnedGuardPublicKeyPem, StringComparison.Ordinal))
+                    string.Equals(existing.PinnedGuardPublicKeyPem, request.PinnedGuardPublicKeyPem, StringComparison.Ordinal) &&
+                    string.Equals(existing.AuthenticatedPrincipal, request.AuthenticatedPrincipal, StringComparison.Ordinal) &&
+                    (request.ExpectedRegistryRevision == existing.RegistryRevision - 1 ||
+                     request.ExpectedRegistryRevision == existing.RegistryRevision))
                 {
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                     return existing;
@@ -931,6 +947,16 @@ public sealed partial class PlatformPolicyProofStore
                     "Another target or target configuration is already enrolled; replacement is refused.");
             }
 
+            if (currentRegistryRevision != request.ExpectedRegistryRevision)
+            {
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict",
+                    "The enrolled target registry revision does not match the expected revision.");
+            }
+
+            await EnsureNoActiveFreezeOrAbortHandoffAsync(connection, transaction, cancellationToken)
+                .ConfigureAwait(false);
+
             long registryRevision;
             await using (var bumpCmd = new NpgsqlCommand(
                 """
@@ -938,15 +964,19 @@ public sealed partial class PlatformPolicyProofStore
                 SET registry_revision = registry_revision + 1,
                     coordination_generation = coordination_generation + 1,
                     updated_at = @now
-                WHERE singleton_id = true
+                WHERE singleton_id = true AND registry_revision = @expected_rev
                 RETURNING registry_revision
                 """,
                 connection, transaction))
             {
                 var now = timeProvider.GetUtcNow();
                 bumpCmd.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
-                registryRevision = Convert.ToInt64(
-                    await bumpCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+                bumpCmd.Parameters.AddWithValue("expected_rev", NpgsqlDbType.Bigint, request.ExpectedRegistryRevision);
+                var scalar = await bumpCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)
+                    ?? throw new PlatformPolicyProofException(
+                        "policy_fence_conflict",
+                        "The enrolled target registry revision changed concurrently.");
+                registryRevision = Convert.ToInt64(scalar);
 
                 await using var insertCmd = new NpgsqlCommand(
                     """
