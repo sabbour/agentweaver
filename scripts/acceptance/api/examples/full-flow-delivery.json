@@ -1,0 +1,55 @@
+{
+  "caseId": "full-flow-delivery",
+  "sourceCommit": "0000000000000000000000000000000000000000",
+  "targetCommit": "0000000000000000000000000000000000000000",
+  "apphostSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "approvedNonProduction": true,
+  "approvedDisposableRun": true,
+  "expectedActorId": "ACTOR_ID",
+  "expectedSelection": {
+    "projectConfigurationRevision": 1,
+    "modelSelectionReference": "MODEL_SELECTION_REFERENCE",
+    "modelId": "BYOK_MODEL_ID",
+    "runLimits": {
+      "maxModelTurns": 2,
+      "maxToolCalls": 0,
+      "maxChildren": 1,
+      "maxConcurrentChildren": 1,
+      "maxWallTimeSeconds": 300,
+      "maxPromptTokens": 8192
+    }
+  },
+  "expectedCasting": {
+    "proposalId": "00000000-0000-0000-0000-000000000001",
+    "revision": 1,
+    "contentSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "expectedWorkflow": {
+    "jobId": "00000000-0000-0000-0000-000000000004",
+    "artifactId": "00000000-0000-0000-0000-000000000002",
+    "workflowId": "WORKFLOW_ID",
+    "definitionRevision": "1",
+    "definitionSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "expectedTask": {
+    "taskId": "TASK_ID",
+    "revision": 1,
+    "graphRevision": 1,
+    "title": "Describe the synthetic task",
+    "description": "Return a short description of the synthetic acceptance task.",
+    "workPlanId": "WORK_PLAN_ID",
+    "workflowId": "WORKFLOW_ID",
+    "definitionRevision": "1",
+    "associationId": "ASSOCIATION_ID"
+  },
+  "target": {
+    "gatewayUrl": "https://gateway.example.invalid",
+    "brokerIssuer": "https://identity.example.invalid/issuer-path",
+    "clientId": "agentweaver-cli",
+    "apiAudience": "https://gateway.example.invalid",
+    "tenantId": "TENANT_ID",
+    "projectId": "00000000-0000-0000-0000-000000000003",
+    "runId": "RUN_ID",
+    "sessionId": "ROOT_SESSION_ID"
+  }
+}

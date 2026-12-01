@@ -38,6 +38,15 @@ Record identifiers and digests, not model replies. Match the generated
 workflow artifact ID and definition hash to the confirmed workflow. Match the
 stored reply hash to the completion evidence for each child result.
 
+The checked-in `full-flow-delivery` case joins the saved casting, workflow,
+backlog task, confirmed WorkPlan, model reply, child completion, usage, and
+cleanup. It sends one prompt through `sendProjectRunMessage`, records the
+message's durable Events ID, and reads the matching native root completion
+through `readProjectRunMessageCompletion`. The runner reads the exact assistant
+material by event ID and hash. It does not choose the latest reply. It stops
+before a backlog write when the reply differs from the saved plan or contains
+a command, tool, or write item.
+
 ## Failures and acceptance
 
 - Missing sign-in returns `blocked`. The runner does not sign in or retain

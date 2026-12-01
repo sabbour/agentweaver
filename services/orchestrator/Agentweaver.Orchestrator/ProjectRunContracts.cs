@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Agentweaver.Identity;
 
 namespace Agentweaver.Orchestrator;
 
@@ -82,3 +83,8 @@ public sealed record ProjectRunMessageReceipt(
     string RecipientSessionId,
     string Status,
     ProjectRunMessageSender Sender);
+
+/// <summary>Owner-verified model completion evidence for one admitted project-run message.</summary>
+public sealed record ProjectRunMessageCompletion(
+    Guid MessageId,
+    RuntimeRootTurnCompletionEvidence Completion);

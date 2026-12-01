@@ -3374,6 +3374,82 @@ internal sealed partial class CoordinationOwnerStore
         return new CoordinationMessageResult(messageId, recipient.SessionId, "pending", draft.RequestId);
     }
 
+    /// <summary>Reads native completion evidence only for the actor-owned admitted root message.</summary>
+    public async Task<RuntimeRootTurnCompletionEvidence?> ReadProjectRunMessageCompletionAsync(
+        CoordinationActor actor,
+        string projectId,
+        string runId,
+        Guid messageId,
+        JsonElement selectionSnapshot,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(actor);
+        if (messageId == Guid.Empty ||
+            string.IsNullOrWhiteSpace(projectId) ||
+            string.IsNullOrWhiteSpace(runId))
+            throw new CoordinationException(
+                "project_run_message_completion_invalid", StatusCodes.Status400BadRequest);
+
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var run = await ReadAcceptedRunAsync(
+            connection, transaction, projectId, runId, forUpdate: false, cancellationToken)
+            .ConfigureAwait(false);
+        var selectionHash = RuntimeContractValidation.Hash(
+            System.Text.Encoding.UTF8.GetBytes(selectionSnapshot.GetRawText()));
+        if (run.AcceptedIssuer != actor.Issuer ||
+            run.AcceptedSubject != actor.Subject ||
+            run.SelectionHash != selectionHash)
+            throw new CoordinationException(
+                "project_run_message_authority_invalid", StatusCodes.Status403Forbidden);
+
+        var root = await ReadRootSessionAsync(
+            connection, transaction, projectId, runId, forUpdate: false, cancellationToken)
+            .ConfigureAwait(false);
+        if (root is null || root.LifecycleState != "active")
+            throw new CoordinationException(
+                "project_run_message_unavailable", StatusCodes.Status404NotFound);
+
+        await using (var command = new NpgsqlCommand($"""
+            SELECT 1
+            FROM {_messages}
+            WHERE project_id = @project AND run_id = @run
+              AND events_message_id = @message
+              AND writer_issuer = @issuer AND writer_subject = @subject
+              AND sender_session_id = @root AND recipient_session_id = @root
+              AND sender_fence = @fence AND recipient_fence = @fence
+              AND purpose = 'steering' AND kind = 'text'
+              AND status IN ('admitted', 'presented', 'acknowledged')
+            """, connection, transaction))
+        {
+            AddRunScope(command, projectId, runId);
+            command.Parameters.AddWithValue("message", NpgsqlDbType.Uuid, messageId);
+            command.Parameters.AddWithValue("issuer", NpgsqlDbType.Varchar, actor.Issuer);
+            command.Parameters.AddWithValue("subject", NpgsqlDbType.Varchar, actor.Subject);
+            command.Parameters.AddWithValue("root", NpgsqlDbType.Varchar, root.SessionId);
+            command.Parameters.AddWithValue("fence", NpgsqlDbType.Bigint, run.Fence);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            var found = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            if (found && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                throw new CoordinationException(
+                    "project_run_message_correlation_conflict", StatusCodes.Status409Conflict);
+            if (!found)
+                return null;
+        }
+
+        var receipt = await new RuntimeExecutionEvidenceLedgerStore(_schema[1..^1])
+            .ReadRootTurnCompletionAsync(
+                connection, transaction, projectId, runId, messageId, cancellationToken)
+            .ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken);
+        if (receipt is null ||
+            receipt.Completion.Registration.Binding.SessionId != root.SessionId ||
+            receipt.Completion.Registration.Binding.ExecutionFence != run.Fence ||
+            receipt.Completion.Registration.Binding.AcceptedSelectionHash != run.SelectionHash)
+            return null;
+        return receipt.Completion.ToEvidence();
+    }
+
     /// <summary>
     /// Records an Events admission receipt and updates the corresponding owner message delivery state.
     /// </summary>
