@@ -2395,7 +2395,13 @@ export function PlatformModelProviders() {
                         </Text>
                       )}
                       <dl className="v1-detail-list">
-                        <div><dt>Host request status</dt><dd>{hostRequestStatusLabel(provider.egress)}</dd></div>
+                        <div>
+                          <dt>Host request delivery</dt>
+                          <dd>
+                            {hostRequestStatusLabel(provider.egress)}
+                            <div className="v1-muted">Approval status unavailable</div>
+                          </dd>
+                        </div>
                         <div><dt>Host</dt><dd>{hostRequestHostText(provider.egress)}</dd></div>
                         <div><dt>Port</dt><dd>{hostRequestPortText(provider.egress)}</dd></div>
                       </dl>

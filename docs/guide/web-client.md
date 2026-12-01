@@ -364,8 +364,8 @@ message.
 ### Read provider host-request delivery
 
 Open **Platform settings** > **Model providers**. Each card shows the returned
-host and port and one delivery status: **Waiting to send**,
-**Received by Environment**, **Delivery failed**, or **Status unavailable**.
+host and port and one delivery status: **Pending**, **Received by Environment**,
+**Failed**, or **Status unavailable**.
 Select **Refresh** to read the current provider response.
 
 The page uses the host-request fields in that response. It does not derive the

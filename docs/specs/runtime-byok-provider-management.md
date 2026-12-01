@@ -109,6 +109,14 @@ the requested host and port, the result, and whether the change is effective.
 Keep a pending or failed request visible so the administrator can recover
 without entering the provider key again.
 
+The Web client shows `Pending` only for a delivery that the owner reports as
+pending. It shows `Received by Environment` for a delivered request,
+`Failed` for a failed host-request delivery, and `Status unavailable` when
+the owner does not return exact status evidence. The delivered receipt and
+queue show `Approval status unavailable` instead of an approval result.
+The client does not show `Accepted` or `Enforced` from a provider save, a
+queue entry, or a Policy draft.
+
 The canonical Platform Policy writer (`PUT /api/policies/platform/`, published in Gateway OpenAPI as `PlatformNativeAcsPolicyWriteRequest`) accepts an
 optional `providerHostRequest` binding (`requestId`, `providerId`,
 `providerRevision`, `host`, `port`) and optional `preparationId`, while Project Policy (`NativeAcsPolicyWriteRequest`) rejects both. Preparing stores a `Pending` preparation after

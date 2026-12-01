@@ -137,7 +137,7 @@ function HostRequestList({ session, tenantId, onFocusedRemoval }: {
           <table className="v1-table" aria-label={TITLE}>
             <thead>
               <tr>
-                {['Host', 'Port', 'Scope', 'Tenant ID', 'Project ID', 'Provider ID', 'Revision', 'Requested at']
+                {['Host', 'Port', 'Delivery', 'Scope', 'Tenant ID', 'Project ID', 'Provider ID', 'Revision', 'Requested at']
                   .map((label) => <th key={label} scope="col">{label}</th>)}
               </tr>
             </thead>
@@ -146,6 +146,10 @@ function HostRequestList({ session, tenantId, onFocusedRemoval }: {
                 <tr key={row.destinationId}>
                   <th scope="row">{row.host}</th>
                   <td>{row.port}</td>
+                  <td>
+                    <div>Received by Environment</div>
+                    <div className="v1-muted">Approval status unavailable</div>
+                  </td>
                   <td>{row.scope === 'project' ? 'Project' : 'Platform'}</td>
                   <td>{row.tenantId}</td>
                   <td>{row.projectId ?? 'Not applicable'}</td>

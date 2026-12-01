@@ -70,9 +70,9 @@ close clears it.
 
 | Host-request status label | Meaning |
 | --- | --- |
-| **Waiting to send** | The request is queued and has not reached Environment yet. |
+| **Pending** | Environment delivery is pending. |
 | **Received by Environment** | Environment received the request for the shown host and port. |
-| **Delivery failed** | Delivery to Environment failed. |
+| **Failed** | Environment delivery failed. |
 | **Status unavailable** | The response did not include a matching status. |
 
 This status describes the host request only. It does not approve the host,
