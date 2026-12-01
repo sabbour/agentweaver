@@ -269,9 +269,7 @@ internal sealed partial class NativeAcsPolicyStore(
         var commitRequest = request with { PreparationId = preparationId };
         ValidateRequest(commitRequest);
         var roleGrants = EnsureWriteAuthorized(caller, commitRequest);
-        var requestDigest = RequestDigest(commitRequest);
         var scopeDigest = ScopeDigest(caller, commitRequest);
-        var preparationRequestDigest = ComputePreparationRequestDigest(commitRequest);
 
         await using var db = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await db.Database
@@ -303,8 +301,7 @@ internal sealed partial class NativeAcsPolicyStore(
                 FROM projects_config.commit_guarded_platform_policy(
                     @membership_id, @issuer, @actor_id, @tenant_id, @membership_revision,
                     @grant_ids, @grant_resource_types, @grant_resource_ids, @grant_roles, @grant_revisions,
-                    @preparation_id, @expected_registry_revision, @scope_digest, @request_digest,
-                    @preparation_request_digest, @policy_id, @expected_revision, @content_sha256,
+                    @preparation_id, @expected_registry_revision, @policy_id, @expected_revision, @content_sha256,
                     @manifest_bytes, @file_paths, @file_bytes, @idempotency_key, @reason, @correlation_id,
                     @provider_host_request_id, @provider_id, @provider_revision, @provider_host, @provider_port,
                     @audit_id, @outbox_id, @now
@@ -324,9 +321,6 @@ internal sealed partial class NativeAcsPolicyStore(
                 commitCmd.Parameters.AddWithValue("grant_revisions", NpgsqlDbType.Array | NpgsqlDbType.Bigint, roleGrants.Select(g => g.Revision).ToArray());
                 commitCmd.Parameters.AddWithValue("preparation_id", NpgsqlDbType.Uuid, preparationId);
                 commitCmd.Parameters.AddWithValue("expected_registry_revision", NpgsqlDbType.Bigint, (object?)registryRevision ?? DBNull.Value);
-                commitCmd.Parameters.AddWithValue("scope_digest", NpgsqlDbType.Text, scopeDigest);
-                commitCmd.Parameters.AddWithValue("request_digest", NpgsqlDbType.Text, requestDigest);
-                commitCmd.Parameters.AddWithValue("preparation_request_digest", NpgsqlDbType.Text, preparationRequestDigest);
                 commitCmd.Parameters.AddWithValue("policy_id", NpgsqlDbType.Text, commitRequest.PolicyId);
                 commitCmd.Parameters.AddWithValue("expected_revision", NpgsqlDbType.Bigint, (object?)commitRequest.ExpectedRevision ?? DBNull.Value);
                 commitCmd.Parameters.AddWithValue("content_sha256", NpgsqlDbType.Text, commitRequest.Artifact.ContentSha256);
@@ -1763,6 +1757,77 @@ internal sealed partial class NativeAcsPolicyStore(
         string requestDigest,
         CancellationToken cancellationToken)
     {
+        if (request.PreparationId is { } preparationId && request.ScopeType == NativeAcsPolicyScopeType.Platform)
+        {
+            var connection = (NpgsqlConnection)db.Database.GetDbConnection();
+            var transaction = (NpgsqlTransaction?)db.Database.CurrentTransaction?.GetDbTransaction();
+            await using var cmd = new NpgsqlCommand(
+                """
+                WITH expected AS (
+                    SELECT
+                        pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.jsonb_build_object(
+                            'scopeType', 0,
+                            'scopeId', 'default',
+                            'policyId', @policy_id,
+                            'actorIssuer', @issuer,
+                            'actorId', @actor_id,
+                            'idempotencyKey', @idempotency_key
+                        )::text, 'UTF8')), 'hex') AS scope_digest,
+                        pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.jsonb_build_object(
+                            'scopeType', 0,
+                            'scopeId', 'default',
+                            'policyId', @policy_id,
+                            'expectedRevision', @expected_revision,
+                            'contentSha256', @content_sha256,
+                            'reason', @reason,
+                            'correlationId', @correlation_id,
+                            'providerHostRequestId', @provider_host_request_id,
+                            'providerId', @provider_id,
+                            'providerRevision', @provider_revision,
+                            'providerHost', @provider_host,
+                            'providerPort', @provider_port,
+                            'preparationId', @preparation_id
+                        )::text, 'UTF8')), 'hex') AS request_digest
+                )
+                SELECT idem.scope_type, idem.scope_id, idem.policy_id, idem.actor_issuer, idem.actor_id,
+                       idem.idempotency_key, idem.request_digest, idem.receipt::text, expected.request_digest
+                FROM expected
+                JOIN projects_config.native_acs_policy_idempotency AS idem
+                  ON idem.scope_digest = expected.scope_digest
+                """,
+                connection, transaction);
+            cmd.Parameters.AddWithValue("policy_id", NpgsqlDbType.Text, request.PolicyId);
+            cmd.Parameters.AddWithValue("issuer", NpgsqlDbType.Text, caller.Issuer);
+            cmd.Parameters.AddWithValue("actor_id", NpgsqlDbType.Text, caller.ActorId);
+            cmd.Parameters.AddWithValue("idempotency_key", NpgsqlDbType.Text, request.IdempotencyKey);
+            cmd.Parameters.AddWithValue("expected_revision", NpgsqlDbType.Bigint, (object?)request.ExpectedRevision ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("content_sha256", NpgsqlDbType.Text, request.Artifact.ContentSha256);
+            cmd.Parameters.AddWithValue("reason", NpgsqlDbType.Text, request.Reason);
+            cmd.Parameters.AddWithValue("correlation_id", NpgsqlDbType.Text, request.CorrelationId);
+            cmd.Parameters.AddWithValue("provider_host_request_id", NpgsqlDbType.Uuid, (object?)request.ProviderHostRequest?.RequestId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("provider_id", NpgsqlDbType.Text, (object?)request.ProviderHostRequest?.ProviderId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("provider_revision", NpgsqlDbType.Bigint, (object?)request.ProviderHostRequest?.ProviderRevision ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("provider_host", NpgsqlDbType.Text, (object?)request.ProviderHostRequest?.Host ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("provider_port", NpgsqlDbType.Integer, (object?)request.ProviderHostRequest?.Port ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("preparation_id", NpgsqlDbType.Uuid, preparationId);
+
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                return null;
+            if (!string.Equals(reader.GetString(0), request.ScopeType.ToString(), StringComparison.Ordinal) ||
+                !string.Equals(reader.GetString(1), request.ScopeId, StringComparison.Ordinal) ||
+                !string.Equals(reader.GetString(2), request.PolicyId, StringComparison.Ordinal) ||
+                !string.Equals(reader.GetString(3), caller.Issuer, StringComparison.Ordinal) ||
+                !string.Equals(reader.GetString(4), caller.ActorId, StringComparison.Ordinal) ||
+                !string.Equals(reader.GetString(5), request.IdempotencyKey, StringComparison.Ordinal) ||
+                !string.Equals(reader.GetString(6), reader.GetString(8), StringComparison.Ordinal))
+                throw IdempotencyConflict();
+
+            var guardedReplay = JsonSerializer.Deserialize<NativeAcsPolicyWriteReceipt>(reader.GetString(7), JsonOptions)
+                ?? throw new InvalidOperationException("The saved native ACS policy receipt could not be read.");
+            return guardedReplay with { Replayed = true };
+        }
+
         var prior = await db.NativeAcsPolicyIdempotency.AsNoTracking()
             .SingleOrDefaultAsync(item => item.ScopeDigest == scopeDigest, cancellationToken)
             .ConfigureAwait(false);

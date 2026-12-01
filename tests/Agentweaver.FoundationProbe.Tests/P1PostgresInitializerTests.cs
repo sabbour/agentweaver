@@ -616,16 +616,15 @@ public sealed class P1PostgresInitializerTests
             [
                 new("require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)",
                     "agentweaver-id-p1-postgres-migration", true, "pg_catalog, pg_temp",
-                    ["agentweaver-id-projects-config", "agentweaver-id-projects-config-migration"]),
+                    ["agentweaver-id-projects-config-migration"]),
                 new("retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)",
                     "agentweaver-id-p1-postgres-migration", true, "pg_catalog, pg_temp",
-                    []),
+                    ["agentweaver-id-projects-config-migration"]),
             ],
         };
 
         var roleOids = new Dictionary<string, uint>(StringComparer.Ordinal)
         {
-            ["agentweaver-id-projects-config"] = projectsRt,
             ["agentweaver-id-projects-config-migration"] = projectsMig,
         };
 
@@ -634,24 +633,23 @@ public sealed class P1PostgresInitializerTests
             new(Owner, Owner, "CREATE", false),
             new(Owner, Owner, "USAGE", false),
             new(Owner, Runtime, "USAGE", false),
-            new(Owner, projectsRt, "USAGE", false),
             new(Owner, projectsMig, "USAGE", false),
         ];
         InitializerChecks.AssertServiceSchemaAcl(
             envService, new SchemaAclState(Owner, schemaGrants), Owner, Runtime,
-            crossSchemaGranteeOids: [projectsRt, projectsMig]);
+            crossSchemaGranteeOids: [projectsMig]);
         Assert.Throws<InvalidOperationException>(() =>
             InitializerChecks.AssertServiceSchemaAcl(
                 envService, new SchemaAclState(Owner, [.. schemaGrants, new(Owner, rogue, "USAGE", false)]),
-                Owner, Runtime, crossSchemaGranteeOids: [projectsRt, projectsMig]));
+                Owner, Runtime, crossSchemaGranteeOids: [projectsMig]));
 
         FunctionState[] fnStates =
         [
             new(101, "require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)", Owner,
-                [new(Owner, Owner, "EXECUTE", false), new(Owner, projectsRt, "EXECUTE", false), new(Owner, projectsMig, "EXECUTE", false)],
+                [new(Owner, Owner, "EXECUTE", false), new(Owner, projectsMig, "EXECUTE", false)],
                 false, true, ["search_path=pg_catalog, pg_temp"]),
             new(102, "retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)", Owner,
-                [new(Owner, Owner, "EXECUTE", false)],
+                [new(Owner, Owner, "EXECUTE", false), new(Owner, projectsMig, "EXECUTE", false)],
                 false, true, ["search_path=pg_catalog, pg_temp"]),
         ];
         InitializerChecks.AssertFunctions(envService, fnStates, Owner, Runtime, crossSchemaRoleOids: roleOids);

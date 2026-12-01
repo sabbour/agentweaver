@@ -53,6 +53,36 @@ namespace Agentweaver.Projects.Config.Migrations
                 BEFORE INSERT ON projects_config.native_acs_policy_change_audit
                 FOR EACH ROW EXECUTE FUNCTION projects_config.guard_native_acs_platform_policy_direct_insert();
 
+                CREATE FUNCTION projects_config.guard_native_acs_platform_policy_outbox_direct_insert()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                SET search_path = pg_catalog, pg_temp
+                AS $function$
+                DECLARE
+                    v_owner text;
+                BEGIN
+                    IF NEW.event_type = 'native_acs.policy_revision_committed.v1'
+                       AND COALESCE(NEW.payload->>'scopeType', 'Platform') <> 'Project' THEN
+                        SELECT r.rolname INTO v_owner
+                        FROM pg_catalog.pg_class c
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+                        WHERE n.nspname = TG_TABLE_SCHEMA AND c.relname = TG_TABLE_NAME;
+                        IF NOT pg_catalog.pg_has_role(current_user, v_owner, 'MEMBER') THEN
+                            RAISE EXCEPTION 'direct Platform Policy % writes are forbidden', TG_TABLE_NAME
+                                USING ERRCODE = '42501';
+                        END IF;
+                    END IF;
+                    RETURN NEW;
+                END;
+                $function$;
+
+                REVOKE ALL ON FUNCTION projects_config.guard_native_acs_platform_policy_outbox_direct_insert() FROM PUBLIC;
+
+                CREATE TRIGGER native_acs_policy_outbox_guard_platform_insert
+                BEFORE INSERT ON projects_config.native_acs_policy_outbox
+                FOR EACH ROW EXECUTE FUNCTION projects_config.guard_native_acs_platform_policy_outbox_direct_insert();
+
                 CREATE OR REPLACE FUNCTION projects_config.require_native_acs_policy_head_advance()
                 RETURNS trigger
                 LANGUAGE plpgsql
@@ -98,9 +128,6 @@ namespace Agentweaver.Projects.Config.Migrations
                     p_grant_revisions bigint[],
                     p_preparation_id uuid,
                     p_expected_registry_revision bigint,
-                    p_scope_digest text,
-                    p_request_digest text,
-                    p_preparation_request_digest text,
                     p_policy_id text,
                     p_expected_revision bigint,
                     p_content_sha256 text,
@@ -136,6 +163,8 @@ namespace Agentweaver.Projects.Config.Migrations
                     v_auth_assignment_id uuid;
                     v_auth_revision bigint;
                     v_auth_result text;
+                    v_scope_digest text;
+                    v_request_digest text;
                     v_existing_idem projects_config.native_acs_policy_idempotency%ROWTYPE;
                     v_touches_skills boolean;
                     v_head_policy_id text;
@@ -143,6 +172,8 @@ namespace Agentweaver.Projects.Config.Migrations
                     v_current_sha256 text;
                     v_next_revision bigint;
                     v_prep projects_config.native_acs_policy_preparations%ROWTYPE;
+                    v_dec projects_config.project_governance_decisions%ROWTYPE;
+                    v_dec_json jsonb;
                     v_host_req projects_config.model_provider_host_requests%ROWTYPE;
                     v_provider projects_config.model_providers%ROWTYPE;
                     v_project projects_config.projects%ROWTYPE;
@@ -152,6 +183,7 @@ namespace Agentweaver.Projects.Config.Migrations
                     v_coord_gen bigint;
                     v_receipt_json text;
                     v_file_index integer;
+                    v_prep_file jsonb;
                 BEGIN
                     IF pg_catalog.current_setting('transaction_isolation') <> 'serializable' THEN
                         RAISE EXCEPTION 'guarded Platform Policy commit requires serializable isolation'
@@ -159,9 +191,6 @@ namespace Agentweaver.Projects.Config.Migrations
                     END IF;
 
                     IF p_preparation_id IS NULL
-                       OR p_scope_digest IS NULL OR p_scope_digest !~ '^[0-9a-f]{64}$'
-                       OR p_request_digest IS NULL OR p_request_digest !~ '^[0-9a-f]{64}$'
-                       OR p_preparation_request_digest IS NULL OR p_preparation_request_digest !~ '^[0-9a-f]{64}$'
                        OR p_policy_id IS NULL OR pg_catalog.btrim(p_policy_id) = ''
                        OR p_content_sha256 IS NULL OR p_content_sha256 !~ '^[0-9a-f]{64}$'
                        OR p_manifest_bytes IS NULL
@@ -200,9 +229,49 @@ namespace Agentweaver.Projects.Config.Migrations
                             USING ERRCODE = '42501';
                     END IF;
 
+                    v_scope_digest := pg_catalog.encode(
+                        pg_catalog.sha256(
+                            pg_catalog.convert_to(
+                                pg_catalog.jsonb_build_object(
+                                    'scopeType', 0,
+                                    'scopeId', 'default',
+                                    'policyId', p_policy_id,
+                                    'actorIssuer', p_issuer,
+                                    'actorId', p_actor_id,
+                                    'idempotencyKey', p_idempotency_key
+                                )::text,
+                                'UTF8'
+                            )
+                        ),
+                        'hex'
+                    );
+                    v_request_digest := pg_catalog.encode(
+                        pg_catalog.sha256(
+                            pg_catalog.convert_to(
+                                pg_catalog.jsonb_build_object(
+                                    'scopeType', 0,
+                                    'scopeId', 'default',
+                                    'policyId', p_policy_id,
+                                    'expectedRevision', p_expected_revision,
+                                    'contentSha256', p_content_sha256,
+                                    'reason', p_reason,
+                                    'correlationId', p_correlation_id,
+                                    'providerHostRequestId', p_provider_host_request_id,
+                                    'providerId', p_provider_id,
+                                    'providerRevision', p_provider_revision,
+                                    'providerHost', p_provider_host,
+                                    'providerPort', p_provider_port,
+                                    'preparationId', p_preparation_id
+                                )::text,
+                                'UTF8'
+                            )
+                        ),
+                        'hex'
+                    );
+
                     SELECT * INTO v_existing_idem
                     FROM projects_config.native_acs_policy_idempotency AS idem
-                    WHERE idem.scope_digest = p_scope_digest;
+                    WHERE idem.scope_digest = v_scope_digest;
                     IF FOUND THEN
                         IF v_existing_idem.scope_type IS DISTINCT FROM 'Platform'
                            OR v_existing_idem.scope_id IS DISTINCT FROM 'default'
@@ -210,7 +279,7 @@ namespace Agentweaver.Projects.Config.Migrations
                            OR v_existing_idem.actor_issuer IS DISTINCT FROM p_issuer
                            OR v_existing_idem.actor_id IS DISTINCT FROM p_actor_id
                            OR v_existing_idem.idempotency_key IS DISTINCT FROM p_idempotency_key
-                           OR v_existing_idem.request_digest IS DISTINCT FROM p_request_digest THEN
+                           OR v_existing_idem.request_digest IS DISTINCT FROM v_request_digest THEN
                             RAISE EXCEPTION 'The idempotency key was already used with a different native ACS policy request.'
                                 USING ERRCODE = '23505';
                         END IF;
@@ -276,11 +345,65 @@ namespace Agentweaver.Projects.Config.Migrations
                             USING ERRCODE = '42501';
                     END IF;
 
-                    IF v_prep.request_digest IS DISTINCT FROM p_preparation_request_digest
-                       OR v_prep.policy_id IS DISTINCT FROM p_policy_id
-                       OR v_prep.proposed_content_sha256 IS DISTINCT FROM p_content_sha256 THEN
+                    IF v_prep.policy_id IS DISTINCT FROM p_policy_id
+                       OR v_prep.proposed_content_sha256 IS DISTINCT FROM p_content_sha256
+                       OR v_prep.reason IS DISTINCT FROM p_reason
+                       OR v_prep.correlation_id IS DISTINCT FROM p_correlation_id
+                       OR v_prep.artifact->>'contentSha256' IS DISTINCT FROM v_prep.proposed_content_sha256
+                       OR pg_catalog.jsonb_typeof(v_prep.artifact->'manifestBytes') IS DISTINCT FROM 'array'
+                       OR p_manifest_bytes IS DISTINCT FROM (
+                           SELECT COALESCE(pg_catalog.string_agg(
+                               pg_catalog.decode(pg_catalog.lpad(pg_catalog.to_hex(elem::integer), 2, '0'), 'hex'),
+                               ''::bytea ORDER BY ord), ''::bytea)
+                           FROM pg_catalog.jsonb_array_elements_text(v_prep.artifact->'manifestBytes') WITH ORDINALITY AS t(elem, ord)
+                       )
+                       OR pg_catalog.jsonb_typeof(v_prep.artifact->'files') IS DISTINCT FROM 'array'
+                       OR pg_catalog.cardinality(p_file_paths) <> pg_catalog.jsonb_array_length(v_prep.artifact->'files') THEN
                         RAISE EXCEPTION 'The preparation request does not match the commit request.'
                             USING ERRCODE = 'PF023';
+                    END IF;
+
+                    FOR v_file_index IN 1 .. pg_catalog.cardinality(p_file_paths) LOOP
+                        v_prep_file := v_prep.artifact->'files'->(v_file_index - 1);
+                        IF p_file_paths[v_file_index] IS DISTINCT FROM (v_prep_file->>'relativePath')
+                           OR pg_catalog.jsonb_typeof(v_prep_file->'bytes') IS DISTINCT FROM 'array'
+                           OR p_file_bytes[v_file_index] IS DISTINCT FROM (
+                               SELECT COALESCE(pg_catalog.string_agg(
+                                   pg_catalog.decode(pg_catalog.lpad(pg_catalog.to_hex(elem::integer), 2, '0'), 'hex'),
+                                   ''::bytea ORDER BY ord), ''::bytea)
+                               FROM pg_catalog.jsonb_array_elements_text(v_prep_file->'bytes') WITH ORDINALITY AS t(elem, ord)
+                           ) THEN
+                            RAISE EXCEPTION 'The commit artifact files do not match the saved preparation artifact.'
+                                USING ERRCODE = 'PF023';
+                        END IF;
+                    END LOOP;
+
+                    IF v_prep.governance_decision_id IS NULL OR v_prep.governance_decision_hash IS NULL THEN
+                        RAISE EXCEPTION 'The saved preparation is missing its governance decision binding.'
+                            USING ERRCODE = 'PF023';
+                    END IF;
+
+                    SELECT * INTO v_dec
+                    FROM projects_config.project_governance_decisions AS d
+                    WHERE d.decision_id = v_prep.governance_decision_id;
+                    IF NOT FOUND OR v_dec.record_hash IS DISTINCT FROM v_prep.governance_decision_hash THEN
+                        RAISE EXCEPTION 'The saved preparation governance decision binding is invalid.'
+                            USING ERRCODE = 'PF023';
+                    END IF;
+                    v_dec_json := pg_catalog.convert_from(v_dec.canonical_record, 'UTF8')::jsonb;
+
+                    IF v_dec_json->'decision'->>'requestId' IS NULL THEN
+                        IF p_provider_host_request_id IS NOT NULL THEN
+                            RAISE EXCEPTION 'The provider host request does not match the saved request.'
+                                USING ERRCODE = 'PF025';
+                        END IF;
+                    ELSE
+                        IF p_provider_host_request_id IS NULL
+                           OR pg_catalog.replace(p_provider_host_request_id::text, '-', '') IS DISTINCT FROM (v_dec_json->'decision'->>'requestId')
+                           OR (p_provider_host || ':' || p_provider_port::text) IS DISTINCT FROM (v_dec_json->'decision'->>'selectedRule') THEN
+                            RAISE EXCEPTION 'The provider host request does not match the saved request.'
+                                USING ERRCODE = 'PF025';
+                        END IF;
                     END IF;
 
                     IF v_current_revision IS NULL THEN
@@ -349,26 +472,10 @@ namespace Agentweaver.Projects.Config.Migrations
                         END IF;
                     END IF;
 
-                    SELECT et.registry_revision
-                    INTO v_registry_revision
-                    FROM environment.platform_policy_enrolled_targets AS et
-                    WHERE et.singleton_id = true
-                    FOR SHARE;
-                    IF NOT FOUND THEN
-                        RAISE EXCEPTION 'No enrolled Platform Policy target is registered.'
-                            USING ERRCODE = 'PF028';
-                    END IF;
-
-                    IF p_expected_registry_revision IS NOT NULL
-                       AND v_registry_revision IS DISTINCT FROM p_expected_registry_revision THEN
-                        RAISE EXCEPTION 'The enrolled target registry revision has changed.'
-                            USING ERRCODE = 'PF029';
-                    END IF;
-
-                    SELECT f.freeze_id, f.source_epoch, f.coordination_generation
-                    INTO v_freeze_id, v_source_epoch, v_coord_gen
+                    SELECT f.freeze_id, f.source_epoch, f.coordination_generation, f.registry_revision
+                    INTO v_freeze_id, v_source_epoch, v_coord_gen, v_registry_revision
                     FROM environment.require_current_platform_policy_receipts(
-                        p_preparation_id, v_registry_revision, p_policy_id, v_next_revision, p_content_sha256
+                        p_preparation_id, p_expected_registry_revision, p_policy_id, v_next_revision, p_content_sha256
                     ) AS f;
                     IF NOT FOUND THEN
                         RAISE EXCEPTION 'The Platform Policy proof fence is unavailable.'
@@ -421,8 +528,8 @@ namespace Agentweaver.Projects.Config.Migrations
                         (scope_digest, scope_type, scope_id, policy_id, actor_issuer, actor_id,
                          idempotency_key, request_digest, receipt, created_at)
                     VALUES
-                        (p_scope_digest, 'Platform', 'default', p_policy_id, p_issuer, p_actor_id,
-                         p_idempotency_key, p_request_digest, v_receipt_json::jsonb, p_now);
+                        (v_scope_digest, 'Platform', 'default', p_policy_id, p_issuer, p_actor_id,
+                         p_idempotency_key, v_request_digest, v_receipt_json::jsonb, p_now);
 
                     INSERT INTO projects_config.native_acs_policy_change_audit
                         (audit_id, scope_type, scope_id, policy_id, revision, previous_revision,
@@ -472,7 +579,7 @@ namespace Agentweaver.Projects.Config.Migrations
                 REVOKE ALL ON FUNCTION projects_config.commit_guarded_platform_policy(
                     uuid, text, text, text, bigint,
                     uuid[], text[], text[], text[], bigint[],
-                    uuid, bigint, text, text, text, text, bigint, text, bytea,
+                    uuid, bigint, text, bigint, text, bytea,
                     text[], bytea[], text, text, text,
                     uuid, text, bigint, text, integer,
                     uuid, uuid, timestamptz
@@ -488,11 +595,13 @@ namespace Agentweaver.Projects.Config.Migrations
                 DROP FUNCTION IF EXISTS projects_config.commit_guarded_platform_policy(
                     uuid, text, text, text, bigint,
                     uuid[], text[], text[], text[], bigint[],
-                    uuid, bigint, text, text, text, text, bigint, text, bytea,
+                    uuid, bigint, text, bigint, text, bytea,
                     text[], bytea[], text, text, text,
                     uuid, text, bigint, text, integer,
                     uuid, uuid, timestamptz
                 );
+                DROP TRIGGER IF EXISTS native_acs_policy_outbox_guard_platform_insert ON projects_config.native_acs_policy_outbox;
+                DROP FUNCTION IF EXISTS projects_config.guard_native_acs_platform_policy_outbox_direct_insert();
                 DROP TRIGGER IF EXISTS native_acs_policy_change_audit_guard_platform_insert ON projects_config.native_acs_policy_change_audit;
                 DROP TRIGGER IF EXISTS native_acs_policy_idempotency_guard_platform_insert ON projects_config.native_acs_policy_idempotency;
                 DROP TRIGGER IF EXISTS native_acs_policy_revisions_guard_platform_insert ON projects_config.native_acs_policy_revisions;

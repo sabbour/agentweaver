@@ -39,7 +39,7 @@ export function dbMaintenanceTarget(name = 'agentweaver') {
     postgresHost: `${name}-pg.postgres.database.azure.com` });
 }
 /** The reviewed plan binds Environment, Events, Core, and Projects & Config runtime grants. */
-export const REVIEWED_PLAN_SHA256 = '63b2c9ee7e8fee9efcd4a26baf80a6355aeaf003561915a813dcee906ccac5d7';
+export const REVIEWED_PLAN_SHA256 = '2b3a725d86faa7bf0ffd042c2dff0c37771c804e32dcf9487409404b58b2ea9d';
 export const LOCK_NAME = 'p1-db-maintenance-lock';
 export const STATE_NAME = 'p1-db-maintenance-state';
 export const MIGRATION_IDENTITY = 'agentweaver-id-p1-postgres-migration';
