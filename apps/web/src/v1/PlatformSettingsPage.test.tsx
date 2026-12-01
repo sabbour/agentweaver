@@ -142,6 +142,7 @@ describe('Platform-wide provider host requests', () => {
     renderPage();
     const table = await screen.findByRole('table', { name: queueTitle });
     const [, first, second] = within(table).getAllByRole('row');
+    expect(within(first).getByRole('cell', { name: 'Pending' })).toBeTruthy();
     expect(within(first).getByRole('cell', { name: 'tenant-2' })).toBeTruthy();
     expect(within(first).getByRole('cell', { name: 'project-2' })).toBeTruthy();
     expect(within(second).getByRole('cell', { name: 'tenant-1' })).toBeTruthy();
