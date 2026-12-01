@@ -79,7 +79,7 @@ spec:
             - name: EventsAndSessions__Migration__RuntimeRole
               value: "agentweaver-id-events-and-sessions"
             - name: EventsAndSessions__Migration__PlanSha256
-              value: "3e2a9ed934d71619901b3d5c802d1976d5f4f9802b3f178ca7a94295f8ad0bc0"
+              value: "63b2c9ee7e8fee9efcd4a26baf80a6355aeaf003561915a813dcee906ccac5d7"
           volumeMounts:
             - name: tmp
               mountPath: /tmp

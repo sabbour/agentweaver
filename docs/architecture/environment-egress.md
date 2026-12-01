@@ -190,10 +190,14 @@ worker calls the reader and writer over mutual TLS using two private calls
 default-deny witness (`podSelector: {}`, explicit `Egress` in `policyTypes`, and
 no egress allow rules) without subtracting unaccepted Cilium denies. Reserved
 writes and abort-handoff markers use `PlatformPolicyDocumentGuard` to preserve
-metadata outside the render, and cross-schema `SECURITY DEFINER` routines
-(`environment.require_current_platform_policy_receipts` and
+metadata outside the render. Cross-schema `SECURITY DEFINER` routines
+(`environment.require_current_platform_policy_receipts` and owner-only
 `environment.retire_platform_policy_claims_on_commit`) fence and retire active
-claims atomically with a guarded Projects commit.
+claims atomically when invoked by the narrow `SECURITY DEFINER` owner commit
+operation `projects_config.commit_guarded_platform_policy`. Database triggers
+reject direct runtime writes to protected Platform Policy heads, revisions,
+audit, idempotency receipts, and freeze `Committed` transitions while
+preserving Project Policy writes and freeze aborts.
 
 ```mermaid
 sequenceDiagram
