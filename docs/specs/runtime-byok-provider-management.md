@@ -155,11 +155,12 @@ separate from Project commands and their tokens.
 
 ### Egress scope
 
-`agentweaver platform egress provider-requests list` reads pending requests.
-Add an administrator command to approve a saved request using the canonical
-Policy write operation and its expected revision. Bind approval to the
-requested host and port. Leave provider save and approval as distinct
-operations so a failed approval does not lose the saved provider.
+`agentweaver platform egress provider-requests list` reads pending requests and
+their owner approval state. The administrator `approve` command uses the
+canonical Policy write operation at the expected revision. It binds approval to
+the saved request, provider revision, host, and port. Provider save and approval
+remain distinct operations so a failed approval does not lose the saved
+provider.
 
 Report the owner result: pending, accepted, enforced, failed or unavailable.
 For an uncertain write, read back its result; replay through the owner

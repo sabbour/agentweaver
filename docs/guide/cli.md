@@ -730,7 +730,7 @@ A selection is good for one read only. Each new command opens a new approval.
 
 Exit codes are `0` for success, `1` for a failure, and `130` for cancellation.
 
-## List pending provider host requests
+## List and approve provider host requests
 
 Use `platform egress provider-requests list` to read one page of pending
 model-provider host requests that Environment received across tenants. Clear
@@ -751,10 +751,30 @@ paging until `nextCursor` is `null`. If the server rejects the cursor, rerun
 without `--cursor` to start from the first page.
 
 The command prints one JSON object with `requests` and `nextCursor`. Each item
-in `requests` contains `host`, `port`, `scope`, `tenantId`, `projectId`,
-`providerId`, `providerRevision`, and `requestedAt`. It lists only pending
-provider host requests; it does not list non-provider requests, approvals, or
-enforcement status.
+contains `requestId`, `host`, `port`, `scope`, `tenantId`, `projectId`,
+`providerId`, `providerRevision`, `requestedAt`, and `approvalStatus`.
+Platform requests can also contain `preparationId` and `policyRevision`.
+`approvalStatus` reports the owner state as `pending`, `accepted`, `enforced`,
+`failed`, or `unavailable`. Delivery and Policy preparation do not mean that
+the host is enforced.
+
+Approve one request as a platform administrator:
+
+```text
+agentweaver platform egress provider-requests approve <requestId> --provider-id <id> --provider-revision <revision> --host <host> --port 443 --expected-policy-revision <revision> --operation-id <guid> [target options]
+```
+
+Copy the provider and destination values from `list`. The command reads the
+exact current Platform Policy, adds only that host and port, and sends the
+request-bound Policy preparation and commit. A stale Policy revision or changed
+provider request stops before a Policy change.
+
+Keep `--operation-id` when you retry the command after a lost response. The
+CLI creates one stable preparation request and a separate stable commit
+request from that ID. A retry returns the original owner result instead of
+creating a second Policy change. If the command reports `accepted`, the owner
+recorded the Policy revision. It reports `enforced` only after owner
+enforcement evidence exists.
 
 ## Manage platform BYOK provider drafts
 

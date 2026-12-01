@@ -88,8 +88,11 @@ public sealed class ProviderHostRequestCommandTests
 
         var first = requests[0]!.AsObject();
         Assert.Equal(
-            ["host", "port", "projectId", "providerId", "providerRevision", "requestedAt", "scope", "tenantId"],
+            ["approvalStatus", "host", "port", "projectId", "providerId", "providerRevision",
+                "requestId", "requestedAt", "scope", "tenantId"],
             first.Select(pair => pair.Key).Order(StringComparer.Ordinal));
+        Assert.Equal("22222222-2222-2222-2222-222222222222", first["requestId"]!.GetValue<string>());
+        Assert.Equal("pending", first["approvalStatus"]!.GetValue<string>());
         Assert.Equal("api.openai.com", first["host"]!.GetValue<string>());
         Assert.Equal(443, first["port"]!.GetValue<int>());
         Assert.Equal("platform", first["scope"]!.GetValue<string>());
@@ -106,7 +109,6 @@ public sealed class ProviderHostRequestCommandTests
         Assert.Equal("proj-9", second["projectId"]!.GetValue<string>());
 
         Assert.DoesNotContain("11111111-1111-1111-1111-111111111111", fixture.Output.ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain("22222222-2222-2222-2222-222222222222", fixture.Output.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("user-1", fixture.Output.ToString(), StringComparison.Ordinal);
 
         var listCall = Assert.Single(fixture.Calls);

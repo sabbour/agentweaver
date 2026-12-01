@@ -594,6 +594,10 @@ public static class CliApplication
               [--scope projects.admin] [target options without project/run binding]
           agentweaver platform egress provider-requests list [--limit <1-100>] [--cursor <cursor>]
               [target options without project/run binding]
+          agentweaver platform egress provider-requests approve <requestId>
+              --provider-id <id> --provider-revision <revision> --host <host> --port <1-65535>
+              --expected-policy-revision <revision> --operation-id <guid>
+              [target options without project/run binding]
           agentweaver platform byok list [target options]
           agentweaver platform byok show <providerId> [--credential-status | --operation-id <uuid>] [target options]
           agentweaver platform byok add --name <name> --type <openai|azure|anthropic>
