@@ -635,7 +635,7 @@ public static class GatewayRouteCatalog
             maximumResponseBytes: NativeAcsPolicyMaximumHttpBytes, excludeFromMcp: true);
         Add("GET", GatewayOwner.Projects, "/policies/platform/decisions", "/api/policies/platform/decisions",
             "listPlatformGovernanceDecisions", "List Platform governance decision history",
-            ["resourceType", "resourceId", "pageSize", "beforeSequence"],
+            ["resourceType", "resourceId", "pageSize", "beforeSequence", "requestId", "preparationId"],
             forwardTenantSelector: true, exposedResponseHeaders: ["Cache-Control"],
             maximumResponseBytes: NativeAcsPolicyMaximumHttpBytes, excludeFromMcp: true);
         Add("GET", GatewayOwner.Projects, "/policies/platform/revisions", "/api/policies/platform/revisions",

@@ -94,9 +94,10 @@ public sealed partial class ModelProviderDraftService
             };
             db.ModelProviderDrafts.Add(head);
             db.ModelProviderDraftRevisions.Add(revision);
-            db.ModelProviderHostRequests.Add(CreateHostRequestRecord(
+            var hostRequest = CreateHostRequestRecord(
                 tenantId, scope, projectId, providerId, 1,
-                configurationHash, request.OperationId, caller.ActorId, host, now));
+                configurationHash, request.OperationId, caller.ActorId, host, now);
+            db.ModelProviderHostRequests.Add(hostRequest);
             if (reference is not null)
                 db.ModelProviderReferenceReservations.Add(new ModelProviderReferenceReservationRecord
                 {
@@ -109,7 +110,8 @@ public sealed partial class ModelProviderDraftService
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             DetachTrackedProvider(providerId);
             return ToDraft(ModelProviderDraftState.Draft, revision, reference,
-                new ModelProviderEgressStatus(host, PlatformEgressHostValidator.HttpsPort, null, false, "pending"));
+                new ModelProviderEgressStatus(host, PlatformEgressHostValidator.HttpsPort, null, false, "pending",
+                    RequestId: hostRequest.RequestId));
         }
         catch (Exception exception) when (reference is not null &&
             GetPostgresException(exception) is { SqlState: PostgresErrorCodes.CheckViolation,

@@ -419,6 +419,15 @@ internal sealed class ProjectGovernanceDecisionStore(
         return sequence;
     }
 
+    internal static Guid? ParseOptionalGuidFilter(string? value)
+    {
+        if (value is null)
+            return null;
+        if (!Guid.TryParseExact(value, "D", out var parsed) || parsed == Guid.Empty)
+            throw HistoryRequestInvalid();
+        return parsed;
+    }
+
     internal async Task<ProjectGovernanceDecisionHistoryPage> ReadHistoryAsync(
         NativeAcsPolicyScopeType scopeType,
         string scopeId,
@@ -426,7 +435,9 @@ internal sealed class ProjectGovernanceDecisionStore(
         string resourceId,
         int pageSize,
         long? beforeSequence,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? requestId = null,
+        Guid? preparationId = null)
     {
         if (!Enum.IsDefined(scopeType) ||
             string.IsNullOrWhiteSpace(scopeId) || scopeId.Length > 256 ||
@@ -435,7 +446,8 @@ internal sealed class ProjectGovernanceDecisionStore(
             throw HistoryRequestInvalid();
         resourceType = ParseRequiredResourceFilter(resourceType, 64);
         resourceId = ParseRequiredResourceFilter(resourceId, 256);
-        if (pageSize is < 1 or > 100 || beforeSequence is <= 0)
+        if (pageSize is < 1 or > 100 || beforeSequence is <= 0 ||
+            requestId == Guid.Empty || preparationId == Guid.Empty)
             throw HistoryRequestInvalid();
 
         if (beforeSequence == 1)
@@ -447,25 +459,24 @@ internal sealed class ProjectGovernanceDecisionStore(
         try
         {
             var connection = (NpgsqlConnection)db.Database.GetDbConnection();
-            var sql = beforeSequence.HasValue
-                ? """
+            var filterByAttempt = requestId.HasValue || preparationId.HasValue;
+            var sql = """
                   SELECT sequence, decision_id, previous_hash, record_hash, recorded_at, canonical_record
                   FROM projects_config.project_governance_decisions
                   WHERE scope_type = @scope_type
                     AND scope_id = @scope_id
                     AND resource_type = @resource_type
                     AND resource_id = @resource_id
-                    AND sequence < @before_sequence
-                  ORDER BY sequence DESC
-                  LIMIT @limit
-                  """
-                : """
-                  SELECT sequence, decision_id, previous_hash, record_hash, recorded_at, canonical_record
-                  FROM projects_config.project_governance_decisions
-                  WHERE scope_type = @scope_type
-                    AND scope_id = @scope_id
-                    AND resource_type = @resource_type
-                    AND resource_id = @resource_id
+                """
+                + (beforeSequence.HasValue ? "\n  AND sequence < @before_sequence" : string.Empty)
+                + (requestId.HasValue
+                    ? "\n  AND (pg_catalog.convert_from(canonical_record, 'UTF8')::jsonb->'decision'->>'requestId') = @request_id"
+                    : string.Empty)
+                + (preparationId.HasValue
+                    ? "\n  AND (pg_catalog.convert_from(canonical_record, 'UTF8')::jsonb->'decision'->>'ownerReceiptId') = @preparation_id"
+                    : string.Empty)
+                + """
+
                   ORDER BY sequence DESC
                   LIMIT @limit
                   """;
@@ -477,6 +488,10 @@ internal sealed class ProjectGovernanceDecisionStore(
             command.Parameters.AddWithValue("resource_id", resourceId);
             if (beforeSequence.HasValue)
                 command.Parameters.Add("before_sequence", NpgsqlDbType.Bigint).Value = beforeSequence.Value;
+            if (requestId.HasValue)
+                command.Parameters.AddWithValue("request_id", NpgsqlDbType.Text, requestId.Value.ToString("N"));
+            if (preparationId.HasValue)
+                command.Parameters.AddWithValue("preparation_id", NpgsqlDbType.Text, preparationId.Value.ToString("N"));
             command.Parameters.Add("limit", NpgsqlDbType.Integer).Value = checked(pageSize + 1);
 
             var items = ImmutableArray.CreateBuilder<ProjectGovernanceDecisionHistoryItem>(pageSize);
@@ -520,9 +535,18 @@ internal sealed class ProjectGovernanceDecisionStore(
                         StringComparison.Ordinal))
                     throw CorruptRecord();
 
+                if (requestId.HasValue &&
+                    !string.Equals(record.Decision.RequestId, requestId.Value.ToString("N"), StringComparison.Ordinal))
+                    throw CorruptRecord();
+                if (preparationId.HasValue &&
+                    !string.Equals(record.Decision.OwnerReceiptId, preparationId.Value.ToString("N"), StringComparison.Ordinal))
+                    throw CorruptRecord();
+
                 if (previousInPage is not null &&
-                    (previousInPage.Sequence != sequence + 1 ||
-                     !string.Equals(previousInPage.PreviousHash, recordHash, StringComparison.Ordinal)))
+                    (filterByAttempt
+                        ? previousInPage.Sequence <= sequence
+                        : (previousInPage.Sequence != sequence + 1 ||
+                           !string.Equals(previousInPage.PreviousHash, recordHash, StringComparison.Ordinal))))
                     throw CorruptRecord();
 
                 var item = new ProjectGovernanceDecisionHistoryItem(

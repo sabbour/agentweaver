@@ -2562,6 +2562,7 @@ public sealed partial class ProjectsConfigPostgresTests
                     services.AddScoped<ProjectAuthorizationOwner>();
                     services.AddScoped<ProjectsConfigService>();
                     services.AddScoped<NativeAcsPolicyStore>();
+                    services.AddScoped<ProjectGovernanceDecisionStore>();
                     services.ConfigureHttpJsonOptions(options =>
                         options.SerializerOptions.Converters.Add(
                             new JsonStringEnumConverter(JsonNamingPolicy.CamelCase)));
