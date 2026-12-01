@@ -617,6 +617,10 @@ internal static class ProviderHostRequestProofEndpoints
                 .ToDictionaryAsync(item => item.RequestId, cancellationToken)
                 .ConfigureAwait(false);
 
+            var approvalStatuses = await NativeAcsPolicyStore
+                .ReadProviderHostRequestApprovalStatusesAsync(db, requestIds, cancellationToken)
+                .ConfigureAwait(false);
+
             var results = query.Items.Select(item =>
             {
                 if (!rows.TryGetValue(item.RequestId, out var row))
@@ -636,7 +640,13 @@ internal static class ProviderHostRequestProofEndpoints
                     (item.Scope == ModelProviderBindingScope.Platform ||
                      (row.ProjectState == ProjectLifecycleState.Active &&
                       string.Equals(row.ProjectTenantId, item.TenantId, StringComparison.Ordinal)));
-                return new ProviderHostRequestProofResult(item.RequestId, isCurrent);
+                approvalStatuses.TryGetValue(item.RequestId, out var approval);
+                return new ProviderHostRequestProofResult(
+                    item.RequestId,
+                    isCurrent,
+                    isCurrent ? approval?.ApprovalStatus : null,
+                    isCurrent ? approval?.PreparationId : null,
+                    isCurrent ? approval?.PolicyRevision : null);
             }).ToImmutableArray();
 
             return Results.Ok(new ProviderHostRequestProofResponse(results));

@@ -513,7 +513,8 @@ internal static class ByokDraftCommands
                     "configurationHash", "rate_card_id", "rate_card_version",
                     "has_api_key", "is_active", "hasCredential"]),
             "ModelProviderEgressStatus" => new(
-                ["host", "port", "destinationState", "canApprove", "deliveryStatus"],
+                ["host", "port", "destinationState", "canApprove", "deliveryStatus",
+                    "requestId", "approvalStatus", "preparationId", "policyRevision"],
                 ["host", "port", "destinationState", "canApprove", "deliveryStatus"]),
             "ModelProviderDraftPage" => new(
                 ["switchMode", "activeProviderId", "settingsRevision", "providers", "nextAfterProviderId"],
@@ -707,6 +708,14 @@ internal static class ByokDraftCommands
                 RequireNullableType(properties, "destinationState", "string");
                 RequireType(properties, "canApprove", "boolean");
                 RequireType(properties, "deliveryStatus", "string");
+                if (properties.ContainsKey("requestId"))
+                    RequireNullableType(properties, "requestId", "string");
+                if (properties.ContainsKey("approvalStatus"))
+                    RequireNullableType(properties, "approvalStatus", "string");
+                if (properties.ContainsKey("preparationId"))
+                    RequireNullableType(properties, "preparationId", "string");
+                if (properties.ContainsKey("policyRevision"))
+                    RequireNullableType(properties, "policyRevision", "integer");
                 break;
             case "ModelProviderDraftPage":
                 RequireNullableType(properties, "switchMode", "string");

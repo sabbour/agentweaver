@@ -284,6 +284,7 @@ public sealed partial class ModelProviderDraftService
         var nextRevision = request.ExpectedRevision + 1;
         var host = DeriveHost(metadata.BaseUrl);
         ModelProviderDraftRevisionRecord? revisionRecord = null;
+        ModelProviderHostRequestRecord? hostRequest = null;
 
         try
         {
@@ -403,9 +404,10 @@ public sealed partial class ModelProviderDraftService
                 throw ModelProviderDraftException.Conflict();
 
             db.ModelProviderDraftRevisions.Add(revisionRecord);
-            db.ModelProviderHostRequests.Add(CreateHostRequestRecord(
+            hostRequest = CreateHostRequestRecord(
                 tenantId, scope, projectId, providerId, nextRevision,
-                configurationHash, request.OperationId, caller.ActorId, host, now));
+                configurationHash, request.OperationId, caller.ActorId, host, now);
+            db.ModelProviderHostRequests.Add(hostRequest);
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -438,7 +440,8 @@ public sealed partial class ModelProviderDraftService
         DetachTrackedProvider(providerId);
         return ToDraft(ModelProviderDraftState.Draft, revisionRecord!,
             await ReadReferenceAsync(providerId, cancellationToken).ConfigureAwait(false),
-            new ModelProviderEgressStatus(host, PlatformEgressHostValidator.HttpsPort, null, false, "pending"));
+            new ModelProviderEgressStatus(host, PlatformEgressHostValidator.HttpsPort, null, false, "pending",
+                RequestId: hostRequest?.RequestId));
     }
 
     internal Task<ModelProviderCredentialPublicationReceipt> PublishCredentialAsync(
@@ -770,6 +773,12 @@ public sealed partial class ModelProviderDraftService
             return drafts;
         }
         var byKey = requests.ToDictionary(r => (r.ProviderId, r.ProviderRevision));
+        var approvalStatuses = await NativeAcsPolicyStore
+            .ReadProviderHostRequestApprovalStatusesAsync(
+                db,
+                requests.Select(r => r.RequestId).Distinct().ToArray(),
+                cancellationToken)
+            .ConfigureAwait(false);
 
         var deliveredIds = drafts
             .Select(d => byKey.TryGetValue((d.Binding.ProviderId, d.Binding.ProviderRevision), out var r) &&
@@ -807,15 +816,24 @@ public sealed partial class ModelProviderDraftService
                 return draft with
                 {
                     Egress = new ModelProviderEgressStatus(
-                        host, PlatformEgressHostValidator.HttpsPort, null, false, "unavailable")
+                        host, PlatformEgressHostValidator.HttpsPort, null, false, "unavailable",
+                        ApprovalStatus: "unavailable")
                 };
+
+            approvalStatuses.TryGetValue(req.RequestId, out var approval);
+            var approvalStatus = approval?.ApprovalStatus;
+            var isPlatform = draft.Binding.Scope == ModelProviderBindingScope.Platform;
+            var preparationId = isPlatform ? approval?.PreparationId : null;
+            var policyRevision = isPlatform ? approval?.PolicyRevision : null;
 
             var egress = req.DeliveryState switch
             {
                 ModelProviderHostRequestDeliveryState.Pending =>
-                    new ModelProviderEgressStatus(host, req.Port, null, false, "pending"),
+                    new ModelProviderEgressStatus(host, req.Port, null, false, "pending",
+                        req.RequestId, approvalStatus, preparationId, policyRevision),
                 ModelProviderHostRequestDeliveryState.Failed =>
-                    new ModelProviderEgressStatus(host, req.Port, null, false, "failed"),
+                    new ModelProviderEgressStatus(host, req.Port, null, false, "failed",
+                        req.RequestId, approvalStatus, preparationId, policyRevision),
                 ModelProviderHostRequestDeliveryState.Delivered =>
                     environmentStatuses is not null &&
                     environmentStatuses.TryGetValue(req.RequestId, out var status) &&
@@ -824,9 +842,12 @@ public sealed partial class ModelProviderDraftService
                         ? new ModelProviderEgressStatus(
                             req.Host, req.Port,
                             JsonNamingPolicy.CamelCase.ConvertName(status.DestinationState.ToString()),
-                            false, "delivered")
-                        : new ModelProviderEgressStatus(host, req.Port, null, false, "unavailable"),
-                _ => new ModelProviderEgressStatus(host, req.Port, null, false, "unavailable"),
+                            false, "delivered",
+                            req.RequestId, approvalStatus, preparationId, policyRevision)
+                        : new ModelProviderEgressStatus(host, req.Port, null, false, "unavailable",
+                            req.RequestId, approvalStatus, preparationId, policyRevision),
+                _ => new ModelProviderEgressStatus(host, req.Port, null, false, "unavailable",
+                    req.RequestId, approvalStatus, preparationId, policyRevision),
             };
             return draft with { Egress = egress };
         }).ToArray();

@@ -164,6 +164,24 @@ public sealed class ProviderHostRequestPostgresTests(EnvironmentPostgresFixture 
                 break;
         }
         Assert.True(seenPage2);
+
+        var prepId = Guid.NewGuid();
+        proofClient.SetCurrent(seeded[0].RequestId, true, "accepted", prepId, 2);
+        proofClient.SetCurrent(seeded[1].RequestId, true, "pending", Guid.NewGuid(), null);
+        proofClient.SetCurrent(seeded[2].RequestId, true, null, null, null);
+        var projectedPage = await store.ListRequestedDestinationsAsync(10, null, CancellationToken.None);
+        var first = Assert.Single(projectedPage.Destinations, d => d.RequestId == seeded[0].RequestId);
+        Assert.Equal("accepted", first.ApprovalStatus);
+        Assert.Equal(prepId, first.PreparationId);
+        Assert.Equal(2, first.PolicyRevision);
+        var second = Assert.Single(projectedPage.Destinations, d => d.RequestId == seeded[1].RequestId);
+        Assert.Equal("pending", second.ApprovalStatus);
+        Assert.NotNull(second.PreparationId);
+        Assert.Null(second.PolicyRevision);
+        var third = Assert.Single(projectedPage.Destinations, d => d.RequestId == seeded[2].RequestId);
+        Assert.Null(third.ApprovalStatus);
+        Assert.Null(third.PreparationId);
+        Assert.Null(third.PolicyRevision);
     }
 
     private static async Task<IHost> StartTestServerAsync(
@@ -206,22 +224,31 @@ public sealed class ProviderHostRequestPostgresTests(EnvironmentPostgresFixture 
 
     private sealed class FakeProofClient : IProjectsHostRequestProofClient
     {
-        private readonly Dictionary<Guid, bool> map = new();
-        public bool Unavailable { get; set; }
+        public void SetCurrent(
+            Guid requestId,
+            bool isCurrent,
+            string? approvalStatus = null,
+            Guid? preparationId = null,
+            long? policyRevision = null) =>
+            map[requestId] = new ProviderHostRequestProofResult(
+                requestId, isCurrent, approvalStatus, preparationId, policyRevision);
 
-        public void SetCurrent(Guid requestId, bool isCurrent) => map[requestId] = isCurrent;
-
-        public Task<IReadOnlyDictionary<Guid, bool>?> VerifyCurrentAsync(
+        public Task<IReadOnlyDictionary<Guid, ProviderHostRequestProofResult>?> VerifyCurrentAsync(
             IReadOnlyList<ProviderHostRequestProofItem> items,
             CancellationToken cancellationToken)
         {
             if (Unavailable)
-                return Task.FromResult<IReadOnlyDictionary<Guid, bool>?>(null);
-            IReadOnlyDictionary<Guid, bool> result = items.ToDictionary(
+                return Task.FromResult<IReadOnlyDictionary<Guid, ProviderHostRequestProofResult>?>(null);
+            IReadOnlyDictionary<Guid, ProviderHostRequestProofResult> result = items.ToDictionary(
                 item => item.RequestId,
-                item => map.TryGetValue(item.RequestId, out var current) && current);
-            return Task.FromResult<IReadOnlyDictionary<Guid, bool>?>(result);
+                item => map.TryGetValue(item.RequestId, out var entry)
+                    ? entry
+                    : new ProviderHostRequestProofResult(item.RequestId, false));
+            return Task.FromResult<IReadOnlyDictionary<Guid, ProviderHostRequestProofResult>?>(result);
         }
+
+        private readonly Dictionary<Guid, ProviderHostRequestProofResult> map = new();
+        public bool Unavailable { get; set; }
     }
 
     private sealed class FakeProjectsConfigClient : IProjectsConfigClient

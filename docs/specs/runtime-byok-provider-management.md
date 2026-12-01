@@ -117,15 +117,16 @@ queue show `Approval status unavailable` instead of an approval result.
 The client does not show `Accepted` or `Enforced` from a provider save, a
 queue entry, or a Policy draft.
 
-The canonical Platform Policy writer (`PUT /api/policies/platform/`) accepts an
+The canonical Platform Policy writer (`PUT /api/policies/platform/`, published in Gateway OpenAPI as `PlatformNativeAcsPolicyWriteRequest`) accepts an
 optional `providerHostRequest` binding (`requestId`, `providerId`,
-`providerRevision`, `host`, `port`) and stores a `Pending` preparation after
+`providerRevision`, `host`, `port`) and optional `preparationId`, while Project Policy (`NativeAcsPolicyWriteRequest`) rejects both. Preparing stores a `Pending` preparation after
 verifying current platform administrator authority, an existing Platform Policy
 network baseline, the delivered provider host request, the current provider
 revision, the expected Policy revision, and preserved other Policy rules. Exact
 authorized retries return the original preparation receipt after checking current
-authority and the operation digest. Guarded head-advancing commit and
-target-receipt enforcement remain separate follow-on work.
+authority and the operation digest. Continuing a saved preparation with its `preparationId` and a separate, stable `idempotencyKey` returns the `NativeAcsPolicyWriteReceipt` after a guarded commit.
+
+Authorized provider reads (`GET /api/v1/platform/byok-providers`, `GET /api/v1/projects/{projectId}/byok-providers`) and platform queue reads (`GET /api/v1/platform/egress/destinations`) read approval status for the exact saved `requestId` from saved preparations (`pending`) and matching committed Policy revisions (`accepted`), keeping recorded delivery failures (`deliveryStatus: "failed"`) separate and reporting `approvalStatus: "unavailable"` when the owner cannot read approval evidence. A later `Pending` preparation for the same `requestId` does not hide an earlier `Accepted` commit or supply its evidence. Project reads include `requestId` and `approvalStatus` and omit `preparationId` and `policyRevision`. Platform administrators can read back exact attempt and commit records by `requestId` and `preparationId` through `GET /api/v1/policies/platform/decisions`. Target-receipt enforcement (`enforced`) remains under #2659.
 
 **Acceptance:** A project owner can see their request and cannot approve
 platform access. An administrator approves the exact request. A stale

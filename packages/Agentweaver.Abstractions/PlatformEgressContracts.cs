@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace Agentweaver.Abstractions;
 
@@ -404,7 +405,11 @@ public sealed record ModelProviderEgressStatus(
     int Port,
     string? DestinationState,
     bool CanApprove,
-    string DeliveryStatus);
+    string DeliveryStatus,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? RequestId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ApprovalStatus = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? PreparationId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? PolicyRevision = null);
 
 /// <summary>Immutable host-request dispatch sent from Projects to Environment.</summary>
 public sealed record ProviderHostRequestDispatch(
@@ -465,7 +470,12 @@ public sealed record ProviderHostRequestProofItem(
 public sealed record ProviderHostRequestProofQuery(ImmutableArray<ProviderHostRequestProofItem> Items);
 
 /// <summary>Exact current-scope proof result for one Environment host-request receipt.</summary>
-public sealed record ProviderHostRequestProofResult(Guid RequestId, bool IsCurrent);
+public sealed record ProviderHostRequestProofResult(
+    Guid RequestId,
+    bool IsCurrent,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ApprovalStatus = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? PreparationId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? PolicyRevision = null);
 
 /// <summary>Batch current-scope proof response from Projects to Environment.</summary>
 public sealed record ProviderHostRequestProofResponse(ImmutableArray<ProviderHostRequestProofResult> Results);
@@ -484,7 +494,10 @@ public sealed record PlatformEgressDestinationSummary(
     string ProviderId,
     long ProviderRevision,
     string RequestedBy,
-    DateTimeOffset RequestedAt);
+    DateTimeOffset RequestedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ApprovalStatus = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? PreparationId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? PolicyRevision = null);
 
 /// <summary>Paged list of current Requested egress destinations.</summary>
 public sealed record PlatformEgressDestinationPage(

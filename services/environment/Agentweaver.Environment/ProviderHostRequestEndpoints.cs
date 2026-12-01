@@ -18,7 +18,7 @@ namespace Agentweaver.Environment;
 
 internal interface IProjectsHostRequestProofClient
 {
-    Task<IReadOnlyDictionary<Guid, bool>?> VerifyCurrentAsync(
+    Task<IReadOnlyDictionary<Guid, ProviderHostRequestProofResult>?> VerifyCurrentAsync(
         IReadOnlyList<ProviderHostRequestProofItem> items,
         CancellationToken cancellationToken);
 }
@@ -37,12 +37,12 @@ internal sealed class HttpProjectsHostRequestProofClient(
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
     };
 
-    public async Task<IReadOnlyDictionary<Guid, bool>?> VerifyCurrentAsync(
+    public async Task<IReadOnlyDictionary<Guid, ProviderHostRequestProofResult>?> VerifyCurrentAsync(
         IReadOnlyList<ProviderHostRequestProofItem> items,
         CancellationToken cancellationToken)
     {
         if (items.Count == 0)
-            return new Dictionary<Guid, bool>();
+            return new Dictionary<Guid, ProviderHostRequestProofResult>();
 
         try
         {
@@ -68,7 +68,7 @@ internal sealed class HttpProjectsHostRequestProofClient(
                 .ConfigureAwait(false);
             if (payload is null || payload.Results.IsDefault)
                 return null;
-            return payload.Results.ToDictionary(item => item.RequestId, item => item.IsCurrent);
+            return payload.Results.ToDictionary(item => item.RequestId);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -83,10 +83,10 @@ internal sealed class HttpProjectsHostRequestProofClient(
 
 internal sealed class UnavailableProjectsHostRequestProofClient : IProjectsHostRequestProofClient
 {
-    public Task<IReadOnlyDictionary<Guid, bool>?> VerifyCurrentAsync(
+    public Task<IReadOnlyDictionary<Guid, ProviderHostRequestProofResult>?> VerifyCurrentAsync(
         IReadOnlyList<ProviderHostRequestProofItem> items,
         CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyDictionary<Guid, bool>?>(null);
+        Task.FromResult<IReadOnlyDictionary<Guid, ProviderHostRequestProofResult>?>(null);
 }
 
 internal sealed class ProviderHostRequestValidationException(string code, string message) : Exception(message)
@@ -273,21 +273,25 @@ internal sealed class ProviderHostRequestStore(
             throw new ProviderHostRequestProofUnavailableException();
 
         var current = examined
-            .Where(receipt => proof.TryGetValue(receipt.RequestId, out var isCurrent) && isCurrent)
-            .Select(receipt => new PlatformEgressDestinationSummary(
-                receipt.DestinationId,
-                receipt.RequestId,
-                receipt.Host,
-                receipt.Port,
+            .Select(receipt => (Receipt: receipt, Proof: proof.TryGetValue(receipt.RequestId, out var proofResult) ? proofResult : null))
+            .Where(item => item.Proof is { IsCurrent: true })
+            .Select(item => new PlatformEgressDestinationSummary(
+                item.Receipt.DestinationId,
+                item.Receipt.RequestId,
+                item.Receipt.Host,
+                item.Receipt.Port,
                 PlatformEgressDestinationState.Requested,
                 PlatformEgressDestinationOrigin.ModelProvider,
-                receipt.Scope,
-                receipt.ProjectId,
-                receipt.TenantId,
-                receipt.ProviderId,
-                receipt.ProviderRevision,
-                receipt.ActorId,
-                receipt.CreatedAt))
+                item.Receipt.Scope,
+                item.Receipt.ProjectId,
+                item.Receipt.TenantId,
+                item.Receipt.ProviderId,
+                item.Receipt.ProviderRevision,
+                item.Receipt.ActorId,
+                item.Receipt.CreatedAt,
+                item.Proof!.ApprovalStatus,
+                item.Proof.PreparationId,
+                item.Proof.PolicyRevision))
             .ToArray();
 
         var nextCursor = hasMore

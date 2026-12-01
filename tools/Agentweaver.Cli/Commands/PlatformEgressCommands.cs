@@ -21,6 +21,10 @@ internal static class PlatformEgressCommands
         "destinationId", "requestId", "host", "port", "state", "origin", "scope",
         "projectId", "tenantId", "providerId", "providerRevision", "requestedBy", "requestedAt",
     ];
+    private static readonly HashSet<string> OptionalRowKeys = new(StringComparer.Ordinal)
+    {
+        "approvalStatus", "preparationId", "policyRevision",
+    };
     private static readonly JsonSerializerOptions OutputJson = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
@@ -169,7 +173,7 @@ internal static class PlatformEgressCommands
         foreach (var node in destinations)
         {
             if (node is not JsonObject row ||
-                !HasExactKeys(row, RowKeys) ||
+                !HasAllowedRowKeys(row) ||
                 !NonEmptyUuid(row["destinationId"]) ||
                 !NonEmptyUuid(row["requestId"]) ||
                 !NonEmptyBoundedString(row["host"], 253, out var host) ||
@@ -215,6 +219,10 @@ internal static class PlatformEgressCommands
 
     private static bool HasExactKeys(JsonObject node, string[] expected) =>
         node.Count == expected.Length && expected.All(node.ContainsKey);
+
+    private static bool HasAllowedRowKeys(JsonObject node) =>
+        RowKeys.All(node.ContainsKey) &&
+        node.Select(kvp => kvp.Key).All(key => RowKeys.Contains(key) || OptionalRowKeys.Contains(key));
 
     private static string? String(JsonObject node, string name) =>
         node[name] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
