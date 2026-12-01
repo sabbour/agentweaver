@@ -261,7 +261,7 @@ internal async Task<ModelProviderCredentialCancelResponse> DrainCredentialClaimA
         request.CredentialOperationId == Guid.Empty ||
         request.CredentialSlotId == Guid.Empty ||
         request.ExpectedCredentialRevision < 0 ||
-        string.IsNullOrWhiteSpace(request.TenantId) ||
+        (request.PreflightId is null && string.IsNullOrWhiteSpace(request.TenantId)) ||
         string.IsNullOrWhiteSpace(request.RemovalTenantId))
         throw new ModelProviderRemovalException("model_provider_removal_invalid_request", 400);
     await using var transaction = await db.Database
@@ -282,13 +282,57 @@ internal async Task<ModelProviderCredentialCancelResponse> DrainCredentialClaimA
     var existing = await db.ModelProviderCredentialOperations.AsNoTracking()
         .SingleOrDefaultAsync(item => item.OperationId == request.CredentialOperationId, cancellationToken)
         .ConfigureAwait(false);
+    ModelProviderCredentialPreflightRecord? matchingPreflight = null;
+    if (request.PreflightId is { } preflightId)
+    {
+        matchingPreflight = await db.ModelProviderCredentialPreflights.AsNoTracking()
+            .SingleOrDefaultAsync(item => item.PreflightId == preflightId, cancellationToken)
+            .ConfigureAwait(false);
+        if (matchingPreflight is null ||
+            matchingPreflight.OperationId != request.CredentialOperationId ||
+            matchingPreflight.Scope != request.Scope ||
+            matchingPreflight.ProjectId != request.ProjectId ||
+            matchingPreflight.ProviderId != request.ProviderId ||
+            matchingPreflight.Issuer != request.Issuer ||
+            matchingPreflight.ActorId != request.ActorId ||
+            (request.PreflightMode is not null && matchingPreflight.Mode != request.PreflightMode) ||
+            (request.TenantId is not null && matchingPreflight.TenantId != request.TenantId))
+            throw new ModelProviderRemovalException("model_provider_credential_claim_unresolved", 409);
+    }
+    else if (string.IsNullOrWhiteSpace(request.TenantId))
+    {
+        throw new ModelProviderRemovalException("model_provider_removal_invalid_request", 400);
+    }
+    else if (request.PreflightMode is not null)
+    {
+        matchingPreflight = await db.ModelProviderCredentialPreflights.AsNoTracking()
+            .Where(item =>
+                item.OperationId == request.CredentialOperationId &&
+                item.Mode == request.PreflightMode &&
+                item.Scope == request.Scope &&
+                item.ProjectId == request.ProjectId &&
+                item.ProviderId == request.ProviderId &&
+                item.Issuer == request.Issuer &&
+                item.ActorId == request.ActorId &&
+                item.TenantId == request.TenantId)
+            .OrderByDescending(item => item.IssuedAt)
+            .ThenByDescending(item => item.PreflightId)
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    var resolvedTenant = matchingPreflight?.TenantId ?? request.TenantId!;
     if (existing is not null)
     {
         if (existing.Scope != request.Scope || existing.ProjectId != request.ProjectId ||
             existing.ProviderId != request.ProviderId || existing.Issuer != request.Issuer ||
-            existing.ActorId != request.ActorId || existing.OriginalTenant != request.TenantId)
+            existing.ActorId != request.ActorId || existing.OriginalTenant != resolvedTenant)
             throw new ModelProviderRemovalException("model_provider_removal_receipt_conflict", 409);
-        if (existing.OperationKind is ModelProviderCredentialOperationKind.Publish or ModelProviderCredentialOperationKind.Disable &&
+        if (existing.OperationKind == ModelProviderCredentialOperationKind.Publish &&
+            (existing.CredentialSlotId != request.CredentialSlotId ||
+             existing.ExpectedProviderRevision != request.ExpectedProviderRevision))
+            throw new ModelProviderRemovalException("model_provider_removal_receipt_conflict", 409);
+        if (existing.OperationKind == ModelProviderCredentialOperationKind.Disable &&
             (existing.CredentialSlotId != request.CredentialSlotId ||
              existing.OriginalCredentialRevision != request.ExpectedCredentialRevision ||
              (request.ExpectedProviderRevision is { } expectedProv &&
@@ -325,19 +369,7 @@ internal async Task<ModelProviderCredentialCancelResponse> DrainCredentialClaimA
         return result;
     }
 
-    var preflight = await db.ModelProviderCredentialPreflights.AsNoTracking()
-        .Where(item =>
-            item.OperationId == request.CredentialOperationId &&
-            (request.PreflightId == null || item.PreflightId == request.PreflightId) &&
-            (request.PreflightMode == null || item.Mode == request.PreflightMode) &&
-            item.Scope == request.Scope &&
-            item.ProjectId == request.ProjectId &&
-            item.ProviderId == request.ProviderId &&
-            item.Issuer == request.Issuer &&
-            item.ActorId == request.ActorId &&
-            item.TenantId == request.TenantId)
-        .OrderByDescending(item => item.IssuedAt)
-        .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+    var preflight = matchingPreflight;
 
     Guid originalMembershipId;
     long originalMembershipRevision;
@@ -363,7 +395,7 @@ internal async Task<ModelProviderCredentialCancelResponse> DrainCredentialClaimA
             .SingleOrDefaultAsync(item =>
                 item.Issuer == request.Issuer &&
                 item.Subject == request.ActorId &&
-                item.TenantId == request.TenantId &&
+                item.TenantId == resolvedTenant &&
                 item.State == ProjectAuthorityRecordState.Active, cancellationToken)
             .ConfigureAwait(false);
         if (membership is null)
@@ -404,7 +436,7 @@ internal async Task<ModelProviderCredentialCancelResponse> DrainCredentialClaimA
         ProviderId = request.ProviderId,
         Scope = request.Scope,
         ProjectId = request.ProjectId,
-        OriginalTenant = request.TenantId,
+        OriginalTenant = resolvedTenant,
         OriginalMembershipId = originalMembershipId,
         OriginalMembershipRevision = originalMembershipRevision,
         CurrentMembershipId = originalMembershipId,
@@ -420,7 +452,7 @@ internal async Task<ModelProviderCredentialCancelResponse> DrainCredentialClaimA
             request.Scope,
             request.ProjectId,
             request.ProviderId,
-            request.TenantId,
+            TenantId = resolvedTenant,
             request.Issuer,
             request.ActorId,
         }),
@@ -428,7 +460,7 @@ internal async Task<ModelProviderCredentialCancelResponse> DrainCredentialClaimA
     });
     await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-    return new(request.CredentialOperationId, "cancelled", null, null, request.TenantId);
+    return new(request.CredentialOperationId, "cancelled", null, null, resolvedTenant);
 }
 
     internal async Task<ModelProviderRemovalResponse> ReplayAsync(

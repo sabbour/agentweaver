@@ -723,6 +723,7 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
             'guard_native_acs_project_policy_baseline_transition()',
             'guard_native_acs_project_policy_baseline_transition()',
             'check_model_provider_pair()',
+            'check_model_provider_pair()',
           ]
         : owner.startsWith('orchestrator/')
           ? ['close_workflow_generation_jobs_on_cancel()']

@@ -554,7 +554,7 @@ public sealed partial class ProjectsConfigPostgresTests
             new DrainModelProviderRemovalCredentialClaimRequest(
                 removalOpId, removal.IntentFingerprint, credOpId,
                 ModelProviderBindingScope.Project, project.ProjectId, providerId,
-                boundWriter.Issuer, boundWriter.ActorId, writerTenant,
+                boundWriter.Issuer, boundWriter.ActorId, null,
                 Guid.NewGuid(), 1, 1, preflight.PreflightId, "draft-snapshot",
                 adminTenant),
             CancellationToken.None);
@@ -564,6 +564,123 @@ public sealed partial class ProjectsConfigPostgresTests
         var cancelOp = await db.ModelProviderCredentialOperations.AsNoTracking()
             .SingleAsync(item => item.OperationId == credOpId);
         Assert.Equal(writerTenant, cancelOp.OriginalTenant);
+    }
+
+    [Fact]
+    public async Task DrainCredentialClaimFindsNoIdPublicationPreflightAfterDraftAdvanceAndWriterRevocation()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var writerTenant = "stale-preflight-writer-" + suffix;
+        var removerTenant = "stale-preflight-remover-" + suffix;
+        var writerSubject = "stale-preflight-owner-" + suffix;
+        var tenantAdmin = await SeedCallerAsync(
+            db, authority, writerSubject, writerTenant,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Tenant,
+            writerTenant,
+            ProjectAuthorityRole.TenantAdmin);
+        var project = await new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System)
+            .CreateProjectAsync(tenantAdmin, "Stale preflight drain", CancellationToken.None);
+        var writer = await ResolveCallerAsync(
+            db, writerSubject, writerTenant, ["api.read", "projects.admin"],
+            boundProjectId: project.ProjectId);
+        _ = await SeedCallerAsync(
+            db, authority, "stale-preflight-admin-" + suffix, removerTenant,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var remover = await ResolveCallerAsync(
+            db, "stale-preflight-admin-" + suffix, removerTenant, ["api.read", "projects.admin"],
+            boundProjectId: project.ProjectId);
+        var providerId = "stale-preflight-provider-" + suffix;
+        var drafts = new ModelProviderDraftService(db, TimeProvider.System);
+        await drafts.SaveAsync(
+            writer, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Publication at revision one", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var credentialOperationId = Guid.NewGuid();
+        var publications = new ModelProviderCredentialPublicationV2Service(db, TimeProvider.System);
+        var preflightRequest = new ModelProviderCredentialPublicationPreflightRequest(
+            credentialOperationId, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            writer.Issuer, writer.ActorId, writerTenant, null, project.ProjectId, "draft-snapshot");
+        var olderPreflight = await publications.PreflightAsync(
+            preflightRequest,
+            CancellationToken.None);
+        var newestPreflight = await publications.PreflightAsync(
+            preflightRequest,
+            CancellationToken.None);
+        if (newestPreflight.PreflightId == olderPreflight.PreflightId)
+            throw new InvalidOperationException("The publication preflight was replayed instead of duplicated.");
+        Assert.Equal(2, await db.ModelProviderCredentialPreflights.AsNoTracking()
+            .CountAsync(item => item.OperationId == credentialOperationId));
+        var tiedIssuedAt = newestPreflight.Request.OperationId == credentialOperationId
+            ? await db.ModelProviderCredentialPreflights.AsNoTracking()
+                .Where(item => item.PreflightId == newestPreflight.PreflightId)
+                .Select(item => item.IssuedAt)
+                .SingleAsync()
+            : throw new InvalidOperationException("The newest preflight belongs to another operation.");
+        var olderIsTieWinner = olderPreflight.PreflightId.CompareTo(newestPreflight.PreflightId) > 0;
+        var olderMembershipRevision = olderIsTieWinner ? 101L : 100L;
+        var newerMembershipRevision = olderIsTieWinner ? 100L : 101L;
+        var olderAssignmentRevision = olderIsTieWinner ? 201L : 200L;
+        var newerAssignmentRevision = olderIsTieWinner ? 200L : 201L;
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            SET LOCAL session_replication_role = replica;
+            UPDATE projects_config.model_provider_credential_preflights
+            SET issued_at = {tiedIssuedAt},
+                membership_revision = {olderMembershipRevision},
+                assignment_revision = {olderAssignmentRevision}
+            WHERE preflight_id = {olderPreflight.PreflightId};
+            UPDATE projects_config.model_provider_credential_preflights
+            SET issued_at = {tiedIssuedAt},
+                membership_revision = {newerMembershipRevision},
+                assignment_revision = {newerAssignmentRevision}
+            WHERE preflight_id = {newestPreflight.PreflightId};
+            SET LOCAL session_replication_role = origin;
+            """);
+
+        await drafts.SaveAsync(
+            writer, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 1, "Publication at revision two", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+        await db.RoleAssignments
+            .Where(item => item.MembershipId == writer.MembershipId)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.State, ProjectAuthorityRecordState.Revoked)
+                .SetProperty(item => item.Revision, item => item.Revision + 1));
+
+        var removalOperationId = Guid.NewGuid();
+        var removals = new ModelProviderRemovalService(db, TimeProvider.System);
+        await removals.RemoveAsync(
+            remover, ModelProviderBindingScope.Project, project.ProjectId, providerId,
+            new(removalOperationId, 2), CancellationToken.None);
+        var removal = await db.ModelProviderRemovals.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOperationId);
+
+        var drained = await removals.DrainCredentialClaimAsync(
+            new DrainModelProviderRemovalCredentialClaimRequest(
+                removalOperationId, removal.IntentFingerprint, credentialOperationId,
+                ModelProviderBindingScope.Project, project.ProjectId, providerId,
+                writer.Issuer, writer.ActorId, writerTenant,
+                Guid.NewGuid(), 0, 1, null, "draft-snapshot", removerTenant),
+            CancellationToken.None);
+
+        Assert.Equal("cancelled", drained.Outcome);
+        Assert.Equal(writerTenant, drained.ResolvedTenant);
+        var cancel = await db.ModelProviderCredentialOperations.AsNoTracking()
+            .SingleAsync(item => item.OperationId == credentialOperationId);
+        Assert.Equal(ModelProviderCredentialOperationKind.Cancel, cancel.OperationKind);
+        Assert.Equal(101L, cancel.OriginalMembershipRevision);
+        Assert.Equal(201L, cancel.CurrentAssignmentRevision);
     }
 
     [Fact]
@@ -697,6 +814,54 @@ public sealed partial class ProjectsConfigPostgresTests
             .SingleAsync(item => item.OperationId == removalOpId);
 
         var slotId = Guid.NewGuid();
+        var committedPublicationId = Guid.NewGuid();
+        db.ModelProviderCredentialOperations.Add(new ModelProviderCredentialOperationRecord
+        {
+            OperationId = committedPublicationId,
+            OperationKind = ModelProviderCredentialOperationKind.Publish,
+            ProviderId = providerId,
+            Scope = ModelProviderBindingScope.Platform,
+            ProviderRevision = 2,
+            ExpectedProviderRevision = 1,
+            CredentialSlotId = slotId,
+            CredentialSecretId = "published-secret",
+            CredentialVersion = new string('a', 32),
+            ConfigurationHash = new string('b', 64),
+            ProviderState = nameof(ModelProviderDraftState.Draft),
+            OriginalTenant = tenantId,
+            OriginalMembershipId = caller.MembershipId,
+            OriginalMembershipRevision = caller.MembershipRevision,
+            CurrentMembershipId = caller.MembershipId,
+            CurrentMembershipRevision = caller.MembershipRevision,
+            CurrentAssignmentId = caller.Grants[0].AssignmentId,
+            CurrentAssignmentRevision = caller.Grants[0].Revision,
+            Issuer = caller.Issuer,
+            ActorId = caller.ActorId,
+            RequestFingerprint = new string('c', 64),
+            RecordedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+
+        var published = await removalService.DrainCredentialClaimAsync(
+            new DrainModelProviderRemovalCredentialClaimRequest(
+                removalOpId, removal.IntentFingerprint, committedPublicationId,
+                ModelProviderBindingScope.Platform, null, providerId,
+                caller.Issuer, caller.ActorId, tenantId,
+                slotId, 7, 1, null, null, tenantId),
+            CancellationToken.None);
+        Assert.Equal("published", published.Outcome);
+        Assert.NotNull(published.Receipt);
+
+        var publicationRevisionConflict = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalService.DrainCredentialClaimAsync(
+                new DrainModelProviderRemovalCredentialClaimRequest(
+                    removalOpId, removal.IntentFingerprint, committedPublicationId,
+                    ModelProviderBindingScope.Platform, null, providerId,
+                    caller.Issuer, caller.ActorId, tenantId,
+                    slotId, 7, 2, null, null, tenantId),
+                CancellationToken.None));
+        Assert.Equal(409, publicationRevisionConflict.StatusCode);
+
         var noPreflightOpId = Guid.NewGuid();
         var drained = await removalService.DrainCredentialClaimAsync(
             new DrainModelProviderRemovalCredentialClaimRequest(
