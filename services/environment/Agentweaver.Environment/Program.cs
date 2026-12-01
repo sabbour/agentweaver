@@ -76,9 +76,7 @@ if (isMaintenanceCommand)
         if (enrollTargetFile is not null)
         {
             var json = await File.ReadAllTextAsync(enrollTargetFile);
-            var request = System.Text.Json.JsonSerializer.Deserialize<PlatformPolicyTargetEnrollmentRequest>(
-                json, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))
-                ?? throw new InvalidOperationException("The target enrollment request JSON is invalid.");
+            var request = BuildEnrollmentRequestFromMaintenanceConfig(builder.Configuration, migration, json);
             var enrolled = await proofStore.EnrollTargetAsync(request, CancellationToken.None);
             Console.WriteLine($"Enrolled target '{enrolled.TargetId}' at registry revision {enrolled.RegistryRevision}.");
             return;
@@ -87,9 +85,14 @@ if (isMaintenanceCommand)
         if (withdrawTargetFile is not null)
         {
             var json = await File.ReadAllTextAsync(withdrawTargetFile);
-            var request = System.Text.Json.JsonSerializer.Deserialize<PlatformPolicyTargetWithdrawalRequest>(
+            var input = System.Text.Json.JsonSerializer.Deserialize<PlatformPolicyTargetWithdrawalOperationInput>(
                 json, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))
                 ?? throw new InvalidOperationException("The target withdrawal request JSON is invalid.");
+            var request = new PlatformPolicyTargetWithdrawalRequest(
+                input.TargetId,
+                input.ExpectedRegistryRevision,
+                FormatMaintenancePrincipal(migration),
+                input.ActorLabel);
             var nextRevision = await proofStore.WithdrawTargetAsync(request, CancellationToken.None);
             Console.WriteLine($"Withdrew target '{request.TargetId}' at registry revision {nextRevision}.");
             return;
@@ -635,4 +638,49 @@ public partial class Program
         !string.IsNullOrWhiteSpace(value)
             ? value
             : throw new InvalidOperationException($"Missing required configuration '{name}'.");
+
+    internal static string FormatMaintenancePrincipal(EnvironmentPostgresConnection migration)
+    {
+        var pgRole = new NpgsqlConnectionStringBuilder(migration.ConnectionString).Username;
+        return $"workload-identity:{migration.TenantId}/{migration.ClientId};pg:{pgRole}";
+    }
+
+    internal static PlatformPolicyTargetEnrollmentRequest BuildEnrollmentRequestFromMaintenanceConfig(
+        IConfiguration configuration,
+        EnvironmentPostgresConnection migration,
+        string operationJson)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(migration);
+        var section = configuration.GetSection("Environment:PlatformPolicyProof:Maintenance");
+        var installedClusterId = Required(
+            section["ClusterId"], "Environment:PlatformPolicyProof:Maintenance:ClusterId");
+        var namespaceUid = Required(
+            section["NamespaceUid"], "Environment:PlatformPolicyProof:Maintenance:NamespaceUid");
+        var pinnedKeyPath = section["PinnedGuardPublicKeyPemPath"];
+        var pinnedGuardPublicKeyPem = !string.IsNullOrWhiteSpace(pinnedKeyPath)
+            ? (Path.IsPathFullyQualified(pinnedKeyPath)
+                ? File.ReadAllText(pinnedKeyPath)
+                : throw new InvalidOperationException(
+                    "Environment:PlatformPolicyProof:Maintenance:PinnedGuardPublicKeyPemPath must be an absolute path."))
+            : Required(
+                section["PinnedGuardPublicKeyPem"],
+                "Environment:PlatformPolicyProof:Maintenance:PinnedGuardPublicKeyPem");
+        var input = System.Text.Json.JsonSerializer.Deserialize<PlatformPolicyTargetEnrollmentOperationInput>(
+            operationJson, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))
+            ?? throw new InvalidOperationException("The target enrollment request JSON is invalid.");
+        return new PlatformPolicyTargetEnrollmentRequest(
+            input.TargetId,
+            input.PhysicalTarget,
+            input.Namespace,
+            namespaceUid,
+            installedClusterId,
+            input.SealEpoch,
+            input.GuardDigest,
+            input.ProfileDigest,
+            input.Attestation,
+            pinnedGuardPublicKeyPem,
+            FormatMaintenancePrincipal(migration),
+            input.ActorLabel);
+    }
 }

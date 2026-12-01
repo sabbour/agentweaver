@@ -434,6 +434,12 @@ public sealed partial class ProjectsConfigPostgresTests
             """
             DO $$
             BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-environment') THEN
+                    CREATE ROLE "agentweaver-id-environment" NOLOGIN;
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config') THEN
+                    CREATE ROLE "agentweaver-id-projects-config" NOLOGIN;
+                END IF;
                 IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config-migration') THEN
                     CREATE ROLE "agentweaver-id-projects-config-migration" NOLOGIN;
                 END IF;
@@ -446,6 +452,22 @@ public sealed partial class ProjectsConfigPostgresTests
             """))
         {
             await roleSetup.ExecuteNonQueryAsync();
+        }
+
+        var planBytes = PlannedRuntimeGrants.ReadEmbeddedPlan();
+        var canonicalPlan = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            System.Text.Json.JsonDocument.Parse(planBytes).RootElement,
+            new System.Text.Json.JsonSerializerOptions
+            {
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            });
+        var planSha256 = Convert.ToHexString(SHA256.HashData(canonicalPlan)).ToLowerInvariant();
+        var envPlan = PlannedRuntimeGrants.Load(
+            "environment", "environment", "agentweaver-id-environment", planSha256,
+            Env.EnvironmentMigrator.SupportedVersions);
+        await using (var adminConn = await envDataSource.OpenConnectionAsync())
+        {
+            await PlannedRuntimeGrants.ApplyAndVerifyAsync(adminConn, envPlan);
         }
 
         var authorityStore = new ProjectsConfigPrivilegedAuthorityStore(options, TimeProvider.System);

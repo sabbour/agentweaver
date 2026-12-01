@@ -1338,28 +1338,86 @@ public sealed class PlatformPolicyProofV6Tests(EnvironmentPostgresFixture fixtur
             physical, "agentweaver", nsUid, 1, Hash("guard"), Hash("profile"));
         var badPin = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             store.EnrollTargetAsync(new PlatformPolicyTargetEnrollmentRequest(
-                targetId, physical, "agentweaver", nsUid, 1, Hash("guard"), Hash("profile"),
-                attestation, otherPublicKey, "maint-operator"),
+                targetId, physical, "agentweaver", nsUid, attestation.ClusterId, 1, Hash("guard"), Hash("profile"),
+                attestation, otherPublicKey, "workload-identity:t/c;pg:env-mig", "maint-operator"),
                 CancellationToken.None));
         Assert.Equal("policy_fence_unavailable", badPin.Code);
 
-        // 3. Valid enrollment succeeds and sets registry_revision.
-        var enrolled = await store.EnrollTargetAsync(new PlatformPolicyTargetEnrollmentRequest(
-            targetId, physical, "agentweaver", nsUid, 1, Hash("guard"), Hash("profile"),
-            attestation, publicKey, "maint-operator"),
-            CancellationToken.None);
+        // 2b. Trusted maintenance configuration derives cluster ID, namespace UID, pin, and authenticated principal
+        //     independently of operation JSON, and rejects unmapped fields in operation JSON.
+        var maintConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Environment:PlatformPolicyProof:Maintenance:ClusterId"] = attestation.ClusterId,
+                ["Environment:PlatformPolicyProof:Maintenance:NamespaceUid"] = nsUid,
+                ["Environment:PlatformPolicyProof:Maintenance:PinnedGuardPublicKeyPem"] = publicKey,
+            })
+            .Build();
+        var maintConn = new EnvironmentPostgresConnection(
+            "Host=localhost;Database=agentweaver;Username=agentweaver-id-p1-postgres-migration",
+            Guid.NewGuid().ToString("D"),
+            Guid.NewGuid().ToString("D"),
+            Path.Combine(Directory.GetCurrentDirectory(), "token"));
+        var opJson = JsonSerializer.Serialize(new PlatformPolicyTargetEnrollmentOperationInput(
+            targetId, physical, "agentweaver", 1, Hash("guard"), Hash("profile"), attestation, "maint-operator"),
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var derivedRequest = global::Program.BuildEnrollmentRequestFromMaintenanceConfig(maintConfig, maintConn, opJson);
+        Assert.Equal(nsUid, derivedRequest.NamespaceUid);
+        Assert.Equal(attestation.ClusterId, derivedRequest.InstalledClusterId);
+        Assert.Equal(publicKey, derivedRequest.PinnedGuardPublicKeyPem);
+        Assert.StartsWith("workload-identity:", derivedRequest.AuthenticatedPrincipal, StringComparison.Ordinal);
+        Assert.Equal("maint-operator", derivedRequest.ActorLabel);
+
+        var untrustedJson = $$"""
+            {
+              "targetId": "{{targetId}}",
+              "physicalTarget": "{{physical}}",
+              "namespace": "agentweaver",
+              "namespaceUid": "spoofed-ns",
+              "sealEpoch": 1,
+              "guardDigest": "{{Hash("guard")}}",
+              "profileDigest": "{{Hash("profile")}}",
+              "attestation": {{JsonSerializer.Serialize(attestation, new JsonSerializerOptions(JsonSerializerDefaults.Web))}},
+              "actorLabel": "maint-operator"
+            }
+            """;
+        Assert.Throws<JsonException>(() =>
+            global::Program.BuildEnrollmentRequestFromMaintenanceConfig(maintConfig, maintConn, untrustedJson));
+
+        // 3. Valid enrollment succeeds, records distinct principal and label, and sets registry_revision.
+        var enrolled = await store.EnrollTargetAsync(derivedRequest, CancellationToken.None);
         Assert.Equal(targetId, enrolled.TargetId);
+        Assert.Equal(derivedRequest.AuthenticatedPrincipal, enrolled.AuthenticatedPrincipal);
+        Assert.Equal("maint-operator", enrolled.ActorLabel);
         Assert.True(enrolled.RegistryRevision > 0);
 
-        // 4. Enrolling a second distinct target is rejected while first is enrolled.
+        // 3b. Exact same enrollment is a no-op and preserves registry_revision.
+        var noopEnrolled = await store.EnrollTargetAsync(derivedRequest, CancellationToken.None);
+        Assert.Equal(enrolled.RegistryRevision, noopEnrolled.RegistryRevision);
+
+        // 4. Replacement with a different target or changed pin/epoch is refused.
         var (att2, pub2) = CreateAttestation(
             "other-" + physical, "agentweaver", "other-" + nsUid, 1, Hash("guard"), Hash("profile"));
         var secondConflict = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             store.EnrollTargetAsync(new PlatformPolicyTargetEnrollmentRequest(
-                "other-" + targetId, "other-" + physical, "agentweaver", "other-" + nsUid,
-                1, Hash("guard"), Hash("profile"), att2, pub2, "maint-operator"),
+                "other-" + targetId, "other-" + physical, "agentweaver", "other-" + nsUid, att2.ClusterId,
+                1, Hash("guard"), Hash("profile"), att2, pub2, derivedRequest.AuthenticatedPrincipal, "maint-operator"),
                 CancellationToken.None));
         Assert.Equal("policy_fence_conflict", secondConflict.Code);
+
+        var (attEpoch2, _) = CreateAttestation(
+            physical, "agentweaver", nsUid, 2, Hash("guard"), Hash("profile"));
+        // Sign with the same key or test replacement with a distinct target/pin signed by its own key:
+        var (attSameTargetNewPin, pubSameTargetNewPin) = CreateAttestation(
+            physical, "agentweaver", nsUid, 2, Hash("guard"), Hash("profile"));
+        var sameTargetDifferentEpoch = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            store.EnrollTargetAsync(derivedRequest with
+            {
+                SealEpoch = 2,
+                Attestation = attSameTargetNewPin with { ClusterId = derivedRequest.InstalledClusterId },
+                PinnedGuardPublicKeyPem = pubSameTargetNewPin,
+            }, CancellationToken.None));
+        Assert.Equal("policy_fence_conflict", sameTargetDifferentEpoch.Code);
 
         // 5. Stale registry revision is rejected by FreezeEnrolledTargetAsync.
         var staleFreeze = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
@@ -1372,84 +1430,133 @@ public sealed class PlatformPolicyProofV6Tests(EnvironmentPostgresFixture fixtur
                 CancellationToken.None));
         Assert.Equal("policy_fence_conflict", staleFreeze.Code);
 
-        // 6. Freeze derives target from enrolled record and blocks enrollment/withdrawal while active.
+        // 6. Freeze derives target from enrolled record, replays exact match, and rejects mismatched replay.
+        var freezePrepId = Guid.NewGuid();
+        var freezePolicy = PlatformEgressPolicy.Create(1, PlatformEgressMode.Allowlist,
+            [new PlatformEgressDestination("api.openai.com", 443)], Hash("art-enroll"));
         var freeze = await store.FreezeEnrolledTargetAsync(new PlatformPolicyEnrolledFreezeRequest(
-            Guid.NewGuid(), Guid.NewGuid(), enrolled.RegistryRevision, "canonical", 1, Hash("art-enroll"),
-            "uid-1", "10", 1, 0, "res-enroll-" + suffix,
-            PlatformEgressPolicy.Create(1, PlatformEgressMode.Allowlist,
-                [new PlatformEgressDestination("api.openai.com", 443)], Hash("art-enroll")),
-            attestation),
+            Guid.NewGuid(), freezePrepId, enrolled.RegistryRevision, "canonical", 1, Hash("art-enroll"),
+            "uid-1", "10", 1, 0, "res-enroll-" + suffix, freezePolicy, attestation),
             CancellationToken.None);
         Assert.Equal(enrolled.RegistryRevision, freeze.RegistryRevision);
         Assert.Equal(targetId, Assert.Single(freeze.Claims).TargetId);
+        Assert.False(freeze.Replayed);
 
-        var withdrawDuringFreeze = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
-            store.WithdrawTargetAsync(new PlatformPolicyTargetWithdrawalRequest(
-                targetId, enrolled.RegistryRevision, SandboxAdmissionClosed: true, "maint-operator"),
-                CancellationToken.None));
-        Assert.Equal("policy_fence_conflict", withdrawDuringFreeze.Code);
-
-        await store.AbortFreezeAsync(freeze.FreezeId, CancellationToken.None);
-
-        // 7. Withdrawal requires closed Sandbox admission.
-        var openAdmission = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
-            store.WithdrawTargetAsync(new PlatformPolicyTargetWithdrawalRequest(
-                targetId, enrolled.RegistryRevision, SandboxAdmissionClosed: false, "maint-operator"),
-                CancellationToken.None));
-        Assert.Equal("policy_fence_conflict", openAdmission.Code);
-
-        // 8. Withdrawal succeeds once admission is closed and workloads are drained.
-        var nextRev = await store.WithdrawTargetAsync(new PlatformPolicyTargetWithdrawalRequest(
-            targetId, enrolled.RegistryRevision, SandboxAdmissionClosed: true, "maint-operator"),
+        var replayedFreeze = await store.FreezeEnrolledTargetAsync(new PlatformPolicyEnrolledFreezeRequest(
+            Guid.NewGuid(), freezePrepId, enrolled.RegistryRevision, "canonical", 1, Hash("art-enroll"),
+            "uid-1", "10", 1, 0, "res-enroll-" + suffix, freezePolicy, attestation),
             CancellationToken.None);
-        Assert.True(nextRev > enrolled.RegistryRevision);
-        Assert.Null(await store.ReadEnrolledTargetAsync(CancellationToken.None));
+        Assert.True(replayedFreeze.Replayed);
+        Assert.Equal(freeze.FreezeId, replayedFreeze.FreezeId);
 
-        // 9. Runtime role (agentweaver-id-environment) can SELECT but cannot directly INSERT/UPDATE/DELETE enrolled targets.
+        var mismatchedReplay = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            store.FreezeEnrolledTargetAsync(new PlatformPolicyEnrolledFreezeRequest(
+                Guid.NewGuid(), freezePrepId, enrolled.RegistryRevision, "canonical", 1, Hash("art-enroll"),
+                "uid-1", "99", 1, 0, "res-enroll-" + suffix, freezePolicy, attestation),
+                CancellationToken.None));
+        Assert.Equal("policy_fence_conflict", mismatchedReplay.Code);
+
+        // 7. Withdrawal remains unavailable until a shared Sandbox start/drain fence is proved (no caller boolean authority).
+        var withdrawUnavailable = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            store.WithdrawTargetAsync(new PlatformPolicyTargetWithdrawalRequest(
+                targetId, enrolled.RegistryRevision, derivedRequest.AuthenticatedPrincipal, "maint-operator"),
+                CancellationToken.None));
+        Assert.Equal("policy_fence_unavailable", withdrawUnavailable.Code);
+
+        // 8. Apply actual generated runtime grants and verify runtime role permissions:
+        //    can abort active freeze (updating coordination_generation/updated_at),
+        //    cannot update registry_revision on platform_policy_coordination,
+        //    cannot INSERT/UPDATE/DELETE platform_policy_enrolled_targets.
+        var planBytes = Agentweaver.Persistence.Postgres.PlannedRuntimeGrants.ReadEmbeddedPlan();
+        var canonicalPlan = JsonSerializer.SerializeToUtf8Bytes(
+            JsonDocument.Parse(planBytes).RootElement,
+            new JsonSerializerOptions
+            {
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            });
+        var planSha256 = Convert.ToHexString(SHA256.HashData(canonicalPlan)).ToLowerInvariant();
+        var envPlan = Agentweaver.Persistence.Postgres.PlannedRuntimeGrants.Load(
+            "environment", "environment", "agentweaver-id-environment", planSha256,
+            EnvironmentMigrator.SupportedVersions);
+
         await using (var roleConn = await fixture.DataSource.OpenConnectionAsync())
-        await using (var roleTx = await roleConn.BeginTransactionAsync())
         {
-            await using (var createRole = new Npgsql.NpgsqlCommand(
+            await using (var createRole = new NpgsqlCommand(
                 """
                 DO $$
                 BEGIN
                     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-environment') THEN
                         CREATE ROLE "agentweaver-id-environment" NOLOGIN;
                     END IF;
+                    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config') THEN
+                        CREATE ROLE "agentweaver-id-projects-config" NOLOGIN;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'agentweaver-id-projects-config-migration') THEN
+                        CREATE ROLE "agentweaver-id-projects-config-migration" NOLOGIN;
+                    END IF;
                 END $$;
-                REVOKE ALL ON TABLE environment.platform_policy_enrolled_targets FROM "agentweaver-id-environment";
-                GRANT USAGE ON SCHEMA environment TO "agentweaver-id-environment";
-                GRANT SELECT ON TABLE environment.platform_policy_enrolled_targets TO "agentweaver-id-environment";
                 """,
-                roleConn, roleTx))
+                roleConn))
             {
                 await createRole.ExecuteNonQueryAsync();
             }
 
-            await using (var setRole = new Npgsql.NpgsqlCommand(
-                "SET LOCAL ROLE \"agentweaver-id-environment\"", roleConn, roleTx))
-            {
+            await Agentweaver.Persistence.Postgres.PlannedRuntimeGrants.ApplyAndVerifyAsync(roleConn, envPlan);
+
+            // Runtime role can still abort active freeze using scoped coordination column updates,
+            // cannot update registry_revision, and cannot INSERT/UPDATE/DELETE enrolled targets.
+            await using var roleTx = await roleConn.BeginTransactionAsync();
+            await using (var setRole = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-environment\"", roleConn, roleTx))
                 await setRole.ExecuteNonQueryAsync();
+
+            // Abort-style update on allowed coordination columns succeeds.
+            await using (var abortCoordCmd = new NpgsqlCommand(
+                """
+                UPDATE environment.platform_policy_coordination
+                SET coordination_generation = coordination_generation + 1,
+                    updated_at = clock_timestamp()
+                WHERE singleton_id = true
+                """,
+                roleConn, roleTx))
+            {
+                Assert.Equal(1, await abortCoordCmd.ExecuteNonQueryAsync());
             }
 
-            await using (var selectCmd = new Npgsql.NpgsqlCommand(
+            await using (var selectCmd = new NpgsqlCommand(
                 "SELECT count(*) FROM environment.platform_policy_enrolled_targets", roleConn, roleTx))
             {
-                Assert.Equal(0L, (long)(await selectCmd.ExecuteScalarAsync())!);
+                Assert.Equal(1L, (long)(await selectCmd.ExecuteScalarAsync())!);
             }
 
-            await using var insertCmd = new Npgsql.NpgsqlCommand(
+            await using (var revUpdateCmd = new NpgsqlCommand(
+                "UPDATE environment.platform_policy_coordination SET registry_revision = registry_revision + 1 WHERE singleton_id = true",
+                roleConn, roleTx))
+            {
+                var revDenied = await Assert.ThrowsAsync<PostgresException>(() => revUpdateCmd.ExecuteNonQueryAsync());
+                Assert.Equal("42501", revDenied.SqlState);
+            }
+            await roleTx.RollbackAsync();
+
+            await using var insertTx = await roleConn.BeginTransactionAsync();
+            await using (var setRole2 = new NpgsqlCommand("SET LOCAL ROLE \"agentweaver-id-environment\"", roleConn, insertTx))
+                await setRole2.ExecuteNonQueryAsync();
+            await using (var insertCmd = new NpgsqlCommand(
                 """
                 INSERT INTO environment.platform_policy_enrolled_targets
                     (singleton_id, target_id, physical_target, namespace, namespace_uid, cluster_id,
                      guard_digest, seal_epoch, profile_digest, pinned_guard_public_key_pem,
-                     registry_revision, enrolled_by, enrolled_at)
-                VALUES (true, 't', 'p', 'n', 'u', 'c', repeat('a', 64), 1, repeat('b', 64), 'k', 1, 'x', clock_timestamp())
+                     registry_revision, authenticated_principal, actor_label, enrolled_at)
+                VALUES (true, 't', 'p', 'n', 'u', 'c', repeat('a', 64), 1, repeat('b', 64), 'k', 1, 'x', 'y', clock_timestamp())
                 """,
-                roleConn, roleTx);
-            var denied = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => insertCmd.ExecuteNonQueryAsync());
-            Assert.Equal("42501", denied.SqlState);
-            await roleTx.RollbackAsync();
+                roleConn, insertTx))
+            {
+                var denied = await Assert.ThrowsAsync<PostgresException>(() => insertCmd.ExecuteNonQueryAsync());
+                Assert.Equal("42501", denied.SqlState);
+            }
+            await insertTx.RollbackAsync();
+
+            // Also verify AbortFreezeAsync succeeds after role verification.
+            await store.AbortFreezeAsync(freeze.FreezeId, CancellationToken.None);
         }
     }
 }

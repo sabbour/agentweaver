@@ -54,7 +54,7 @@ spec:
             - name: Orchestrator__Migration__RuntimeRole
               value: "agentweaver-id-orchestrator"
             - name: Orchestrator__Migration__PlanSha256
-              value: "8bac47a9cfeef094078351d760848e0c0ec47e6d8e5cc7f9bb09cbc3bfdf7071"
+              value: "3e2a9ed934d71619901b3d5c802d1976d5f4f9802b3f178ca7a94295f8ad0bc0"
           volumeMounts:
             - name: tmp
               mountPath: /tmp
