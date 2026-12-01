@@ -1093,6 +1093,25 @@ public sealed partial class ProjectsConfigPostgresTests
         using var platformAdmin = CreateProjectPolicyReader(host, platformAdminSubject, tenantId);
         using var platformAdminRead = await platformAdmin.GetAsync($"/api/policies/projects/{projects[0].ProjectId}");
         Assert.Equal(System.Net.HttpStatusCode.NotFound, platformAdminRead.StatusCode);
+        var deniedBody = await platformAdminRead.Content.ReadAsStringAsync();
+        using var denied = JsonDocument.Parse(deniedBody);
+        Assert.Equal(
+            ["code", "detail", "status", "title", "type"],
+            denied.RootElement.EnumerateObject().Select(property => property.Name)
+                .Order(StringComparer.Ordinal));
+        Assert.Equal("not_found", denied.RootElement.GetProperty("code").GetString());
+        Assert.Equal("not_found", denied.RootElement.GetProperty("title").GetString());
+        Assert.Equal(
+            "The requested project or configuration was not found.",
+            denied.RootElement.GetProperty("detail").GetString());
+        Assert.Equal(404, denied.RootElement.GetProperty("status").GetInt32());
+        Assert.Equal(
+            "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+            denied.RootElement.GetProperty("type").GetString());
+        Assert.DoesNotContain(receipts[^1].PolicyId, deniedBody, StringComparison.Ordinal);
+        Assert.DoesNotContain(receipts[^1].ContentSha256, deniedBody, StringComparison.Ordinal);
+        Assert.DoesNotContain(receipts[^1].Revision.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            deniedBody, StringComparison.Ordinal);
 
         using var noHeadHistory = await tenantAdminClient.GetAsync(
             $"/api/policies/projects/{projects[4].ProjectId}/revisions");
