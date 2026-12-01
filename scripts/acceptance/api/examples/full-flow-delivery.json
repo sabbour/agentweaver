@@ -1,0 +1,53 @@
+{
+  "caseId": "full-flow-delivery",
+  "sourceCommit": "0000000000000000000000000000000000000000",
+  "targetCommit": "0000000000000000000000000000000000000000",
+  "apphostSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "approvedNonProduction": true,
+  "approvedDisposableProjectId": "00000000-0000-0000-0000-000000000003",
+  "expectedActorId": "ACTOR_ID",
+  "expectedSelection": {
+    "projectConfigurationRevision": 1,
+    "modelSelectionReference": "MODEL_SELECTION_REFERENCE",
+    "modelId": "BYOK_MODEL_ID",
+    "runLimits": {
+      "maxModelTurns": 2,
+      "maxToolCalls": 0,
+      "maxChildren": 1,
+      "maxConcurrentChildren": 1,
+      "maxWallTimeSeconds": 300,
+      "maxPromptTokens": 8192
+    }
+  },
+  "casting": {
+    "prompt": "Choose two existing catalog roles for the synthetic acceptance task. Return only the accepted casting proposal JSON.",
+    "goal": "Complete one synthetic, text-only task through the approved Agentweaver workflow.",
+    "teamSize": 2,
+    "intent": "augment",
+    "preferredRoleIds": [],
+    "universe": null
+  },
+  "outcome": {
+    "goal": "Describe the synthetic acceptance task.",
+    "desiredOutcome": "Return a short, text-only description of the synthetic task.",
+    "scope": "Use only the selected model-only workflow step. Do not use commands, tools, or writes.",
+    "assumptions": "The exact saved casting, workflow, task, and model selection are accepted.",
+    "clarifyingQuestions": []
+  },
+  "workflowPrompt": "Create one text-only model step that describes the exact saved synthetic task. Do not include commands, tools, writes, fixed work, platform steps, or build-test work.",
+  "expectedTask": {
+    "taskId": "TASK_ID",
+    "title": "Describe the synthetic task",
+    "description": "Return a short description of the synthetic acceptance task."
+  },
+  "target": {
+    "gatewayUrl": "https://gateway.example.invalid",
+    "brokerIssuer": "https://identity.example.invalid/issuer-path",
+    "clientId": "agentweaver-cli",
+    "apiAudience": "https://gateway.example.invalid",
+    "tenantId": "TENANT_ID",
+    "projectId": "00000000-0000-0000-0000-000000000003",
+    "runId": "RUN_ID",
+    "sessionId": "ROOT_SESSION_ID"
+  }
+}

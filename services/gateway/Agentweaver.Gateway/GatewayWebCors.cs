@@ -40,7 +40,8 @@ public static class GatewayWebCors
                 if (route.ForwardTenantSelector) headers.Add("X-Agentweaver-Tenant");
                 // Generation writes send a second bearer for the Projects write.
                 if (route.OperationId is
-                    "formulateCastingProposal" or "analyzeCastingProposal" or "generateProjectWorkflow")
+                    "formulateCastingProposal" or "analyzeCastingProposal" or
+                    "generateProjectWorkflow" or "generateProjectWorkPlan")
                     headers.Add("X-Agentweaver-Project-Authorization");
                 if (!route.ForwardRequestHeaders.IsDefaultOrEmpty)
                     headers.AddRange(route.ForwardRequestHeaders);

@@ -471,18 +471,21 @@ public sealed class RuntimeCopilotSession : IAsyncDisposable
         string prompt,
         CancellationToken cancellationToken,
         Guid? a2aMessageId = null,
-        bool readOnlyToolsOnly = false) =>
+        bool readOnlyToolsOnly = false,
+        bool denyAllTools = false) =>
         (await SendTurnCoreAsync(
-            prompt, captureNativeReceipt: false, cancellationToken, a2aMessageId, readOnlyToolsOnly)
+            prompt, captureNativeReceipt: false, cancellationToken, a2aMessageId,
+            readOnlyToolsOnly, denyAllTools)
             .ConfigureAwait(false)).Response;
 
     /// <summary>Sends a turn and returns the SDK event evidence tied to its native message ID.</summary>
     internal async Task<RuntimeCopilotNativeTurnResult> SendTurnWithNativeReceiptAsync(
         string prompt, CancellationToken cancellationToken, Guid? a2aMessageId = null,
-        bool readOnlyToolsOnly = false)
+        bool readOnlyToolsOnly = false, bool denyAllTools = false)
     {
         var result = await SendTurnCoreAsync(
-            prompt, captureNativeReceipt: true, cancellationToken, a2aMessageId, readOnlyToolsOnly)
+            prompt, captureNativeReceipt: true, cancellationToken, a2aMessageId,
+            readOnlyToolsOnly, denyAllTools)
             .ConfigureAwait(false);
         var receipt = result.Receipt
             ?? throw new RuntimeAuthorizationException("runtime_native_turn_receipt_unavailable");
@@ -500,7 +503,8 @@ public sealed class RuntimeCopilotSession : IAsyncDisposable
         bool captureNativeReceipt,
         CancellationToken cancellationToken,
         Guid? a2aMessageId,
-        bool readOnlyToolsOnly)
+        bool readOnlyToolsOnly,
+        bool denyAllTools)
     {
         if (string.IsNullOrWhiteSpace(prompt) ||
             prompt.Length > AddressedMessageValidation.MaximumTextLength ||
@@ -518,7 +522,7 @@ public sealed class RuntimeCopilotSession : IAsyncDisposable
                 startCursor = await RuntimeCopilotNativeTurnJournal.CaptureCursorAsync(_session, active.Token)
                     .ConfigureAwait(false);
             // Bind the requested tool restriction to this exact active native turn.
-            var completion = _turns.Begin(active.Token, a2aMessageId, readOnlyToolsOnly);
+            var completion = _turns.Begin(active.Token, a2aMessageId, readOnlyToolsOnly, denyAllTools);
             try
             {
                 _nativeCalls.RecordSendCall();
@@ -727,12 +731,14 @@ internal sealed class RuntimeCopilotTurnObserver
     private TaskCompletionSource? _idle;
     private Guid? _a2aMessageId;
     private bool _readOnlyToolsOnly;
+    private bool _denyAllTools;
 
     /// <summary>Starts collecting one turn and returns the task completed by idle or error events.</summary>
     public Task<string> Begin(
         CancellationToken cancellationToken,
         Guid? a2aMessageId = null,
-        bool readOnlyToolsOnly = false)
+        bool readOnlyToolsOnly = false,
+        bool denyAllTools = false)
     {
         lock (_gate)
         {
@@ -742,6 +748,7 @@ internal sealed class RuntimeCopilotTurnObserver
             _cancellationToken = cancellationToken;
             _a2aMessageId = a2aMessageId;
             _readOnlyToolsOnly = readOnlyToolsOnly;
+            _denyAllTools = denyAllTools;
             _idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             return _completion.Task;
@@ -765,6 +772,16 @@ internal sealed class RuntimeCopilotTurnObserver
         {
             lock (_gate)
                 return _completion is { Task.IsCompleted: false } && _readOnlyToolsOnly;
+        }
+    }
+
+    /// <summary>Indicates whether the active turn cannot invoke any tool.</summary>
+    public bool DenyAllTools
+    {
+        get
+        {
+            lock (_gate)
+                return _completion is { Task.IsCompleted: false } && _denyAllTools;
         }
     }
 
@@ -840,6 +857,7 @@ internal sealed class RuntimeCopilotTurnObserver
             _idle = null;
             _a2aMessageId = null;
             _readOnlyToolsOnly = false;
+            _denyAllTools = false;
         }
     }
 }

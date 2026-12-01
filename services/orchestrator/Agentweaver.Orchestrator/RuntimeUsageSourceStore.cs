@@ -82,6 +82,75 @@ internal sealed class RuntimeUsageSourceStore(
         CancellationToken cancellationToken) =>
         _runtimeObservationV2.AppendAsync(connection, transaction, projectId, runId, fact, cancellationToken);
 
+    internal async Task RecordGenerationRootTurnCompletionWithinTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        RuntimeRegistration registration,
+        RuntimeSdkSourceReceipt source,
+        RuntimeRootTurnCompletionReceipt completion,
+        DateTimeOffset recordedAt,
+        CancellationToken cancellationToken)
+    {
+        completion.Validate();
+        var binding = registration.Binding;
+        if (completion.Source != source.Source ||
+            completion.Source.RegistrationRevision != source.RegistrationRevision ||
+            completion.ObserveGrant.GrantId != source.SourceGrantId ||
+            completion.Registration.Revision != registration.Revision)
+            throw new RuntimeAuthorizationException("runtime_root_turn_completion_source_invalid");
+
+        await using (var command = new NpgsqlCommand($"""
+            SELECT COUNT(*)
+            FROM {_schema}.workflow_generation_jobs job
+            JOIN {_schema}.maf_root_model_turn_admissions admission
+              ON admission.project_id = job.project_id
+             AND admission.run_id = job.run_id
+             AND admission.request_id = job.native_request_id
+            WHERE job.project_id = @project AND job.run_id = @run AND job.session_id = @session
+              AND job.tenant_id = @tenant AND job.actor_issuer = @issuer AND job.actor_id = @actor
+              AND job.native_request_id = @request AND job.prompt_sha256 = @prompt
+              AND job.accepted_selection_hash = @selection AND job.execution_fence = @fence
+              AND job.runtime_instance_id = @runtime AND job.registration_revision = @revision
+              AND job.model_selection_reference = @model
+              AND job.status IN ('running', 'cancelled') AND job.execution_phase = 'send-admitted'
+              AND admission.root_session_id = job.session_id
+              AND admission.actor_issuer = job.actor_issuer AND admission.actor_id = job.actor_id
+              AND admission.tenant_id = job.tenant_id
+              AND admission.accepted_selection_hash = job.accepted_selection_hash
+              AND admission.execution_fence = job.execution_fence
+              AND admission.prompt_hash = job.prompt_sha256
+              AND admission.decision_state_version = job.expected_decision_state_version
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, binding.ProjectId);
+            command.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, binding.RunId);
+            command.Parameters.AddWithValue("session", NpgsqlDbType.Varchar, binding.SessionId);
+            command.Parameters.AddWithValue("tenant", NpgsqlDbType.Varchar, binding.TenantId);
+            command.Parameters.AddWithValue("issuer", NpgsqlDbType.Varchar, binding.ActorIssuer);
+            command.Parameters.AddWithValue("actor", NpgsqlDbType.Varchar, binding.ActorId);
+            command.Parameters.AddWithValue("request", NpgsqlDbType.Uuid, completion.RequestId);
+            command.Parameters.AddWithValue("prompt", NpgsqlDbType.Char, completion.PromptHash);
+            command.Parameters.AddWithValue(
+                "selection", NpgsqlDbType.Char, binding.AcceptedSelectionHash);
+            command.Parameters.AddWithValue("fence", NpgsqlDbType.Bigint, binding.ExecutionFence);
+            command.Parameters.AddWithValue(
+                "runtime", NpgsqlDbType.Uuid, registration.RuntimeInstanceId);
+            command.Parameters.AddWithValue("revision", NpgsqlDbType.Bigint, registration.Revision);
+            command.Parameters.AddWithValue(
+                "model", NpgsqlDbType.Varchar, binding.ModelSelectionReference!);
+            var matches = (long)(await command.ExecuteScalarAsync(cancellationToken)
+                .ConfigureAwait(false))!;
+            if (matches != 1)
+                throw new RuntimeAuthorizationException(
+                    "runtime_root_turn_generation_job_missing");
+        }
+
+        var receipt = RuntimeRootTurnCompletionLedgerReceipt.Create(completion, recordedAt);
+        // Host completion is durable here, but Events material remains an explicit publication precondition.
+        await _executionEvidence.AppendRootTurnCompletionAsync(
+            connection, transaction, receipt, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Reads credit-guard, dispatch, and tool-reservation evidence from one repeatable-read snapshot.
     /// </summary>

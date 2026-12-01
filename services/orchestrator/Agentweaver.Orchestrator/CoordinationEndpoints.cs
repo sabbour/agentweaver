@@ -870,6 +870,8 @@ public static partial class CoordinationEndpoints
         ProjectsRunSelectionClient projects,
         CoordinatorDecisionOwnerStore decisions,
         CoordinatorRunSelectionContextStore runSelectionContexts,
+        WorkflowGenerationJobStore workPlanJobs,
+        BacklogOwnerStore backlog,
         CancellationToken cancellationToken) =>
         ExecuteAsync(async () =>
         {
@@ -878,8 +880,22 @@ public static partial class CoordinationEndpoints
             var identity = new SessionIdentity(projectId, runId, sessionId);
             var selection = await projects.ReadAcceptedSelectionWithAuthorityAsync(
                 context, projectId, runId, cancellationToken).ConfigureAwait(false);
+            var commandHash = CoordinatorDecisionOwnerStore.ComputeCommandHash(new
+            {
+                request.ExpectedStateVersion,
+                request.RequestId,
+                request.Plan
+            });
+            var replayed = await decisions.ReplayTransitionAsync(
+                actor, identity, selection, request.IdempotencyKey, request.RequestId,
+                "work-plan.propose", commandHash, cancellationToken).ConfigureAwait(false);
+            if (replayed is not null)
+                return Results.Ok(ToDecisionResponse(replayed));
             var current = await decisions.ReadCurrentAsync(
                 actor, identity, selection, cancellationToken).ConfigureAwait(false);
+            await RequireTextOnlyGeneratedPlanAsync(
+                actor, identity, selection, current, request.Plan, workPlanJobs, backlog,
+                cancellationToken).ConfigureAwait(false);
             await RequireUnchangedAuthorizedSelectionAsync(
                 context, projectId, runId, selection, projects, cancellationToken).ConfigureAwait(false);
 
@@ -916,12 +932,7 @@ public static partial class CoordinationEndpoints
                 request.IdempotencyKey,
                 request.RequestId,
                 "work-plan.propose",
-                CoordinatorDecisionOwnerStore.ComputeCommandHash(new
-                {
-                    request.ExpectedStateVersion,
-                    request.RequestId,
-                    request.Plan
-                }),
+                commandHash,
                 transition.State ?? current.State,
                 transition.IsSuccess,
                 transition.Issues,
@@ -958,6 +969,10 @@ public static partial class CoordinationEndpoints
                 context, projectId, runId, cancellationToken).ConfigureAwait(false);
             var current = await decisions.ReadCurrentAsync(
                 actor, identity, selection, cancellationToken).ConfigureAwait(false);
+            if (current.State.CandidateWorkPlan?.Plan.TextOnlyGenerationJobId is not null ||
+                request.RevisedPlan.TextOnlyGenerationJobId is not null)
+                throw new CoordinationException(
+                    "work_plan_generation_revision_not_allowed", StatusCodes.Status409Conflict);
             await RequireUnchangedAuthorizedSelectionAsync(
                 context, projectId, runId, selection, projects, cancellationToken).ConfigureAwait(false);
             var maxRevisionAttempts = CoordinatorWorkflowCatalog

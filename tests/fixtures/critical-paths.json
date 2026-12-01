@@ -29,15 +29,18 @@
     },
     {
       "id": "cp3-workflow-generation",
-      "title": "Generate and read a workflow through the native CLI",
-      "caseScript": "scripts/acceptance/api/workflow-generation.mjs",
+      "title": "Generate and read workflow and WorkPlan artifacts through the native CLI",
+      "caseScript": "scripts/acceptance/api/full-flow-delivery.mjs",
       "watchRoutePrefixes": [
         "/projects/{projectId}/workflows"
       ],
       "coveredOperations": [
         "generateProjectWorkflow",
         "readProjectWorkflowGenerationJob",
-        "readProjectWorkflowGenerationResult"
+        "readProjectWorkflowGenerationResult",
+        "generateProjectWorkPlan",
+        "readProjectWorkPlanGenerationJob",
+        "readProjectWorkPlanGenerationResult"
       ]
     },
     {

@@ -48,6 +48,52 @@ public sealed class WorkflowGenerationJobStorePostgresTests(CoordinationPostgres
     }
 
     [Fact]
+    public async Task WorkPlanRetryCannotReplaceExactTaskWithAnotherKey()
+    {
+        var create = CreatePlan("plan-key");
+        var first = await _store.CreatePlanOrGetAsync(create, CancellationToken.None);
+        Assert.Equal(WorkflowGenerationCreateDisposition.Created, first.Disposition);
+
+        var sameKey = create with
+        {
+            Common = create.Common with
+            {
+                JobId = Guid.NewGuid(),
+                NativeRequestId = Guid.NewGuid()
+            }
+        };
+        var replay = await _store.CreatePlanOrGetAsync(sameKey, CancellationToken.None);
+        Assert.Equal(WorkflowGenerationCreateDisposition.Existing, replay.Disposition);
+        Assert.Equal(first.Job.JobId, replay.Job.JobId);
+        Assert.Equal(first.Job.NativeRequestId, replay.Job.NativeRequestId);
+
+        var differentKey = create with
+        {
+            Common = create.Common with
+            {
+                JobId = Guid.NewGuid(),
+                NativeRequestId = Guid.NewGuid(),
+                IdempotencyKey = "another-plan-key"
+            }
+        };
+        var conflict = await _store.CreatePlanOrGetAsync(differentKey, CancellationToken.None);
+        Assert.Equal(WorkflowGenerationCreateDisposition.Existing, conflict.Disposition);
+        Assert.Equal(first.Job.JobId, conflict.Job.JobId);
+    }
+
+    private static WorkPlanGenerationJobCreate CreatePlan(string key)
+    {
+        var workflowJobId = Guid.NewGuid();
+        var common = Create(key) with
+        {
+            Prompt = "exact owner-derived plan prompt",
+            PromptSha256 = WorkflowGenerationJobStore.Hash("exact owner-derived plan prompt"),
+            RequestFingerprint = WorkflowGenerationJobStore.Hash("exact plan request")
+        };
+        return new(common, workflowJobId, "task-1", 3);
+    }
+
+    [Fact]
     public async Task ConcurrentRetryAndLostAcceptanceReplyReuseOneJobAndNativeRequest()
     {
         var create = Create("same-key");
@@ -101,6 +147,22 @@ public sealed class WorkflowGenerationJobStorePostgresTests(CoordinationPostgres
         Assert.Equal(winner.JobId, lostReplyRetry.Job.JobId);
         Assert.Equal(winner.NativeRequestId, lostReplyRetry.Job.NativeRequestId);
         Assert.Equal(winner, Assert.Single(await ReadPersistedJobIdsAsync("same-key")));
+    }
+
+    [Fact]
+    public async Task OnlyThePreSendTransitionWinnerCanExecuteTheHostSend()
+    {
+        var job = (await _store.CreateOrGetAsync(
+            Create("single-pre-send-winner"), CancellationToken.None)).Job;
+
+        Assert.NotNull(await _store.TryBeginExecutionAsync(
+            ProjectId, job.JobId, CancellationToken.None));
+        Assert.Null(await _store.TryBeginExecutionAsync(
+            ProjectId, job.JobId, CancellationToken.None));
+        Assert.True(await _store.MarkSendAdmittedAsync(
+            ProjectId, job.JobId, CancellationToken.None));
+        Assert.NotNull(await _store.TryBeginExecutionAsync(
+            ProjectId, job.JobId, CancellationToken.None));
     }
 
     private static WorkflowGenerationJobCreate WithFreshCandidateIds(WorkflowGenerationJobCreate create) =>
@@ -456,6 +518,45 @@ public sealed class WorkflowGenerationJobStorePostgresTests(CoordinationPostgres
     }
 
     [Fact]
+    public async Task TerminalReconciliationIncludesWorkPlanJobs()
+    {
+        var plan = (await _store.CreatePlanOrGetAsync(
+            CreatePlan("terminal-plan"), CancellationToken.None)).Job;
+        Assert.NotNull(await _store.TryBeginPlanExecutionAsync(
+            ProjectId, plan.JobId, CancellationToken.None));
+        Assert.True(await _store.MarkSendAdmittedAsync(
+            ProjectId, plan.JobId, CancellationToken.None));
+        await CancelRunAsync();
+        await InsertRootAdmissionsAsync(plan);
+        var receipt = RuntimeRootTurnCompletionLedgerReceipt.Create(
+            CreateCompletion(plan), DateTimeOffset.UtcNow);
+        await using (var connection = await fixture.DataSource.OpenConnectionAsync())
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            await new RuntimeExecutionEvidenceLedgerStore(_schema).AppendRootTurnCompletionAsync(
+                connection, transaction, receipt, CancellationToken.None);
+            await transaction.CommitAsync();
+        }
+
+        var authorityChecks = 0;
+        await _store.ReconcileTerminalQuiescenceAsync(
+            ProjectId, RunId, _ =>
+            {
+                authorityChecks++;
+                return Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        var reconciled = await _store.ReadPlanAsync(
+            ProjectId, plan.JobId, CancellationToken.None);
+        Assert.Equal(1, authorityChecks);
+        Assert.Equal("cancelled", reconciled!.Status);
+        Assert.Equal("quiesced", reconciled.ExecutionPhase);
+        Assert.False(await _store.HasUnresolvedNativeWorkAsync(
+            ProjectId, RunId, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task TerminalReconciliationAcceptsExactSealedNoSendProof()
     {
         var job = (await _store.CreateOrGetAsync(Create("no-send-proof"), CancellationToken.None)).Job;
@@ -700,7 +801,7 @@ public sealed class WorkflowGenerationJobStorePostgresTests(CoordinationPostgres
         }
     }
 
-    private WorkflowGenerationJobCreate Create(string idempotencyKey, Guid? runtimeInstanceId = null)
+    private static WorkflowGenerationJobCreate Create(string idempotencyKey, Guid? runtimeInstanceId = null)
     {
         const string prompt = "Create a safe workflow.";
         return new WorkflowGenerationJobCreate(

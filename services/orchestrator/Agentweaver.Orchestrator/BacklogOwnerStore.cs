@@ -961,7 +961,9 @@ internal sealed class BacklogOwnerStore
         string rootSessionId,
         string selectionHash,
         long executionFence,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? expectedTaskId = null,
+        long? expectedTaskRevision = null)
     {
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -974,6 +976,8 @@ internal sealed class BacklogOwnerStore
             WHERE project_id = @project AND claim_id IS NOT NULL
               AND claim_run_id = @run AND claim_root_session_id = @root
               AND claim_selection_hash = @selection AND claim_execution_fence = @fence
+              AND (@task IS NULL OR task_id = @task)
+              AND (@taskRevision IS NULL OR task_revision = @taskRevision)
             ORDER BY task_id
             LIMIT 2
             """, connection);
@@ -982,6 +986,9 @@ internal sealed class BacklogOwnerStore
         command.Parameters.AddWithValue("root", NpgsqlDbType.Varchar, rootSessionId);
         command.Parameters.AddWithValue("selection", NpgsqlDbType.Varchar, selectionHash);
         command.Parameters.AddWithValue("fence", NpgsqlDbType.Bigint, executionFence);
+        command.Parameters.AddWithValue("task", NpgsqlDbType.Varchar, (object?)expectedTaskId ?? DBNull.Value);
+        command.Parameters.AddWithValue(
+            "taskRevision", NpgsqlDbType.Bigint, (object?)expectedTaskRevision ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             return null;

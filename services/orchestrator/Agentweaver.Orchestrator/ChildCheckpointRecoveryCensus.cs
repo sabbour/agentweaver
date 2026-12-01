@@ -1027,7 +1027,10 @@ internal static class ChildCheckpointRecoveryCensus
                       WHERE job.project_id = admission.project_id AND job.run_id = admission.run_id
                         AND job.native_request_id = admission.request_id AND job.execution_phase = 'quiesced')
                 UNION ALL
-                SELECT 'workflowGeneration', job.job_id::text, job.status, to_jsonb(job)::text
+                SELECT CASE job.job_kind
+                           WHEN 'work-plan' THEN 'workPlanGeneration'
+                           ELSE 'workflowGeneration'
+                       END, job.job_id::text, job.status, to_jsonb(job)::text
                 FROM {schema}.workflow_generation_jobs AS job
                 WHERE job.project_id = @project AND job.run_id = @run
                   AND job.execution_phase = 'send-admitted'

@@ -31,6 +31,8 @@ public sealed class WorkflowGenerationContractTests
             throw new InvalidOperationException("Endpoint metadata must not resolve services."));
         builder.Services.AddSingleton<RuntimeRegistrationOwner>(_ =>
             throw new InvalidOperationException("Endpoint metadata must not resolve services."));
+        builder.Services.AddSingleton<BacklogOwnerStore>(_ =>
+            throw new InvalidOperationException("Endpoint metadata must not resolve services."));
         builder.Services.AddSingleton<WorkflowGenerationJobStore>(_ =>
             throw new InvalidOperationException("Endpoint metadata must not resolve services."));
         builder.Services.AddSingleton<WorkflowGenerationWorkQueue>(_ =>
@@ -47,6 +49,9 @@ public sealed class WorkflowGenerationContractTests
         AssertRoute(routes, "/api/projects/{projectId}/workflows/generate", "POST");
         AssertRoute(routes, "/api/projects/{projectId}/workflows/generation-jobs/{jobId:guid}", "GET");
         AssertRoute(routes, "/api/projects/{projectId}/workflows/generation-jobs/{jobId:guid}/result", "GET");
+        AssertRoute(routes, "/api/projects/{projectId}/workflows/plans/generate", "POST");
+        AssertRoute(routes, "/api/projects/{projectId}/workflows/plans/generation-jobs/{jobId:guid}", "GET");
+        AssertRoute(routes, "/api/projects/{projectId}/workflows/plans/generation-jobs/{jobId:guid}/result", "GET");
     }
 
     [Fact]
@@ -63,6 +68,116 @@ public sealed class WorkflowGenerationContractTests
         var missingDecision = new GenerateProjectWorkflowRequest("run", "root", 0, "Create a workflow.");
         Assert.Equal("workflow_generation_request_invalid",
             Assert.Throws<CoordinationException>(() => missingDecision.Validate()).Code);
+    }
+
+    [Fact]
+    public void WorkPlanRequestRequiresExactSavedWorkflowAndTaskRevision()
+    {
+        WorkPlanGenerationExecution.Validate(new(
+            "run", "root", 2, Guid.NewGuid(), "task-1", 3));
+        Assert.Equal("work_plan_generation_request_invalid",
+            Assert.Throws<CoordinationException>(() =>
+                WorkPlanGenerationExecution.Validate(new(
+                    "run", "root", 2, Guid.Empty, "task-1", 3))).Code);
+        Assert.Equal("work_plan_generation_request_invalid",
+            Assert.Throws<CoordinationException>(() =>
+                WorkPlanGenerationExecution.Validate(new(
+                    "run", "root", 2, Guid.NewGuid(), "task-1", 0))).Code);
+    }
+
+    [Fact]
+    public void WorkPlanPromptComesOnlyFromSavedOutcomeWorkflowAndTask()
+    {
+        var outcome = new CoordinatorOutcomeSpecification(
+            "outcome-1", "Saved goal.", "Saved result.", "Saved scope.", "Saved assumption.", []);
+        var workflow = WorkflowTestData.Definition(
+            WorkflowDefinitionOrigin.Generated,
+            WorkflowTestData.Open("model-only", 0, []));
+        var task = new BacklogTaskSnapshot(
+            new BacklogTaskReference("project", "task-1"), 3, BacklogTaskState.Backlog,
+            Title: "Saved task", Description: "Exact task.");
+        var prompt = WorkPlanGenerationExecution.BuildPrompt(outcome, workflow, task);
+        Assert.Contains("\"id\":\"outcome-1\"", prompt);
+        Assert.Contains("\"id\":\"workflow.core\"", prompt);
+        Assert.Contains("\"taskId\":\"task-1\"", prompt);
+        Assert.DoesNotContain("caller prompt", prompt);
+    }
+
+    [Fact]
+    public void GeneratedPlanRejectsAProhibitedFinalReferencedStep()
+    {
+        var workflow = WorkflowTestData.Definition(
+            WorkflowDefinitionOrigin.Generated,
+            WorkflowTestData.Open("model-only", 0, [], roles: ["engineer"]));
+        var allowed = WorkflowTestData.Plan(
+            WorkflowTestData.Item("model-item", stepId: "model-only"));
+        WorkflowGenerationExecutor.ValidateTextOnlyPlan(allowed with { DenyAllTools = true }, workflow);
+
+        var prohibited = allowed with
+        {
+            Items =
+            [
+                allowed.Items[0] with { Task = "Use a write command." }
+            ]
+        };
+        Assert.Equal("work_plan_generation_artifact_invalid",
+            Assert.Throws<CoordinationException>(() =>
+                WorkflowGenerationExecutor.ValidateTextOnlyPlan(
+                    prohibited with { DenyAllTools = true }, workflow)).Code);
+
+        var platformWorkflow = WorkflowTestData.Definition(
+            WorkflowDefinitionOrigin.Generated,
+            WorkflowTestData.Open("model-only", 0, []),
+            WorkflowTestData.Platform("review", 1, ["model-only"]));
+        Assert.Equal("work_plan_generation_artifact_invalid",
+            Assert.Throws<CoordinationException>(() =>
+                WorkflowGenerationExecutor.ValidateTextOnlyPlan(
+                    allowed with { DenyAllTools = true }, platformWorkflow)).Code);
+    }
+
+    [Fact]
+    public void ProposalRequiresTheExactCurrentBacklogTaskAndRevision()
+    {
+        var task = new BacklogTaskSnapshot(
+            new("project", "task-1"), 3, BacklogTaskState.Backlog,
+            Title: "Saved task");
+        var graph = BacklogDependencyGraph.Create(new(
+            "project", 4, [task], [])).Value!;
+
+        Assert.True(CoordinationEndpoints.IsExactPlanTaskCurrent(graph, "task-1", 3));
+        Assert.False(CoordinationEndpoints.IsExactPlanTaskCurrent(graph, "task-2", 3));
+        Assert.False(CoordinationEndpoints.IsExactPlanTaskCurrent(graph, "task-1", 4));
+        Assert.False(CoordinationEndpoints.IsExactPlanTaskCurrent(
+            BacklogDependencyGraph.Create(new(
+                "project", 5, [task with { State = BacklogTaskState.Ready }], [])).Value!,
+            "task-1",
+            3));
+    }
+
+    [Fact]
+    public void AmbiguousPlanSendStaysIndeterminateWithoutAReplacementSend()
+    {
+        var invalidReceipt = new CoordinationException(
+            "work_plan_generation_completion_receipt_invalid",
+            StatusCodes.Status503ServiceUnavailable);
+        Assert.Equal(
+            "work_plan_generation_outcome_indeterminate",
+            WorkflowGenerationExecutor.MapPlanFailure(
+                invalidReceipt, sendAdmitted: true, completionVerified: false));
+        Assert.Equal(
+            "work_plan_generation_artifact_invalid",
+            WorkflowGenerationExecutor.MapPlanFailure(
+                new CoordinationException(
+                    "work_plan_generation_artifact_invalid",
+                    StatusCodes.Status422UnprocessableEntity),
+                sendAdmitted: true,
+                completionVerified: true));
+        Assert.Equal(
+            "work_plan_generation_outcome_indeterminate",
+            WorkflowGenerationExecutor.MapPlanFailure(
+                new OperationCanceledException(),
+                sendAdmitted: true,
+                completionVerified: false));
     }
 
     [Fact]

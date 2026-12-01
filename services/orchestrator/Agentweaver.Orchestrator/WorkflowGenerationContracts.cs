@@ -29,6 +29,84 @@ public sealed record GenerateProjectWorkflowRequest(
     }
 }
 
+/// <summary>Owner-derived request to generate one text-only plan for one exact saved task.</summary>
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record GenerateProjectWorkPlanRequest(
+    string RunId,
+    string SessionId,
+    long ExpectedDecisionStateVersion,
+    Guid WorkflowJobId,
+    string TaskId,
+    long TaskRevision);
+
+public sealed record WorkPlanGenerationJobResult(
+    Guid JobId,
+    Guid WorkflowJobId,
+    string TaskId,
+    long TaskRevision,
+    WorkPlan Plan,
+    RuntimeRootTurnCompletionEvidence NativeCompletion,
+    long ConfigurationRevision,
+    string AcceptedSelectionHash);
+
+public sealed record WorkPlanGenerationJobEnvelope(
+    Guid JobId,
+    string Status,
+    string ProjectId,
+    string RunId,
+    string SessionId,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    string StatusUrl,
+    string ResultUrl,
+    string? WorkPlanId,
+    WorkflowGenerationFailure? Failure);
+
+internal sealed record WorkPlanGenerationJobCreate(
+    WorkflowGenerationJobCreate Common,
+    Guid WorkflowJobId,
+    string TaskId,
+    long TaskRevision);
+
+internal sealed record WorkPlanGenerationJob(
+    Guid JobId,
+    Guid NativeRequestId,
+    string ProjectId,
+    string RunId,
+    string SessionId,
+    string TenantId,
+    string ActorIssuer,
+    string ActorId,
+    string IdempotencyKey,
+    string RequestFingerprint,
+    string Prompt,
+    string PromptSha256,
+    long ExpectedDecisionStateVersion,
+    long ConfigurationRevision,
+    string AcceptedSelectionHash,
+    long ExecutionFence,
+    Guid RuntimeInstanceId,
+    long RegistrationRevision,
+    string ModelSelectionReference,
+    Guid WorkflowJobId,
+    string TaskId,
+    long TaskRevision,
+    string Status,
+    string ExecutionPhase,
+    string? FailureCode,
+    string? FailureMessage,
+    WorkPlanGenerationJobResult? Result,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt)
+{
+    internal WorkflowGenerationJob ToCommon() => new(
+        JobId, NativeRequestId, ProjectId, RunId, SessionId, TenantId, ActorIssuer, ActorId,
+        IdempotencyKey, RequestFingerprint, Prompt, PromptSha256, ExpectedDecisionStateVersion,
+        ConfigurationRevision, AcceptedSelectionHash, ExecutionFence, RuntimeInstanceId,
+        RegistrationRevision, ModelSelectionReference, Status, ExecutionPhase, FailureCode,
+        FailureMessage, null, CreatedAt, UpdatedAt);
+}
+
 public sealed record WorkflowGenerationArtifactSummary(
     Guid ArtifactId,
     string WorkflowId,
