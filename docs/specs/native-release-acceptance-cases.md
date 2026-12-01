@@ -20,9 +20,9 @@ selected model, not a fixture response.
 
 1. Generate a team-casting proposal in the case project. Confirm it and
    read back the proposal ID, saved revision and digest for the confirmed cast.
-2. Start the execution run with that confirmed cast. Generate the workflow
-   and confirm the exact revision and digest returned by the generation job.
-3. Capture the task in the project backlog (`captureBacklogTask`) and read
+2. Use the accepted run with that project context. Generate the workflow and
+   confirm the exact revision and digest returned by the generation job.
+3. Capture one task in the project backlog (`captureBacklogTask`) and read
    back its ID. Confirm the outcome, the generated workflow and one
    generated work plan.
    Match `outcomeConfirmation`, `generatedWorkflowConfirmation` and
@@ -38,14 +38,18 @@ Record identifiers and digests, not model replies. Match the generated
 workflow artifact ID and definition hash to the confirmed workflow. Match the
 stored reply hash to the completion evidence for each child result.
 
-The checked-in `full-flow-delivery` case uses the public WorkPlan generation
+The checked-in `full-flow-delivery` case uses the public casting, workflow,
+backlog, and WorkPlan generation
 operation. The service derives its prompt from the exact confirmed outcome,
 workflow, and task revision. It persists the native request ID before sending,
 returns the exact stored reply and digest, and cannot replace an unresolved
 request with another key. Events admission through `sendProjectRunMessage` is
 not model completion evidence.
 
-The planner and generated child turns are text-only. The runtime denies every
+The exact model reply determines the plan ID; fixture input cannot replace it.
+The case accepts one plan item because the current task-completion owner
+supports one claimed task item. The planner and generated child turns are
+text-only. The runtime denies every
 tool call, including read tools. The runner resolves every plan item to an open
 model-only workflow step, validates the full plan with the existing decision
 contract, and reads back the proposal and confirmation before any backlog
@@ -57,8 +61,10 @@ state change, claim, or dispatch.
   resumable state. Clean up work the case owns as authority permits. After
   normal sign-in, start a new case.
 - Resolve an uncertain write by reading back the original case-owned write.
-  Reuse its idempotency key where the owner accepts replay; never create a
-  replacement turn or task to conceal a missing result.
+  Reuse its idempotency key where the owner accepts replay. A send with an
+  ambiguous response stays indeterminate until its original durable
+  completion receipt is read. Never send a replacement model turn or create a
+  replacement task to conceal a missing result.
 - Exercise the full path and match every saved revision and owner receipt.
   A wrong cast, plan, claim, child, or digest fails. Inject a
   prohibited plan step and observe zero dispatches.
@@ -70,8 +76,10 @@ state change, claim, or dispatch.
   a completed count equal to the total. Resolve and read back any pending
   case-owned proposals. Use
   `rejectProjectCastingProposal` for a pending casting proposal. Archive
-  the case-owned project with `updateProject`, then read back the
-  `Archived` state. Record cleanup separately from case completion.
+  the exact project named by explicit disposable-project approval with
+  `updateProject`. Prove the current administrator identity immediately
+  before cleanup, then read back the `Archived` state. Record cleanup
+  separately from case completion.
 
 <a id="numeric-and-credit-boundaries"></a>
 

@@ -179,7 +179,7 @@ internal sealed partial class WorkflowGenerationExecutor
         }
         catch (Exception exception)
         {
-            var code = MapPlanFailure(exception, sendAdmitted);
+            var code = MapPlanFailure(exception, sendAdmitted, completionVerified);
             var quiesced = !sendAdmitted || completionVerified &&
                 code == "work_plan_generation_artifact_invalid";
             await jobs.FailAsync(
@@ -361,16 +361,18 @@ internal sealed partial class WorkflowGenerationExecutor
                 "work_plan_generation_artifact_invalid", StatusCodes.Status422UnprocessableEntity);
     }
 
-    private static string MapPlanFailure(Exception exception, bool sendAdmitted)
+    internal static string MapPlanFailure(
+        Exception exception, bool sendAdmitted, bool completionVerified)
     {
+        if (sendAdmitted &&
+            !(completionVerified &&
+              exception is CoordinationException artifact &&
+              artifact.Code == "work_plan_generation_artifact_invalid"))
+            return "work_plan_generation_outcome_indeterminate";
         if (exception is CoordinationException coordination &&
             coordination.Code.StartsWith("work_plan_generation_", StringComparison.Ordinal))
-            return coordination.Code == "work_plan_generation_material_receipt_invalid"
-                ? sendAdmitted ? "work_plan_generation_outcome_indeterminate" : coordination.Code
-                : coordination.Code;
-        return sendAdmitted
-            ? "work_plan_generation_outcome_indeterminate"
-            : "work_plan_generation_failed";
+            return coordination.Code;
+        return "work_plan_generation_failed";
     }
 
     private static string PlanFailureMessage(string code) => code switch

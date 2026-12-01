@@ -46,6 +46,15 @@ public sealed class GatewayWorkflowGenerationTests
             ("GET", "/api/v1/projects/{projectId}/workflows/generation-jobs/{jobId}/result",
                 "/api/projects/{projectId}/workflows/generation-jobs/{jobId:guid}/result",
                 "readProjectWorkflowGenerationResult", 200),
+            ("POST", "/api/v1/projects/{projectId}/workflows/plans/generate",
+                "/api/projects/{projectId}/workflows/plans/generate",
+                "generateProjectWorkPlan", 202),
+            ("GET", "/api/v1/projects/{projectId}/workflows/plans/generation-jobs/{jobId}",
+                "/api/projects/{projectId}/workflows/plans/generation-jobs/{jobId:guid}",
+                "readProjectWorkPlanGenerationJob", 200),
+            ("GET", "/api/v1/projects/{projectId}/workflows/plans/generation-jobs/{jobId}/result",
+                "/api/projects/{projectId}/workflows/plans/generation-jobs/{jobId:guid}/result",
+                "readProjectWorkPlanGenerationResult", 200),
         };
         foreach (var (method, publicPath, ownerPath, operationId, successStatus) in expectedRoutes)
         {
@@ -55,7 +64,8 @@ public sealed class GatewayWorkflowGenerationTests
             Assert.Equal(ownerPath, route.OwnerPath);
             Assert.Equal(GatewayOwner.Orchestrator, route.Owner);
             Assert.True(route.ForwardTenantSelector);
-            Assert.Equal(operationId == "generateProjectWorkflow", route.HasJsonBody);
+            Assert.Equal(operationId is "generateProjectWorkflow" or "generateProjectWorkPlan",
+                route.HasJsonBody);
 
             var operation = paths.GetProperty(publicPath).GetProperty(method.ToLowerInvariant());
             Assert.Equal(operationId, operation.GetProperty("operationId").GetString());
@@ -69,15 +79,16 @@ public sealed class GatewayWorkflowGenerationTests
                 item.GetProperty("name").GetString() == "X-Agentweaver-Project-Authorization");
             var idempotency = parameters.SingleOrDefault(item =>
                 item.GetProperty("name").GetString() == "Idempotency-Key");
-            Assert.Equal(operationId == "generateProjectWorkflow", projectAuthorization.ValueKind != JsonValueKind.Undefined);
-            Assert.Equal(operationId == "generateProjectWorkflow", idempotency.ValueKind != JsonValueKind.Undefined);
-            if (operationId == "generateProjectWorkflow")
+            var isSubmission = operationId is "generateProjectWorkflow" or "generateProjectWorkPlan";
+            Assert.Equal(isSubmission, projectAuthorization.ValueKind != JsonValueKind.Undefined);
+            Assert.Equal(isSubmission, idempotency.ValueKind != JsonValueKind.Undefined);
+            if (isSubmission)
             {
                 Assert.True(projectAuthorization.GetProperty("required").GetBoolean());
                 Assert.True(idempotency.GetProperty("required").GetBoolean());
-                Assert.Equal(64 * 1024, route.MaximumRequestBodyBytes);
-                Assert.Equal(64 * 1024L,
-                    gateway.GetRequestSizeLimit("/api/v1/projects/{projectId}/workflows/generate")?.MaxRequestBodySize);
+                var expectedLimit = operationId == "generateProjectWorkflow" ? 64 * 1024 : 16 * 1024;
+                Assert.Equal(expectedLimit, route.MaximumRequestBodyBytes);
+                Assert.Equal(expectedLimit, gateway.GetRequestSizeLimit(publicPath)?.MaxRequestBodySize);
             }
             Assert.True(operation.GetProperty("responses")
                 .TryGetProperty(successStatus.ToString(), out _));
@@ -93,6 +104,11 @@ public sealed class GatewayWorkflowGenerationTests
         Assert.Equal(
             ["runId", "sessionId", "expectedDecisionStateVersion", "prompt"],
             schemas.GetProperty("GenerateProjectWorkflowRequest").GetProperty("required")
+                .EnumerateArray().Select(item => item.GetString()!).ToArray());
+        Assert.Equal(
+            ["runId", "sessionId", "expectedDecisionStateVersion",
+                "workflowJobId", "taskId", "taskRevision"],
+            schemas.GetProperty("GenerateProjectWorkPlanRequest").GetProperty("required")
                 .EnumerateArray().Select(item => item.GetString()!).ToArray());
     }
 
@@ -162,6 +178,67 @@ public sealed class GatewayWorkflowGenerationTests
                 Assert.Null(call.ProjectAuthorization);
                 Assert.Equal("Bearer " + runBearer, call.Bearer);
             });
+    }
+
+    [Fact]
+    public async Task WorkPlanSubmissionVerifiesAndForwardsTheProjectWriterBearer()
+    {
+        using var rsa = RSA.Create(2048);
+        var signingKey = new RsaSecurityKey(rsa);
+        var runBearer = CreateBearer(signingKey, bound: true);
+        var projectBearer = CreateBearer(signingKey, bound: false);
+        var calls = new List<ForwardedCall>();
+        var jobId = Guid.NewGuid();
+        await using var gateway = await StartGatewayAsync(
+            signingKey, runBearer, projectBearer, calls, jobIdOverride: jobId, workPlan: true);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"/api/v1/projects/{ProjectId}/workflows/plans/generate")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                runId = RunId,
+                sessionId = SessionId,
+                expectedDecisionStateVersion = 1,
+                workflowJobId = Guid.NewGuid(),
+                taskId = "task-1",
+                taskRevision = 1,
+            }), Encoding.UTF8, "application/json"),
+        };
+        AddHeaders(request, runBearer, projectBearer);
+        request.Headers.Add("Idempotency-Key", "work-plan-generation-1");
+
+        using var accepted = await gateway.Client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        var call = Assert.Single(calls);
+        Assert.Equal("Bearer " + runBearer, call.Bearer);
+        Assert.Equal("Bearer " + projectBearer, call.ProjectAuthorization);
+        Assert.Equal(
+            $"/api/v1/projects/{ProjectId}/workflows/plans/generation-jobs/{jobId:D}",
+            accepted.Headers.Location?.OriginalString);
+
+        var deniedCalls = new List<ForwardedCall>();
+        await using var deniedGateway = await StartGatewayAsync(
+            signingKey, runBearer, projectBearer, deniedCalls,
+            writerActorId: "another-actor", workPlan: true);
+        using var deniedRequest = new HttpRequestMessage(HttpMethod.Post,
+            $"/api/v1/projects/{ProjectId}/workflows/plans/generate")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                runId = RunId,
+                sessionId = SessionId,
+                expectedDecisionStateVersion = 1,
+                workflowJobId = Guid.NewGuid(),
+                taskId = "task-1",
+                taskRevision = 1,
+            }), Encoding.UTF8, "application/json"),
+        };
+        AddHeaders(deniedRequest, runBearer, projectBearer);
+        deniedRequest.Headers.Add("Idempotency-Key", "work-plan-generation-denied");
+        using var denied = await deniedGateway.Client.SendAsync(deniedRequest);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.Empty(deniedCalls);
     }
 
     [Fact]
@@ -397,7 +474,8 @@ public sealed class GatewayWorkflowGenerationTests
         string? ownerRunId = null,
         Guid? jobIdOverride = null,
         Guid? artifactIdOverride = null,
-        object? ownerZeroCreditNoSend = null)
+        object? ownerZeroCreditNoSend = null,
+        bool workPlan = false)
     {
         var jobId = jobIdOverride ?? Guid.NewGuid();
         var artifactId = artifactIdOverride ?? Guid.NewGuid();
@@ -465,9 +543,12 @@ public sealed class GatewayWorkflowGenerationTests
                     using var submitted = JsonDocument.Parse(body!);
                     Assert.Equal(RunId, submitted.RootElement.GetProperty("runId").GetString());
                     Assert.Equal(SessionId, submitted.RootElement.GetProperty("sessionId").GetString());
-                    var ownerUrl = $"/api/projects/{ProjectId}/workflows/generation-jobs/{jobId:D}";
-                    var response = JsonResponse(HttpStatusCode.Accepted,
-                        Envelope(jobId, "queued", null, zeroCreditNoSend: ownerZeroCreditNoSend));
+                    var ownerUrl = workPlan
+                        ? $"/api/projects/{ProjectId}/workflows/plans/generation-jobs/{jobId:D}"
+                        : $"/api/projects/{ProjectId}/workflows/generation-jobs/{jobId:D}";
+                    var response = JsonResponse(HttpStatusCode.Accepted, workPlan
+                        ? PlanEnvelope(jobId, "queued", null)
+                        : Envelope(jobId, "queued", null, zeroCreditNoSend: ownerZeroCreditNoSend));
                     response.Headers.Location = new Uri(ownerUrl, UriKind.Relative);
                     return response;
                 }
@@ -544,6 +625,7 @@ public sealed class GatewayWorkflowGenerationTests
                 zeroCreditNoSend,
             };
         }
+
         return new
         {
             jobId,
@@ -556,6 +638,25 @@ public sealed class GatewayWorkflowGenerationTests
             statusUrl = ownerUrl,
             resultUrl = ownerUrl + "/result",
             artifact,
+            failure = (object?)null,
+        };
+    }
+
+    private static object PlanEnvelope(Guid jobId, string status, string? workPlanId)
+    {
+        var ownerUrl = $"/api/projects/{ProjectId}/workflows/plans/generation-jobs/{jobId:D}";
+        return new
+        {
+            jobId,
+            status,
+            projectId = ProjectId,
+            runId = RunId,
+            sessionId = SessionId,
+            createdAt = "2026-11-17T00:00:00Z",
+            updatedAt = "2026-11-17T00:00:01Z",
+            statusUrl = ownerUrl,
+            resultUrl = ownerUrl + "/result",
+            workPlanId,
             failure = (object?)null,
         };
     }

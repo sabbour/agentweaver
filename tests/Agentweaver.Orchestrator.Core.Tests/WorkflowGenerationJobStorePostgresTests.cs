@@ -502,6 +502,45 @@ public sealed class WorkflowGenerationJobStorePostgresTests(CoordinationPostgres
     }
 
     [Fact]
+    public async Task TerminalReconciliationIncludesWorkPlanJobs()
+    {
+        var plan = (await _store.CreatePlanOrGetAsync(
+            CreatePlan("terminal-plan"), CancellationToken.None)).Job;
+        Assert.NotNull(await _store.TryBeginPlanExecutionAsync(
+            ProjectId, plan.JobId, CancellationToken.None));
+        Assert.True(await _store.MarkSendAdmittedAsync(
+            ProjectId, plan.JobId, CancellationToken.None));
+        await CancelRunAsync();
+        await InsertRootAdmissionsAsync(plan);
+        var receipt = RuntimeRootTurnCompletionLedgerReceipt.Create(
+            CreateCompletion(plan), DateTimeOffset.UtcNow);
+        await using (var connection = await fixture.DataSource.OpenConnectionAsync())
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            await new RuntimeExecutionEvidenceLedgerStore(_schema).AppendRootTurnCompletionAsync(
+                connection, transaction, receipt, CancellationToken.None);
+            await transaction.CommitAsync();
+        }
+
+        var authorityChecks = 0;
+        await _store.ReconcileTerminalQuiescenceAsync(
+            ProjectId, RunId, _ =>
+            {
+                authorityChecks++;
+                return Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        var reconciled = await _store.ReadPlanAsync(
+            ProjectId, plan.JobId, CancellationToken.None);
+        Assert.Equal(1, authorityChecks);
+        Assert.Equal("cancelled", reconciled!.Status);
+        Assert.Equal("quiesced", reconciled.ExecutionPhase);
+        Assert.False(await _store.HasUnresolvedNativeWorkAsync(
+            ProjectId, RunId, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task TerminalReconciliationAcceptsExactSealedNoSendProof()
     {
         var job = (await _store.CreateOrGetAsync(Create("no-send-proof"), CancellationToken.None)).Job;

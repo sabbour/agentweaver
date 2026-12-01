@@ -418,14 +418,31 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
             }
         }
 
-        await using var read = CreateReadCommand(
-            connection, transaction, "project_id = @project AND run_id = @run AND job_id = @job");
-        read.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
-        read.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, runId);
-        read.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
-        await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        var current = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadJob(reader) : null;
-        await reader.DisposeAsync().ConfigureAwait(false);
+        WorkflowGenerationJob? current;
+        await using (var kind = new NpgsqlCommand(
+            $"SELECT job_kind FROM {_table} WHERE project_id = @project AND job_id = @job",
+            connection, transaction))
+        {
+            kind.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
+            kind.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
+            var value = await kind.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+            await using var read = value == "work-plan"
+                ? CreatePlanReadCommand(
+                    connection, transaction,
+                    "project_id = @project AND run_id = @run AND job_id = @job")
+                : CreateReadCommand(
+                    connection, transaction,
+                    "project_id = @project AND run_id = @run AND job_id = @job");
+            read.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
+            read.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, runId);
+            read.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            current = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                ? value == "work-plan"
+                    ? ReadPlanJob(reader).ToCommon()
+                    : ReadJob(reader)
+                : null;
+        }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         // Return true for a running or failed row that already crossed the send boundary.
         return current is { Status: "running" or "failed", ExecutionPhase: "send-admitted" };
@@ -559,7 +576,13 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         {
             await WithExecutionLockAsync(projectId, jobId, async token =>
             {
-                var job = await ReadAsync(projectId, jobId, token).ConfigureAwait(false);
+                var jobKind = await ReadJobKindAsync(projectId, jobId, token).ConfigureAwait(false);
+                var job = jobKind switch
+                {
+                    "workflow" => await ReadAsync(projectId, jobId, token).ConfigureAwait(false),
+                    "work-plan" => (await ReadPlanAsync(projectId, jobId, token).ConfigureAwait(false))?.ToCommon(),
+                    _ => null,
+                };
                 if (job is null || job.RunId != runId || job.ExecutionPhase != "send-admitted" ||
                     job.Status is not ("running" or "cancelled" or "failed") ||
                     !await HasQuiescenceProofAsync(job, token).ConfigureAwait(false))

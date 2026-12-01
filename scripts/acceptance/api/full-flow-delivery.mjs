@@ -32,7 +32,9 @@ const TARGET_ENV = [
 const REQUIRED_OPERATIONS = [
   'getAuthorizationContext', 'getRunSelection', 'getProjectCastingProposal', 'exportProjectCasting',
   'getProject', 'readProjectBacklog', 'readDecisions', 'readExecutionPlan',
-  'readProjectWorkflowGenerationResult',
+  'formulateCastingProposal', 'confirmProjectCastingProposal',
+  'proposeOutcomeSpec', 'generateProjectWorkflow', 'readProjectWorkflowGenerationResult',
+  'selectWorkflow', 'captureBacklogTask',
   'generateProjectWorkPlan', 'readProjectWorkPlanGenerationResult', 'readSessionTurnContent',
   'proposeWorkPlan', 'answerGate', 'setProjectBacklogTaskState',
   'claimBacklogTask', 'dispatchCoordinatorExecution', 'readRunUsage',
@@ -112,8 +114,8 @@ export function parseArgs(argv) {
 export function validateInput(value) {
   if (!exactKeys(value, [
     'caseId', 'sourceCommit', 'targetCommit', 'apphostSha256',
-    'approvedNonProduction', 'approvedDisposableRun', 'expectedActorId',
-    'expectedSelection', 'expectedCasting', 'expectedWorkflow',
+    'approvedNonProduction', 'approvedDisposableProjectId', 'expectedActorId',
+    'expectedSelection', 'casting', 'outcome', 'workflowPrompt',
     'expectedTask', 'target',
   ])
     || value.caseId !== CASE_ID
@@ -121,7 +123,7 @@ export function validateInput(value) {
     || !/^[a-f0-9]{40}$/i.test(value.targetCommit ?? '')
     || !isHash(value.apphostSha256)
     || value.approvedNonProduction !== true
-    || value.approvedDisposableRun !== true
+    || !nonEmpty(value.approvedDisposableProjectId)
     || !nonEmpty(value.expectedActorId)
     || !exactKeys(value.expectedSelection, [
       'projectConfigurationRevision', 'modelSelectionReference', 'modelId', 'runLimits',
@@ -143,38 +145,35 @@ export function validateInput(value) {
       > value.expectedSelection.runLimits.maxChildren
     || value.expectedSelection.runLimits.maxWallTimeSeconds < 1
     || value.expectedSelection.runLimits.maxPromptTokens < 1024
-    || !exactKeys(value.expectedCasting, ['proposalId', 'revision', 'contentSha256'])
-    || !isUuid(value.expectedCasting.proposalId)
-    || !Number.isSafeInteger(value.expectedCasting.revision)
-    || value.expectedCasting.revision < 1
-    || !isHash(value.expectedCasting.contentSha256)
-    || !exactKeys(value.expectedWorkflow, [
-      'jobId', 'artifactId', 'workflowId', 'definitionRevision', 'definitionSha256',
+    || !exactKeys(value.casting, [
+      'prompt', 'goal', 'teamSize', 'intent', 'preferredRoleIds', 'universe',
     ])
-    || !isUuid(value.expectedWorkflow.jobId)
-    || !isUuid(value.expectedWorkflow.artifactId)
-    || !nonEmpty(value.expectedWorkflow.workflowId)
-    || !nonEmpty(value.expectedWorkflow.definitionRevision)
-    || !isHash(value.expectedWorkflow.definitionSha256)
-    || !exactKeys(value.expectedTask, [
-      'taskId', 'revision', 'graphRevision', 'title', 'description',
-      'workPlanId', 'workflowId', 'definitionRevision', 'associationId',
+    || !nonEmpty(value.casting.prompt, 16000)
+    || !nonEmpty(value.casting.goal, 4000)
+    || !Number.isSafeInteger(value.casting.teamSize)
+    || value.casting.teamSize < 2
+    || value.casting.teamSize > 10
+    || !['augment', 'recast'].includes(value.casting.intent)
+    || !Array.isArray(value.casting.preferredRoleIds)
+    || !value.casting.preferredRoleIds.every(item => nonEmpty(item))
+    || !(value.casting.universe === null || nonEmpty(value.casting.universe))
+    || !exactKeys(value.outcome, [
+      'goal', 'desiredOutcome', 'scope', 'assumptions', 'clarifyingQuestions',
     ])
+    || !nonEmpty(value.outcome.goal, 4096)
+    || !nonEmpty(value.outcome.desiredOutcome, 4096)
+    || !nonEmpty(value.outcome.scope, 4096)
+    || !nonEmpty(value.outcome.assumptions, 4096)
+    || !Array.isArray(value.outcome.clarifyingQuestions)
+    || !value.outcome.clarifyingQuestions.every(item => nonEmpty(item, 2048))
+    || !nonEmpty(value.workflowPrompt, 16000)
+    || !exactKeys(value.expectedTask, ['taskId', 'title', 'description'])
     || !nonEmpty(value.expectedTask.taskId)
-    || !Number.isSafeInteger(value.expectedTask.revision)
-    || value.expectedTask.revision < 1
-    || !Number.isSafeInteger(value.expectedTask.graphRevision)
-    || value.expectedTask.graphRevision < 1
     || !nonEmpty(value.expectedTask.title)
     || !nonEmpty(value.expectedTask.description, 8192)
-    || !nonEmpty(value.expectedTask.workPlanId)
-    || !nonEmpty(value.expectedTask.workflowId)
-    || !nonEmpty(value.expectedTask.definitionRevision)
-    || !nonEmpty(value.expectedTask.associationId)
     || !exactKeys(value.target, TARGET_KEYS)
     || TARGET_KEYS.some(key => !nonEmpty(value.target[key]))
-    || value.expectedTask.workflowId !== value.expectedWorkflow.workflowId
-    || value.expectedTask.definitionRevision !== value.expectedWorkflow.definitionRevision) {
+    || value.approvedDisposableProjectId !== value.target.projectId) {
     throw new Error('The case input does not match the full-flow-delivery schema.');
   }
   return {
@@ -186,16 +185,13 @@ export function validateInput(value) {
       ...value.expectedSelection,
       runLimits: { ...value.expectedSelection.runLimits },
     },
-    expectedCasting: {
-      ...value.expectedCasting,
-      proposalId: value.expectedCasting.proposalId.toLowerCase(),
-      contentSha256: value.expectedCasting.contentSha256.toLowerCase(),
+    casting: {
+      ...value.casting,
+      preferredRoleIds: [...value.casting.preferredRoleIds],
     },
-    expectedWorkflow: {
-      ...value.expectedWorkflow,
-      jobId: value.expectedWorkflow.jobId.toLowerCase(),
-      artifactId: value.expectedWorkflow.artifactId.toLowerCase(),
-      definitionSha256: value.expectedWorkflow.definitionSha256.toLowerCase(),
+    outcome: {
+      ...value.outcome,
+      clarifyingQuestions: [...value.outcome.clarifyingQuestions],
     },
     expectedTask: { ...value.expectedTask },
     target: {
@@ -394,9 +390,10 @@ function requireAdminProjectContext(context, project, input) {
 }
 
 function requireCasting(proposal, input) {
-  if (proposal?.proposalId?.toLowerCase() !== input.expectedCasting.proposalId
+  if (!isUuid(proposal?.proposalId)
     || proposal.projectId !== input.target.projectId
-    || proposal.confirmedConfigurationRevision !== input.expectedCasting.revision
+    || !Number.isSafeInteger(proposal.confirmedConfigurationRevision)
+    || proposal.confirmedConfigurationRevision < 1
     || !Number.isSafeInteger(proposal.draftRevision)
     || proposal.draftRevision < 1
     || proposal.state !== 'confirmed') {
@@ -420,15 +417,15 @@ function requireSelection(selection, input) {
   }
 }
 
-function requireExecutionPlan(plan, input) {
+function requireExecutionPlan(plan, input, workflow, workPlan) {
   if (plan?.session?.projectId !== input.target.projectId
     || plan.session.runId !== input.target.runId
     || plan.session.sessionId !== input.target.sessionId
-    || plan.workPlan?.workflow?.definition?.id !== input.expectedWorkflow.workflowId
-    || plan.workPlan.workflow.definition.revision !== input.expectedWorkflow.definitionRevision
-    || plan.workPlan.plan.id !== input.expectedTask.workPlanId
-    || plan.workPlan.plan.workflowId !== input.expectedWorkflow.workflowId
-    || plan.workPlan.plan.definitionRevision !== input.expectedWorkflow.definitionRevision
+    || plan.workPlan?.workflow?.definition?.id !== workflow.workflowDefinition.id
+    || plan.workPlan.workflow.definition.revision !== workflow.workflowDefinition.revision
+    || plan.workPlan.plan.id !== workPlan.id
+    || plan.workPlan.plan.workflowId !== workflow.workflowDefinition.id
+    || plan.workPlan.plan.definitionRevision !== workflow.workflowDefinition.revision
     || plan.decisionStateVersion < 1
     || !Number.isSafeInteger(plan.executionFence)
     || plan.executionFence < 1) {
@@ -436,16 +433,16 @@ function requireExecutionPlan(plan, input) {
   }
 }
 
-function requireTask(graph, input) {
+function requireTask(graph, input, expectedRevision = null, expectedState = 'backlog') {
   const tasks = graph?.tasks?.filter(task => task.reference?.taskId === input.expectedTask.taskId);
   if (graph?.projectId !== input.target.projectId || tasks?.length !== 1) {
     throw new Error('The exact backlog task was not found in the case project.');
   }
   const task = tasks[0];
-  if (task.revision !== input.expectedTask.revision
+  if ((expectedRevision !== null && task.revision !== expectedRevision)
     || task.title !== input.expectedTask.title
     || task.description !== input.expectedTask.description
-    || task.state !== 'backlog'
+    || task.state !== expectedState
     || task.lifecycle !== 'open'
     || task.isArchived !== false) {
     throw new Error('The backlog task does not match the exact confirmed task.');
@@ -517,6 +514,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
   let failure = null;
   let mutationsStarted = false;
   let result = null;
+  let ownedCastingProposalId = null;
   let cleanup = { status: 'not-started', run: null, proposals: 0, projectState: null };
   await mkdir(outputPath, { recursive: false, mode: 0o700 });
   const commandsPath = path.join(outputPath, 'commands.jsonl');
@@ -571,34 +569,57 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     });
     const selection = await execute('run-selection', selectionCall.args);
     requireSelection(selection, input);
-    const generationCall = invoke(input, 'readProjectWorkflowGenerationResult', {
-      pathValues: { projectId: input.target.projectId, jobId: input.expectedWorkflow.jobId },
+    mutationsStarted = true;
+    const castingKey = randomUUID();
+    const formulateCall = invoke(input, 'formulateCastingProposal', {
+      pathValues: { projectId: input.target.projectId },
+      body: {
+        expectedConfigurationRevision: input.expectedSelection.projectConfigurationRevision,
+        runId: input.target.runId,
+        sessionId: input.target.sessionId,
+        idempotencyKey: castingKey,
+        prompt: input.casting.prompt,
+        goal: input.casting.goal,
+        teamSize: input.casting.teamSize,
+        intent: input.casting.intent,
+        preferredRoleIds: input.casting.preferredRoleIds,
+        universe: input.casting.universe,
+      },
     });
-    const generation = await execute('workflow-generation-result', generationCall.args);
-    if (generation.jobId?.toLowerCase() !== input.expectedWorkflow.jobId
-      || generation.artifactId?.toLowerCase() !== input.expectedWorkflow.artifactId
-      || generation.workflowDefinition?.id !== input.expectedWorkflow.workflowId
-      || generation.workflowDefinition?.revision !== input.expectedWorkflow.definitionRevision
-      || !sameHash(generation.definitionSha256, input.expectedWorkflow.definitionSha256)
-      || generation.configurationRevision !== input.expectedSelection.projectConfigurationRevision
-      || !sameHash(generation.acceptedSelectionHash, generation.nativeCompletion?.acceptedSelectionHash)) {
-      throw new Error('The generated workflow readback does not match the confirmed workflow artifact.');
+    const stagedCasting = await executeUncertain('formulate-casting', formulateCall.args);
+    if (stagedCasting.projectId !== input.target.projectId
+      || stagedCasting.state !== 'pending'
+      || !isUuid(stagedCasting.proposalId)
+      || stagedCasting.draftRevision < 1) {
+      throw new Error('The casting generation did not return the exact pending proposal.');
     }
+    ownedCastingProposalId = stagedCasting.proposalId.toLowerCase();
     const castingCall = invoke(input, 'getProjectCastingProposal', {
       projectScope: true,
-      pathValues: { projectId: input.target.projectId, proposalId: input.expectedCasting.proposalId },
+      pathValues: { projectId: input.target.projectId, proposalId: stagedCasting.proposalId },
     });
+    const confirmCastingCall = invoke(input, 'confirmProjectCastingProposal', {
+      projectScope: true,
+      pathValues: {
+        projectId: input.target.projectId,
+        proposalId: stagedCasting.proposalId,
+      },
+      body: { expectedDraftRevision: stagedCasting.draftRevision },
+    });
+    const confirmedCasting = await executeUncertain(
+      'confirm-casting', confirmCastingCall.args);
+    requireCasting(confirmedCasting, input);
     const casting = await execute('casting-readback', castingCall.args);
     requireCasting(casting, input);
     const exportCall = invoke(input, 'exportProjectCasting', {
       projectScope: true,
       pathValues: { projectId: input.target.projectId },
-      query: [['revision', input.expectedCasting.revision]],
+      query: [['revision', casting.confirmedConfigurationRevision]],
     });
     const castingExport = await execute('casting-digest-readback', exportCall.args);
     if (castingExport?.sourceProjectId !== input.target.projectId
-      || !sameHash(castingExport.contentDigest, input.expectedCasting.contentSha256)) {
-      throw new Error('The saved casting digest does not match the confirmed cast.');
+      || !sameHash(castingExport.contentDigest, casting.contentSha256)) {
+      throw new Error('The saved casting digest does not match the confirmed proposal.');
     }
     const decisionsCall = invoke(input, 'readDecisions', {
       pathValues: {
@@ -607,17 +628,163 @@ export async function runCase(options, env = process.env, dependencies = {}) {
         sessionId: input.target.sessionId,
       },
     });
-    const decisions = await execute('decisions', decisionsCall.args);
-    if (decisions.outcomeConfirmed !== true || decisions.workflowConfirmed !== true
+    const initialDecisions = await execute('decisions-before-outcome', decisionsCall.args);
+    if (initialDecisions.outcomeConfirmed !== false || initialDecisions.pendingGate !== null) {
+      throw new Error('The coordinator is not ready for the exact outcome proposal.');
+    }
+    const outcome = await executeUncertain(
+      'propose-outcome',
+      invoke(input, 'proposeOutcomeSpec', {
+        pathValues: {
+          projectId: input.target.projectId,
+          runId: input.target.runId,
+          sessionId: input.target.sessionId,
+        },
+        body: {
+          expectedStateVersion: initialDecisions.stateVersion,
+          idempotencyKey: randomUUID(),
+          requestId: `full-flow-outcome-${randomUUID()}`,
+          specification: {
+            id: `full-flow-outcome-${randomUUID()}`,
+            ...input.outcome,
+          },
+        },
+      }).args);
+    if (outcome.pendingGate?.kind !== 'outcomeConfirmation') {
+      throw new Error('The exact outcome was not saved for confirmation.');
+    }
+    const outcomeConfirmed = await executeUncertain(
+      'confirm-outcome',
+      invoke(input, 'answerGate', {
+        pathValues: {
+          projectId: input.target.projectId,
+          runId: input.target.runId,
+          sessionId: input.target.sessionId,
+          requestId: outcome.pendingGate.requestId,
+        },
+        body: {
+          expectedStateVersion: outcome.stateVersion,
+          idempotencyKey: randomUUID(),
+          choiceId: 'approve',
+          freeformAnswer: null,
+        },
+      }).args);
+    if (outcomeConfirmed.outcomeConfirmed !== true
+      || outcomeConfirmed.pendingGate !== null) {
+      throw new Error('The exact outcome was not confirmed.');
+    }
+
+    const workflowKey = randomUUID();
+    const workflowJob = await executeUncertain(
+      'generate-workflow',
+      invoke(input, 'generateProjectWorkflow', {
+        pathValues: { projectId: input.target.projectId },
+        headers: [['Idempotency-Key', workflowKey]],
+        body: {
+          runId: input.target.runId,
+          sessionId: input.target.sessionId,
+          expectedDecisionStateVersion: outcomeConfirmed.stateVersion,
+          prompt: input.workflowPrompt,
+        },
+      }).args,
+      [202]);
+    if (!isUuid(workflowJob.jobId)
+      || workflowJob.projectId !== input.target.projectId
+      || workflowJob.runId !== input.target.runId
+      || workflowJob.sessionId !== input.target.sessionId) {
+      throw new Error('The workflow generation job does not match the exact run.');
+    }
+    const generationCall = invoke(input, 'readProjectWorkflowGenerationResult', {
+      pathValues: { projectId: input.target.projectId, jobId: workflowJob.jobId },
+    });
+    const generation = await pollExactCompletion(async () => {
+      const read = runner(cliPath, generationCall.args, env, COMMAND_TIMEOUT_MS);
+      records.push({
+        step: 'read-workflow-generation-result',
+        index: ++stepIndex,
+        record: read,
+      });
+      if (read.error || read.timedOut || read.signal) {
+        throw new Error('The exact workflow result command failed.');
+      }
+      const response = parseJson(read.stdout, 'workflow generation result');
+      return { ...response, exitCode: read.exitCode };
+    }, sleep, clock);
+    if (generation.jobId?.toLowerCase() !== workflowJob.jobId.toLowerCase()
+      || !isUuid(generation.artifactId)
+      || !nonEmpty(generation.workflowDefinition?.id)
+      || !nonEmpty(generation.workflowDefinition?.revision)
+      || generation.configurationRevision !== input.expectedSelection.projectConfigurationRevision
+      || !sameHash(generation.acceptedSelectionHash, generation.nativeCompletion?.acceptedSelectionHash)) {
+      throw new Error('The generated workflow result does not match its exact job and selection.');
+    }
+    const selectedWorkflow = await executeUncertain(
+      'select-generated-workflow',
+      invoke(input, 'selectWorkflow', {
+        pathValues: {
+          projectId: input.target.projectId,
+          runId: input.target.runId,
+          sessionId: input.target.sessionId,
+        },
+        body: {
+          expectedStateVersion: outcomeConfirmed.stateVersion,
+          idempotencyKey: randomUUID(),
+          requestId: `full-flow-workflow-${randomUUID()}`,
+          workflowId: null,
+          proposedDefinition: generation.workflowDefinition,
+        },
+      }).args);
+    if (selectedWorkflow.pendingGate?.kind !== 'generatedWorkflowConfirmation') {
+      throw new Error('The generated workflow was not saved for confirmation.');
+    }
+    const workflowConfirmed = await executeUncertain(
+      'confirm-generated-workflow',
+      invoke(input, 'answerGate', {
+        pathValues: {
+          projectId: input.target.projectId,
+          runId: input.target.runId,
+          sessionId: input.target.sessionId,
+          requestId: selectedWorkflow.pendingGate.requestId,
+        },
+        body: {
+          expectedStateVersion: selectedWorkflow.stateVersion,
+          idempotencyKey: randomUUID(),
+          choiceId: 'approve',
+          freeformAnswer: null,
+        },
+      }).args);
+    if (workflowConfirmed.workflowConfirmed !== true
+      || workflowConfirmed.pendingGate !== null) {
+      throw new Error('The generated workflow was not confirmed.');
+    }
+    const decisions = await execute('decisions-before-task', decisionsCall.args);
+    if (decisions.stateVersion !== workflowConfirmed.stateVersion
+      || decisions.outcomeConfirmed !== true || decisions.workflowConfirmed !== true
       || decisions.canDecompose !== true || decisions.canDispatch === true
       || decisions.pendingGate !== null) {
-      throw new Error('The outcome and workflow are not ready for exact plan generation.');
+      throw new Error('The confirmed outcome and workflow are not ready for exact plan generation.');
     }
     const backlogCall = invoke(input, 'readProjectBacklog', {
       projectScope: true,
       pathValues: { projectId: input.target.projectId },
     });
-    const task = requireTask(await execute('backlog-readback', backlogCall.args), input);
+    const backlogBeforeTask = await execute('backlog-before-task', backlogCall.args);
+    const capturedGraph = await executeUncertain(
+      'capture-exact-task',
+      invoke(input, 'captureBacklogTask', {
+        projectScope: true,
+        pathValues: { projectId: input.target.projectId },
+        body: {
+          taskId: input.expectedTask.taskId,
+          content: {
+            title: input.expectedTask.title,
+            description: input.expectedTask.description,
+          },
+          expectedGraphRevision: backlogBeforeTask.revision,
+        },
+      }).args);
+    const task = requireTask(capturedGraph, input);
+    requireTask(await execute('backlog-readback', backlogCall.args), input, task.revision);
     const generationKey = randomUUID();
     const planGenerationCall = invoke(input, 'generateProjectWorkPlan', {
       pathValues: { projectId: input.target.projectId },
@@ -626,12 +793,11 @@ export async function runCase(options, env = process.env, dependencies = {}) {
         runId: input.target.runId,
         sessionId: input.target.sessionId,
         expectedDecisionStateVersion: decisions.stateVersion,
-        workflowJobId: input.expectedWorkflow.jobId,
+        workflowJobId: workflowJob.jobId,
         taskId: task.reference.taskId,
         taskRevision: task.revision,
       },
     });
-    mutationsStarted = true;
     const planJob = await executeUncertain(
       'generate-work-plan', planGenerationCall.args, [202]);
     if (!isUuid(planJob.jobId)
@@ -658,9 +824,9 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     }, sleep, clock);
     const completion = planResult.nativeCompletion;
     if (planResult.jobId?.toLowerCase() !== planJob.jobId.toLowerCase()
-      || planResult.workflowJobId?.toLowerCase() !== input.expectedWorkflow.jobId
+      || planResult.workflowJobId?.toLowerCase() !== workflowJob.jobId.toLowerCase()
       || planResult.taskId !== input.expectedTask.taskId
-      || planResult.taskRevision !== input.expectedTask.revision
+      || planResult.taskRevision !== task.revision
       || completion?.requestId === undefined
       || completion.modelSelectionReference !== input.expectedSelection.modelSelectionReference
       || completion.modelId !== input.expectedSelection.modelId
@@ -687,12 +853,14 @@ export async function runCase(options, env = process.env, dependencies = {}) {
       throw new Error('The stored model reply does not match the exact completion digest.');
     }
     const modelPlan = inspectModelPlan(planTurn.text, generation.workflowDefinition);
+    if (modelPlan.items.length !== 1) {
+      throw new Error('The full-flow case requires exactly one model plan item.');
+    }
     if (!isDeepEqualPlan(modelPlan, planResult.plan)) {
       throw new Error('The generated plan result differs from the exact stored model reply.');
     }
-    if (modelPlan.workflowId !== input.expectedWorkflow.workflowId
-      || modelPlan.definitionRevision !== input.expectedWorkflow.definitionRevision
-      || modelPlan.id !== input.expectedTask.workPlanId) {
+    if (modelPlan.workflowId !== generation.workflowDefinition.id
+      || modelPlan.definitionRevision !== generation.workflowDefinition.revision) {
       throw new Error('The exact model plan has the wrong workflow or plan identity.');
     }
 
@@ -747,7 +915,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
       },
     });
     const executionPlan = await execute('execution-plan-readback', planReadCall.args);
-    requireExecutionPlan(executionPlan, input);
+    requireExecutionPlan(executionPlan, input, generation, modelPlan);
     if (!isDeepStrictEqual(executionPlan.workPlan.plan, planResult.plan)
       || executionPlan.decisionStateVersion !== decisionReadback.stateVersion) {
       throw new Error('The confirmed plan readback does not match the exact model reply.');
@@ -757,8 +925,8 @@ export async function runCase(options, env = process.env, dependencies = {}) {
       pathValues: { projectId: input.target.projectId, taskId: input.expectedTask.taskId },
       body: {
         state: 'ready',
-        expectedGraphRevision: input.expectedTask.graphRevision,
-        expectedTaskRevision: input.expectedTask.revision,
+        expectedGraphRevision: capturedGraph.revision,
+        expectedTaskRevision: task.revision,
       },
     });
     const ready = await executeUncertain(
@@ -767,7 +935,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
         const recovered = graph.tasks?.find(item =>
           item.reference?.taskId === input.expectedTask.taskId);
         return recovered?.state === 'ready'
-          && recovered.revision === input.expectedTask.revision + 1
+          && recovered.revision === task.revision + 1
           ? graph
           : undefined;
       });
@@ -795,12 +963,21 @@ export async function runCase(options, env = process.env, dependencies = {}) {
       || claim.rootSessionId !== input.target.sessionId) {
       throw new Error('The task claim does not match the exact task and run.');
     }
+    requireTask(
+      await execute('claimed-task-readback', backlogCall.args),
+      input,
+      readyTask.revision,
+      'claimed');
     const taskInput = {
       ...input,
       expectedTask: {
         ...input.expectedTask,
         taskRevision: readyTask.revision,
         claimId: claim.claimId,
+        workPlanId: modelPlan.id,
+        workflowId: generation.workflowDefinition.id,
+        definitionRevision: generation.workflowDefinition.revision,
+        associationId: modelPlan.items[0].id,
       },
       expectedDecisionStateVersion: executionPlan.decisionStateVersion,
     };
@@ -819,7 +996,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
         },
         body: {
           expectedStateVersion: executionPlan.decisionStateVersion,
-          workPlanId: input.expectedTask.workPlanId,
+          workPlanId: modelPlan.id,
         },
         timeoutMs: DISPATCH_TIMEOUT_MS,
       });
@@ -870,8 +1047,8 @@ export async function runCase(options, env = process.env, dependencies = {}) {
       },
       plan: {
         workPlanId: planResult.plan.id,
-        workflowJobId: input.expectedWorkflow.jobId,
-        definitionSha256: input.expectedWorkflow.definitionSha256,
+        workflowJobId: workflowJob.jobId,
+        definitionSha256: generation.definitionSha256,
       },
       dispatch: {
         taskId: completed.taskId,
@@ -888,6 +1065,27 @@ export async function runCase(options, env = process.env, dependencies = {}) {
   } finally {
     if (mutationsStarted) {
       try {
+        const cleanupAuth = await execute('auth-status-project-cleanup', [
+          'auth', 'status', ...targetArgs(input), ...projectScope(),
+        ], { expected: [0], json: false });
+        const cleanupContextCall = invoke(
+          input, 'getAuthorizationContext', { projectScope: true });
+        const cleanupContext = parseJson(cleanupAuth.stdout, 'cleanup project auth');
+        if (cleanupContext.isSignedIn !== true
+          || cleanupContext.tenantId !== input.target.tenantId
+          || cleanupContext.projectId !== null
+          || cleanupContext.runId !== null) {
+          throw new Error('The exact disposable project is missing current administrator sign-in.');
+        }
+        const cleanupAuthorization = await execute(
+          'project-cleanup-authorization-context', cleanupContextCall.args);
+        const cleanupProject = await execute(
+          'project-cleanup-identity',
+          invoke(input, 'getProject', {
+            projectScope: true,
+            pathValues: { projectId: input.target.projectId },
+          }).args);
+        requireAdminProjectContext(cleanupAuthorization, cleanupProject, input);
         const cancelCall = invoke(input, 'cancelProjectRun', {
           projectScope: true,
           pathValues: { projectId: input.target.projectId, runId: input.target.runId },
@@ -933,7 +1131,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
         const proposals = await execute('list-owned-proposals', proposalsCall.args);
         for (const proposal of Array.isArray(proposals) ? proposals : []) {
           if (proposal.state !== 'pending'
-            || proposal.proposalId?.toLowerCase() !== input.expectedCasting.proposalId) continue;
+            || proposal.proposalId?.toLowerCase() !== ownedCastingProposalId) continue;
           const rejectCall = invoke(input, 'rejectProjectCastingProposal', {
             projectScope: true,
             pathValues: {
@@ -959,7 +1157,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
         const proposalReadback = await execute('read-owned-proposals', proposalsCall.args);
         if (proposalReadback.some(proposal =>
           proposal.state === 'pending'
-            && proposal.proposalId?.toLowerCase() === input.expectedCasting.proposalId)) {
+            && proposal.proposalId?.toLowerCase() === ownedCastingProposalId)) {
           throw new Error('The case-owned casting proposal remains pending.');
         }
         const projectCall = invoke(input, 'getProject', {

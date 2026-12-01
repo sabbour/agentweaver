@@ -213,10 +213,11 @@ public sealed partial class GatewayOwnerClient(
             WorkflowGenerationRequestIdentity? workflowRequest = null;
             if (IsWorkflowGenerationOperation(route.OperationId) && context.Request.Query.Count != 0)
                 throw WorkflowGenerationRequestFailure("workflow_generation_request_invalid");
-            if (route.OperationId == "generateProjectWorkflow")
+            if (route.OperationId is "generateProjectWorkflow" or "generateProjectWorkPlan")
             {
                 var projectBearer = RequireProjectAuthorizationBearer(context);
-                workflowRequest = ReadWorkflowGenerationRequestIdentity(boundedBody);
+                workflowRequest = ReadWorkflowGenerationRequestIdentity(
+                    route.OperationId, boundedBody);
                 if (workflowRequest is not { IsValid: true })
                     throw WorkflowGenerationRequestFailure("workflow_generation_request_invalid");
                 var projectId = RequireRouteValue(context, "projectId");
@@ -779,7 +780,8 @@ public sealed partial class GatewayOwnerClient(
                 ProblemBody("workflow_generation_authority_mismatch", StatusCodes.Status403Forbidden));
     }
 
-    private static WorkflowGenerationRequestIdentity? ReadWorkflowGenerationRequestIdentity(Stream? body)
+    private static WorkflowGenerationRequestIdentity? ReadWorkflowGenerationRequestIdentity(
+        string operationId, Stream? body)
     {
         if (body is null || !body.CanSeek)
             return null;
@@ -794,13 +796,26 @@ public sealed partial class GatewayOwnerClient(
                 return null;
             var runId = ReadString(value, "runId");
             var sessionId = ReadString(value, "sessionId");
-            var valid = HasExactPropertyNames(
-                    value, ["runId", "sessionId", "expectedDecisionStateVersion", "prompt"]) &&
+            var valid = operationId == "generateProjectWorkflow"
+                ? HasExactPropertyNames(
+                    value, ["runId", "sessionId", "expectedDecisionStateVersion", "prompt"])
+                : HasExactPropertyNames(
+                    value,
+                    ["runId", "sessionId", "expectedDecisionStateVersion",
+                        "workflowJobId", "taskId", "taskRevision"]);
+            valid = valid &&
                 !string.IsNullOrWhiteSpace(runId) &&
                 !string.IsNullOrWhiteSpace(sessionId) &&
                 value.TryGetProperty("expectedDecisionStateVersion", out var stateVersion) &&
-                TryGetWorkflowInt64(stateVersion, out var version) && version > 0 &&
-                !string.IsNullOrWhiteSpace(ReadString(value, "prompt"));
+                TryGetWorkflowInt64(stateVersion, out var version) && version > 0;
+            valid = valid &&
+                (operationId == "generateProjectWorkflow"
+                    ? !string.IsNullOrWhiteSpace(ReadString(value, "prompt"))
+                    : value.TryGetProperty("workflowJobId", out var workflowJobId) &&
+                      TryGetWorkflowGuid(workflowJobId, out _) &&
+                      !string.IsNullOrWhiteSpace(ReadString(value, "taskId")) &&
+                      value.TryGetProperty("taskRevision", out var taskRevision) &&
+                      TryGetWorkflowInt64(taskRevision, out var revision) && revision > 0);
             return new(runId, sessionId, valid);
         }
         catch (JsonException)
@@ -825,7 +840,7 @@ public sealed partial class GatewayOwnerClient(
         WorkflowGenerationRequestIdentity? request,
         CancellationToken cancellationToken)
     {
-        var isSubmission = route.OperationId == "generateProjectWorkflow";
+        var isSubmission = route.OperationId is "generateProjectWorkflow" or "generateProjectWorkPlan";
         var expectedStatus = isSubmission ? HttpStatusCode.Accepted : HttpStatusCode.OK;
         if (response.StatusCode != expectedStatus ||
             response.Headers.CacheControl?.NoStore != true ||
@@ -844,11 +859,16 @@ public sealed partial class GatewayOwnerClient(
         string publicStatusUrl;
         JsonObject projected;
 
-        if (route.OperationId is "generateProjectWorkflow" or "readProjectWorkflowGenerationJob")
+        if (route.OperationId is
+            "generateProjectWorkflow" or "readProjectWorkflowGenerationJob" or
+            "generateProjectWorkPlan" or "readProjectWorkPlanGenerationJob")
         {
             var hasBaseProperties = HasExactPropertyNames(root,
-                ["jobId", "status", "projectId", "runId", "sessionId", "createdAt", "updatedAt",
-                    "statusUrl", "resultUrl", "artifact", "failure"]);
+                IsPlanOperation(route.OperationId)
+                    ? ["jobId", "status", "projectId", "runId", "sessionId", "createdAt", "updatedAt",
+                        "statusUrl", "resultUrl", "workPlanId", "failure"]
+                    : ["jobId", "status", "projectId", "runId", "sessionId", "createdAt", "updatedAt",
+                        "statusUrl", "resultUrl", "artifact", "failure"]);
             var hasStatusWithProof = !isSubmission && HasExactPropertyNames(root,
                 ["jobId", "status", "projectId", "runId", "sessionId", "createdAt", "updatedAt",
                     "statusUrl", "resultUrl", "artifact", "failure", "zeroCreditNoSend"]);
@@ -860,7 +880,10 @@ public sealed partial class GatewayOwnerClient(
                 ReadString(root, "projectId") != projectId ||
                 string.IsNullOrWhiteSpace(ReadString(root, "runId")) ||
                 string.IsNullOrWhiteSpace(ReadString(root, "sessionId")) ||
-                !IsWorkflowGenerationEnvelopePartValid(root, "artifact", ["artifactId", "workflowId", "definitionRevision"]) ||
+                (IsPlanOperation(route.OperationId)
+                    ? !IsWorkPlanGenerationEnvelopePartValid(root)
+                    : !IsWorkflowGenerationEnvelopePartValid(
+                        root, "artifact", ["artifactId", "workflowId", "definitionRevision"])) ||
                 !IsWorkflowGenerationEnvelopePartValid(root, "failure", ["code", "message"]) ||
                 (hasStatusWithProof && !IsWorkflowGenerationZeroCreditNoSendValid(root)))
                 throw OwnerContractFailure("workflow_generation_owner_contract_invalid");
@@ -875,13 +898,14 @@ public sealed partial class GatewayOwnerClient(
                 (!Guid.TryParse(context.Request.RouteValues["jobId"]?.ToString(), out var requestedJobId) ||
                  requestedJobId != jobId))
                 throw OwnerContractFailure("workflow_generation_owner_contract_invalid");
-            if (route.OperationId == "readProjectWorkflowGenerationJob" &&
+            if (route.OperationId is "readProjectWorkflowGenerationJob" or "readProjectWorkPlanGenerationJob" &&
                 (!MatchesOptionalCallerClaim(context.User, "project_id", projectId) ||
                  !MatchesOptionalCallerClaim(context.User, "run_id", ReadString(root, "runId"))))
                 throw OwnerContractFailure("workflow_generation_owner_contract_invalid");
 
-            ownerStatusUrl =
-                $"/api/projects/{Uri.EscapeDataString(projectId)}/workflows/generation-jobs/{jobId:D}";
+            ownerStatusUrl = IsPlanOperation(route.OperationId)
+                ? $"/api/projects/{Uri.EscapeDataString(projectId)}/workflows/plans/generation-jobs/{jobId:D}"
+                : $"/api/projects/{Uri.EscapeDataString(projectId)}/workflows/generation-jobs/{jobId:D}";
             var ownerResultUrl = ownerStatusUrl + "/result";
             if (ReadString(root, "statusUrl") != ownerStatusUrl ||
                 ReadString(root, "resultUrl") != ownerResultUrl)
@@ -898,21 +922,22 @@ public sealed partial class GatewayOwnerClient(
         }
         else
         {
+            var isPlanResult = route.OperationId == "readProjectWorkPlanGenerationResult";
             if (!Guid.TryParse(context.Request.RouteValues["jobId"]?.ToString(), out jobId) ||
-                !HasExactPropertyNames(root,
-                    ["jobId", "artifactId", "workflowDefinition", "definitionSha256", "nativeCompletion",
+                !HasExactPropertyNames(root, isPlanResult
+                    ? ["jobId", "workflowJobId", "taskId", "taskRevision", "plan", "nativeCompletion",
+                        "configurationRevision", "acceptedSelectionHash"]
+                    : ["jobId", "artifactId", "workflowDefinition", "definitionSha256", "nativeCompletion",
                         "configurationRevision", "acceptedSelectionHash"]) ||
                 !root.TryGetProperty("jobId", out var jobIdValue) ||
                 !TryGetWorkflowGuid(jobIdValue, out var resultJobId) || resultJobId != jobId ||
-                !root.TryGetProperty("artifactId", out var artifactId) ||
-                !TryGetWorkflowGuid(artifactId, out _) ||
-                !root.TryGetProperty("workflowDefinition", out var definition) ||
-                definition.ValueKind != JsonValueKind.Object ||
+                (isPlanResult
+                    ? !IsWorkPlanGenerationResultValid(root)
+                    : !IsWorkflowGenerationResultValid(root)) ||
                 !root.TryGetProperty("nativeCompletion", out var completion) ||
                 completion.ValueKind != JsonValueKind.Object ||
                 !root.TryGetProperty("configurationRevision", out var revision) ||
                 !TryGetWorkflowInt64(revision, out var revisionValue) || revisionValue < 1 ||
-                !IsSha256(ReadString(root, "definitionSha256")) ||
                 !IsSha256(ReadString(root, "acceptedSelectionHash")) ||
                 response.Headers.Location is not null)
                 throw OwnerContractFailure("workflow_generation_owner_contract_invalid");
@@ -965,6 +990,38 @@ public sealed partial class GatewayOwnerClient(
                 ? property.GetString()
                 : null;
     }
+
+    private static bool IsPlanOperation(string operationId) =>
+        operationId is "generateProjectWorkPlan" or
+            "readProjectWorkPlanGenerationJob" or
+            "readProjectWorkPlanGenerationResult";
+
+    private static bool IsWorkPlanGenerationEnvelopePartValid(JsonElement envelope) =>
+        envelope.TryGetProperty("workPlanId", out var workPlanId) &&
+        (workPlanId.ValueKind == JsonValueKind.Null ||
+         workPlanId.ValueKind == JsonValueKind.String &&
+         !string.IsNullOrWhiteSpace(workPlanId.GetString()));
+
+    private static bool IsWorkflowGenerationResultValid(JsonElement root) =>
+        root.TryGetProperty("artifactId", out var artifactId) &&
+        TryGetWorkflowGuid(artifactId, out _) &&
+        root.TryGetProperty("workflowDefinition", out var definition) &&
+        definition.ValueKind == JsonValueKind.Object &&
+        IsSha256(ReadString(root, "definitionSha256"));
+
+    private static bool IsWorkPlanGenerationResultValid(JsonElement root) =>
+        root.TryGetProperty("workflowJobId", out var workflowJobId) &&
+        TryGetWorkflowGuid(workflowJobId, out _) &&
+        !string.IsNullOrWhiteSpace(ReadString(root, "taskId")) &&
+        root.TryGetProperty("taskRevision", out var taskRevision) &&
+        TryGetWorkflowInt64(taskRevision, out var revision) && revision > 0 &&
+        root.TryGetProperty("plan", out var plan) &&
+        plan.ValueKind == JsonValueKind.Object;
+
+    private static string? ReadString(JsonElement value, string name) =>
+        value.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.String
+            ? property.GetString()
+            : null;
 
     private static bool IsWorkflowGenerationZeroCreditNoSendValid(JsonElement envelope)
     {
@@ -1030,7 +1087,10 @@ public sealed partial class GatewayOwnerClient(
     private static bool IsWorkflowGenerationOperation(string operationId) => operationId is
         "generateProjectWorkflow" or
         "readProjectWorkflowGenerationJob" or
-        "readProjectWorkflowGenerationResult";
+        "readProjectWorkflowGenerationResult" or
+        "generateProjectWorkPlan" or
+        "readProjectWorkPlanGenerationJob" or
+        "readProjectWorkPlanGenerationResult";
 
     private static bool TryGetWorkflowGuid(JsonElement value, out Guid result)
     {
@@ -2709,7 +2769,7 @@ public sealed partial class GatewayOwnerClient(
             foreach (var header in route.ForwardRequestHeaders)
                 CopySingleRequestHeader(context, request, header);
         }
-        if (route.OperationId == "generateProjectWorkflow")
+        if (route.OperationId is "generateProjectWorkflow" or "generateProjectWorkPlan")
             CopySingleRequestHeader(context, request, "X-Agentweaver-Project-Authorization");
         var hasRequestBody = context.Request.ContentLength is > 0 ||
             context.Request.ContentType is not null ||

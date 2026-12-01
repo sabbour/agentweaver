@@ -136,6 +136,32 @@ public sealed class WorkflowGenerationContractTests
     }
 
     [Fact]
+    public void AmbiguousPlanSendStaysIndeterminateWithoutAReplacementSend()
+    {
+        var invalidReceipt = new CoordinationException(
+            "work_plan_generation_completion_receipt_invalid",
+            StatusCodes.Status503ServiceUnavailable);
+        Assert.Equal(
+            "work_plan_generation_outcome_indeterminate",
+            WorkflowGenerationExecutor.MapPlanFailure(
+                invalidReceipt, sendAdmitted: true, completionVerified: false));
+        Assert.Equal(
+            "work_plan_generation_artifact_invalid",
+            WorkflowGenerationExecutor.MapPlanFailure(
+                new CoordinationException(
+                    "work_plan_generation_artifact_invalid",
+                    StatusCodes.Status422UnprocessableEntity),
+                sendAdmitted: true,
+                completionVerified: true));
+        Assert.Equal(
+            "work_plan_generation_outcome_indeterminate",
+            WorkflowGenerationExecutor.MapPlanFailure(
+                new OperationCanceledException(),
+                sendAdmitted: true,
+                completionVerified: false));
+    }
+
+    [Fact]
     public void RequiresSeparateCurrentRunAndProjectWriterAuthority()
     {
         const string projectId = "project";
