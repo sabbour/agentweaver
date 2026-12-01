@@ -140,6 +140,7 @@
         "services/orchestrator/Agentweaver.Orchestrator/RuntimeGuardrailsGate.cs",
         "services/orchestrator/Agentweaver.Orchestrator/RuntimeActionEndpoints.cs",
         "services/orchestrator/Agentweaver.Orchestrator/Migrations/053_runtime_native_approval_suspensions.sql",
+        "services/orchestrator/Agentweaver.Orchestrator/Migrations/054_work_plan_generation_jobs.sql",
         "services/environment/Agentweaver.Environment/PlatformEgressAcsCompiler.cs",
         "tests/Agentweaver.Policy.Acs.Tests/",
         "tests/Agentweaver.Environment.Tests/PlatformEgressAcsCompilerTests.cs",

@@ -49,6 +49,11 @@ public sealed class CriticalPathCoverageTests
                 @"args\s*:\s*\[\s*'api'\s*,\s*'invoke'\s*,\s*'(?<operation>[^']+)'",
                 RegexOptions.CultureInvariant)
             .Select(match => match.Groups["operation"].Value)
+            .Concat(Regex.Matches(
+                script,
+                @"\binvoke\(\s*input\s*,\s*'(?<operation>[^']+)'",
+                RegexOptions.CultureInvariant)
+                .Select(match => match.Groups["operation"].Value))
             .ToHashSet(StringComparer.Ordinal);
         HashSet<string> workspaceOperations = Regex.Matches(
                 script,

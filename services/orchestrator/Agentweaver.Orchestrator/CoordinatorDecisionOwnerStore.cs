@@ -633,6 +633,67 @@ internal sealed class CoordinatorDecisionOwnerStore
     /// </summary>
     /// <remarks>The owner binding is locked and checked before the expected-state-version compare-and-swap; accepted grants are issued in the same transaction.</remarks>
     /// <exception cref="CoordinationException">The request is invalid, stale, conflicts with an idempotency key, or violates run limits.</exception>
+    internal async Task<CoordinatorDecisionPersistedResult?> ReplayTransitionAsync(
+        CoordinationActor actor,
+        SessionIdentity identity,
+        AuthorizedRunSelection selection,
+        string idempotencyKey,
+        string requestId,
+        string actionKind,
+        string commandHash,
+        CancellationToken cancellationToken)
+    {
+        ValidateInput(actor, identity, selection);
+        ValidateIdempotency(idempotencyKey, nameof(idempotencyKey));
+        ValidateIdempotency(requestId, nameof(requestId));
+        ValidateIdempotency(actionKind, nameof(actionKind));
+        if (commandHash.Length != 64 || !commandHash.All(Uri.IsHexDigit))
+            throw new CoordinationException("coordinator_decision_invalid", StatusCodes.Status400BadRequest);
+
+        var selectionHash = HashSelection(selection.Selection);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken)
+            .ConfigureAwait(false);
+        OwnerBinding binding;
+        await using (var ownerLock = CreateOwnerBindingCommand(
+                         connection, transaction, actor, identity,
+                         selection.Authorization.TenantId, forUpdate: true))
+        await using (var reader = await ownerLock.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                throw new CoordinationException(
+                    "coordinator_session_unavailable", StatusCodes.Status404NotFound);
+            binding = ReadOwnerBinding(reader, selectionHash, selection.Authorization.TenantId);
+        }
+        var expectedBinding = CoordinatorDecisionBinding.Create(
+            actor, identity, selection, binding.RunFence);
+        var existing = await ReadByIdempotencyAsync(
+            connection, transaction, actor, identity, idempotencyKey, cancellationToken)
+            .ConfigureAwait(false);
+        if (existing is null)
+            return null;
+        if (existing.RequestId != requestId ||
+            existing.ActionKind != actionKind ||
+            existing.CommandHash != commandHash)
+            throw new CoordinationException(
+                "coordinator_decision_idempotency_conflict", StatusCodes.Status409Conflict);
+        var restored = await RestoreEnvelopeAsync(
+            existing.Envelope, expectedBinding, selection.Selection, cancellationToken)
+            .ConfigureAwait(false);
+        if (!restored.IsValid ||
+            !string.Equals(existing.Envelope.AcceptedSelectionHash, selectionHash, StringComparison.Ordinal))
+            throw InvalidPersistedState();
+        ValidateStateActor(restored.State!, actor);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return new CoordinatorDecisionPersistedResult(
+            existing.DecisionId,
+            existing.StateVersion,
+            existing.DecisionState == "accepted",
+            restored.State!,
+            existing.Issues,
+            existing.TransitionValue);
+    }
+
     public async Task<CoordinatorDecisionPersistedResult> PersistTransitionAsync(
         CoordinationActor actor,
         SessionIdentity identity,

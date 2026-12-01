@@ -318,6 +318,56 @@ A missing job ID or missing proof at the deadline leaves `credit-zero`
 the case fails (exit code `1`) and retains `cancellation-request.json` for
 authorized follow-up.
 
+## Run the full workflow delivery case
+
+The `full-flow-delivery` case runs one casting proposal, generated workflow,
+captured backlog task, exact model-generated WorkPlan, child completion,
+priced usage, and owned cleanup. It uses normal `agentweaver` sign-in and the
+native CLI apphost. The WorkPlan operation derives its prompt from the exact confirmed
+outcome, workflow, and saved task. It returns the native request ID, assistant
+event, and reply digest. Events message admission is not used as completion
+evidence.
+
+Copy
+`scripts/acceptance/api/examples/full-flow-delivery.json` outside the
+repository and replace its source, target, actor, selection, casting, workflow,
+task, and target values. Set `approvedNonProduction` to `true`. Set
+`approvedDisposableProjectId` to the exact `target.projectId`.
+
+```powershell
+$env:AGENTWEAVER_CLI_PATH = (Resolve-Path .\artifacts\cli\win-x64\publish\agentweaver.exe).Path
+node scripts\acceptance\api\full-flow-delivery.mjs `
+  --input $caseInput --output $evidence --dry-run
+node scripts\acceptance\api\full-flow-delivery.mjs `
+  --input $caseInput --output $evidence
+```
+
+The case requires one unbound `projects.admin` sign-in and one
+`projects.orchestrator` sign-in bound to the exact project and run. It proves
+the disposable project's owner identity, generates and confirms casting and
+the workflow, captures one task, and derives the WorkPlan ID from the exact
+saved model reply. It polls the exact persisted result. A pending read returns
+HTTP 404. AgentHost writes the root completion to the authenticated Orchestrator
+ledger before it returns success. Recovery reads the original receipt and
+Events material without sending the model request again. The runner reads the
+saved assistant reply before parsing the plan.
+It rejects unknown, fixed, platform, build-test, command, tool, or write steps.
+
+The runner proposes the exact generated plan and confirms that same plan. It
+then reads the saved proposal and confirmed execution plan before it marks the
+task ready, claims it, or dispatches it. The planner and generated child turns
+use a service-owned text-only restriction. The runtime denies every tool call
+for those turns.
+
+The case requires one plan item because the owner currently returns task
+completion evidence for one item. After dispatch, the runner reads the exact
+task and claim again, then verifies child identity, reply digests, priced BYOK
+usage, and accepted spend budgets. It proves current project-admin identity
+again before cleanup. It cancels the case-owned run, waits for complete runtime
+cleanup, resolves only the case-owned proposal, archives the exact approved
+disposable project, and reads those states back. The evidence directory contains
+`commands.jsonl` and `result.json`; it does not contain model reply text.
+
 ## Run task model completion
 
 The `task-model-completion` case dispatches an already claimed task through the

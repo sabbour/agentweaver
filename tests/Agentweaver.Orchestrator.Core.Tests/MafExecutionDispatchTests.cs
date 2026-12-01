@@ -288,6 +288,21 @@ public sealed class MafExecutionDispatchTests
     }
 
     [Fact]
+    public void TextOnlyWorkPlanBindsDenyAllToTheChildHostTurn()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var registration = CreateRuntimeRegistration(now);
+        var readiness = CreateReadiness(registration, now);
+        var request = MafExecutionDispatchRequestBuilder.Build(
+            registration, readiness, Guid.NewGuid(), "Describe the task.", "plan-1",
+            "association-1", new string('a', 64), denyAllTools: true);
+
+        Assert.True(request.Message.Metadata.DenyAllTools);
+        Assert.Equal("plan-1", request.Message.Metadata.ChildDispatch!.WorkPlanId);
+        Assert.Equal("association-1", request.Message.Metadata.ChildDispatch.AssociationId);
+    }
+
+    [Fact]
     public void CastingGenerationStartsOnlyTheRunThatOwnsItsSavedPrompt()
     {
         var runRequest = new CoordinationOwnerStore.ProjectRunRequestRow(

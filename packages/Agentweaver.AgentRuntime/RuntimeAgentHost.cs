@@ -1622,7 +1622,8 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
                             turn.Token,
                             pending.MessageId,
                             pending.Request.Message.Metadata.ReadOnlyToolsOnly,
-                            _usageSource)
+                            _usageSource,
+                            pending.Request.Message.Metadata.DenyAllTools)
                             .ConfigureAwait(false);
                     await session.FlushUsageAsync(turn.Token).ConfigureAwait(false);
                     RequireAvailable();
@@ -1659,6 +1660,14 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
                                 childDispatch.WorkPlanId,
                                 childDispatch.AssociationId);
                         response = response with { ChildCompletion = completion };
+                    }
+                    if (pending.Request.Message.Metadata.RequireRootCompletionLedger)
+                    {
+                        var completion = response.RootCompletion
+                            ?? throw new RuntimeAuthorizationException(
+                                "runtime_root_turn_completion_unavailable");
+                        await _usageSource!.RecordRootTurnCompletionAsync(
+                            session, completion, turn.Token).ConfigureAwait(false);
                     }
                     pending.Completion.TrySetResult(response);
                 }

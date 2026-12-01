@@ -118,7 +118,16 @@ public sealed record WorkPlan(
     string WorkflowId,
     string DefinitionRevision,
     string CatalogVersion,
-    ImmutableArray<WorkPlanItem> Items);
+    ImmutableArray<WorkPlanItem> Items)
+{
+    /// <summary>When true, child turns for this plan cannot invoke any native tool.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool DenyAllTools { get; init; }
+
+    /// <summary>The exact owner job that generated this server-bound text-only plan.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? TextOnlyGenerationJobId { get; init; }
+}
 
 /// <summary>Run-pinned eligible agents, model selections, and isolation choices for a role.</summary>
 public sealed record RoleRunSelection(

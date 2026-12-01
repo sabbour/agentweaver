@@ -785,7 +785,8 @@ public static partial class CoordinationEndpoints
                     intent.AssociationId,
                     plan.Plan.Items.SingleOrDefault(item => item.Id == intent.AssociationId) is { } workItem
                         ? HashWorkItemBinding(workItem)
-                        : null);
+                        : null,
+                    plan.Plan.DenyAllTools);
                 if (IsWallTimeLimitReached())
                     return null;
                 var sendActor = await CreateRuntimeActorAsync(token).ConfigureAwait(false);
@@ -1240,13 +1241,37 @@ public static partial class CoordinationEndpoints
                 var expectedChildSessionId = MafExecutionPlanner.CreateChildSessionId(
                     identity, plan.Plan.Id, item.Id);
                 var backlog = context.RequestServices.GetRequiredService<BacklogOwnerStore>();
+                WorkPlanGenerationJob? generationJob = null;
+                if (plan.Plan.TextOnlyGenerationJobId is { } generationJobId)
+                {
+                    var generationJobs = context.RequestServices
+                        .GetRequiredService<WorkflowGenerationJobStore>();
+                    generationJob = await generationJobs
+                        .ReadPlanAsync(projectId, generationJobId, token)
+                        .ConfigureAwait(false);
+                    if (generationJob is null ||
+                        generationJob.Status != "completed" ||
+                        !WorkflowGenerationJobStore.HasValidPlanResult(
+                            generationJob, generationJob.Result) ||
+                        !await generationJobs.HasPersistedCompletionAsync(
+                            generationJob.ToCommon(),
+                            generationJob.Result!.NativeCompletion,
+                            token).ConfigureAwait(false) ||
+                        generationJob.Result?.Plan.Id != plan.Plan.Id ||
+                        generationJob.ProjectId != projectId ||
+                        generationJob.RunId != runId ||
+                        generationJob.SessionId != identity.SessionId)
+                        return null;
+                }
                 var claim = await backlog.ReadTaskCompletionCandidateAsync(
                     projectId,
                     runId,
                     identity.SessionId,
                     decision.SelectionHash,
                     decision.State.Fence,
-                    token).ConfigureAwait(false);
+                    token,
+                    generationJob?.TaskId,
+                    generationJob?.TaskRevision).ConfigureAwait(false);
                 if (claim is null ||
                     claim.ClaimRunId != runId ||
                     claim.ClaimRootSessionId != identity.SessionId ||

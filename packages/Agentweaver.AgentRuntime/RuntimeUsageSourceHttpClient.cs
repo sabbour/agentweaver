@@ -70,6 +70,25 @@ public sealed class RuntimeUsageSourceHttpClient(
         return result;
     }
 
+    /// <summary>Persists a generation completion before AgentHost reports success.</summary>
+    internal async Task<RuntimeRootTurnCompletionReceipt> RecordRootTurnCompletionAsync(
+        AuthorizedRuntimeSession session,
+        RuntimeRootTurnCompletionReceipt completion,
+        CancellationToken cancellationToken)
+    {
+        RequireAudience(session);
+        completion.Validate();
+        if (!RuntimeContractValidation.SameRegistration(completion.Registration, session.Registration))
+            throw new RuntimeAuthorizationException("runtime_root_turn_completion_conflict");
+        var stored = await RuntimeOwnerHttpTransport.SendAsync<RuntimeRootTurnCompletionReceipt>(
+            client, _address, "/internal/runtime/turns/root-completion", actor,
+            new RuntimeRootTurnCompletionRecordRequest(Request(session.Proof()), completion),
+            cancellationToken).ConfigureAwait(false);
+        if (stored.Validate() != completion)
+            throw new RuntimeAuthorizationException("runtime_root_turn_completion_conflict");
+        return stored;
+    }
+
     /// <summary>Reads denial evidence for a native dispatch at the requested stage.</summary>
     internal async Task<RuntimeNativeCreditDenialReadResult> ReadNativeCreditDenialAsync(
         AuthorizedRuntimeSession session, Guid dispatchId, RuntimeCreditLimitDenialStage stage,

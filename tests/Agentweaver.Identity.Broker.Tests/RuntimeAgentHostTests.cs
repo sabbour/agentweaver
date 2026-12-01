@@ -25,6 +25,62 @@ namespace Agentweaver.Identity.Broker.Tests;
 public sealed class RuntimeAgentHostTests
 {
     [Fact]
+    public async Task GenerationCompletionHandoffCommitsBeforeHostSuccessAndDoesNotSendAgain()
+    {
+        await using var fixture = new HostFixture(coordinatorRoot: true, maxModelTurns: 1);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var readiness = await fixture.ConfigureAsync(timeout.Token);
+        fixture.Sdk.ExpectedPrompt = "Generate one exact workflow.";
+        var requestId = Guid.NewGuid();
+        RuntimeRootTurnCompletionReceipt? committed = null;
+        var handoffs = 0;
+        fixture.RootCompletionRecorder = (request, token) =>
+        {
+            committed = request.Completion.Validate();
+            Interlocked.Increment(ref handoffs);
+            throw new HttpRequestException("controlled response loss after owner commit");
+        };
+        var message = new RuntimeA2ASendRequest(new RuntimeA2AMessage(
+            "message", requestId,
+            RuntimeContractValidation.NativeSessionId(fixture.Registration.Binding),
+            "user", [new("text", "Generate one exact workflow.")],
+            new(fixture.Proof(readiness), AddressedMessageDeliveryMode.Immediate,
+                ContinueAfterCallerDisconnect: true,
+                RequireRootCompletionLedger: true)));
+
+        await Assert.ThrowsAnyAsync<Exception>(
+            () => fixture.Host.SendAsync(message, fixture.Actor, timeout.Token));
+        await Assert.ThrowsAnyAsync<Exception>(
+            () => fixture.Host.SendAsync(message, fixture.Actor, timeout.Token));
+
+        Assert.NotNull(committed);
+        Assert.Equal(requestId, committed.RequestId);
+        Assert.Equal(1, handoffs);
+        Assert.Equal(1, fixture.Sdk.Requests.Count(request => request.Method == "session.send"));
+    }
+
+    [Fact]
+    public async Task GenerationCompletionHandoffRejectsWrongBindingBeforeHostSuccess()
+    {
+        await using var fixture = new HostFixture(coordinatorRoot: true, maxModelTurns: 1);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var readiness = await fixture.ConfigureAsync(timeout.Token);
+        fixture.Sdk.ExpectedPrompt = "Generate one exact workflow.";
+        fixture.RootCompletionRecorder = (request, token) =>
+            Task.FromResult(request.Completion with { RequestId = Guid.NewGuid() });
+        var message = new RuntimeA2ASendRequest(new RuntimeA2AMessage(
+            "message", Guid.NewGuid(),
+            RuntimeContractValidation.NativeSessionId(fixture.Registration.Binding),
+            "user", [new("text", "Generate one exact workflow.")],
+            new(fixture.Proof(readiness), AddressedMessageDeliveryMode.Immediate,
+                RequireRootCompletionLedger: true)));
+
+        await Assert.ThrowsAnyAsync<Exception>(
+            () => fixture.Host.SendAsync(message, fixture.Actor, timeout.Token));
+        Assert.Equal(1, fixture.Sdk.Requests.Count(request => request.Method == "session.send"));
+    }
+
+    [Fact]
     public async Task AgentHostReadsLiveHostedLevelsWithoutReturningTheCredential()
     {
         await using var fixture = new HostFixture();
@@ -3274,6 +3330,10 @@ public sealed class RuntimeAgentHostTests
         private readonly ConcurrentDictionary<Guid, RuntimeNumericLimitNativeNoSendReceipt>
             _numericLimitNativeNoSendRecords = new();
         private Func<CancellationToken, Task>? _beforeNextRegistrationRead;
+        public Func<
+            RuntimeRootTurnCompletionRecordRequest,
+            CancellationToken,
+            Task<RuntimeRootTurnCompletionReceipt>>? RootCompletionRecorder { get; set; }
         public ConcurrentQueue<Guid> HostedCatalogCredentialRequests { get; } = new();
         public int PodObservationReads => Volatile.Read(ref _podObservationReads);
         public Action<int>? AfterPodObservationRead { get; set; }
@@ -3972,6 +4032,14 @@ public sealed class RuntimeAgentHostTests
                     Grant(_source, RuntimeCredentialPurpose.Observe), new string('d', 64), false));
             if (path == "/internal/runtime/source/verify")
                 return Response(request, Grant(_source, RuntimeCredentialPurpose.Observe, revision: _sourceRevision));
+            if (path == "/internal/runtime/turns/root-completion")
+            {
+                var record = await ReadAsync<RuntimeRootTurnCompletionRecordRequest>(request, token);
+                var recorder = RootCompletionRecorder
+                    ?? throw new RuntimeAuthorizationException(
+                        "runtime_root_turn_completion_owner_missing");
+                return Response(request, await recorder(record, token));
+            }
             if (path == "/internal/runtime/source/rotate")
             {
                 Rotations++;
