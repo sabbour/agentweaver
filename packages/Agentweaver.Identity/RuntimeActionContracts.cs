@@ -104,6 +104,16 @@ public static class RuntimeActionContract
         "exec.read", "exec.write", "exec.stop"
     }.ToFrozenSet(StringComparer.Ordinal);
 
+    /// <summary>Derives the deterministic action event ID used by native A2A model-turn requests.</summary>
+    public static Guid CreateA2AActionEventId(Guid messageId)
+    {
+        if (messageId == Guid.Empty)
+            throw new RuntimeAuthorizationException("runtime_action_invalid");
+        var material = System.Text.Encoding.UTF8.GetBytes(
+            $"agentweaver:a2a:action:{messageId:N}");
+        return new Guid(System.Security.Cryptography.SHA256.HashData(material).AsSpan(0, 16));
+    }
+
     public static void Validate(RuntimeActionRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);

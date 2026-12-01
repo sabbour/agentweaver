@@ -161,10 +161,18 @@ stale, revoked, or mismatched native result prevents the model send.
 An escalation first saves the owner turn ID, operation ID, argument digest,
 policy-input digest, and retained native evaluation. The Orchestrator then opens
 one idempotent coordinator approval request. Replays recover that record before
-opening another request. A different pending gate returns a collision. After an
-exact approval receipt arrives, the retry resolves the retained native
-evaluation, checks current authority and restrictions, and consumes the handoff
-once. The handoff does not authorize another operation or a sibling turn.
+opening another request. A different pending gate returns a collision. Retrying
+the same owner turn and operation ID with a different argument digest fails with
+`runtime_native_policy_approval_binding_changed`. After an exact approval receipt
+arrives, the retry resolves the retained native evaluation, checks current
+authority and restrictions, and consumes the handoff once. The handoff does not
+authorize another operation or a sibling turn.
+
+When an approved turn reaches a hard Copilot credit cap at native turn begin,
+`RuntimeNativeCreditDenialReceipt` and `RuntimeObservationV2Fact` record
+`ApprovalOperationId`, `ApprovalRequestId`, `ApprovalSubjectId`, and
+`ApprovalStateVersion` alongside `DispatchId` and the sealed denial and no-send
+hashes. Unapproved turns omit those optional fields.
 
 ## Contracts and boundaries
 

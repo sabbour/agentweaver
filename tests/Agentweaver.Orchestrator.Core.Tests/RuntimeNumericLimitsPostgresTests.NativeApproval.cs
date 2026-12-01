@@ -98,6 +98,98 @@ public sealed partial class RuntimeNumericLimitsPostgresTests
         Assert.Equal("runtime_native_policy_approval_stale", failure.Code);
     }
 
+    [Fact]
+    public async Task ApprovedNativeHandoffRejectsDifferentInputHashForSameOperation()
+    {
+        Assert.Null(await PrepareAsync(0));
+        var request = ModelAction(0, _intents[0].MessageId) with
+        {
+            EventId = RuntimeActionContract.CreateA2AActionEventId(_intents[0].MessageId)
+        };
+        _ = await IssueAsync(0, request);
+        var store = ApprovalStore();
+        var retained = Retained(request);
+        var pending = await store.RequireOrSuspendAsync(
+            _actor, _selection, _registrations[0], request, retained, default);
+        await ApproveAsync(pending.RequestId);
+
+        var differentInput = request with { InputHash = new string('f', 64) };
+        var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            store.RequireApprovedHandoffAsync(
+                _actor, _selection, _registrations[0], differentInput, default));
+        Assert.Equal("runtime_native_policy_approval_binding_changed", failure.Code);
+    }
+
+    [Fact]
+    public async Task ApprovedNativeTurnAtHardCreditCapLinksApprovalReceiptToDenialAndNoSend()
+    {
+        await RegisterPositiveHardCreditAsync(0, hardLimit: 5m);
+        Assert.Null(await PrepareAsync(0, PricedSnapshot(0, 4m, 1)));
+        var request = ModelAction(0, _intents[0].MessageId) with
+        {
+            EventId = RuntimeActionContract.CreateA2AActionEventId(_intents[0].MessageId)
+        };
+        _ = await IssueAsync(0, request);
+        var store = ApprovalStore();
+        var retained = Retained(request);
+        var pending = await store.RequireOrSuspendAsync(
+            _actor, _selection, _registrations[0], request, retained, default);
+        await ApproveAsync(pending.RequestId);
+        _ = await store.RequireOrSuspendAsync(
+            _actor, _selection, _registrations[0], request, retained, default);
+        var approvedState = await _decisions.ReadCurrentAsync(_actor, _root, _selection, default);
+        Assert.True(await store.RequireApprovedHandoffAsync(
+            _actor, _selection, _registrations[0], request, default));
+        _ = await IssueAsync(0, request, approvedNativeHandoff: true);
+        await store.ClaimAsync(_actor, _selection, _registrations[0], request, default);
+
+        var begin = await BeginAsync(0, PricedSnapshot(0, 5m, 2));
+        Assert.Null(begin.Admission);
+        Assert.NotNull(begin.Denial);
+        var denial = begin.Denial!;
+        Assert.Equal(_intents[0].MessageId, denial.DispatchId);
+        Assert.Equal(request.EventId, denial.ApprovalOperationId);
+        Assert.Equal(pending.RequestId, denial.ApprovalRequestId);
+        Assert.Equal(pending.SubjectId, denial.ApprovalSubjectId);
+        Assert.Equal(approvedState.StateVersion, denial.ApprovalStateVersion);
+
+        var noSend = RuntimeNativeDenialContract.SealNoSend(new(
+            1, _registrations[0].RuntimeInstanceId, _registrations[0].Revision,
+            _intents[0].MessageId, denial.CanonicalPayloadHash, denial.RegistrationHash,
+            denial.SourceHash,
+            RuntimeContractValidation.Hash(System.Text.Encoding.UTF8.GetBytes(_sources[0].SdkSessionId)),
+            new string('1', 64), new string('1', 64), 0, true, DateTimeOffset.UtcNow, string.Empty));
+        var usageStore = SourceStore();
+        var recordedNoSend = await usageStore.ExecuteLockedAsync(_registrations[0].RuntimeInstanceId,
+            async (connection, transaction, token) =>
+            {
+                var recorded = await usageStore.RecordNativeTurnNoSendWithinTransactionAsync(
+                    connection, transaction, _registrations[0], _grants[0],
+                    new(new(_grants[0].GrantId, _registrations[0].RuntimeInstanceId,
+                        _grants[0].Revision, RuntimeCredentialPurpose.Observe,
+                        _grants[0].Audience, _grants[0].ConfigurationHash,
+                        "controlled-store-only", _grants[0].ExpiresAt, Guid.NewGuid()),
+                        denial, noSend),
+                    token);
+                await transaction.CommitAsync(token);
+                return recorded;
+            }, default);
+        Assert.Equal(denial.CanonicalPayloadHash, recordedNoSend.DenialReceiptHash);
+
+        var denialFact = RuntimeObservationV2Store.CreditDenialFact(_registrations[0], denial);
+        var noSendFact = RuntimeObservationV2Store.CreditNoSendFact(
+            _registrations[0], denial, recordedNoSend);
+        Assert.Equal(denial.DispatchId, denialFact.DispatchId);
+        Assert.Equal(request.EventId, denialFact.ApprovalOperationId);
+        Assert.Equal(pending.RequestId, denialFact.ApprovalRequestId);
+        Assert.Equal(pending.SubjectId, denialFact.ApprovalSubjectId);
+        Assert.Equal(approvedState.StateVersion, denialFact.ApprovalStateVersion);
+        Assert.Equal(request.EventId, noSendFact.ApprovalOperationId);
+        Assert.Equal(pending.RequestId, noSendFact.ApprovalRequestId);
+        Assert.Equal(pending.SubjectId, noSendFact.ApprovalSubjectId);
+        Assert.Equal(approvedState.StateVersion, noSendFact.ApprovalStateVersion);
+    }
+
     private RuntimeNativeApprovalOwnerStore ApprovalStore() =>
         new(
             fixture.DataSource,

@@ -249,6 +249,10 @@
         "scripts/acceptance/api/runtime-byok-provider-readback.mjs",
         "scripts/acceptance/api/tests/runtime-byok-provider-readback.test.mjs",
         "scripts/acceptance/api/examples/runtime-byok-provider-readback.json",
+        "scripts/acceptance/api/runtime-provider-egress-journeys.mjs",
+        "scripts/acceptance/api/tests/runtime-provider-egress-journeys.test.mjs",
+        "scripts/acceptance/api/examples/runtime-platform-provider-egress.json",
+        "scripts/acceptance/api/examples/runtime-project-provider-denied-retry.json",
         "scripts/acceptance/api/numeric-",
         "scripts/acceptance/api/examples/numeric-",
         "scripts/acceptance/api/tests/numeric-"
@@ -259,6 +263,20 @@
         "docs/guide/numeric-runtime-observation-acceptance.md",
         "docs/guide/testing.md",
         "docs/guide/cli.md"
+      ]
+    },
+    {
+      "name": "Provider egress acceptance journeys",
+      "sourcePrefixes": [
+        "scripts/acceptance/api/runtime-provider-egress-journeys.mjs",
+        "scripts/acceptance/api/tests/runtime-provider-egress-journeys.test.mjs",
+        "scripts/acceptance/api/examples/runtime-platform-provider-egress.json",
+        "scripts/acceptance/api/examples/runtime-project-provider-denied-retry.json"
+      ],
+      "required": [
+        "docs/guide/api-acceptance-migration.md",
+        "docs/guide/testing.md",
+        "docs/specs/model-provider-egress-acceptance.md"
       ]
     },
     {
