@@ -202,6 +202,20 @@ triggers reject direct runtime writes to protected Platform Policy heads,
 revisions, audit, outbox, idempotency receipts, and initial or updated freeze
 `Committed` rows while preserving Project Policy writes and freeze aborts.
 
+When `ProjectsConfig:ProviderHostRequest:Tls` is enabled, `PUT /api/policies/platform`
+with a `preparationId` triggers `POST /internal/egress/platform-policy/prove` on
+Environment over the pinned mutual TLS channel before calling
+`projects_config.commit_guarded_platform_policy`. Environment validates the
+artifact hash, compiles the System-only candidate, freezes the enrolled target
+via `FreezeEnrolledTargetAsync`, and runs `PlatformPolicyProofCoordinator.ProveAsync`.
+If proof fails or no target is enrolled, Projects & Config rejects the commit
+without advancing the Policy head. After the guarded commit succeeds, Projects &
+Config triggers `POST /internal/egress/platform-policy/reconcile`. Environment
+compiles the committed Policy with any configured `Environment:NetworkPolicy:Cilium:DeployTimeModelHosts`
+into `Allowlist` mode, runs `PlatformEgressReconciler.ReconcileAsync` against
+`CiliumPlatformEgressProvider`, and reports `Applied` or `Converged` only when
+readback matches `IntentHash` and `SourceHash`.
+
 ```mermaid
 sequenceDiagram
     participant E as Preparation worker

@@ -1,0 +1,529 @@
+using System.Collections.Immutable;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Agentweaver.Abstractions;
+using Agentweaver.Policy.Acs;
+using Microsoft.AspNetCore.Http.Features;
+
+namespace Agentweaver.Environment;
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record PlatformPolicyProofTriggerRequest
+{
+    public required Guid PreparationId { get; init; }
+    public required string PolicyId { get; init; }
+    [JsonRequired]
+    public required long NextRevision { get; init; }
+    public required NativeAcsArtifact Artifact { get; init; }
+    public required string IdempotencyKey { get; init; }
+}
+
+public sealed record PlatformPolicyProofTriggerResponse(
+    long RegistryRevision,
+    Guid FreezeId,
+    string TargetId,
+    Guid ReceiptId,
+    long SourceEpoch,
+    bool Replayed);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record PlatformPolicyReconcileTriggerRequest
+{
+    public required string PolicyId { get; init; }
+    [JsonRequired]
+    public required long Revision { get; init; }
+    public required string ContentSha256 { get; init; }
+    public NativeAcsArtifact? Artifact { get; init; }
+    public string? AdmissionCheckpoint { get; init; }
+}
+
+public sealed record PlatformPolicyReconcileTriggerResponse(
+    string Outcome,
+    string? Code,
+    long? Generation,
+    string? IntentHash,
+    string? SourceHash,
+    bool DriftCorrected);
+
+public interface IPlatformPolicyProofOrchestrator
+{
+    Task<PlatformPolicyProofTriggerResponse> ProvePreparationAsync(
+        PlatformPolicyProofTriggerRequest request,
+        CancellationToken cancellationToken);
+
+    Task<PlatformPolicyReconcileTriggerResponse> ReconcileCommittedAsync(
+        PlatformPolicyReconcileTriggerRequest request,
+        CancellationToken cancellationToken);
+}
+
+internal sealed class PlatformPolicySourceAdapter(
+    PlatformPolicySourceHttpClient sourceClient,
+    CiliumPlatformEgressOptions options) : IPlatformEgressPolicySource
+{
+    public async Task<PlatformEgressPolicySnapshot?> GetAdmittedAsync(CancellationToken cancellationToken)
+    {
+        var read = await sourceClient.ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (!read.IsSuccess || read.Observation is null)
+            return null;
+
+        var obs = read.Observation;
+        var checkpoint = $"projects-config:platform:default:{obs.PolicyId}:r{obs.Revision.ToString(CultureInfo.InvariantCulture)}";
+        var compilation = PlatformPolicyCompilationHelper.CompileWithDeployHosts(
+            obs.Artifact,
+            obs.SourceId,
+            obs.SourceRevision,
+            checkpoint,
+            options.ValidatedDeployTimeModelHosts());
+        return compilation.IsSuccess ? compilation.Snapshot : null;
+    }
+}
+
+internal sealed class CommittedArtifactPolicySource(
+    NativeAcsArtifact artifact,
+    string policyId,
+    long revision,
+    string contentSha256,
+    string admissionCheckpoint,
+    ImmutableArray<PlatformEgressDestination> deployTimeModelHosts,
+    PlatformPolicySourceHttpClient? sourceClient) : IPlatformEgressPolicySource
+{
+    public async Task<PlatformEgressPolicySnapshot?> GetAdmittedAsync(CancellationToken cancellationToken)
+    {
+        if (sourceClient is not null)
+        {
+            var read = await sourceClient.ReadAsync(cancellationToken).ConfigureAwait(false);
+            if (!read.IsSuccess || read.Observation is null)
+                return null;
+            var obs = read.Observation;
+            if (!string.Equals(obs.PolicyId, policyId, StringComparison.Ordinal) ||
+                obs.Revision != revision ||
+                !string.Equals(obs.ContentSha256, contentSha256, StringComparison.Ordinal))
+                return null;
+        }
+
+        var sourceId = $"projects-config:platform:default:{policyId}";
+        var sourceRevision = revision.ToString(CultureInfo.InvariantCulture);
+        var compilation = PlatformPolicyCompilationHelper.CompileWithDeployHosts(
+            artifact,
+            sourceId,
+            sourceRevision,
+            admissionCheckpoint,
+            deployTimeModelHosts);
+        return compilation.IsSuccess ? compilation.Snapshot : null;
+    }
+}
+
+internal static class PlatformPolicyCompilationHelper
+{
+    internal static PlatformEgressCandidateCompilationResult CompileSystemOnlyCandidate(
+        NativeAcsArtifact artifact,
+        string sourceId,
+        string sourceRevision) =>
+        NativeAcsComposableDomainsProfile.IsCandidate(artifact)
+            ? PlatformEgressAcsCompiler.CompileComposedSystemOnlyCandidate(artifact, sourceId, sourceRevision)
+            : PlatformEgressAcsCompiler.CompileSystemOnlyCandidate(artifact, sourceId, sourceRevision);
+
+    internal static PlatformEgressCompilationResult CompileWithDeployHosts(
+        NativeAcsArtifact artifact,
+        string sourceId,
+        string sourceRevision,
+        string admissionCheckpoint,
+        ImmutableArray<PlatformEgressDestination> deployTimeModelHosts) =>
+        NativeAcsComposableDomainsProfile.IsCandidate(artifact)
+            ? PlatformEgressAcsCompiler.CompileComposed(
+                artifact, sourceId, sourceRevision, admissionCheckpoint, deployTimeModelHosts)
+            : PlatformEgressAcsCompiler.Compile(
+                artifact, sourceId, sourceRevision, admissionCheckpoint, deployTimeModelHosts);
+}
+
+internal sealed class PlatformPolicyProofOrchestrator(
+    CiliumPlatformEgressOptions ciliumOptions,
+    TimeProvider timeProvider,
+    IConfiguration configuration,
+    PlatformPolicyProofStore? proofStore = null,
+    PlatformPolicyProofCoordinator? coordinator = null,
+    IPlatformPolicyReaderPeer? readerPeer = null,
+    CiliumPlatformEgressProvider? egressProvider = null,
+    PlatformPolicySourceHttpClient? sourceClient = null) : IPlatformPolicyProofOrchestrator
+{
+    public async Task<PlatformPolicyProofTriggerResponse> ProvePreparationAsync(
+        PlatformPolicyProofTriggerRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.PreparationId == Guid.Empty ||
+            request.NextRevision <= 0 ||
+            string.IsNullOrWhiteSpace(request.PolicyId) ||
+            string.IsNullOrWhiteSpace(request.IdempotencyKey) ||
+            request.Artifact is null)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_source_invalid", "The Platform Policy proof request is incomplete.");
+        }
+
+        string computedHash;
+        try
+        {
+            computedHash = NativeAcsArtifactHash.Compute(request.Artifact);
+        }
+        catch (ArgumentException)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_source_invalid", "The Platform Policy artifact failed its integrity check.");
+        }
+
+        if (!string.Equals(computedHash, request.Artifact.ContentSha256, StringComparison.Ordinal))
+        {
+            throw new PlatformPolicyProofException(
+                "policy_source_invalid", "The Platform Policy artifact hash does not match its content.");
+        }
+
+        var sourceId = $"projects-config:platform:default:{request.PolicyId}";
+        var sourceRevision = request.NextRevision.ToString(CultureInfo.InvariantCulture);
+        var systemOnly = PlatformPolicyCompilationHelper.CompileSystemOnlyCandidate(
+            request.Artifact, sourceId, sourceRevision);
+        if (!systemOnly.IsSuccess || systemOnly.Candidate is not { } candidate)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_semantics_unsupported",
+                $"The Platform Policy artifact cannot be compiled ({systemOnly.Failure?.Code ?? "invalid"}).");
+        }
+
+        if (proofStore is null || coordinator is null || readerPeer is null)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_unavailable",
+                "The Platform Policy proof coordinator is not configured on this Environment instance.");
+        }
+
+        var enrolled = await proofStore.ReadEnrolledTargetAsync(cancellationToken).ConfigureAwait(false)
+            ?? throw new PlatformPolicyProofException(
+                "policy_fence_unavailable", "No enrolled Platform Policy target is registered.");
+
+        var attestation = ReadAttestation(configuration);
+        var existingFreeze = await proofStore.ReadFreezeForPreparationAsync(
+            request.PreparationId, cancellationToken).ConfigureAwait(false);
+
+        PlatformPolicyFreezeState freeze;
+        if (existingFreeze is not null)
+        {
+            if (existingFreeze.State != "Active" ||
+                existingFreeze.RegistryRevision != enrolled.RegistryRevision ||
+                existingFreeze.PolicyId != request.PolicyId ||
+                existingFreeze.NextRevision != request.NextRevision ||
+                existingFreeze.ArtifactHash != request.Artifact.ContentSha256 ||
+                existingFreeze.Claims.Length != 1 ||
+                existingFreeze.Claims[0].TargetId != enrolled.TargetId ||
+                existingFreeze.Claims[0].Reservation.IdempotencyKey != request.IdempotencyKey)
+            {
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict", "The preparation freeze does not match the current enrolled target or request.");
+            }
+            freeze = existingFreeze;
+        }
+        else
+        {
+            var ceiling = SystemOnlyPolicyCeiling.Create(candidate.SystemDestinations);
+            var capture = new KubernetesPlatformPolicyCapture(
+                enrolled.Namespace,
+                enrolled.NamespaceUid,
+                enrolled.SealEpoch,
+                enrolled.GuardDigest,
+                enrolled.ProfileDigest,
+                SystemOnlyPolicySetEvaluation.Version,
+                SystemOnlyPolicyCeiling.Version,
+                ceiling.Hash());
+
+            var evidence = await readerPeer.ReadEvidenceAsync(
+                new PlatformPolicyReadEvidenceRequest(
+                    enrolled.PhysicalTarget,
+                    capture,
+                    CiliumPlatformEgressProvider.PolicyName),
+                cancellationToken).ConfigureAwait(false);
+
+            var namedDoc = JsonSerializer.Deserialize<CiliumNetworkPolicyDocument>(
+                evidence.NamedPolicy.Content,
+                KubernetesCiliumPolicyResourceStore.WireJsonOptions)
+                ?? throw new PlatformPolicyProofException(
+                    "policy_readback_mismatch", "The current CiliumNetworkPolicy document could not be parsed.");
+
+            var observedGeneration = CiliumPlatformEgressProvider.ReadGeneration(namedDoc) ?? 0L;
+            var observedSourceEpoch = CiliumPlatformEgressProvider.ReadSourceEpoch(namedDoc) ?? 0L;
+            var nextGeneration = checked(observedGeneration + 1L);
+            var barrierPolicy = PlatformEgressPolicy.Create(
+                nextGeneration,
+                PlatformEgressMode.Allowlist,
+                candidate.SystemDestinations,
+                request.Artifact.ContentSha256);
+
+            freeze = await proofStore.FreezeEnrolledTargetAsync(
+                new PlatformPolicyEnrolledFreezeRequest(
+                    Guid.NewGuid(),
+                    request.PreparationId,
+                    enrolled.RegistryRevision,
+                    request.PolicyId,
+                    request.NextRevision,
+                    request.Artifact.ContentSha256,
+                    evidence.NamedPolicy.Uid,
+                    evidence.NamedPolicy.ResourceVersion,
+                    observedGeneration,
+                    observedSourceEpoch,
+                    request.IdempotencyKey,
+                    barrierPolicy,
+                    attestation),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        if (freeze.Claims.Length != 1)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_conflict", "The frozen enrolled target claim count is invalid.");
+        }
+
+        var claim = freeze.Claims[0];
+        var preparation = new PlatformPolicyProofPreparation(
+            request.PreparationId.ToString("D"),
+            freeze.RegistryRevision,
+            request.PolicyId,
+            request.NextRevision,
+            request.Artifact.ContentSha256,
+            candidate.CompilerVersion,
+            candidate.SystemDestinations);
+
+        var frozenTarget = new PlatformPolicyProofFrozenTarget(
+            claim.HoldId ?? Guid.NewGuid(),
+            claim.TargetId,
+            claim.PhysicalTarget,
+            enrolled.Namespace,
+            claim.NamespaceUid,
+            claim.SealEpoch,
+            claim.GuardDigest,
+            claim.ProfileDigest);
+
+        var receipt = await coordinator.ProveAsync(
+            preparation,
+            frozenTarget,
+            claim.Reservation,
+            cancellationToken).ConfigureAwait(false);
+
+        return new PlatformPolicyProofTriggerResponse(
+            freeze.RegistryRevision,
+            freeze.FreezeId,
+            claim.TargetId,
+            receipt.ReceiptId,
+            receipt.SourceEpoch,
+            receipt.Replayed);
+    }
+
+    public async Task<PlatformPolicyReconcileTriggerResponse> ReconcileCommittedAsync(
+        PlatformPolicyReconcileTriggerRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.PolicyId) ||
+            request.Revision <= 0 ||
+            string.IsNullOrWhiteSpace(request.ContentSha256))
+        {
+            throw new PlatformPolicyProofException(
+                "policy_source_invalid", "The Platform Policy reconcile request is incomplete.");
+        }
+
+        if (egressProvider is null)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_unavailable", "The Cilium platform egress provider is not configured.");
+        }
+
+        IPlatformEgressPolicySource policySource;
+        if (request.Artifact is not null)
+        {
+            string computedHash;
+            try
+            {
+                computedHash = NativeAcsArtifactHash.Compute(request.Artifact);
+            }
+            catch (ArgumentException)
+            {
+                throw new PlatformPolicyProofException(
+                    "policy_source_invalid", "The Platform Policy artifact failed its integrity check.");
+            }
+
+            if (!string.Equals(computedHash, request.ContentSha256, StringComparison.Ordinal) ||
+                !string.Equals(computedHash, request.Artifact.ContentSha256, StringComparison.Ordinal))
+            {
+                throw new PlatformPolicyProofException(
+                    "policy_source_invalid", "The Platform Policy artifact hash does not match its content.");
+            }
+
+            var checkpoint = string.IsNullOrWhiteSpace(request.AdmissionCheckpoint)
+                ? $"projects-config:platform:default:{request.PolicyId}:r{request.Revision.ToString(CultureInfo.InvariantCulture)}"
+                : request.AdmissionCheckpoint;
+
+            policySource = new CommittedArtifactPolicySource(
+                request.Artifact,
+                request.PolicyId,
+                request.Revision,
+                request.ContentSha256,
+                checkpoint,
+                ciliumOptions.ValidatedDeployTimeModelHosts(),
+                sourceClient);
+        }
+        else if (sourceClient is not null)
+        {
+            policySource = new PlatformPolicySourceAdapter(sourceClient, ciliumOptions);
+        }
+        else
+        {
+            throw new PlatformPolicyProofException(
+                "policy_source_invalid", "Neither a committed artifact nor a Platform Policy source client is available.");
+        }
+
+        var reconciler = new PlatformEgressReconciler(policySource, egressProvider, timeProvider);
+        var result = await reconciler.ReconcileAsync(cancellationToken).ConfigureAwait(false);
+        return new PlatformPolicyReconcileTriggerResponse(
+            result.Outcome.ToString(),
+            result.Code,
+            result.Status?.Generation,
+            result.Status?.IntentHash,
+            result.Status?.SourceHash,
+            result.DriftCorrected);
+    }
+
+    private static PlatformPolicyClusterAttestation ReadAttestation(IConfiguration configuration)
+    {
+        var section = configuration.GetSection("Environment:PlatformPolicyProof");
+        var path = section["AttestationFilePath"];
+        var json = !string.IsNullOrWhiteSpace(path)
+            ? (Path.IsPathFullyQualified(path)
+                ? File.ReadAllText(path)
+                : throw new PlatformPolicyProofException(
+                    "policy_fence_unavailable",
+                    "Environment:PlatformPolicyProof:AttestationFilePath must be an absolute path."))
+            : section["Attestation"];
+
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_unavailable", "The cluster-to-guard attestation is not configured.");
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<PlatformPolicyClusterAttestation>(
+                json, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                ?? throw new PlatformPolicyProofException(
+                    "policy_fence_unavailable", "The cluster-to-guard attestation JSON is null.");
+        }
+        catch (JsonException)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_unavailable", "The cluster-to-guard attestation JSON is invalid.");
+        }
+    }
+}
+
+internal static class PlatformPolicyProofInternalEndpoints
+{
+    private const long MaximumInternalBodyBytes = 5L * 1024 * 1024;
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        PropertyNameCaseInsensitive = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
+    };
+
+    public static IEndpointRouteBuilder MapPlatformPolicyProofInternalEndpoints(
+        this IEndpointRouteBuilder endpoints,
+        bool enabled)
+    {
+        if (!enabled)
+            return endpoints;
+
+        endpoints.MapPost("/internal/egress/platform-policy/prove", async (
+            HttpContext context,
+            IPlatformPolicyProofOrchestrator orchestrator,
+            CancellationToken cancellationToken) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (!ProviderHostRequestEndpoints.TryRequirePeer(context, out var denied))
+                return denied!;
+            if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } sizeFeature)
+                sizeFeature.MaxRequestBodySize = MaximumInternalBodyBytes;
+
+            PlatformPolicyProofTriggerRequest? request;
+            try
+            {
+                request = await JsonSerializer.DeserializeAsync<PlatformPolicyProofTriggerRequest>(
+                    context.Request.Body, Json, cancellationToken).ConfigureAwait(false);
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { code = "policy_source_invalid" });
+            }
+            if (request is null)
+                return Results.BadRequest(new { code = "policy_source_invalid" });
+
+            try
+            {
+                var response = await orchestrator.ProvePreparationAsync(request, cancellationToken)
+                    .ConfigureAwait(false);
+                return Results.Json(response, Json, statusCode: StatusCodes.Status200OK);
+            }
+            catch (PlatformPolicyProofException exception)
+            {
+                return ToErrorResult(exception);
+            }
+        }).ExcludeFromDescription();
+
+        endpoints.MapPost("/internal/egress/platform-policy/reconcile", async (
+            HttpContext context,
+            IPlatformPolicyProofOrchestrator orchestrator,
+            CancellationToken cancellationToken) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (!ProviderHostRequestEndpoints.TryRequirePeer(context, out var denied))
+                return denied!;
+            if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } sizeFeature)
+                sizeFeature.MaxRequestBodySize = MaximumInternalBodyBytes;
+
+            PlatformPolicyReconcileTriggerRequest? request;
+            try
+            {
+                request = await JsonSerializer.DeserializeAsync<PlatformPolicyReconcileTriggerRequest>(
+                    context.Request.Body, Json, cancellationToken).ConfigureAwait(false);
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { code = "policy_source_invalid" });
+            }
+            if (request is null)
+                return Results.BadRequest(new { code = "policy_source_invalid" });
+
+            try
+            {
+                var response = await orchestrator.ReconcileCommittedAsync(request, cancellationToken)
+                    .ConfigureAwait(false);
+                return Results.Json(response, Json, statusCode: StatusCodes.Status200OK);
+            }
+            catch (PlatformPolicyProofException exception)
+            {
+                return ToErrorResult(exception);
+            }
+        }).ExcludeFromDescription();
+
+        return endpoints;
+    }
+
+    private static IResult ToErrorResult(PlatformPolicyProofException exception)
+    {
+        var statusCode = exception.Code switch
+        {
+            "policy_source_invalid" => StatusCodes.Status400BadRequest,
+            "policy_fence_conflict" => StatusCodes.Status409Conflict,
+            "policy_semantics_unsupported" or "policy_readback_mismatch" => StatusCodes.Status422UnprocessableEntity,
+            _ => StatusCodes.Status503ServiceUnavailable,
+        };
+        return Results.Json(new { code = exception.Code, message = exception.Message }, Json, statusCode: statusCode);
+    }
+}

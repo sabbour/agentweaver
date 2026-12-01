@@ -2520,7 +2520,8 @@ public sealed partial class ProjectsConfigPostgresTests
         DbCommandInterceptor? commandInterceptor = null,
         ILoggerProvider? loggerProvider = null,
         CancellationToken? requestToken = null,
-        bool guardedPlatformCommitEnabled = false) =>
+        bool guardedPlatformCommitEnabled = false,
+        Action<IServiceCollection>? configureServices = null) =>
         await new HostBuilder()
             .ConfigureAppConfiguration(configuration => configuration.AddInMemoryCollection(
                 new Dictionary<string, string?>
@@ -2563,6 +2564,7 @@ public sealed partial class ProjectsConfigPostgresTests
                     services.AddScoped<ProjectsConfigService>();
                     services.AddScoped<NativeAcsPolicyStore>();
                     services.AddScoped<ProjectGovernanceDecisionStore>();
+                    configureServices?.Invoke(services);
                     services.ConfigureHttpJsonOptions(options =>
                         options.SerializerOptions.Converters.Add(
                             new JsonStringEnumConverter(JsonNamingPolicy.CamelCase)));

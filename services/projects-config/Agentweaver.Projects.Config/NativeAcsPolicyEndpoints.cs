@@ -366,9 +366,52 @@ public static class NativeAcsPolicyEndpoints
                         if (commitValidationError is not null)
                             return commitValidationError;
                     }
+                    var proofClient = context.RequestServices.GetService<IPlatformPolicyProofClient>();
+                    long? registryRevision = null;
+                    if (proofClient is not null)
+                    {
+                        var preparation = await policyStore.ReadPlatformPolicyPreparationAsync(
+                            preparationId, cancellationToken).ConfigureAwait(false);
+                        if (preparation is null)
+                            throw ProjectConfigException.Conflict("The Platform Policy preparation was not found.");
+
+                        var proofResult = await proofClient.ProvePreparationAsync(
+                            new PlatformPolicyProofTriggerRequest(
+                                preparationId,
+                                preparation.PolicyId,
+                                preparation.NextRevision,
+                                writeRequest.Artifact,
+                                writeRequest.IdempotencyKey),
+                            cancellationToken).ConfigureAwait(false);
+                        registryRevision = proofResult.RegistryRevision;
+                    }
+
                     var commitReceipt = await policyStore.WriteGuardedPlatformAsync(
-                        caller, writeRequest, preparationId, registryRevision: null, cancellationToken)
+                        caller, writeRequest, preparationId, registryRevision, cancellationToken)
                         .ConfigureAwait(false);
+
+                    if (proofClient is not null)
+                    {
+                        try
+                        {
+                            await proofClient.ReconcileCommittedAsync(
+                                new PlatformPolicyReconcileTriggerRequest(
+                                    commitReceipt.PolicyId,
+                                    commitReceipt.Revision,
+                                    commitReceipt.ContentSha256,
+                                    writeRequest.Artifact,
+                                    $"projects-config:platform:default:{commitReceipt.PolicyId}:r{commitReceipt.Revision}"),
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception)
+                        {
+                            // Policy is committed in PostgreSQL; effective network readback can be retried.
+                        }
+                    }
                     return Results.Ok(commitReceipt);
                 }
                 var preparationReplay = await policyStore.FindPreparationReplayAsync(

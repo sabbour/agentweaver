@@ -122,13 +122,14 @@ var serviceAccountToken = builder.Configuration["Kubernetes:ServiceAccountTokenF
 var serviceAccountCa = builder.Configuration["Kubernetes:CertificateAuthorityFile"] ??
     "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
 var ciliumOptions = ReadCiliumOptions(builder.Configuration);
+var ciliumPlatformOptions = ReadCiliumPlatformEgressOptions(builder.Configuration, ciliumOptions);
 var platformPolicyTopology = PlatformPolicyPeerComposition.Configure(
     builder,
     kubernetesBaseAddress,
     serviceAccountToken,
     serviceAccountCa,
     ciliumOptions,
-    new CiliumPlatformEgressOptions(ciliumOptions.Namespace, false, []));
+    ciliumPlatformOptions);
 var azureFilesOptions = ReadAzureFilesOptions(builder.Configuration);
 var sandboxOptions = ReadSandboxOptions(builder.Configuration);
 
@@ -251,6 +252,24 @@ builder.Services.AddHttpClient<KubernetesCiliumPolicyResourceStore>(client =>
         services.GetRequiredService<byte[]>()));
 builder.Services.AddScoped<ICiliumPolicyResourceStore>(services =>
     services.GetRequiredService<KubernetesCiliumPolicyResourceStore>());
+builder.Services.AddSingleton(ciliumOptions);
+builder.Services.AddSingleton(ciliumPlatformOptions);
+builder.Services.AddScoped<CiliumPlatformEgressProvider>(services =>
+    new CiliumPlatformEgressProvider(
+        services.GetRequiredService<ICiliumPolicyResourceStore>(),
+        services.GetRequiredService<CiliumEgressProviderOptions>(),
+        services.GetRequiredService<CiliumPlatformEgressOptions>(),
+        services.GetRequiredService<TimeProvider>()));
+builder.Services.AddScoped<IPlatformPolicyProofOrchestrator>(services =>
+    new PlatformPolicyProofOrchestrator(
+        services.GetRequiredService<CiliumPlatformEgressOptions>(),
+        services.GetRequiredService<TimeProvider>(),
+        services.GetRequiredService<IConfiguration>(),
+        services.GetService<PlatformPolicyProofStore>(),
+        services.GetService<PlatformPolicyProofCoordinator>(),
+        services.GetService<IPlatformPolicyReaderPeer>(),
+        services.GetService<CiliumPlatformEgressProvider>(),
+        services.GetService<PlatformPolicySourceHttpClient>()));
 builder.Services.AddScoped<CiliumEgressPolicyAdapter>();
 builder.Services.AddScoped<EnvironmentEgressManager>();
 builder.Services.AddSingleton(sandboxOptions);
@@ -388,6 +407,7 @@ if (remoteMcpNativeCallDispatchEnabled)
     app.MapRemoteMcpNativeCallDispatch();
 app.MapProviderLifecycleReportEndpoints();
 app.MapProviderHostRequestInternalEndpoints(providerHostRequestEnabled);
+app.MapPlatformPolicyProofInternalEndpoints(providerHostRequestEnabled);
 app.MapLoopbackCrl(loopbackCrl);
 app.MapPlatformEgressDestinationEndpoints();
 app.Run();
@@ -519,6 +539,34 @@ public partial class Program
             section.GetValue("OptionsSchemaVersion", 0),
             revision,
             ReadCiliumSelectors(section.GetSection("EndpointSelectors"))).Validate();
+    }
+
+    /// <summary>Reads Cilium platform egress options including deploy-time model-host destinations.</summary>
+    public static CiliumPlatformEgressOptions ReadCiliumPlatformEgressOptions(
+        IConfiguration configuration,
+        CiliumEgressProviderOptions providerOptions)
+    {
+        var section = configuration.GetSection("Environment:NetworkPolicy:Cilium");
+        var exactHostVerified = section.GetValue("ExactHostVerifiedForKata", false);
+        var excludedRanges = section.GetSection("AdditionalExcludedRanges")
+            .GetChildren()
+            .Select(child => child.Value)
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value!)
+            .ToImmutableArray();
+        var deployTimeHosts = section.GetSection("DeployTimeModelHosts")
+            .GetChildren()
+            .Select(child => child.Value)
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(host => new PlatformEgressDestination(host!, PlatformEgressHostValidator.HttpsPort))
+            .ToImmutableArray();
+        var options = new CiliumPlatformEgressOptions(
+            providerOptions.Namespace,
+            exactHostVerified,
+            excludedRanges,
+            deployTimeHosts);
+        _ = options.ValidatedDeployTimeModelHosts();
+        return options;
     }
 
     /// <summary>Rebuilds Cilium selector labels from the configuration tree without losing colon prefixes.</summary>

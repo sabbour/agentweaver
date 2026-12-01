@@ -1209,6 +1209,28 @@ public sealed partial class PlatformPolicyProofStore
         await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    internal async Task<PlatformPolicyFreezeState?> ReadFreezeForPreparationAsync(
+        Guid preparationId,
+        CancellationToken cancellationToken)
+    {
+        if (preparationId == Guid.Empty)
+            return null;
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+        var freeze = await ReadFreezeByPreparationAsync(connection, transaction, preparationId, cancellationToken)
+            .ConfigureAwait(false);
+        if (freeze is null)
+        {
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+        var claims = await ReadClaimsForFreezeAsync(connection, transaction, freeze.FreezeId, cancellationToken)
+            .ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return freeze with { Claims = claims, Replayed = true };
+    }
+
     private static async Task<PlatformPolicyFreezeState?> ReadFreezeByPreparationAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,

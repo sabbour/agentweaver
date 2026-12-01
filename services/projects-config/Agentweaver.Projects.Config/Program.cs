@@ -358,6 +358,10 @@ if (providerHostRequestEnabled)
         services.GetRequiredService<IHttpClientFactory>(),
         services.GetRequiredKeyedService<Agentweaver.Identity.RuntimeServiceTlsIdentity>(
             HttpEnvironmentHostRequestClient.ChannelKey)));
+    builder.Services.AddScoped<IPlatformPolicyProofClient>(services => new HttpPlatformPolicyProofClient(
+        services.GetRequiredService<IHttpClientFactory>(),
+        services.GetRequiredKeyedService<Agentweaver.Identity.RuntimeServiceTlsIdentity>(
+            HttpEnvironmentHostRequestClient.ChannelKey)));
     builder.Services.AddHostedService<ModelProviderHostRequestRelay>();
 }
 HostedModelCatalogPublicationTls.Configure(builder, "/var/run/service-backend-ca/ca.crt",
