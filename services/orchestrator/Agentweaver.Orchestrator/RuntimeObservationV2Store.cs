@@ -138,7 +138,13 @@ internal sealed class RuntimeObservationV2Store(NpgsqlDataSource dataSource, str
                 denial.Stage == RuntimeCreditLimitDenialStage.Preparation
                     ? "no_native_boundary_witness" : "native_witness_missing"),
             RuntimeObservationEvidenceLink.Unavailable("native_tool_rejection_not_observed"),
-            RuntimeObservationEvidenceLink.Unavailable("native_tool_execution_not_observed")).Validate();
+            RuntimeObservationEvidenceLink.Unavailable("native_tool_execution_not_observed"))
+        {
+            ApprovalOperationId = denial.ApprovalOperationId,
+            ApprovalRequestId = denial.ApprovalRequestId,
+            ApprovalSubjectId = denial.ApprovalSubjectId,
+            ApprovalStateVersion = denial.ApprovalStateVersion
+        }.Validate();
     }
 
     internal static RuntimeObservationV2Fact CreditNoSendFact(
@@ -186,11 +192,11 @@ internal sealed class RuntimeObservationV2Store(NpgsqlDataSource dataSource, str
     }
 
     internal static Guid CreditDenialFactId(RuntimeNativeCreditDenialReceipt denial) =>
-        StableGuid($"native-credit-denial\0{denial.RuntimeInstanceId:D}\0{denial.DispatchId:D}\0" +
+        StableGuid($"runtime-observation-credit-denial\0{denial.RuntimeInstanceId:D}\0{denial.DispatchId:D}\0" +
             $"{denial.Stage}\0{denial.GuardRevisionAfter}");
 
     internal static Guid CreditNoSendFactId(RuntimeNativeCreditDenialReceipt denial) =>
-        StableGuid($"native-turn-no-send\0{denial.CanonicalPayloadHash}");
+        StableGuid($"runtime-observation-credit-no-send\0{denial.CanonicalPayloadHash}");
 
     internal static RuntimeObservationV2Fact CoverageStartedFact(
         string projectId,

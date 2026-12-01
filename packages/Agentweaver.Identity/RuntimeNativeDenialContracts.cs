@@ -141,7 +141,20 @@ public sealed record RuntimeNativeCreditDenialReceipt(
     string DispatchStateAfter,
     long DispatchRevisionAfter,
     DateTimeOffset RecordedAt,
-    string CanonicalPayloadHash);
+    string CanonicalPayloadHash)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ApprovalOperationId { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ApprovalRequestId { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ApprovalSubjectId { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ApprovalStateVersion { get; init; }
+}
 
 /// <summary>Exclusive result of beginning a native turn: either an admission or a denial.</summary>
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -268,6 +281,17 @@ public static class RuntimeNativeDenialContract
                 receipt.SourceHash, receipt.CheckpointHash, receipt.DispatchStateBefore,
                 receipt.DispatchRevisionBefore) ||
             receipt.CanonicalPayloadHash != DenialPayloadHash(receipt))
+            throw new RuntimeAuthorizationException("runtime_native_credit_denial_invalid");
+        var hasApproval = receipt.ApprovalOperationId is not null;
+        if (hasApproval != (receipt.ApprovalRequestId is not null) ||
+            hasApproval != (receipt.ApprovalSubjectId is not null) ||
+            hasApproval != (receipt.ApprovalStateVersion is not null) ||
+            hasApproval &&
+                (receipt.ApprovalOperationId == Guid.Empty ||
+                 string.IsNullOrWhiteSpace(receipt.ApprovalRequestId) ||
+                 string.IsNullOrWhiteSpace(receipt.ApprovalSubjectId) ||
+                 receipt.ApprovalRequestId != "approval-" + receipt.ApprovalSubjectId ||
+                 receipt.ApprovalStateVersion is < 1))
             throw new RuntimeAuthorizationException("runtime_native_credit_denial_invalid");
     }
 
