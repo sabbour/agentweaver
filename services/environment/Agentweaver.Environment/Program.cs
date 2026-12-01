@@ -180,6 +180,22 @@ if (providerHostRequestEnabled)
         services.GetRequiredService<IHttpClientFactory>(),
         services.GetRequiredKeyedService<RuntimeServiceTlsIdentity>(
             HttpProjectsHostRequestProofClient.ChannelKey)));
+    builder.Services.AddScoped<CiliumPlatformEgressProvider>(services =>
+        new CiliumPlatformEgressProvider(
+            services.GetRequiredService<ICiliumPolicyResourceStore>(),
+            services.GetRequiredService<CiliumEgressProviderOptions>(),
+            services.GetRequiredService<CiliumPlatformEgressOptions>(),
+            services.GetRequiredService<TimeProvider>()));
+    builder.Services.AddScoped<IPlatformPolicyProofOrchestrator>(services =>
+        new PlatformPolicyProofOrchestrator(
+            services.GetRequiredService<CiliumPlatformEgressOptions>(),
+            services.GetRequiredService<TimeProvider>(),
+            services.GetRequiredService<IConfiguration>(),
+            services.GetService<PlatformPolicyProofStore>(),
+            services.GetService<PlatformPolicyProofCoordinator>(),
+            services.GetService<IPlatformPolicyReaderPeer>(),
+            services.GetService<CiliumPlatformEgressProvider>(),
+            services.GetService<PlatformPolicySourceHttpClient>()));
 }
 else
 {
@@ -254,22 +270,6 @@ builder.Services.AddScoped<ICiliumPolicyResourceStore>(services =>
     services.GetRequiredService<KubernetesCiliumPolicyResourceStore>());
 builder.Services.AddSingleton(ciliumOptions);
 builder.Services.AddSingleton(ciliumPlatformOptions);
-builder.Services.AddScoped<CiliumPlatformEgressProvider>(services =>
-    new CiliumPlatformEgressProvider(
-        services.GetRequiredService<ICiliumPolicyResourceStore>(),
-        services.GetRequiredService<CiliumEgressProviderOptions>(),
-        services.GetRequiredService<CiliumPlatformEgressOptions>(),
-        services.GetRequiredService<TimeProvider>()));
-builder.Services.AddScoped<IPlatformPolicyProofOrchestrator>(services =>
-    new PlatformPolicyProofOrchestrator(
-        services.GetRequiredService<CiliumPlatformEgressOptions>(),
-        services.GetRequiredService<TimeProvider>(),
-        services.GetRequiredService<IConfiguration>(),
-        services.GetService<PlatformPolicyProofStore>(),
-        services.GetService<PlatformPolicyProofCoordinator>(),
-        services.GetService<IPlatformPolicyReaderPeer>(),
-        services.GetService<CiliumPlatformEgressProvider>(),
-        services.GetService<PlatformPolicySourceHttpClient>()));
 builder.Services.AddScoped<CiliumEgressPolicyAdapter>();
 builder.Services.AddScoped<EnvironmentEgressManager>();
 builder.Services.AddSingleton(sandboxOptions);
