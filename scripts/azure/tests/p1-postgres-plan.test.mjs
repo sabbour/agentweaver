@@ -310,6 +310,7 @@ test('Only reviewed owner functions receive direct runtime EXECUTE', () => {
     'projects_config.register_verified_skill_release(uuid, text, text, text, text, text, text, text, timestamp with time zone)',
     'projects_config.lock_casting_authority(uuid, text, text, text, bigint, text, boolean)',
     'projects_config.lock_native_acs_policy_authority(uuid, text, text, text, bigint, text, text, uuid[], text[], text[], text[], bigint[])',
+    'projects_config.commit_guarded_platform_policy(uuid, text, text, text, bigint, uuid[], text[], text[], text[], bigint[], uuid, bigint, text, bigint, text, bytea, text[], bytea[], text, text, text, uuid, text, bigint, text, integer, uuid, uuid, timestamp with time zone)',
     'projects_config.lock_credential_publication_authority(uuid, text, text, text, bigint, uuid, bigint, text, text)',
     'projects_config.issue_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)',
     'projects_config.read_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)',
@@ -555,7 +556,7 @@ test('Environment EF migrations map to the reviewed ordered schema versions', ()
 
   assert.deepEqual(catalog, migrationIds);
   assert.deepEqual(plan.environmentVersions, Array.from({ length: catalog.length }, (_, index) => index + 1));
-  assert.match(source, /private const int CurrentSchemaVersion = 20;/);
+  assert.match(source, /private const int CurrentSchemaVersion = 21;/);
   assert.match(source, /context\.Database\.GetMigrations\(\)/);
 });
 
@@ -620,8 +621,8 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
     ['chief_of_staff_priority_links', ['SELECT', 'INSERT', 'DELETE']],
   ])
     assert.deepEqual(orchestrator.tables.find(item => item.table === table).privileges, privileges);
-  assert.deepEqual(plan.services.map(service => service.functions.length), [29, 10, 4, 4, 26]);
-  assert.equal(plan.services.flatMap(service => service.functions).length, 73);
+  assert.deepEqual(plan.services.map(service => service.functions.length), [32, 11, 4, 4, 26]);
+  assert.equal(plan.services.flatMap(service => service.functions).length, 77);
   assert.deepEqual(
     orchestrator.functions.find(item => item.signature === 'guard_terminal_cleanup_recovery()'),
     { signature: 'guard_terminal_cleanup_recovery()', execute: false });
@@ -656,6 +657,10 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
     },
     {
       signature: 'reject_provider_host_request_receipt_mutation()',
+      execute: false,
+    },
+    {
+      signature: 'guard_platform_policy_freeze_commit_transition()',
       execute: false,
     },
     {
@@ -729,6 +734,8 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
             'guard_native_acs_project_policy_baseline_transition()',
             'check_model_provider_pair()',
             'check_model_provider_pair()',
+            'require_native_acs_policy_head_advance()',
+            'require_native_acs_policy_head_advance()',
           ]
         : owner.startsWith('orchestrator/')
           ? ['close_workflow_generation_jobs_on_cancel()']
@@ -736,13 +743,15 @@ test('Catalog inventory includes exact source functions, tables, and lock grants
             ? [
                 'enforce_platform_policy_reservation_hold_fence()',
                 'enforce_platform_policy_hold_reservation_fence()',
+                'require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)',
+                'require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)',
               ]
             : []);
     assert.deepEqual([...new Set(functions)].sort(),
       plan.services[index].functions.map(item => item.signature).sort());
   }
   assert.equal(plan.services.flatMap(service =>
-    service.functions.filter(item => item.execute)).length, 6);
+    service.functions.filter(item => item.execute)).length, 7);
 });
 
 test('Old and new guards retain distinct SQL states and row and truncate protections', () => {

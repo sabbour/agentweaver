@@ -1334,6 +1334,8 @@ const FUNCTIONS = {
     'reserve_model_provider_operation_id()',
     'require_native_acs_policy_file_insert_in_revision_transaction()',
     'require_native_acs_policy_head_advance()',
+    'guard_native_acs_platform_policy_direct_insert()',
+    'guard_native_acs_platform_policy_outbox_direct_insert()',
     'guard_native_acs_project_policy_baseline_insert()',
     'guard_native_acs_project_policy_baseline_transition()',
     'require_governance_decision_head_initialize()',
@@ -1348,6 +1350,7 @@ const FUNCTIONS = {
     'reject_project_setup_operation_mutation()',
     'lock_casting_authority(uuid, text, text, text, bigint, text, boolean)',
     'lock_native_acs_policy_authority(uuid, text, text, text, bigint, text, text, uuid[], text[], text[], text[], bigint[])',
+    'commit_guarded_platform_policy(uuid, text, text, text, bigint, uuid[], text[], text[], text[], bigint[], uuid, bigint, text, bigint, text, bytea, text[], bytea[], text, text, text, uuid, text, bigint, text, integer, uuid, uuid, timestamp with time zone)',
     'lock_credential_publication_authority(uuid, text, text, text, bigint, uuid, bigint, text, text)',
     'issue_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)',
     'read_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)',
@@ -1361,6 +1364,7 @@ const FUNCTIONS = {
     'reject_platform_policy_apply_reservation_mutation()',
     'reject_platform_policy_proof_mutation()',
     'reject_provider_host_request_receipt_mutation()',
+    'guard_platform_policy_freeze_commit_transition()',
     'require_current_platform_policy_receipts(uuid, bigint, text, bigint, text)',
     'retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)',
   ],
@@ -1448,7 +1452,7 @@ const CROSS_SCHEMA_FUNCTIONS = {
       owner: 'agentweaver-id-p1-postgres-migration',
       securityDefiner: true,
       searchPath: 'pg_catalog, pg_temp',
-      grantees: ['agentweaver-id-projects-config', 'agentweaver-id-projects-config-migration'],
+      grantees: ['agentweaver-id-projects-config-migration'],
     },
     {
       signature: 'retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)',
@@ -1500,6 +1504,7 @@ export function buildP1PostgresPlan(targetName = 'agentweaver') {
       signature,
       execute: signature.startsWith('lock_casting_authority(') ||
         signature.startsWith('lock_native_acs_policy_authority(') ||
+        signature.startsWith('commit_guarded_platform_policy(') ||
         signature.startsWith('lock_credential_publication_authority(') ||
         signature.startsWith('register_verified_skill_release(') ||
         signature.startsWith('issue_p1_project(') ||
@@ -1529,7 +1534,7 @@ export function buildP1PostgresPlan(targetName = 'agentweaver') {
     // 053 adds native-approval suspension state; 054 binds work-plan generation to exact workflow and task revisions.
     coreVersions: [...Array.from({ length: 16 }, (_, index) => index + 1), 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54],
     // Bind each owner migration catalog into the reviewed plan hash.
-    environmentVersions: Array.from({ length: 20 }, (_, index) => index + 1),
+    environmentVersions: Array.from({ length: 21 }, (_, index) => index + 1),
     eventsVersions: Array.from({ length: 13 }, (_, index) => index + 1),
     executionRequirements: [
       'Exact reviewed source and actual Core merge are present in the current base.',

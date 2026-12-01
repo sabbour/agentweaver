@@ -3931,6 +3931,7 @@ public sealed partial class ProjectsConfigPostgresTests(ProjectsConfigPostgresFi
                     projects_config.issue_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint),
                     projects_config.read_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint),
                     projects_config.lock_native_acs_policy_authority(uuid, text, text, text, bigint, text, text, uuid[], text[], text[], text[], bigint[]),
+                    projects_config.commit_guarded_platform_policy(uuid, text, text, text, bigint, uuid[], text[], text[], text[], bigint[], uuid, bigint, text, bigint, text, bytea, text[], bytea[], text, text, text, uuid, text, bigint, text, integer, uuid, uuid, timestamp with time zone),
                     projects_config.lock_credential_publication_authority(uuid, text, text, text, bigint, uuid, bigint, text, text),
                     projects_config.register_verified_skill_release(
                         uuid, text, text, text, text, text, text, text, timestamp with time zone)

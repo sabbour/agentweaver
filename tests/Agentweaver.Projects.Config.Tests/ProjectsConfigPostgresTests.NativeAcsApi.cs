@@ -2519,12 +2519,14 @@ public sealed partial class ProjectsConfigPostgresTests
         bool headWritesEnabled = false,
         DbCommandInterceptor? commandInterceptor = null,
         ILoggerProvider? loggerProvider = null,
-        CancellationToken? requestToken = null) =>
+        CancellationToken? requestToken = null,
+        bool guardedPlatformCommitEnabled = false) =>
         await new HostBuilder()
             .ConfigureAppConfiguration(configuration => configuration.AddInMemoryCollection(
                 new Dictionary<string, string?>
                 {
                     [NativeAcsPolicyEndpoints.HeadWritesEnabledSetting] = headWritesEnabled ? "true" : "false",
+                    [NativeAcsPolicyEndpoints.GuardedPlatformCommitEnabledSetting] = guardedPlatformCommitEnabled ? "true" : "false",
                 }))
             .ConfigureWebHost(web =>
             {

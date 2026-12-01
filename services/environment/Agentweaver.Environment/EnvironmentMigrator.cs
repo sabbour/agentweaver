@@ -8,7 +8,7 @@ namespace Agentweaver.Environment;
 public static class EnvironmentMigrator
 {
     private const string LockName = "agentweaver.environment.migrate";
-    private const int CurrentSchemaVersion = 20;
+    private const int CurrentSchemaVersion = 21;
     private static readonly string[] SupportedMigrationIds =
     [
         "20261006150000_InitialEnvironmentLifecycle",
@@ -31,6 +31,7 @@ public static class EnvironmentMigrator
         "20261125000200_AddPlatformEgressDestinationsAndHostRequests",
         "20261128203353_PlatformPolicyActiveClaimsAndFence",
         "20261201130000_PlatformPolicyEnrolledTargets",
+        "20261201140000_GuardPlatformPolicyFreezeCommitTransition",
     ];
 
     /// <summary>Ordered versions assigned to the EF migration history for maintenance planning.</summary>
