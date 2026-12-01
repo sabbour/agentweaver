@@ -33,7 +33,13 @@ import { applyTargetValues, targetValuePairs } from '../target-values.mjs';
 import { run } from '../../azure/lib/exec.mjs';
 
 const deployKustomize = (options, overrides = {}) =>
-  realDeployKustomize({ agentHostEgressAudit: 'off', ...options }, {
+  realDeployKustomize({
+    agentHostEgressAudit: 'off',
+    ...(options.agentHostEgressAudit && options.agentHostEgressAudit !== 'off'
+      ? { logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+      : {}),
+    ...options,
+  }, {
     verifyImageCapability: async () => {},
     deleteMaintenanceLease: overrides.deleteMaintenanceLease ?? overrides.exec?.deleteMaintenanceLease ?? (async () => {}),
     ...overrides,
@@ -3166,6 +3172,17 @@ test('image manifest arguments select exactly one input and require execution', 
   assert.deepEqual(parseDeployKustomizeArgs([
     '--image-tag', selectedTag, '--agenthost-egress-audit', 'denied', '--execute',
   ]), { imageTag: selectedTag, agentHostEgressAudit: 'denied' });
+  assert.deepEqual(parseDeployKustomizeArgs([
+    '--image-tag', selectedTag,
+    '--log-analytics-workspace-id', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    '--execute',
+  ]), {
+    imageTag: selectedTag,
+    logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+  });
+  assert.throws(() => parseDeployKustomizeArgs([
+    '--image-tag', selectedTag, '--log-analytics-workspace-id', 'not-a-guid', '--execute',
+  ]), /workspace customer ID/);
   assert.throws(() => parseDeployKustomizeArgs([
     '--image-tag', selectedTag, '--agenthost-egress-audit', 'all', '--execute',
   ]), /must be off, allowed, or denied/);
@@ -4658,7 +4675,10 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
   };
   try {
     const defaultCalls = [];
-    await realDeployKustomize({ imageTag: selectedTag }, {
+    await realDeployKustomize({
+      imageTag: selectedTag,
+      logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    }, {
       root: directory,
       exec: fakeExec(defaultCalls, {
         networkLogApiAvailable: true,
@@ -4670,6 +4690,18 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     });
     assert.ok(defaultCalls.some(call =>
       call.args[0] === 'create' && parse(call.options.input).kind === 'ContainerNetworkLog'));
+    await assert.rejects(
+      realDeployKustomize({ imageTag: selectedTag }, {
+        root: directory,
+        exec: fakeExec([], {
+          networkLogApiAvailable: true,
+          ...auditReadiness,
+        }),
+        log() {},
+        verifyImageCapability: async () => {},
+        deleteMaintenanceLease: async () => {},
+      }),
+      /log-analytics-workspace-id is required/);
 
     const allowedCalls = await run('allowed');
     const enabledEnvironment = allowedCalls
@@ -4680,6 +4712,9 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     assert.equal(
       enabledEnvironment.data.Environment__EgressAudit__ContainerNetworkLogs__Enabled,
       'true');
+    assert.equal(
+      enabledEnvironment.data.Environment__EgressAudit__ContainerNetworkLogs__WorkspaceId,
+      'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
     const allowed = allowedCalls.find(call => call.args[0] === 'create' &&
       parse(call.options.input).kind === 'ContainerNetworkLog');
     const allowedCollector = parse(allowed.options.input);

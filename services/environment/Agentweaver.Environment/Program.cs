@@ -158,11 +158,12 @@ builder.Services.AddScoped<IEnvironmentEgressAuditStore, EnvironmentEgressAuditS
 builder.Services.AddScoped<IEnvironmentEgressAuditImporterStore>(services =>
     (IEnvironmentEgressAuditImporterStore)services.GetRequiredService<IEnvironmentEgressAuditStore>());
 builder.Services.AddSingleton(egressAuditOptions);
+builder.Services.AddSingleton<IContainerNetworkLogQuery>(services =>
+    new AzureContainerNetworkLogQuery(services.GetRequiredService<TokenCredential>()));
 builder.Services.AddSingleton<IContainerNetworkLogSource>(services =>
     new AzureContainerNetworkLogSource(
-        services.GetRequiredService<TokenCredential>(),
-        services.GetRequiredService<EnvironmentEgressIngestionOptions>(),
-        services.GetRequiredService<TimeProvider>()));
+        services.GetRequiredService<IContainerNetworkLogQuery>(),
+        services.GetRequiredService<EnvironmentEgressIngestionOptions>()));
 builder.Services.AddHostedService<EnvironmentEgressAuditImporter>();
 builder.Services.AddScoped<
     IEnvironmentRuntimeBootstrapProfileReplacementStore,

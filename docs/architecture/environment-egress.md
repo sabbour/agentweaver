@@ -41,20 +41,27 @@ and existing AKS installs default to `allowed`; explicit `off` and `denied`
 modes remain available. See the
 [deployment settings](https://github.com/sabbour/agentweaver/blob/v1/deploy/k8s/README.md#agenthost-egress-audit).
 
-The Environment background importer queries the AKS resource with the supported
-Azure Monitor Logs client and the existing workload identity. It reads the
-confirmed `TimeGenerated`, `UUID`, `TrafficDirection`, `Verdict`,
+The Environment background importer uses the install workspace customer ID with
+the supported Azure Monitor Logs client and the existing workload identity. The
+workspace query filters `_ResourceId` to the exact selected AKS cluster. It reads
+the confirmed `TimeGenerated`, `UUID`, `TrafficDirection`, `Verdict`,
 `EgressFlowCount`, `IP`, `Layer4`, and `AdditionalFlowData` fields. The importer
 sets `WorkloadRef` from the collector's `source.labels` entry. A destination
 name is optional, so an address-only Kata record remains valid.
 
-The durable cursor stores `TimeGenerated` and `UUID`. Each PostgreSQL
-transaction inserts the complete flow batch and advances that cursor together.
-A failed query, parse, flow insert, or cursor update leaves the previous cursor
-in place. The next pass reads the same data again, and the existing stable flow
-ID removes duplicate records. The reader includes a 24-hour replay window for
-late Log Analytics ingestion. Unknown and missing owner fingerprints stay
-unattributed and do not appear in run results.
+Environment first saves one 24-hour initial query boundary and a fixed scan end.
+That state remains unchanged if the first batch fails, so advancing wall time
+does not move the lower boundary past an unread row. Each query returns at most
+100 source rows and orders by `TimeGenerated` and `UUID`. The continuation
+cursor can skip unmatched rows without dropping a later match. Each PostgreSQL
+transaction inserts that bounded flow batch and advances the continuation in
+the same commit. A failure leaves the previous continuation in place.
+
+After a scan ends, the next scan starts at `scan end - 24 hours`. This fixed
+overlap catches late Log Analytics rows, while the page continuation prevents
+the query from returning to page one. Stable source-row IDs remove replay
+duplicates. Unknown and missing owner fingerprints stay unattributed and do
+not appear in run results.
 
 The current [run egress read](#read-stored-run-egress) returns stored attributed
 flows with `coverage: "Unavailable"`. Collector and importer configuration do

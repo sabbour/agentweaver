@@ -2,7 +2,7 @@
   "version": 2,
   "source": {
     "file": "v1-azure-foundation.json",
-    "sha256": "5e3c04ad9c880b473d58f1c6f5cbd6b8c1bf6897f59ff300ad2320a81b7657e0"
+    "sha256": "c3fd350b766b2c3b3cfa6685f0d83e777413be582c7b54f851cd9b06b28abf32"
   },
   "drawio": {
     "file": "v1-azure-foundation.drawio",
@@ -17,6 +17,6 @@
   },
   "png": {
     "file": "v1-azure-foundation.png",
-    "sha256": "fe8039d1ab246a504052ba381ca53b8afd23eb7cdf1b9b31b3955035beb22ddb"
+    "sha256": "1312414217129805c5de557f81e2639db2caa155e01dff6c5377e863fad2ef0a"
   }
 }

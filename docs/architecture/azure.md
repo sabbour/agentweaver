@@ -368,8 +368,9 @@ The `ContainerNetworkLog` source selects AgentHost pods. Its `source.labels`
 aggregation field has a cluster-wide cardinality and cost effect. The
 Environment identity receives `Log Analytics Reader` at the workspace scope;
 the source does not grant it access to other workspaces. Environment uses that
-identity to query the selected AKS resource and atomically store flow batches
-with a durable source cursor.
+identity to query the workspace and filter `_ResourceId` to the selected AKS
+resource. It atomically stores bounded flow batches with durable, paged scan
+state.
 
 The base Cilium policies allow internal owner calls by exact service DNS name on
 the service HTTPS port. The shared Broker-issuer policy also allows its selected

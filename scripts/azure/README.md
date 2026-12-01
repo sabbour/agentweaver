@@ -766,8 +766,10 @@ Bicep parameter. AKS-only plans show the selected mode and the later `az aks
 update` command in `postDeploymentChanges`.
 `azure:deploy-from-commit` accepts the same option and passes it to the
 Kustomize helper from the selected commit. Its default is `allowed`; the narrow
-`--projects-config-only` stage defaults to `off`. Enabled modes require audit
-support in that source commit.
+`--projects-config-only` stage defaults to `off`. For an enabled mode, pass
+`--log-analytics-workspace-id` with the `monitorWorkspaceId` customer ID from
+the guarded foundation deployment receipt. Enabled modes require audit support
+in that source commit.
 The `source.labels` aggregation field is cluster-wide and increases log
 cardinality and cost. Log Analytics also charges for ingested flow-log volume.
 

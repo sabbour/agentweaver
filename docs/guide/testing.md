@@ -312,12 +312,14 @@ node --test scripts\azure\tests\p1-postgres-plan.test.mjs
 The Node tests use controlled Azure and Kubernetes transports. They check the
 `allowed` default for new and existing AKS paths, the single owned
 `ContainerNetworkLog`, exact-source forwarding, readiness gates, and explicit
-`off` behavior for narrow stages. The .NET tests parse the confirmed
-`ContainerNetworkLogs` fields, exclude other workloads, preserve address-only
-Kata records, and store a flow batch and durable cursor in one PostgreSQL
-transaction. They check owner mapping retention, run isolation, append-only
-flow identity, duplicate replay, and retry after an injected flow or cursor
-failure.
+`off` behavior for narrow stages. The .NET tests parse the confirmed `ContainerNetworkLogs` fields, exclude other
+workloads, preserve address-only Kata records, and continue past rows with
+missing source metadata. They bound workspace queries to 100 source rows,
+persist the first fixed scan window before querying, and store each flow page
+with its continuation cursor in one PostgreSQL transaction. They check
+owner mapping retention, run isolation, append-only flow identity, duplicate
+replay, first-batch failure after time advances, rollback on a later page,
+and late-row replay in the fixed overlap window.
 
 Live acceptance still has to generate distinct flows in two runs against an
 approved non-production AKS target. It must prove that Web and CLI return only

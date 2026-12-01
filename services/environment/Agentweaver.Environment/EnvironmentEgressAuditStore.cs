@@ -34,14 +34,20 @@ public interface IEnvironmentEgressAuditStore
 
 public interface IEnvironmentEgressAuditImporterStore
 {
-    Task<EnvironmentEgressIngestionCursor?> ReadIngestionCursorAsync(
+    Task<EnvironmentEgressIngestionState> GetOrBeginIngestionScanAsync(
         string sourceId,
+        DateTimeOffset now,
         CancellationToken cancellationToken);
 
     Task ImportBatchAsync(
         string sourceId,
-        EnvironmentEgressIngestionCursor? expectedCursor,
+        EnvironmentEgressIngestionState expectedState,
         ContainerNetworkLogBatch batch,
+        CancellationToken cancellationToken);
+
+    Task CompleteIngestionScanAsync(
+        string sourceId,
+        EnvironmentEgressIngestionState expectedState,
         CancellationToken cancellationToken);
 }
 
@@ -238,48 +244,90 @@ public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) :
         return new(flowId, attributed);
     }
 
-    public async Task<EnvironmentEgressIngestionCursor?> ReadIngestionCursorAsync(
+    public async Task<EnvironmentEgressIngestionState> GetOrBeginIngestionScanAsync(
         string sourceId,
+        DateTimeOffset now,
         CancellationToken cancellationToken)
     {
         ValidateSourceId(sourceId);
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = new NpgsqlCommand(
-            """
-            SELECT time_generated, record_id
-            FROM environment.sandbox_egress_ingestion_cursors
-            WHERE source_id = @source_id
-            """,
-            connection);
-        command.Parameters.AddWithValue("source_id", sourceId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            ? new(
-                reader.GetFieldValue<DateTimeOffset>(0).ToUniversalTime(),
-                reader.GetString(1))
-            : null;
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await LockIngestionSourceAsync(connection, transaction, sourceId, cancellationToken).ConfigureAwait(false);
+        now = now.ToUniversalTime();
+        var state = await ReadIngestionStateAsync(
+            connection, transaction, sourceId, lockForUpdate: true, cancellationToken).ConfigureAwait(false);
+        if (state is null)
+        {
+            var initial = now.Subtract(EnvironmentEgressIngestionOptions.ReplayWindow);
+            await using var insert = new NpgsqlCommand(
+                """
+                INSERT INTO environment.sandbox_egress_ingestion_cursors
+                    (source_id, initial_boundary, scan_start, scan_end, scan_active, updated_at)
+                VALUES
+                    (@source_id, @initial_boundary, @scan_start, @scan_end, TRUE, CURRENT_TIMESTAMP)
+                """,
+                connection,
+                transaction);
+            insert.Parameters.AddWithValue("source_id", sourceId);
+            insert.Parameters.AddWithValue("initial_boundary", initial);
+            insert.Parameters.AddWithValue("scan_start", initial);
+            insert.Parameters.AddWithValue("scan_end", now);
+            await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            state = new(initial, initial, now, null, true);
+        }
+        else if (!state.ScanActive)
+        {
+            if (now < state.ScanEnd)
+                now = state.ScanEnd;
+            var scanStart = state.ScanEnd.Subtract(EnvironmentEgressIngestionOptions.ReplayWindow);
+            if (scanStart < state.InitialBoundary)
+                scanStart = state.InitialBoundary;
+            await using var update = new NpgsqlCommand(
+                """
+                UPDATE environment.sandbox_egress_ingestion_cursors
+                SET scan_start = @scan_start,
+                    scan_end = @scan_end,
+                    page_time_generated = NULL,
+                    page_record_id = NULL,
+                    scan_active = TRUE,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE source_id = @source_id
+                """,
+                connection,
+                transaction);
+            update.Parameters.AddWithValue("source_id", sourceId);
+            update.Parameters.AddWithValue("scan_start", scanStart);
+            update.Parameters.AddWithValue("scan_end", now);
+            await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            state = new(state.InitialBoundary, scanStart, now, null, true);
+        }
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return state;
     }
 
     public async Task ImportBatchAsync(
         string sourceId,
-        EnvironmentEgressIngestionCursor? expectedCursor,
+        EnvironmentEgressIngestionState expectedState,
         ContainerNetworkLogBatch batch,
         CancellationToken cancellationToken)
     {
         ValidateSourceId(sourceId);
         ArgumentNullException.ThrowIfNull(batch);
-        if (batch.Flows.Count == 0)
-            throw new ArgumentException("The ingestion batch must contain at least one flow.", nameof(batch));
         if (batch.Cursor.TimeGenerated == default ||
             string.IsNullOrWhiteSpace(batch.Cursor.RecordId) ||
             batch.Cursor.RecordId.Length > 512 ||
             batch.Cursor.RecordId.Any(char.IsControl))
             throw new ArgumentException("The ingestion cursor is invalid.", nameof(batch));
-        if (expectedCursor is not null &&
-            (batch.Cursor.TimeGenerated < expectedCursor.TimeGenerated ||
-             batch.Cursor.TimeGenerated == expectedCursor.TimeGenerated &&
-             string.CompareOrdinal(batch.Cursor.RecordId, expectedCursor.RecordId) < 0))
+        if (!expectedState.ScanActive)
+            throw new ArgumentException("The ingestion scan is not active.", nameof(expectedState));
+        if (expectedState.PageCursor is not null &&
+            (batch.Cursor.TimeGenerated < expectedState.PageCursor.TimeGenerated ||
+             batch.Cursor.TimeGenerated == expectedState.PageCursor.TimeGenerated &&
+             string.CompareOrdinal(batch.Cursor.RecordId, expectedState.PageCursor.RecordId) <= 0))
             throw new ArgumentException("The ingestion cursor cannot move backward.", nameof(batch));
+        if (batch.Cursor.TimeGenerated < expectedState.ScanStart ||
+            batch.Cursor.TimeGenerated > expectedState.ScanEnd)
+            throw new ArgumentException("The ingestion cursor is outside the fixed scan window.", nameof(batch));
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         await using (var sourceLock = new NpgsqlCommand(
@@ -291,28 +339,11 @@ public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) :
             await sourceLock.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await using (var current = new NpgsqlCommand(
-            """
-            SELECT time_generated, record_id
-            FROM environment.sandbox_egress_ingestion_cursors
-            WHERE source_id = @source_id
-            FOR UPDATE
-            """,
-            connection,
-            transaction))
-        {
-            current.Parameters.AddWithValue("source_id", sourceId);
-            await using var reader = await current.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            var found = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            var actual = found
-                ? new EnvironmentEgressIngestionCursor(
-                    reader.GetFieldValue<DateTimeOffset>(0).ToUniversalTime(),
-                    reader.GetString(1))
-                : null;
-            if (actual != expectedCursor)
-                throw new EnvironmentEgressAuditConflictException(
-                    "The ContainerNetworkLogs source cursor changed during ingestion.");
-        }
+        var actual = await ReadIngestionStateAsync(
+            connection, transaction, sourceId, lockForUpdate: true, cancellationToken).ConfigureAwait(false);
+        if (actual != expectedState)
+            throw new EnvironmentEgressAuditConflictException(
+                "The ContainerNetworkLogs ingestion scan changed during import.");
 
         foreach (var item in batch.Flows)
         {
@@ -335,14 +366,12 @@ public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) :
 
         await using (var advance = new NpgsqlCommand(
             """
-            INSERT INTO environment.sandbox_egress_ingestion_cursors
-                (source_id, time_generated, record_id, updated_at)
-            VALUES
-                (@source_id, @time_generated, @record_id, CURRENT_TIMESTAMP)
-            ON CONFLICT (source_id) DO UPDATE
-            SET time_generated = EXCLUDED.time_generated,
-                record_id = EXCLUDED.record_id,
-                updated_at = EXCLUDED.updated_at
+            UPDATE environment.sandbox_egress_ingestion_cursors
+            SET page_time_generated = @time_generated,
+                page_record_id = @record_id,
+                scan_active = @scan_active,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE source_id = @source_id
             """,
             connection,
             transaction))
@@ -352,10 +381,73 @@ public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) :
                 "time_generated",
                 batch.Cursor.TimeGenerated.ToUniversalTime());
             advance.Parameters.AddWithValue("record_id", batch.Cursor.RecordId);
+            advance.Parameters.AddWithValue("scan_active", !batch.IsFinalPage);
             await advance.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task CompleteIngestionScanAsync(
+        string sourceId,
+        EnvironmentEgressIngestionState expectedState,
+        CancellationToken cancellationToken)
+    {
+        ValidateSourceId(sourceId);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await LockIngestionSourceAsync(connection, transaction, sourceId, cancellationToken).ConfigureAwait(false);
+        var actual = await ReadIngestionStateAsync(
+            connection, transaction, sourceId, lockForUpdate: true, cancellationToken).ConfigureAwait(false);
+        if (actual != expectedState || !expectedState.ScanActive)
+            throw new EnvironmentEgressAuditConflictException(
+                "The ContainerNetworkLogs ingestion scan changed before completion.");
+        await using var complete = new NpgsqlCommand(
+            """
+            UPDATE environment.sandbox_egress_ingestion_cursors
+            SET scan_active = FALSE,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE source_id = @source_id
+            """,
+            connection,
+            transaction);
+        complete.Parameters.AddWithValue("source_id", sourceId);
+        await complete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<EnvironmentEgressIngestionState?> ReadIngestionStateAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string sourceId,
+        bool lockForUpdate,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            $"""
+            SELECT initial_boundary, scan_start, scan_end,
+                   page_time_generated, page_record_id, scan_active
+            FROM environment.sandbox_egress_ingestion_cursors
+            WHERE source_id = @source_id
+            {(lockForUpdate ? "FOR UPDATE" : "")}
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("source_id", sourceId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            return null;
+        var pageCursor = reader.IsDBNull(3) || reader.IsDBNull(4)
+            ? null
+            : new EnvironmentEgressIngestionCursor(
+                reader.GetFieldValue<DateTimeOffset>(3).ToUniversalTime(),
+                reader.GetString(4));
+        return new(
+            reader.GetFieldValue<DateTimeOffset>(0).ToUniversalTime(),
+            reader.GetFieldValue<DateTimeOffset>(1).ToUniversalTime(),
+            reader.GetFieldValue<DateTimeOffset>(2).ToUniversalTime(),
+            pageCursor,
+            reader.GetBoolean(5));
     }
 
     private static void ValidateSourceId(string sourceId)
@@ -363,6 +455,20 @@ public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) :
         if (string.IsNullOrWhiteSpace(sourceId) || sourceId.Length > 1024 ||
             sourceId.Any(char.IsControl))
             throw new ArgumentException("The egress ingestion source identifier is invalid.", nameof(sourceId));
+    }
+
+    private static async Task LockIngestionSourceAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string sourceId,
+        CancellationToken cancellationToken)
+    {
+        await using var sourceLock = new NpgsqlCommand(
+            "SELECT pg_advisory_xact_lock(hashtextextended(@source_id, 0))",
+            connection,
+            transaction);
+        sourceLock.Parameters.AddWithValue("source_id", sourceId);
+        await sourceLock.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static string ComputeImportedFlowId(

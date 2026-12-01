@@ -223,9 +223,11 @@ The deploy sets
 `Environment__EgressAudit__ContainerNetworkLogs__ClusterResourceId` to the
 selected AKS resource. It sets
 `Environment__EgressAudit__ContainerNetworkLogs__Enabled` to `true` for
-`allowed` and `denied`, and to `false` for `off`. Environment queries that
-resource with its existing workload identity and atomically stores source
-flows and the durable cursor in PostgreSQL.
+`allowed` and `denied`, and to `false` for `off`. For an enabled mode, pass
+`--log-analytics-workspace-id <customer-id>` from the foundation deployment's
+`monitorWorkspaceId` output. The importer uses workspace-scoped Log Analytics
+query access and filters `_ResourceId` to the selected AKS resource. It stores
+bounded flow batches and the durable scan cursor in PostgreSQL transactions.
 
 When audit is on, the smoke pod gets a synthetic
 `agentweaver.dev/sandbox-owner` label and attempts a connection to

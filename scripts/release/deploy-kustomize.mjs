@@ -143,6 +143,8 @@ Model options:
 
 Audit option:
   --agenthost-egress-audit <mode>      off, allowed, or denied. Default allowed.
+  --log-analytics-workspace-id <guid>  Workspace customer ID from monitorWorkspaceId. Required
+                                       when audit mode is allowed or denied.
 
 Target option:
   --resource-group <name>              Registered install target. Default agentweaver. The selected
@@ -163,6 +165,8 @@ export const DEPLOY_KUSTOMIZE_TARGET_OPTION = true;
 export const DEPLOY_KUSTOMIZE_CONTEXT_OPTION = true;
 export const DEPLOY_KUSTOMIZE_AUDIT_OPTION = true;
 export const DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD = true;
+export const DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION = true;
+const GUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 function fail(message) {
   throw new Error(`Kustomize deployment: ${message}`);
@@ -180,6 +184,7 @@ export function parseDeployKustomizeArgs(argv) {
   let resourceGroup;
   let agentHostEgressAudit = 'allowed';
   let hasAgentHostEgressAudit = false;
+  let logAnalyticsWorkspaceId;
   const removeModelBindings = [];
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -195,6 +200,15 @@ export function parseDeployKustomizeArgs(argv) {
       agentHostEgressAudit = argv[++index];
       if (!['off', 'allowed', 'denied'].includes(agentHostEgressAudit)) {
         fail('--agenthost-egress-audit must be off, allowed, or denied.');
+      }
+    }
+    else if (arg === '--log-analytics-workspace-id') {
+      if (logAnalyticsWorkspaceId !== undefined) {
+        fail('--log-analytics-workspace-id may be specified only once.');
+      }
+      logAnalyticsWorkspaceId = argv[++index];
+      if (!GUID.test(logAnalyticsWorkspaceId ?? '')) {
+        fail('--log-analytics-workspace-id must be a Log Analytics workspace customer ID.');
       }
     }
     else if (arg === '--model-bindings') {
@@ -253,6 +267,7 @@ export function parseDeployKustomizeArgs(argv) {
     ...(removeModelBindings.length ? { removeModelBindings } : {}),
     ...(resourceGroup === undefined || resourceGroup === 'agentweaver' ? {} : { resourceGroup }),
     ...(hasAgentHostEgressAudit ? { agentHostEgressAudit } : {}),
+    ...(logAnalyticsWorkspaceId === undefined ? {} : { logAnalyticsWorkspaceId }),
   };
   return imageManifest === undefined
     ? { imageTag, ...options }
@@ -699,15 +714,24 @@ function agentHostEgressCollector(auditMode) {
   };
 }
 
-function stampEnvironmentEgressAudit(resources, auditMode) {
+function stampEnvironmentEgressAudit(resources, auditMode, workspaceId) {
   const runtime = resources.find(resource =>
     resource.kind === 'ConfigMap' && resource.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
   const enabled = 'Environment__EgressAudit__ContainerNetworkLogs__Enabled';
   const resourceId = 'Environment__EgressAudit__ContainerNetworkLogs__ClusterResourceId';
+  const workspace = 'Environment__EgressAudit__ContainerNetworkLogs__WorkspaceId';
   if (!runtime?.data?.[resourceId]) {
     fail(`ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} must name the AgentHost egress audit cluster.`);
   }
   runtime.data[enabled] = auditMode === 'off' ? 'false' : 'true';
+  if (auditMode === 'off') {
+    delete runtime.data[workspace];
+    return;
+  }
+  if (!GUID.test(workspaceId ?? '')) {
+    fail('--log-analytics-workspace-id is required when AgentHost egress audit is enabled.');
+  }
+  runtime.data[workspace] = workspaceId;
 }
 
 async function reconcileAgentHostEgressCollector(exec, context, root, auditMode, log,
@@ -2748,7 +2772,7 @@ export async function deployKustomize(options, overrides = {}) {
       fail('Kustomize must render exactly the nine named v1 Deployments.');
     }
     if (!agentHostTuple) fail('No validated AgentHost image tuple is available for the runtime ConfigMaps.');
-    stampEnvironmentEgressAudit(resources, auditMode);
+    stampEnvironmentEgressAudit(resources, auditMode, options.logAnalyticsWorkspaceId);
     if (modelBindings) {
       const merged = applyModelBindingsOverlay(resources, modelBindings);
       log(`Added environment model binding(s) ${merged.references.join(', ')} at revision ${merged.revision}.`);

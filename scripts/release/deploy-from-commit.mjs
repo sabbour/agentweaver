@@ -25,12 +25,14 @@ import { installTarget } from '../azure/lib/targets.mjs';
 
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
+const GUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 export const DEPLOY_FROM_COMMIT_USAGE =
   'Usage: npm run azure:deploy-from-commit -- <full-lowercase-40-character-commit-sha> ' +
   '[--registry <registry>] [--resource-group <name>] [--projects-config-only] [--model-bindings <file.json>] ' +
   '[--remove-model-binding <reference>]... [--provider-host-request <file.json>] ' +
-  '[--provider-rate-card <file.json>] [--agenthost-egress-audit <mode>] --execute\n' +
+  '[--provider-rate-card <file.json>] [--agenthost-egress-audit <mode>] ' +
+  '[--log-analytics-workspace-id <customer-id>] --execute\n' +
   'Audit mode: off, allowed, or denied. Default: allowed (off for --projects-config-only).';
 
 function fail(message) {
@@ -49,6 +51,7 @@ export function parseDeployFromCommitArgs(argv) {
   let providerRateCard;
   let resourceGroup;
   let agentHostEgressAudit;
+  let logAnalyticsWorkspaceId;
   let hasAgentHostEgressAudit = false;
   let projectsConfigOnly = false;
   const removeModelBindings = [];
@@ -99,6 +102,13 @@ export function parseDeployFromCommitArgs(argv) {
       agentHostEgressAudit = mode;
       hasAgentHostEgressAudit = true;
       index += 1;
+    } else if (argv[index] === '--log-analytics-workspace-id') {
+      const value = argv[index + 1];
+      if (logAnalyticsWorkspaceId !== undefined || !GUID_PATTERN.test(value ?? '')) {
+        fail('Log Analytics workspace customer ID must be one GUID.');
+      }
+      logAnalyticsWorkspaceId = value;
+      index += 1;
     } else fail(DEPLOY_FROM_COMMIT_USAGE);
   }
   if (!execute) fail(DEPLOY_FROM_COMMIT_USAGE);
@@ -110,6 +120,7 @@ export function parseDeployFromCommitArgs(argv) {
     ...(providerRateCard === undefined ? {} : { providerRateCard }),
     ...(removeModelBindings.length ? { removeModelBindings } : {}),
     ...(agentHostEgressAudit === undefined ? {} : { agentHostEgressAudit }),
+    ...(logAnalyticsWorkspaceId === undefined ? {} : { logAnalyticsWorkspaceId }),
     ...(projectsConfigOnly ? { projectsConfigOnly: true } : {}),
     ...(resourceGroup === undefined || resourceGroup === 'agentweaver' ? {} : { resourceGroup }),
   };
@@ -353,6 +364,7 @@ async function verifyLiveExactPairA(
 export async function deployFromCommit({
   sourceSha, registry = DEFAULT_REGISTRY, modelBindings, removeModelBindings, providerHostRequest,
   providerRateCard, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
+  logAnalyticsWorkspaceId,
 }, overrides = {}) {
   if (!SHA.test(sourceSha ?? '')) fail('source SHA must be a lowercase full 40-character commit SHA.');
   const auditMode = agentHostEgressAudit ?? (projectsConfigOnly ? 'off' : 'allowed');
@@ -501,6 +513,16 @@ export async function deployFromCommit({
     if (registry !== DEFAULT_REGISTRY && deployModule?.DEPLOY_KUSTOMIZE_REGISTRY_OPTION !== true) {
       fail(`source ${sourceSha} predates registry-aware Kustomize deployment; select a newer source commit.`);
     }
+    if (logAnalyticsWorkspaceId !== undefined &&
+        deployModule?.DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION !== true) {
+      fail(`source ${sourceSha} predates Log Analytics workspace customer ID deployment support; ` +
+        'select a newer source commit.');
+    }
+    if (deployModule?.DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION === true &&
+        auditMode !== 'off' &&
+        !GUID_PATTERN.test(logAnalyticsWorkspaceId ?? '')) {
+      fail('--log-analytics-workspace-id is required when AgentHost egress audit is enabled.');
+    }
     if (Object.keys(modelOptions).length && deployModule?.DEPLOY_KUSTOMIZE_MODEL_BINDINGS_OPTION !== true) {
       fail(`source ${sourceSha} predates the Kustomize model binding options; select a newer source commit.`);
     }
@@ -555,6 +577,7 @@ export async function deployFromCommit({
       result = await deployKustomize(
         { imageManifest, registry, ...modelOptions, ...hostRequestOptions, ...rateCardOptions,
           agentHostEgressAudit: auditMode,
+          ...(auditMode === 'off' ? {} : { logAnalyticsWorkspaceId }),
           ...(resourceGroup === undefined ? {} : { resourceGroup }) },
         {
           root: worktreePath,

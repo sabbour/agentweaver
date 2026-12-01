@@ -17,8 +17,12 @@ namespace Agentweaver.Environment.Migrations
                 columns: table => new
                 {
                     source_id = table.Column<string>(type: "character varying(1024)", maxLength: 1024, nullable: false),
-                    time_generated = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
-                    record_id = table.Column<string>(type: "character varying(512)", maxLength: 512, nullable: false),
+                    initial_boundary = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+                    scan_start = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+                    scan_end = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+                    page_time_generated = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
+                    page_record_id = table.Column<string>(type: "character varying(512)", maxLength: 512, nullable: true),
+                    scan_active = table.Column<bool>(type: "boolean", nullable: false),
                     updated_at = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false)
                 },
                 constraints: table =>

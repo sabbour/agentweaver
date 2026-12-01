@@ -201,18 +201,25 @@ public sealed class EnvironmentEgressAuditPostgresTests(EnvironmentPostgresFixtu
     }
 
     [Fact]
-    public async Task ImportBatchSavesFlowsAndCursorAtomicallyAndDeduplicatesReplay()
+    public async Task FirstBatchFailureKeepsTheInitialWindowWhenTimeAdvances()
     {
         var audit = new EnvironmentEgressAuditStore(database.DataSource);
         var sourceId = "aks-test:" + Guid.NewGuid().ToString("N");
-        var flow = Flow("unregistered-workload", "atomic-import.example");
-        var cursor = new EnvironmentEgressIngestionCursor(flow.FirstSeen.ToUniversalTime(), "0002");
-        var batch = new ContainerNetworkLogBatch(cursor, [new(cursor, flow)]);
+        var firstQueryTime = DateTimeOffset.UtcNow;
+        var state = await audit.GetOrBeginIngestionScanAsync(
+            sourceId, firstQueryTime, CancellationToken.None);
+        var flow = Flow("unregistered-workload", "first-batch-retry.example") with
+        {
+            FirstSeen = state.ScanStart.AddSeconds(1),
+            LastSeen = state.ScanStart.AddSeconds(1),
+        };
+        var cursor = new EnvironmentEgressIngestionCursor(flow.FirstSeen, "0001");
+        var batch = new ContainerNetworkLogBatch(cursor, [new(cursor, flow)], IsFinalPage: true);
 
         await using (var setup = await database.DataSource.OpenConnectionAsync())
         await using (var command = new NpgsqlCommand(
             """
-            CREATE OR REPLACE FUNCTION environment.fail_test_egress_cursor_insert()
+            CREATE OR REPLACE FUNCTION environment.fail_test_egress_cursor_update()
             RETURNS trigger
             LANGUAGE plpgsql
             AS $function$
@@ -220,9 +227,9 @@ public sealed class EnvironmentEgressAuditPostgresTests(EnvironmentPostgresFixtu
                 RAISE EXCEPTION 'injected cursor failure';
             END
             $function$;
-            CREATE TRIGGER fail_test_egress_cursor_insert
-            BEFORE INSERT ON environment.sandbox_egress_ingestion_cursors
-            FOR EACH ROW EXECUTE FUNCTION environment.fail_test_egress_cursor_insert()
+            CREATE TRIGGER fail_test_egress_cursor_update
+            BEFORE UPDATE ON environment.sandbox_egress_ingestion_cursors
+            FOR EACH ROW EXECUTE FUNCTION environment.fail_test_egress_cursor_update()
             """,
             setup))
         {
@@ -232,7 +239,7 @@ public sealed class EnvironmentEgressAuditPostgresTests(EnvironmentPostgresFixtu
         try
         {
             var failure = await Assert.ThrowsAsync<PostgresException>(() =>
-                audit.ImportBatchAsync(sourceId, null, batch, CancellationToken.None));
+                audit.ImportBatchAsync(sourceId, state, batch, CancellationToken.None));
             Assert.Contains("injected cursor failure", failure.MessageText, StringComparison.Ordinal);
         }
         finally
@@ -240,15 +247,17 @@ public sealed class EnvironmentEgressAuditPostgresTests(EnvironmentPostgresFixtu
             await using var cleanup = await database.DataSource.OpenConnectionAsync();
             await using var command = new NpgsqlCommand(
                 """
-                DROP TRIGGER IF EXISTS fail_test_egress_cursor_insert
+                DROP TRIGGER IF EXISTS fail_test_egress_cursor_update
                     ON environment.sandbox_egress_ingestion_cursors;
-                DROP FUNCTION IF EXISTS environment.fail_test_egress_cursor_insert()
+                DROP FUNCTION IF EXISTS environment.fail_test_egress_cursor_update()
                 """,
                 cleanup);
             await command.ExecuteNonQueryAsync();
         }
 
-        Assert.Null(await audit.ReadIngestionCursorAsync(sourceId, CancellationToken.None));
+        var afterFailure = await audit.GetOrBeginIngestionScanAsync(
+            sourceId, firstQueryTime.AddHours(1), CancellationToken.None);
+        Assert.Equal(state, afterFailure);
         await using (var verifyFailure = database.DataSource.CreateCommand(
             "SELECT count(*) FROM environment.sandbox_egress_flows_unattributed WHERE host = @host"))
         {
@@ -256,36 +265,109 @@ public sealed class EnvironmentEgressAuditPostgresTests(EnvironmentPostgresFixtu
             Assert.Equal(0L, (long)(await verifyFailure.ExecuteScalarAsync())!);
         }
 
-        await audit.ImportBatchAsync(sourceId, null, batch, CancellationToken.None);
-        Assert.Equal(cursor, await audit.ReadIngestionCursorAsync(sourceId, CancellationToken.None));
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            audit.ImportBatchAsync(
-                sourceId,
-                cursor,
-                batch with
-                {
-                    Cursor = new(cursor.TimeGenerated.AddMinutes(-1), "older"),
-                },
-                CancellationToken.None));
-        await audit.ImportBatchAsync(sourceId, cursor, batch, CancellationToken.None);
+        await audit.ImportBatchAsync(sourceId, afterFailure, batch, CancellationToken.None);
+        await using var verify = database.DataSource.CreateCommand(
+            "SELECT count(*) FROM environment.sandbox_egress_flows_unattributed WHERE host = @host");
+        verify.Parameters.AddWithValue("host", flow.Host!);
+        Assert.Equal(1L, (long)(await verify.ExecuteScalarAsync())!);
+    }
+
+    [Fact]
+    public async Task PagedImportRollsBackASecondPageAndLateReplayAdvancesFromTheFixedScanEnd()
+    {
+        var audit = new EnvironmentEgressAuditStore(database.DataSource);
+        var sourceId = "aks-paged:" + Guid.NewGuid().ToString("N");
+        var now = DateTimeOffset.UtcNow;
+        var state = await audit.GetOrBeginIngestionScanAsync(sourceId, now, CancellationToken.None);
+        var pageOneCursor = new EnvironmentEgressIngestionCursor(state.ScanStart.AddMinutes(1), "0001");
+        var pageOneFlow = Flow("unregistered-workload", "page-one.example") with
+        {
+            FirstSeen = pageOneCursor.TimeGenerated,
+            LastSeen = pageOneCursor.TimeGenerated,
+        };
         await audit.ImportBatchAsync(
             sourceId,
-            cursor,
-            batch with { Flows = [new(cursor, flow with { Host = "changed-replay.example" })] },
+            state,
+            new(pageOneCursor, [new(pageOneCursor, pageOneFlow)], IsFinalPage: false),
+            CancellationToken.None);
+
+        var pageOneState = await audit.GetOrBeginIngestionScanAsync(
+            sourceId, now.AddMinutes(1), CancellationToken.None);
+        Assert.Equal(pageOneCursor, pageOneState.PageCursor);
+        Assert.True(pageOneState.ScanActive);
+
+        var pageTwoCursor = new EnvironmentEgressIngestionCursor(state.ScanStart.AddMinutes(2), "0002");
+        var pageTwoFlow = Flow("unregistered-workload", "page-two.example") with
+        {
+            FirstSeen = pageTwoCursor.TimeGenerated,
+            LastSeen = pageTwoCursor.TimeGenerated,
+        };
+        var pageTwo = new ContainerNetworkLogBatch(
+            pageTwoCursor, [new(pageTwoCursor, pageTwoFlow)], IsFinalPage: true);
+        await using (var setup = await database.DataSource.OpenConnectionAsync())
+        await using (var command = new NpgsqlCommand(
+            """
+            CREATE OR REPLACE FUNCTION environment.fail_test_second_page()
+            RETURNS trigger LANGUAGE plpgsql AS $function$
+            BEGIN
+                RAISE EXCEPTION 'injected second-page failure';
+            END
+            $function$;
+            CREATE TRIGGER fail_test_second_page
+            BEFORE UPDATE ON environment.sandbox_egress_ingestion_cursors
+            FOR EACH ROW EXECUTE FUNCTION environment.fail_test_second_page()
+            """,
+            setup))
+            await command.ExecuteNonQueryAsync();
+        try
+        {
+            await Assert.ThrowsAsync<PostgresException>(() =>
+                audit.ImportBatchAsync(sourceId, pageOneState, pageTwo, CancellationToken.None));
+        }
+        finally
+        {
+            await using var cleanup = database.DataSource.CreateCommand(
+                """
+                DROP TRIGGER fail_test_second_page
+                    ON environment.sandbox_egress_ingestion_cursors;
+                DROP FUNCTION environment.fail_test_second_page()
+                """);
+            await cleanup.ExecuteNonQueryAsync();
+        }
+
+        var afterFailure = await audit.GetOrBeginIngestionScanAsync(
+            sourceId, now.AddMinutes(2), CancellationToken.None);
+        Assert.Equal(pageOneState, afterFailure);
+        await audit.ImportBatchAsync(sourceId, afterFailure, pageTwo, CancellationToken.None);
+
+        var replay = await audit.GetOrBeginIngestionScanAsync(
+            sourceId, now.AddHours(1), CancellationToken.None);
+        Assert.Equal(state.ScanEnd.Subtract(EnvironmentEgressIngestionOptions.ReplayWindow),
+            replay.ScanStart);
+        Assert.Null(replay.PageCursor);
+        var lateCursor = new EnvironmentEgressIngestionCursor(
+            pageOneCursor.TimeGenerated.Subtract(TimeSpan.FromSeconds(1)), "late-0001");
+        var lateFlow = Flow("unregistered-workload", "late-replay.example") with
+        {
+            FirstSeen = lateCursor.TimeGenerated,
+            LastSeen = lateCursor.TimeGenerated,
+        };
+        await audit.ImportBatchAsync(
+            sourceId,
+            replay,
+            new(lateCursor, [new(lateCursor, lateFlow)], IsFinalPage: true),
             CancellationToken.None);
 
         await using var verify = database.DataSource.CreateCommand(
             """
-            SELECT
-                (SELECT count(*) FROM environment.sandbox_egress_flows_unattributed WHERE host = @host),
-                (SELECT count(*) FROM environment.sandbox_egress_flows_unattributed
-                 WHERE host = 'changed-replay.example')
+            SELECT count(*)
+            FROM environment.sandbox_egress_flows_unattributed
+            WHERE host = ANY (@hosts)
             """);
-        verify.Parameters.AddWithValue("host", flow.Host!);
-        await using var reader = await verify.ExecuteReaderAsync();
-        Assert.True(await reader.ReadAsync());
-        Assert.Equal(1L, reader.GetInt64(0));
-        Assert.Equal(0L, reader.GetInt64(1));
+        verify.Parameters.AddWithValue(
+            "hosts",
+            new[] { pageOneFlow.Host!, pageTwoFlow.Host!, lateFlow.Host! });
+        Assert.Equal(3L, (long)(await verify.ExecuteScalarAsync())!);
     }
 
     [Fact]

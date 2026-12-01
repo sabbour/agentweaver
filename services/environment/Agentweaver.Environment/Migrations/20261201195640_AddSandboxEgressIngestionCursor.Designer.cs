@@ -105,15 +105,30 @@ namespace Agentweaver.Environment.Migrations
                         .HasColumnType("character varying(1024)")
                         .HasColumnName("source_id");
 
-                    b.Property<string>("RecordId")
-                        .IsRequired()
+                    b.Property<string>("PageRecordId")
                         .HasMaxLength(512)
                         .HasColumnType("character varying(512)")
-                        .HasColumnName("record_id");
+                        .HasColumnName("page_record_id");
 
-                    b.Property<DateTimeOffset>("TimeGenerated")
+                    b.Property<DateTimeOffset>("InitialBoundary")
                         .HasColumnType("timestamp with time zone")
-                        .HasColumnName("time_generated");
+                        .HasColumnName("initial_boundary");
+
+                    b.Property<DateTimeOffset?>("PageTimeGenerated")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("page_time_generated");
+
+                    b.Property<bool>("ScanActive")
+                        .HasColumnType("boolean")
+                        .HasColumnName("scan_active");
+
+                    b.Property<DateTimeOffset>("ScanEnd")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("scan_end");
+
+                    b.Property<DateTimeOffset>("ScanStart")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("scan_start");
 
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone")

@@ -11,29 +11,31 @@ namespace Agentweaver.Environment;
 
 public sealed record EnvironmentEgressIngestionOptions(
     bool Enabled,
-    string? ClusterResourceId)
+    string? ClusterResourceId,
+    string? WorkspaceId)
 {
     public static readonly TimeSpan ReplayWindow = TimeSpan.FromHours(24);
     public static readonly TimeSpan PollInterval = TimeSpan.FromMinutes(1);
     public static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(30);
-
-    public ResourceIdentifier? ClusterId => ClusterResourceId is null
-        ? null
-        : new ResourceIdentifier(ClusterResourceId);
 
     public static EnvironmentEgressIngestionOptions Read(IConfiguration configuration)
     {
         var section = configuration.GetSection("Environment:EgressAudit:ContainerNetworkLogs");
         var enabled = section.GetValue("Enabled", false);
         var resourceId = section["ClusterResourceId"];
+        var workspaceId = section["WorkspaceId"];
         if (enabled && (string.IsNullOrWhiteSpace(resourceId) || !ResourceIdentifier.TryParse(
                 resourceId, out var identifier) ||
             identifier is null ||
             identifier.ResourceType != "Microsoft.ContainerService/managedClusters"))
             throw new InvalidOperationException(
                 "Environment:EgressAudit:ContainerNetworkLogs:ClusterResourceId must name an AKS cluster when egress audit is enabled.");
-        return new(enabled, resourceId);
+        if (enabled && !Guid.TryParseExact(workspaceId, "D", out _))
+            throw new InvalidOperationException(
+                "Environment:EgressAudit:ContainerNetworkLogs:WorkspaceId must be a Log Analytics workspace customer ID when egress audit is enabled.");
+        return new(enabled, resourceId, workspaceId);
     }
+
 }
 
 public sealed record EnvironmentEgressIngestionCursor
@@ -55,56 +57,68 @@ public sealed record ContainerNetworkLogFlow(
 
 public sealed record ContainerNetworkLogBatch(
     EnvironmentEgressIngestionCursor Cursor,
-    IReadOnlyList<ContainerNetworkLogFlow> Flows);
+    IReadOnlyList<ContainerNetworkLogFlow> Flows,
+    bool IsFinalPage);
+
+public sealed record EnvironmentEgressIngestionState
+{
+    public EnvironmentEgressIngestionState(
+        DateTimeOffset initialBoundary,
+        DateTimeOffset scanStart,
+        DateTimeOffset scanEnd,
+        EnvironmentEgressIngestionCursor? pageCursor,
+        bool scanActive)
+    {
+        InitialBoundary = Normalize(initialBoundary);
+        ScanStart = Normalize(scanStart);
+        ScanEnd = Normalize(scanEnd);
+        PageCursor = pageCursor;
+        ScanActive = scanActive;
+    }
+
+    public DateTimeOffset InitialBoundary { get; init; }
+    public DateTimeOffset ScanStart { get; init; }
+    public DateTimeOffset ScanEnd { get; init; }
+    public EnvironmentEgressIngestionCursor? PageCursor { get; init; }
+    public bool ScanActive { get; init; }
+
+    private static DateTimeOffset Normalize(DateTimeOffset value)
+    {
+        var utc = value.ToUniversalTime();
+        return new(utc.Ticks - utc.Ticks % TimeSpan.TicksPerMicrosecond, TimeSpan.Zero);
+    }
+}
 
 public interface IContainerNetworkLogSource
 {
     Task<ContainerNetworkLogBatch?> ReadAsync(
-        EnvironmentEgressIngestionCursor? cursor,
+        EnvironmentEgressIngestionState state,
         CancellationToken cancellationToken);
 }
 
-public sealed class AzureContainerNetworkLogSource : IContainerNetworkLogSource
+public interface IContainerNetworkLogQuery
 {
-    internal const string Query = """
-        ContainerNetworkLogs
-        | where SourceNamespace == "agentweaver"
-        | where TrafficDirection == "EGRESS"
-        | where Verdict in ("FORWARDED", "DROPPED")
-        | where isnotempty(UUID)
-        | project TimeGenerated, UUID, Verdict, EgressFlowCount, IP, Layer4, AdditionalFlowData
-        | order by TimeGenerated asc, UUID asc
-        """;
+    Task<IReadOnlyList<LogsTableRow>> QueryAsync(
+        string workspaceId,
+        string query,
+        LogsQueryTimeRange timeRange,
+        CancellationToken cancellationToken);
+}
 
-    private readonly LogsQueryClient _client;
-    private readonly EnvironmentEgressIngestionOptions _options;
-    private readonly TimeProvider _time;
+public sealed class AzureContainerNetworkLogQuery(TokenCredential credential) : IContainerNetworkLogQuery
+{
+    private readonly LogsQueryClient _client = new(credential);
 
-    public AzureContainerNetworkLogSource(
-        TokenCredential credential,
-        EnvironmentEgressIngestionOptions options,
-        TimeProvider time)
-    {
-        _client = new LogsQueryClient(credential);
-        _options = options;
-        _time = time;
-    }
-
-    public async Task<ContainerNetworkLogBatch?> ReadAsync(
-        EnvironmentEgressIngestionCursor? cursor,
+    public async Task<IReadOnlyList<LogsTableRow>> QueryAsync(
+        string workspaceId,
+        string query,
+        LogsQueryTimeRange timeRange,
         CancellationToken cancellationToken)
     {
-        if (!_options.Enabled)
-            return null;
-        var now = _time.GetUtcNow();
-        var start = cursor?.TimeGenerated.Subtract(EnvironmentEgressIngestionOptions.ReplayWindow)
-            ?? now.Subtract(EnvironmentEgressIngestionOptions.ReplayWindow);
-        if (start > now.Subtract(EnvironmentEgressIngestionOptions.ReplayWindow))
-            start = now.Subtract(EnvironmentEgressIngestionOptions.ReplayWindow);
-        var response = await _client.QueryResourceAsync(
-            _options.ClusterId!,
-            Query,
-            new LogsQueryTimeRange(start, now),
+        var response = await _client.QueryWorkspaceAsync(
+            workspaceId,
+            query,
+            timeRange,
             new LogsQueryOptions
             {
                 ServerTimeout = EnvironmentEgressIngestionOptions.QueryTimeout,
@@ -112,35 +126,97 @@ public sealed class AzureContainerNetworkLogSource : IContainerNetworkLogSource
             },
             cancellationToken).ConfigureAwait(false);
         if (response.Value.Status != LogsQueryResultStatus.Success)
-            throw new InvalidOperationException($"The ContainerNetworkLogs query failed: {response.Value.Error?.Message}");
+            throw new InvalidOperationException(
+                $"The ContainerNetworkLogs query failed: {response.Value.Error?.Message}");
+        return response.Value.Table.Rows;
+    }
+}
 
-        var rows = response.Value.Table.Rows;
+public sealed class AzureContainerNetworkLogSource : IContainerNetworkLogSource
+{
+    internal const string QueryPrefix = """
+        ContainerNetworkLogs
+        | where _ResourceId =~ "{resourceId}"
+        | where SourceNamespace == "agentweaver"
+        | where TrafficDirection == "EGRESS"
+        | where Verdict in ("FORWARDED", "DROPPED")
+        | where isnotempty(UUID)
+        | project TimeGenerated, UUID, Verdict, EgressFlowCount, IP, Layer4, AdditionalFlowData
+        """;
+    internal const int BatchSize = 100;
+
+    private readonly IContainerNetworkLogQuery _query;
+    private readonly EnvironmentEgressIngestionOptions _options;
+
+    public AzureContainerNetworkLogSource(
+        IContainerNetworkLogQuery query,
+        EnvironmentEgressIngestionOptions options)
+    {
+        _query = query;
+        _options = options;
+    }
+
+    public async Task<ContainerNetworkLogBatch?> ReadAsync(
+        EnvironmentEgressIngestionState state,
+        CancellationToken cancellationToken)
+    {
+        if (!_options.Enabled)
+            return null;
+        var rows = await _query.QueryAsync(
+            _options.WorkspaceId!,
+            BuildQuery(_options.ClusterResourceId!, state.PageCursor),
+            new LogsQueryTimeRange(state.ScanStart, state.ScanEnd),
+            cancellationToken).ConfigureAwait(false);
         if (rows.Count == 0)
             return null;
 
-        var flows = new List<ContainerNetworkLogFlow>(rows.Count);
-        ContainerNetworkLogPosition? latest = cursor is null
-            ? null
-            : new(cursor.TimeGenerated, cursor.RecordId);
-        foreach (var row in rows)
+        var sourceRows = rows.Take(BatchSize).ToArray();
+        var flows = new List<ContainerNetworkLogFlow>(sourceRows.Length);
+        ContainerNetworkLogPosition? latest = null;
+        foreach (var row in sourceRows)
         {
-            if (!IsAgentHostRow(row))
-                continue;
             var position = new ContainerNetworkLogPosition(
                 row.GetDateTimeOffset("TimeGenerated")
                     ?? throw InvalidRow("TimeGenerated is missing."),
                 RequireText(row.GetString("UUID"), "UUID"));
-            var flow = Parse(row);
-            flows.Add(new(new(position.TimeGenerated, position.RecordId), flow));
             if (latest is null || position.CompareTo(latest) > 0)
                 latest = position;
+            if (!IsAgentHostRow(row))
+                continue;
+            var flow = Parse(row);
+            flows.Add(new(new(position.TimeGenerated, position.RecordId), flow));
         }
 
-        if (flows.Count == 0 || latest is null)
+        if (latest is null)
             return null;
         return new ContainerNetworkLogBatch(
             new(latest.TimeGenerated, latest.RecordId),
-            flows);
+            flows,
+            rows.Count <= BatchSize);
+    }
+
+    internal static string BuildQuery(
+        string clusterResourceId,
+        EnvironmentEgressIngestionCursor? cursor)
+    {
+        var resourceId = clusterResourceId.Replace("\"", "\"\"", StringComparison.Ordinal);
+        var query = QueryPrefix.Replace("{resourceId}", resourceId, StringComparison.Ordinal);
+        if (cursor is not null)
+        {
+            var time = cursor.TimeGenerated.ToUniversalTime().ToString(
+                "O", CultureInfo.InvariantCulture);
+            var recordId = cursor.RecordId.Replace("\"", "\"\"", StringComparison.Ordinal);
+            query += $"""
+
+                | where TimeGenerated > datetime("{time}") or
+                    (TimeGenerated == datetime("{time}") and UUID > "{recordId}")
+                """;
+        }
+        return query + $"""
+
+            | order by TimeGenerated asc, UUID asc
+            | take {BatchSize + 1}
+            """;
     }
 
     internal static EgressFlowObservation Parse(LogsTableRow row)
@@ -188,12 +264,32 @@ public sealed class AzureContainerNetworkLogSource : IContainerNetworkLogSource
 
     internal static bool IsAgentHostRow(LogsTableRow row)
     {
-        using var additional = JsonDocument.Parse(
-            row.GetDynamic("AdditionalFlowData").ToMemory());
+        var bytes = ReadDynamic(row, "AdditionalFlowData");
+        if (bytes is null)
+            return false;
+        var text = System.Text.Encoding.UTF8.GetString(bytes.Value.Span);
+        if (string.IsNullOrWhiteSpace(text) ||
+            string.Equals(text.Trim(), "null", StringComparison.OrdinalIgnoreCase))
+            return false;
+        using var additional = JsonDocument.Parse(bytes.Value);
         return HasLabel(
             GetSourceLabels(additional.RootElement),
             "agentweaver.io/workload",
             "agenthost");
+    }
+
+    private static ReadOnlyMemory<byte>? ReadDynamic(LogsTableRow row, string name)
+    {
+        var value = row[name];
+        var bytes = value switch
+        {
+            null => null,
+            BinaryData data => data.ToMemory(),
+            string text => System.Text.Encoding.UTF8.GetBytes(text),
+            JsonElement element => System.Text.Encoding.UTF8.GetBytes(element.GetRawText()),
+            _ => null
+        };
+        return bytes is { IsEmpty: false } ? bytes : null;
     }
 
     private static JsonElement GetSourceLabels(JsonElement additional)
@@ -379,10 +475,19 @@ public sealed class EnvironmentEgressAuditImporter(
             {
                 await using var scope = scopeFactory.CreateAsyncScope();
                 var store = scope.ServiceProvider.GetRequiredService<IEnvironmentEgressAuditImporterStore>();
-                var cursor = await store.ReadIngestionCursorAsync(sourceId, stoppingToken).ConfigureAwait(false);
-                var batch = await source.ReadAsync(cursor, stoppingToken).ConfigureAwait(false);
-                if (batch is not null)
-                    await store.ImportBatchAsync(sourceId, cursor, batch, stoppingToken).ConfigureAwait(false);
+                var state = await store.GetOrBeginIngestionScanAsync(
+                    sourceId, time.GetUtcNow(), stoppingToken).ConfigureAwait(false);
+                var batch = await source.ReadAsync(state, stoppingToken).ConfigureAwait(false);
+                if (batch is null)
+                {
+                    await store.CompleteIngestionScanAsync(sourceId, state, stoppingToken).ConfigureAwait(false);
+                    await Task.Delay(EnvironmentEgressIngestionOptions.PollInterval, time, stoppingToken)
+                        .ConfigureAwait(false);
+                    continue;
+                }
+                await store.ImportBatchAsync(sourceId, state, batch, stoppingToken).ConfigureAwait(false);
+                if (!batch.IsFinalPage)
+                    continue;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

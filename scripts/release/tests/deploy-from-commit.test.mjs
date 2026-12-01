@@ -164,6 +164,7 @@ function setup({
       removeModelBindings: options.removeModelBindings,
       resourceGroup: options.resourceGroup,
       agentHostEgressAudit: options.agentHostEgressAudit,
+      logAnalyticsWorkspaceId: options.logAnalyticsWorkspaceId,
       images: JSON.parse(readFileSync(options.imageManifest, 'utf8')).images,
     };
   };
@@ -186,7 +187,16 @@ function runDeploy(fixture, registry = 'ghcr.io/sabbour', registryAwareHelper = 
   modelOptions = {}, modelAwareHelper = true, targetAwareHelper = true, auditAwareHelper = true,
   providerHostRequestAwareHelper = true, providerRateCardAwareHelper = true,
   consumeGuardAwareHelper = true) {
-  return deployFromCommit({ sourceSha, registry, ...modelOptions }, {
+  const auditMode = modelOptions.agentHostEgressAudit ??
+    (modelOptions.projectsConfigOnly ? 'off' : 'allowed');
+  return deployFromCommit({
+    sourceSha,
+    registry,
+    ...(auditMode === 'off'
+      ? {}
+      : { logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }),
+    ...modelOptions,
+  }, {
     root,
     worktreePath: fixture.worktreePath,
     exec: fixture.exec,
@@ -201,6 +211,7 @@ function runDeploy(fixture, registry = 'ghcr.io/sabbour', registryAwareHelper = 
       DEPLOY_KUSTOMIZE_TARGET_OPTION: targetAwareHelper,
       DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
       DEPLOY_KUSTOMIZE_AUDIT_OPTION: auditAwareHelper,
+      DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION: true,
       DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: consumeGuardAwareHelper,
     },
   });
@@ -292,6 +303,17 @@ test('validates and forwards AgentHost egress audit mode to the exact-source hel
   assert.deepEqual(parseDeployFromCommitArgs([
     sourceSha, '--agenthost-egress-audit', 'denied', '--execute',
   ]), { sourceSha, agentHostEgressAudit: 'denied' });
+  assert.deepEqual(parseDeployFromCommitArgs([
+    sourceSha,
+    '--log-analytics-workspace-id', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    '--execute',
+  ]), {
+    sourceSha,
+    logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+  });
+  assert.throws(() => parseDeployFromCommitArgs([
+    sourceSha, '--log-analytics-workspace-id', 'not-a-guid', '--execute',
+  ]), /workspace customer ID|Usage:/);
   for (const args of [
     [sourceSha, '--agenthost-egress-audit', 'all', '--execute'],
     [sourceSha, '--agenthost-egress-audit', '--execute'],
@@ -311,8 +333,14 @@ test('validates and forwards AgentHost egress audit mode to the exact-source hel
 
   const fixture = setup();
   try {
-    await runDeploy(fixture, undefined, true, { agentHostEgressAudit: 'denied' });
+    await runDeploy(fixture, undefined, true, {
+      agentHostEgressAudit: 'denied',
+      logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    });
     assert.equal(fixture.deployment.agentHostEgressAudit, 'denied');
+    assert.equal(
+      fixture.deployment.logAnalyticsWorkspaceId,
+      'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
     const older = setup();
     try {
       await assert.rejects(runDeploy(older, undefined, true, { agentHostEgressAudit: 'allowed' },
