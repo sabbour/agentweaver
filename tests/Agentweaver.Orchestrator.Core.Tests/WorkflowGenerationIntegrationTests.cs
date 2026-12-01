@@ -429,6 +429,13 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         Assert.Equal("workflow_generation_outcome_indeterminate", uncertain.FailureCode);
         _host.LoseResponse = false;
 
+        _materials.FailReads = 1;
+        Assert.Equal(jobId, await SubmitAndExecuteAsync("handoff-lost-response"));
+        var unpublishable = await _jobs.ReadAsync(Project, jobId, CancellationToken.None);
+        Assert.Equal("failed", unpublishable!.Status);
+        Assert.Null(unpublishable.Result);
+        Assert.Single(_host.Requests);
+
         Assert.Equal(jobId, await SubmitAndExecuteAsync("handoff-lost-response"));
         var completed = await _jobs.ReadAsync(Project, jobId, CancellationToken.None);
         Assert.Equal("completed", completed!.Status);
@@ -470,6 +477,48 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         Assert.Equal("failed", failed!.Status);
         Assert.Equal("send-admitted", failed.ExecutionPhase);
         Assert.Equal("workflow_generation_outcome_indeterminate", failed.FailureCode);
+        Assert.Null(failed.Result);
+        Assert.Single(_host.Requests);
+        Assert.Equal(1, _host.NativeTurns);
+    }
+
+    [Fact]
+    public async Task HandoffRejectsACompletionWithoutTheExactOwnerAdmission()
+    {
+        _host.OnCompletionHandoffAsync = async (completion, token) =>
+        {
+            await using var connection = await fixture.DataSource.OpenConnectionAsync(token);
+            await using (var delete = new NpgsqlCommand($"""
+                DELETE FROM "{_schema}".maf_root_model_turn_admissions
+                WHERE project_id = @project AND run_id = @run AND request_id = @request
+                """, connection))
+            {
+                delete.Parameters.AddWithValue("project", Project);
+                delete.Parameters.AddWithValue("run", Run);
+                delete.Parameters.AddWithValue("request", completion.RequestId);
+                await delete.ExecuteNonQueryAsync(token);
+            }
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            var source = new RuntimeSdkSourceReceipt(
+                completion.Registration.RuntimeInstanceId,
+                completion.Registration.Revision,
+                completion.ObserveGrant.GrantId,
+                completion.Source,
+                RuntimeUsageSourceReceiptContract.HashSource(
+                    completion.Registration, completion.Source),
+                DateTimeOffset.UtcNow);
+            await new RuntimeUsageSourceStore(
+                fixture.DataSource, _options, TimeProvider.System)
+                .RecordGenerationRootTurnCompletionWithinTransactionAsync(
+                    connection, transaction, completion.Registration, source, completion,
+                    DateTimeOffset.UtcNow, token);
+            await transaction.CommitAsync(token);
+        };
+
+        var jobId = await SubmitAndExecuteAsync("handoff-missing-admission");
+        var failed = await _jobs.ReadAsync(Project, jobId, CancellationToken.None);
+        Assert.Equal("failed", failed!.Status);
+        Assert.Equal("send-admitted", failed.ExecutionPhase);
         Assert.Null(failed.Result);
         Assert.Single(_host.Requests);
         Assert.Equal(1, _host.NativeTurns);

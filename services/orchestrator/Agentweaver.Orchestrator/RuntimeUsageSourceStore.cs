@@ -101,14 +101,25 @@ internal sealed class RuntimeUsageSourceStore(
 
         await using (var command = new NpgsqlCommand($"""
             SELECT COUNT(*)
-            FROM {_schema}.workflow_generation_jobs
-            WHERE project_id = @project AND run_id = @run AND session_id = @session
-              AND tenant_id = @tenant AND actor_issuer = @issuer AND actor_id = @actor
-              AND native_request_id = @request AND prompt_sha256 = @prompt
-              AND accepted_selection_hash = @selection AND execution_fence = @fence
-              AND runtime_instance_id = @runtime AND registration_revision = @revision
-              AND model_selection_reference = @model
-              AND status IN ('running', 'cancelled') AND execution_phase = 'send-admitted'
+            FROM {_schema}.workflow_generation_jobs job
+            JOIN {_schema}.maf_root_model_turn_admissions admission
+              ON admission.project_id = job.project_id
+             AND admission.run_id = job.run_id
+             AND admission.request_id = job.native_request_id
+            WHERE job.project_id = @project AND job.run_id = @run AND job.session_id = @session
+              AND job.tenant_id = @tenant AND job.actor_issuer = @issuer AND job.actor_id = @actor
+              AND job.native_request_id = @request AND job.prompt_sha256 = @prompt
+              AND job.accepted_selection_hash = @selection AND job.execution_fence = @fence
+              AND job.runtime_instance_id = @runtime AND job.registration_revision = @revision
+              AND job.model_selection_reference = @model
+              AND job.status IN ('running', 'cancelled') AND job.execution_phase = 'send-admitted'
+              AND admission.root_session_id = job.session_id
+              AND admission.actor_issuer = job.actor_issuer AND admission.actor_id = job.actor_id
+              AND admission.tenant_id = job.tenant_id
+              AND admission.accepted_selection_hash = job.accepted_selection_hash
+              AND admission.execution_fence = job.execution_fence
+              AND admission.prompt_hash = job.prompt_sha256
+              AND admission.decision_state_version = job.expected_decision_state_version
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, binding.ProjectId);
@@ -135,6 +146,7 @@ internal sealed class RuntimeUsageSourceStore(
         }
 
         var receipt = RuntimeRootTurnCompletionLedgerReceipt.Create(completion, recordedAt);
+        // Host completion is durable here, but Events material remains an explicit publication precondition.
         await _executionEvidence.AppendRootTurnCompletionAsync(
             connection, transaction, receipt, cancellationToken).ConfigureAwait(false);
     }
