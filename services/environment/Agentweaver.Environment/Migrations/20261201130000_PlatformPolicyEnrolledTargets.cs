@@ -41,7 +41,8 @@ namespace Agentweaver.Environment.Migrations
                     profile_digest = table.Column<string>(type: "character varying(64)", maxLength: 64, nullable: false),
                     pinned_guard_public_key_pem = table.Column<string>(type: "text", nullable: false),
                     registry_revision = table.Column<long>(type: "bigint", nullable: false),
-                    enrolled_by = table.Column<string>(type: "character varying(256)", maxLength: 256, nullable: false),
+                    authenticated_principal = table.Column<string>(type: "character varying(256)", maxLength: 256, nullable: false),
+                    actor_label = table.Column<string>(type: "character varying(256)", maxLength: 256, nullable: false),
                     enrolled_at = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false)
                 },
                 constraints: table =>

@@ -171,6 +171,10 @@ test('Projects column updates use exact grants', () => {
     assert.equal(tablePlan.mutationDenialGuards[2].functionSource,
       'BEGIN NEW.write_transaction_id := pg_catalog.pg_current_xact_id()::text; RETURN NEW; END');
   }
+  const envService = buildP1PostgresPlan().services.find(item => item.schema === 'environment');
+  const coordTable = envService.tables.find(item => item.table === 'platform_policy_coordination');
+  assert.deepEqual(coordTable.privileges, ['SELECT']);
+  assert.deepEqual(coordTable.updateColumns, ['epoch_high_water_mark', 'coordination_generation', 'updated_at']);
   const withUpdateColumns = buildP1PostgresPlan().services.flatMap(service =>
     service.tables.filter(item => 'updateColumns' in item).map(item => `${service.schema}.${item.table}`));
   assert.deepEqual(withUpdateColumns, [
@@ -180,6 +184,7 @@ test('Projects column updates use exact grants', () => {
     'projects_config.native_acs_policy_heads',
     'projects_config.native_acs_project_policy_baselines',
     'projects_config.project_governance_decision_stream_heads',
+    'environment.platform_policy_coordination',
   ]);
 });
 
