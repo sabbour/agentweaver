@@ -429,6 +429,23 @@ internal sealed class PlatformPolicyProofOrchestrator(
             snapshot.Destinations,
             snapshot.SourceHash);
 
+        // Recheck authoritative source immediately before the writer effect boundary.
+        var recheckSource = await sourceClient.ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (!recheckSource.IsSuccess || recheckSource.Observation is not { } recheckObs)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_source_unavailable",
+                $"The authoritative Platform Policy source is unavailable ({recheckSource.FailureCode ?? "unavailable"}).");
+        }
+        if (!string.Equals(recheckObs.PolicyId, request.PolicyId, StringComparison.Ordinal) ||
+            recheckObs.Revision != request.Revision ||
+            !string.Equals(recheckObs.ContentSha256, request.ContentSha256, StringComparison.Ordinal))
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_conflict",
+                "The committed Platform Policy head changed before reconcile write.");
+        }
+
         var applyResult = await writerPeer.ApplySavedOperationAsync(
             new PlatformPolicyApplySavedOperationRequest(
                 PlatformPolicySavedOperationKind.CommittedReconcile,

@@ -350,6 +350,43 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
                 IdempotencyKey = "idem-bad-annot-" + suffix,
             }, CancellationToken.None));
         Assert.Equal("policy_readback_mismatch", invalidAnnotEx.Code);
+
+        // 7. Concurrent policy snapshot change between read and writer ReplaceAsync fails closed without overwriting.
+        ciliumStore.Current = ciliumStore.Current! with
+        {
+            Metadata = ciliumStore.Current.Metadata with { Annotations = savedAnnotations },
+        };
+        var artifactV3 = CreateArtifact("Allowlist", ["concurrent.example.com"]);
+        fakeSource.Set(artifactV3, "canonical", 3);
+        var racingHandler = new FakeKubernetesHandler(ciliumStore, onGet: () =>
+        {
+            // Simulate another writer advancing ResourceVersion before ReplaceAsync.
+            ciliumStore.Current = ciliumStore.Current! with
+            {
+                Metadata = ciliumStore.Current.Metadata with { ResourceVersion = "999" },
+            };
+        });
+        var racingWriterPeer = new LocalPlatformPolicyWriterPeer(
+            providerWithExactHost,
+            new KubernetesCiliumPolicyResourceStore(new HttpClient(racingHandler)
+            {
+                BaseAddress = new Uri("https://k8s.local/"),
+            }),
+            identityCheck: null,
+            proofStore: proofStore);
+        var racingOrch = new PlatformPolicyProofOrchestrator(
+            optionsWithExactHost, attestationConfig,
+            proofStore, coordinator, fakeReader, racingWriterPeer, providerWithExactHost, fakeSource);
+        var writesBeforeRace = ciliumStore.Writes;
+        var raceResult = await racingOrch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
+        {
+            PolicyId = "canonical",
+            Revision = 3,
+            ContentSha256 = artifactV3.ContentSha256,
+        }, CancellationToken.None);
+        Assert.Equal("Failed", raceResult.Outcome);
+        Assert.Equal("policy_readback_mismatch", raceResult.Code);
+        Assert.Equal(writesBeforeRace, ciliumStore.Writes);
     }
 
     private sealed class FakeCiliumPolicyResourceStore : ICiliumPolicyResourceStore
@@ -444,7 +481,7 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
                 null));
     }
 
-    private sealed class FakeKubernetesHandler(FakeCiliumPolicyResourceStore store) : HttpMessageHandler
+    private sealed class FakeKubernetesHandler(FakeCiliumPolicyResourceStore store, Action? onGet = null) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -452,6 +489,7 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
         {
             if (request.Method == HttpMethod.Get)
             {
+                onGet?.Invoke();
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(store.SerializeCurrent(), Encoding.UTF8, "application/json"),
