@@ -26,7 +26,8 @@ Paths in this table are relative to `apps/web`.
 | `src/v1/api.ts` | Gateway HTTP client, structured errors, project BYOK Draft operations, explicit-tenant Platform Policy reads with response bounds, header forwarding, and server-sent events (SSE) parsing. |
 | `src/v1/contracts.ts` | Browser DTOs and authority-response validation, including project BYOK Draft contracts and the project issue and pull request list pages used by the Priority picker. |
 | `src/v1/platformPolicyContracts.ts` | Bounds and validates Policy history, revision metadata, UTF-8 manifest bytes, source files, validation requests, canonical hashes, and local draft comparisons. |
-| `src/v1/PlatformPoliciesController.tsx`, `src/v1/PlatformPoliciesPage.tsx`, `src/v1/projectSkillTrustPolicy.ts` | Shared authorization and request fences for the gated navigation and `/policies` route; read-only Platform history, exact-revision draft comparison, local Platform and Project draft download and reopen, Policy validation, and the validated Project Skill trust-score form. |
+| `src/v1/PlatformPoliciesController.tsx`, `src/v1/PlatformPoliciesPage.tsx`, `src/v1/projectSkillTrustPolicy.ts` | Shared authorization and request fences for the gated navigation and `/policies` route; read-only Platform history, exact-revision draft comparison, local Platform and Project draft download and reopen, Policy validation, provider host approval, and the validated Project Skill trust-score form. |
+| `src/v1/PlatformProviderApprovals.tsx`, `src/v1/providerApproval.ts` | Exact-request Platform provider host preparation and guarded completion, tab-scoped retry recovery, network-destination artifact updates, and separate delivery and approval labels. |
 | `src/v1/useRunJournal.ts` | Replay, live reconnect, event deduplication, and scope checks. |
 | `src/v1/repoApp.ts` | Direct cookie-authenticated Broker Repo App client, callback messages, and the actionable setup message for `github_repo_app_not_configured`. |
 | `src/v1/CopilotUserConnectionPanel.tsx` | Project Copilot authorization popup and owner status. |
@@ -295,6 +296,16 @@ Project mode imports one local `{artifact}` validation request. The codec
 checks the 5 MiB request limit, 1 MiB artifact limit, exact byte arrays, UTF-8,
 and SHA-256 hash. The draft stays in browser memory. Project mode does not
 request a Policy head, revision, preview, save, or apply route.
+
+Platform mode lets a platform administrator prepare and complete the exact
+saved host request through the canonical Platform Policy writer. The browser
+reads the current head, changes only the requested host and port in
+`policy/data.json`, and stores the complete request and distinct preparation
+and completion retry keys in tab session storage. Loading, refreshing, signing
+in, and reopening the page do not submit a write. A transport-uncertain retry
+reuses the exact saved request. A stale or unauthorized response stops that
+attempt; it never triggers another Policy write. A commit receipt shows
+**Accepted**. Separate owner evidence can show **Enforced**.
 
 Platform mode compares the serialized draft text with an already authorized
 revision read. It sends no request and computes no Policy hash. Exact paths

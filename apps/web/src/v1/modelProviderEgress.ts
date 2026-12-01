@@ -1,4 +1,5 @@
 import type { ModelProviderEgressStatus } from './contracts';
+import { providerApprovalStatusLabel } from './providerApproval';
 
 export function hostRequestStatusLabel(egress?: ModelProviderEgressStatus | null): string {
   if (!egress) return 'Status unavailable';
@@ -9,6 +10,12 @@ export function hostRequestStatusLabel(egress?: ModelProviderEgressStatus | null
   if (egress.deliveryStatus === 'failed' && egress.destinationState === null)
     return 'Failed';
   return 'Status unavailable';
+}
+
+export function hostRequestApprovalStatusLabel(
+  egress?: ModelProviderEgressStatus | null,
+): string {
+  return providerApprovalStatusLabel(egress?.approvalStatus);
 }
 
 export function hostRequestHostText(egress?: ModelProviderEgressStatus | null): string {

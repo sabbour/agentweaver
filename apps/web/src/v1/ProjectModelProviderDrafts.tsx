@@ -21,6 +21,7 @@ import {
   type ProjectCredentialOperationStore,
 } from './projectCredentialOperations';
 import {
+  hostRequestApprovalStatusLabel,
   hostRequestHostText,
   hostRequestPortText,
   hostRequestStatusLabel,
@@ -2085,7 +2086,9 @@ export function ProjectModelProviderDrafts({
                       <dt>Host request delivery</dt>
                       <dd>
                         {hostRequestStatusLabel(selectedProvider.egress)}
-                        <div className="v1-muted">Approval status unavailable</div>
+                        <div className="v1-muted">
+                          {hostRequestApprovalStatusLabel(selectedProvider.egress)}
+                        </div>
                       </dd>
                     </div>
                     <div><dt>Host request host</dt><dd>{hostRequestHostText(selectedProvider.egress)}</dd></div>

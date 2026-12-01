@@ -1,6 +1,7 @@
 import { Badge, Button, Checkbox, Field, Input, Text } from '@fluentui/react-components';
 import { useEffect, useRef, useState } from 'react';
 import { usePlatformPoliciesController } from './PlatformPoliciesController';
+import { PlatformProviderApprovals } from './PlatformProviderApprovals';
 import { PlatformPolicyTextarea } from './PlatformPolicyTextarea';
 import { PageHeading } from './pageParts';
 import {
@@ -346,6 +347,10 @@ export function PlatformPoliciesPage() {
           : 'Project Policy access could not load. Select Retry.'}</p>
       )}
       {policy.draftError && <p role="alert">{policy.draftError}</p>}
+
+      {policy.scope === 'platform' && policy.authorized && policy.status === 'ready' && (
+        <PlatformProviderApprovals tenantId={policy.tenantId} />
+      )}
 
       {policy.scope === 'project' &&
         policy.status === 'ready' &&

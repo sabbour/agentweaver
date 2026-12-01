@@ -379,6 +379,8 @@ describe('Platform Policies served route', () => {
           ? jsonResponse(policyHistory())
           : jsonResponse({ detail: 'private server detail' }, policyStatus);
       }
+      if (url.pathname === '/api/v1/platform/egress/destinations')
+        return jsonResponse({ destinations: [], nextCursor: null });
       if (url.pathname === '/api/v1/policies/platform/revisions/2')
         return jsonResponse(policyRevision());
       if (url.pathname === '/api/v1/policies/platform/revisions/1')

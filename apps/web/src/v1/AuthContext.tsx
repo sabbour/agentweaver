@@ -35,6 +35,7 @@ import { missingAuthConfiguration } from './config';
 import type {
   BrokerConsentPrompt,
   BrokerTokenResponse,
+  PlatformEgressDestinationPage,
   ProjectAuthorizationContextResponse,
   ProjectSummary,
 } from './contracts';
@@ -52,6 +53,10 @@ import type {
   ProjectPolicyReadResult,
   ProjectPolicyScopePage,
 } from './platformPolicyContracts';
+import type {
+  PlatformPolicyWriteRequest,
+  PlatformPolicyWriteResponse,
+} from './providerApproval';
 
 /** In-memory bearer session bound to the project scope that initiated authorization. */
 interface AuthSession {
@@ -143,6 +148,15 @@ interface AuthContextValue {
     revision: number,
     signal?: AbortSignal,
   ) => Promise<PlatformPolicyRevisionReadResult>;
+  listPlatformProviderHostRequests?: (
+    tenantSelector: string,
+    cursor: string | null,
+    signal?: AbortSignal,
+  ) => Promise<PlatformEgressDestinationPage>;
+  writePlatformPolicy?: (
+    tenantSelector: string,
+    request: PlatformPolicyWriteRequest,
+  ) => Promise<PlatformPolicyWriteResponse>;
   validatePlatformPolicyArtifact: (
     tenantSelector: string,
     artifact: PlatformPolicyArtifactRequest,
@@ -1440,6 +1454,48 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [isCurrentPlatformPolicyAccess, requirePlatformPolicyAccess]);
 
+  const listPlatformProviderHostRequests = useCallback(async (
+    tenantSelector: string,
+    cursor: string | null,
+    signal?: AbortSignal,
+  ): Promise<PlatformEgressDestinationPage> => {
+    const access = requirePlatformPolicyAccess(tenantSelector);
+    const page = await gatewayClient.listPlatformEgressDestinations(
+      access.unboundSession.accessToken,
+      tenantSelector,
+      cursor,
+      signal,
+    );
+    if (!isCurrentPlatformPolicyAccess(access, tenantSelector))
+      throw new GatewayError(401, { code: 'policy_access_expired' },
+        'Platform Policy access must be checked again.');
+    return page;
+  }, [isCurrentPlatformPolicyAccess, requirePlatformPolicyAccess]);
+
+  const writePlatformPolicy = useCallback(async (
+    tenantSelector: string,
+    request: PlatformPolicyWriteRequest,
+  ): Promise<PlatformPolicyWriteResponse> => {
+    const access = requirePlatformPolicyAccess(tenantSelector);
+    try {
+      const result = await gatewayClient.writePlatformPolicy(
+        access.unboundSession.accessToken,
+        tenantSelector,
+        request,
+      );
+      if (!isCurrentPlatformPolicyAccess(access, tenantSelector))
+        throw new GatewayError(401, { code: 'policy_access_expired' },
+          'Platform Policy access must be checked again.');
+      return result;
+    } catch (reason) {
+      if (reason instanceof GatewayError &&
+          reason.status === 403 &&
+          policyAccessRef.current === access)
+        policyAccessRef.current = null;
+      throw reason;
+    }
+  }, [isCurrentPlatformPolicyAccess, requirePlatformPolicyAccess]);
+
   const establishProjectPolicyAccess = useCallback(async (
     tenantSelector: string,
     selectedProjectId: string | null,
@@ -1647,6 +1703,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     establishPlatformPolicyAccess,
     getPlatformPolicyRevisionHistory,
     readPlatformPolicyRevision,
+    listPlatformProviderHostRequests,
+    writePlatformPolicy,
     validatePlatformPolicyArtifact,
     establishProjectPolicyAccess,
     listProjectNativeAcsPolicies,
@@ -1680,6 +1738,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     getPlatformPolicyRevisionHistory,
     isActiveSession,
     readPlatformPolicyRevision,
+    listPlatformProviderHostRequests,
+    writePlatformPolicy,
     validatePlatformPolicyArtifact,
     establishProjectPolicyAccess,
     listProjectNativeAcsPolicies,
