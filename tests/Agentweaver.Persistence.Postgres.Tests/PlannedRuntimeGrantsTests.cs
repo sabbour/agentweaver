@@ -10,10 +10,10 @@ namespace Agentweaver.Persistence.Postgres.Tests;
 // Pure tests of plan validation; no database is needed.
 public sealed class PlannedRuntimeGrantsTests
 {
-    private const string ReviewedPlanSha256 = "8bac47a9cfeef094078351d760848e0c0ec47e6d8e5cc7f9bb09cbc3bfdf7071";
+    private const string ReviewedPlanSha256 = "3e2a9ed934d71619901b3d5c802d1976d5f4f9802b3f178ca7a94295f8ad0bc0";
     private static readonly int[] CoreVersions = [.. Enumerable.Range(1, 16), .. Enumerable.Range(18, 16), 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53];
     private static readonly int[] EventsVersions = [.. Enumerable.Range(1, 13)];
-    private static readonly int[] EnvironmentVersions = [.. Enumerable.Range(1, 19)];
+    private static readonly int[] EnvironmentVersions = [.. Enumerable.Range(1, 20)];
 
     [Fact]
     public void EmbeddedPlanIsTheReviewedPlan()
@@ -109,8 +109,10 @@ public sealed class PlannedRuntimeGrantsTests
                  { "platform_policy_proof_holds", "platform_policy_proof_receipts" })
             Assert.Equal(["SELECT", "INSERT"],
                 Assert.Single(environment.Tables, table => table.Table == tableName).Privileges);
-        Assert.Equal(["SELECT", "UPDATE"],
-            Assert.Single(environment.Tables, table => table.Table == "platform_policy_coordination").Privileges);
+        var coordination = Assert.Single(environment.Tables, table => table.Table == "platform_policy_coordination");
+        Assert.Equal(["SELECT"], coordination.Privileges);
+        Assert.NotNull(coordination.UpdateColumns);
+        Assert.Equal(["epoch_high_water_mark", "coordination_generation", "updated_at"], coordination.UpdateColumns!);
         foreach (var tableName in new[]
                  { "platform_policy_freezes", "platform_policy_target_generations", "platform_policy_abort_handoffs" })
             Assert.Equal(["SELECT", "INSERT", "UPDATE"],

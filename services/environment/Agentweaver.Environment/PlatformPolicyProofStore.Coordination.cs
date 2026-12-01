@@ -84,6 +84,80 @@ public sealed record PlatformPolicyPinnedPayloadDigests(
     string ExpectedRequestDigest,
     string ExpectedOldWriteReadbackDigest);
 
+public sealed record PlatformPolicyEnrolledTarget(
+    string TargetId,
+    string PhysicalTarget,
+    string Namespace,
+    string NamespaceUid,
+    string ClusterId,
+    string GuardDigest,
+    long SealEpoch,
+    string ProfileDigest,
+    string PinnedGuardPublicKeyPem,
+    long RegistryRevision,
+    string AuthenticatedPrincipal,
+    string ActorLabel,
+    DateTimeOffset EnrolledAt);
+
+[System.Text.Json.Serialization.JsonUnmappedMemberHandling(
+    System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow)]
+public sealed record PlatformPolicyTargetEnrollmentOperationInput
+{
+    public required string TargetId { get; init; }
+    public required string PhysicalTarget { get; init; }
+    public required string Namespace { get; init; }
+    [System.Text.Json.Serialization.JsonRequired]
+    public required long ExpectedRegistryRevision { get; init; }
+    public required long SealEpoch { get; init; }
+    public required string GuardDigest { get; init; }
+    public required string ProfileDigest { get; init; }
+    public required PlatformPolicyClusterAttestation Attestation { get; init; }
+    public required string ActorLabel { get; init; }
+}
+
+public sealed record PlatformPolicyTargetEnrollmentRequest(
+    string TargetId,
+    string PhysicalTarget,
+    string Namespace,
+    string NamespaceUid,
+    string InstalledClusterId,
+    long ExpectedRegistryRevision,
+    long SealEpoch,
+    string GuardDigest,
+    string ProfileDigest,
+    PlatformPolicyClusterAttestation Attestation,
+    string PinnedGuardPublicKeyPem,
+    string AuthenticatedPrincipal,
+    string ActorLabel);
+
+[System.Text.Json.Serialization.JsonUnmappedMemberHandling(
+    System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow)]
+public sealed record PlatformPolicyTargetWithdrawalOperationInput(
+    string TargetId,
+    long ExpectedRegistryRevision,
+    string ActorLabel);
+
+public sealed record PlatformPolicyTargetWithdrawalRequest(
+    string TargetId,
+    long ExpectedRegistryRevision,
+    string AuthenticatedPrincipal,
+    string ActorLabel);
+
+public sealed record PlatformPolicyEnrolledFreezeRequest(
+    Guid FreezeId,
+    Guid PreparationId,
+    long ExpectedRegistryRevision,
+    string PolicyId,
+    long NextRevision,
+    string ArtifactHash,
+    string ObjectUid,
+    string ResourceVersion,
+    long ObservedGeneration,
+    long ObservedSourceEpoch,
+    string IdempotencyKey,
+    PlatformEgressPolicy PolicyTemplate,
+    PlatformPolicyClusterAttestation Attestation);
+
 public sealed partial class PlatformPolicyProofStore
 {
     public async Task<PlatformPolicyFreezeState> FreezeOperationAsync(
@@ -132,17 +206,26 @@ public sealed partial class PlatformPolicyProofStore
         PlatformPolicyFreezeRequest request,
         CancellationToken cancellationToken)
     {
-        var orderedTargets = request.Targets
-            .OrderBy(t => t.TargetId, StringComparer.Ordinal)
-            .ToArray();
-        if (orderedTargets.Select(t => t.TargetId).Distinct(StringComparer.Ordinal).Count() != orderedTargets.Length)
-            throw new PlatformPolicyProofException("policy_fence_conflict", "Duplicate target IDs in freeze request.");
-
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(
             IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
 
         await LockCoordinationRowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        return await FreezeOperationInTransactionAsync(connection, transaction, request, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<PlatformPolicyFreezeState> FreezeOperationInTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        PlatformPolicyFreezeRequest request,
+        CancellationToken cancellationToken)
+    {
+        var orderedTargets = request.Targets
+            .OrderBy(t => t.TargetId, StringComparer.Ordinal)
+            .ToArray();
+        if (orderedTargets.Select(t => t.TargetId).Distinct(StringComparer.Ordinal).Count() != orderedTargets.Length)
+            throw new PlatformPolicyProofException("policy_fence_conflict", "Duplicate target IDs in freeze request.");
 
         await using (var pendingHandoff = new NpgsqlCommand(
             "SELECT 1 FROM environment.platform_policy_abort_handoffs WHERE state = 'Pending' LIMIT 1",
@@ -169,6 +252,34 @@ public sealed partial class PlatformPolicyProofStore
 
             var existingClaims = await ReadClaimsForFreezeAsync(
                 connection, transaction, existingFreeze.FreezeId, cancellationToken).ConfigureAwait(false);
+            var orderedClaims = existingClaims
+                .OrderBy(c => c.TargetId, StringComparer.Ordinal)
+                .ToArray();
+            if (orderedClaims.Length != orderedTargets.Length)
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict", "The preparation freeze target count does not match.");
+            for (var i = 0; i < orderedTargets.Length; i++)
+            {
+                var claim = orderedClaims[i];
+                var target = orderedTargets[i];
+                if (!string.Equals(claim.TargetId, target.TargetId, StringComparison.Ordinal) ||
+                    !string.Equals(claim.PhysicalTarget, target.PhysicalTarget, StringComparison.Ordinal) ||
+                    !string.Equals(claim.NamespaceUid, target.NamespaceUid, StringComparison.Ordinal) ||
+                    claim.SealEpoch != target.SealEpoch ||
+                    !string.Equals(claim.GuardDigest, target.GuardDigest, StringComparison.Ordinal) ||
+                    !string.Equals(claim.ProfileDigest, target.ProfileDigest, StringComparison.Ordinal) ||
+                    !string.Equals(claim.Reservation.ObjectUid, target.ObjectUid, StringComparison.Ordinal) ||
+                    !string.Equals(claim.Reservation.ResourceVersion, target.ResourceVersion, StringComparison.Ordinal) ||
+                    !string.Equals(claim.Reservation.IdempotencyKey, target.IdempotencyKey, StringComparison.Ordinal) ||
+                    claim.Reservation.Policy.Mode != target.PolicyTemplate.Mode ||
+                    !string.Equals(claim.Reservation.Policy.SourceHash, request.ArtifactHash, StringComparison.Ordinal) ||
+                    !claim.Reservation.Policy.Destinations.SequenceEqual(target.PolicyTemplate.Destinations))
+                {
+                    throw new PlatformPolicyProofException(
+                        "policy_fence_conflict", "The preparation freeze target or reservation pins do not match.");
+                }
+            }
+
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return existingFreeze with { Claims = existingClaims, Replayed = true };
         }
@@ -746,6 +857,345 @@ public sealed partial class PlatformPolicyProofStore
         command.Parameters.AddWithValue("hold_id", NpgsqlDbType.Uuid, holdId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadReceipt(reader) : null;
+    }
+
+    public async Task<PlatformPolicyEnrolledTarget?> ReadEnrolledTargetAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+        var enrolled = await ReadEnrolledTargetCoreAsync(connection, transaction, cancellationToken)
+            .ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return enrolled;
+    }
+
+    public async Task<PlatformPolicyEnrolledTarget> EnrollTargetAsync(
+        PlatformPolicyTargetEnrollmentRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ValidateText(request.TargetId, 256, "target ID");
+        ValidateText(request.PhysicalTarget, 512, "physical target");
+        ValidateText(request.Namespace, 63, "namespace");
+        ValidateText(request.NamespaceUid, 128, "namespace UID");
+        ValidateText(request.InstalledClusterId, 256, "installed cluster ID");
+        ValidateText(request.AuthenticatedPrincipal, 256, "authenticated principal");
+        ValidateText(request.ActorLabel, 256, "actor label");
+        if (string.IsNullOrWhiteSpace(request.PinnedGuardPublicKeyPem) ||
+            request.ExpectedRegistryRevision < 0 ||
+            request.SealEpoch <= 0 || !IsSha256(request.GuardDigest) || !IsSha256(request.ProfileDigest))
+            throw new PlatformPolicyProofException("policy_fence_unavailable", "The target enrollment parameters are invalid.");
+
+        if (!string.Equals(request.Attestation.ClusterId, request.InstalledClusterId, StringComparison.Ordinal))
+            throw new PlatformPolicyProofException(
+                "policy_fence_unavailable",
+                "The cluster-to-guard attestation cluster ID does not match the installed cluster ID.");
+
+        var frozen = new PlatformPolicyProofFrozenTarget(
+            Guid.NewGuid(),
+            request.TargetId,
+            request.PhysicalTarget,
+            request.Namespace,
+            request.NamespaceUid,
+            request.SealEpoch,
+            request.GuardDigest,
+            request.ProfileDigest);
+        PlatformPolicyClusterAttestationVerifier.Verify(
+            request.Attestation, request.PinnedGuardPublicKeyPem, frozen);
+
+        try
+        {
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = await connection.BeginTransactionAsync(
+                IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+
+            await LockCoordinationRowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+
+            long currentRegistryRevision;
+            await using (var revCmd = new NpgsqlCommand(
+                "SELECT registry_revision FROM environment.platform_policy_coordination WHERE singleton_id = true",
+                connection, transaction))
+            {
+                currentRegistryRevision = Convert.ToInt64(
+                    await revCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+            }
+
+            var existing = await ReadEnrolledTargetCoreAsync(connection, transaction, cancellationToken)
+                .ConfigureAwait(false);
+            if (existing is not null)
+            {
+                if (string.Equals(existing.TargetId, request.TargetId, StringComparison.Ordinal) &&
+                    string.Equals(existing.PhysicalTarget, request.PhysicalTarget, StringComparison.Ordinal) &&
+                    string.Equals(existing.Namespace, request.Namespace, StringComparison.Ordinal) &&
+                    string.Equals(existing.NamespaceUid, request.NamespaceUid, StringComparison.Ordinal) &&
+                    string.Equals(existing.ClusterId, request.InstalledClusterId, StringComparison.Ordinal) &&
+                    string.Equals(existing.GuardDigest, request.GuardDigest, StringComparison.Ordinal) &&
+                    existing.SealEpoch == request.SealEpoch &&
+                    string.Equals(existing.ProfileDigest, request.ProfileDigest, StringComparison.Ordinal) &&
+                    string.Equals(existing.PinnedGuardPublicKeyPem, request.PinnedGuardPublicKeyPem, StringComparison.Ordinal) &&
+                    string.Equals(existing.AuthenticatedPrincipal, request.AuthenticatedPrincipal, StringComparison.Ordinal) &&
+                    (request.ExpectedRegistryRevision == existing.RegistryRevision - 1 ||
+                     request.ExpectedRegistryRevision == existing.RegistryRevision))
+                {
+                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    return existing;
+                }
+
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict",
+                    "Another target or target configuration is already enrolled; replacement is refused.");
+            }
+
+            if (currentRegistryRevision != request.ExpectedRegistryRevision)
+            {
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict",
+                    "The enrolled target registry revision does not match the expected revision.");
+            }
+
+            await EnsureNoActiveFreezeOrAbortHandoffAsync(connection, transaction, cancellationToken)
+                .ConfigureAwait(false);
+
+            long registryRevision;
+            await using (var bumpCmd = new NpgsqlCommand(
+                """
+                UPDATE environment.platform_policy_coordination
+                SET registry_revision = registry_revision + 1,
+                    coordination_generation = coordination_generation + 1,
+                    updated_at = @now
+                WHERE singleton_id = true AND registry_revision = @expected_rev
+                RETURNING registry_revision
+                """,
+                connection, transaction))
+            {
+                var now = timeProvider.GetUtcNow();
+                bumpCmd.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+                bumpCmd.Parameters.AddWithValue("expected_rev", NpgsqlDbType.Bigint, request.ExpectedRegistryRevision);
+                var scalar = await bumpCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)
+                    ?? throw new PlatformPolicyProofException(
+                        "policy_fence_conflict",
+                        "The enrolled target registry revision changed concurrently.");
+                registryRevision = Convert.ToInt64(scalar);
+
+                await using var insertCmd = new NpgsqlCommand(
+                    """
+                    INSERT INTO environment.platform_policy_enrolled_targets
+                        (singleton_id, target_id, physical_target, namespace, namespace_uid, cluster_id,
+                         guard_digest, seal_epoch, profile_digest, pinned_guard_public_key_pem,
+                         registry_revision, authenticated_principal, actor_label, enrolled_at)
+                    VALUES
+                        (true, @target_id, @physical_target, @namespace, @namespace_uid, @cluster_id,
+                         @guard_digest, @seal_epoch, @profile_digest, @pinned_key,
+                         @registry_revision, @authenticated_principal, @actor_label, @enrolled_at)
+                    """,
+                    connection, transaction);
+                insertCmd.Parameters.AddWithValue("target_id", NpgsqlDbType.Text, request.TargetId);
+                insertCmd.Parameters.AddWithValue("physical_target", NpgsqlDbType.Text, request.PhysicalTarget);
+                insertCmd.Parameters.AddWithValue("namespace", NpgsqlDbType.Text, request.Namespace);
+                insertCmd.Parameters.AddWithValue("namespace_uid", NpgsqlDbType.Text, request.NamespaceUid);
+                insertCmd.Parameters.AddWithValue("cluster_id", NpgsqlDbType.Text, request.InstalledClusterId);
+                insertCmd.Parameters.AddWithValue("guard_digest", NpgsqlDbType.Text, request.GuardDigest);
+                insertCmd.Parameters.AddWithValue("seal_epoch", NpgsqlDbType.Bigint, request.SealEpoch);
+                insertCmd.Parameters.AddWithValue("profile_digest", NpgsqlDbType.Text, request.ProfileDigest);
+                insertCmd.Parameters.AddWithValue("pinned_key", NpgsqlDbType.Text, request.PinnedGuardPublicKeyPem);
+                insertCmd.Parameters.AddWithValue("registry_revision", NpgsqlDbType.Bigint, registryRevision);
+                insertCmd.Parameters.AddWithValue("authenticated_principal", NpgsqlDbType.Text, request.AuthenticatedPrincipal);
+                insertCmd.Parameters.AddWithValue("actor_label", NpgsqlDbType.Text, request.ActorLabel);
+                insertCmd.Parameters.AddWithValue("enrolled_at", NpgsqlDbType.TimestampTz, now);
+                await insertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return new PlatformPolicyEnrolledTarget(
+                    request.TargetId,
+                    request.PhysicalTarget,
+                    request.Namespace,
+                    request.NamespaceUid,
+                    request.InstalledClusterId,
+                    request.GuardDigest,
+                    request.SealEpoch,
+                    request.ProfileDigest,
+                    request.PinnedGuardPublicKeyPem,
+                    registryRevision,
+                    request.AuthenticatedPrincipal,
+                    request.ActorLabel,
+                    now);
+            }
+        }
+        catch (PlatformPolicyProofException)
+        {
+            throw;
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_conflict",
+                "Another target or target configuration is already enrolled; replacement is refused.");
+        }
+        catch (NpgsqlException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new PlatformPolicyProofException("policy_fence_unavailable", "The policy fence store is unavailable.");
+        }
+    }
+
+    public Task<long> WithdrawTargetAsync(
+        PlatformPolicyTargetWithdrawalRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ValidateText(request.TargetId, 256, "target ID");
+        ValidateText(request.AuthenticatedPrincipal, 256, "authenticated principal");
+        ValidateText(request.ActorLabel, 256, "actor label");
+        if (request.ExpectedRegistryRevision <= 0)
+            throw new PlatformPolicyProofException("policy_fence_unavailable", "The expected registry revision is invalid.");
+        throw new PlatformPolicyProofException(
+            "policy_fence_unavailable",
+            "Target withdrawal is unavailable until a shared Sandbox start and drain fence is proved.");
+    }
+
+    public async Task<PlatformPolicyFreezeState> FreezeEnrolledTargetAsync(
+        PlatformPolicyEnrolledFreezeRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.FreezeId == Guid.Empty || request.PreparationId == Guid.Empty ||
+            request.ExpectedRegistryRevision <= 0 || request.NextRevision <= 0 ||
+            string.IsNullOrWhiteSpace(request.PolicyId) || !IsSha256(request.ArtifactHash))
+            throw new PlatformPolicyProofException("policy_fence_unavailable", "The freeze request is incomplete.");
+
+        try
+        {
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = await connection.BeginTransactionAsync(
+                IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+
+            await LockCoordinationRowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+            var enrolled = await ReadEnrolledTargetCoreAsync(connection, transaction, cancellationToken)
+                .ConfigureAwait(false);
+            if (enrolled is null)
+                throw new PlatformPolicyProofException(
+                    "policy_fence_unavailable", "No enrolled Platform Policy target is registered.");
+            if (enrolled.RegistryRevision != request.ExpectedRegistryRevision)
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict", "The enrolled target registry revision has changed.");
+            if (!string.Equals(request.Attestation.ClusterId, enrolled.ClusterId, StringComparison.Ordinal))
+                throw new PlatformPolicyProofException(
+                    "policy_fence_unavailable", "The cluster-to-guard attestation cluster ID does not match the enrolled target.");
+
+            var frozen = new PlatformPolicyProofFrozenTarget(
+                Guid.NewGuid(),
+                enrolled.TargetId,
+                enrolled.PhysicalTarget,
+                enrolled.Namespace,
+                enrolled.NamespaceUid,
+                enrolled.SealEpoch,
+                enrolled.GuardDigest,
+                enrolled.ProfileDigest);
+            PlatformPolicyClusterAttestationVerifier.Verify(
+                request.Attestation, enrolled.PinnedGuardPublicKeyPem, frozen);
+
+            var freezeRequest = new PlatformPolicyFreezeRequest(
+                request.FreezeId,
+                request.PreparationId,
+                enrolled.RegistryRevision,
+                request.PolicyId,
+                request.NextRevision,
+                request.ArtifactHash,
+                [
+                    new PlatformPolicyFreezeTargetInput(
+                        enrolled.TargetId,
+                        enrolled.PhysicalTarget,
+                        enrolled.Namespace,
+                        enrolled.NamespaceUid,
+                        enrolled.SealEpoch,
+                        enrolled.GuardDigest,
+                        enrolled.ProfileDigest,
+                        request.ObjectUid,
+                        request.ResourceVersion,
+                        request.ObservedGeneration,
+                        request.ObservedSourceEpoch,
+                        request.IdempotencyKey,
+                        request.PolicyTemplate,
+                        request.Attestation,
+                        enrolled.PinnedGuardPublicKeyPem),
+                ]);
+
+            return await FreezeOperationInTransactionAsync(connection, transaction, freezeRequest, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (PlatformPolicyProofException)
+        {
+            throw;
+        }
+        catch (PostgresException exception) when (
+            exception.SqlState is PostgresErrorCodes.UniqueViolation or PostgresErrorCodes.CheckViolation)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_conflict", "Another active policy freeze or claim conflicts with this target.");
+        }
+        catch (NpgsqlException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new PlatformPolicyProofException("policy_fence_unavailable", "The policy fence store is unavailable.");
+        }
+    }
+
+    private static async Task EnsureNoActiveFreezeOrAbortHandoffAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        await using (var pendingHandoff = new NpgsqlCommand(
+            "SELECT 1 FROM environment.platform_policy_abort_handoffs WHERE state = 'Pending' LIMIT 1",
+            connection, transaction))
+        {
+            if (await pendingHandoff.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict", "A pending abort handoff blocks target membership changes.");
+        }
+
+        await using (var activeFreeze = new NpgsqlCommand(
+            "SELECT 1 FROM environment.platform_policy_freezes WHERE state = 'Active' LIMIT 1",
+            connection, transaction))
+        {
+            if (await activeFreeze.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict", "An active platform policy freeze blocks target membership changes.");
+        }
+    }
+
+    private static async Task<PlatformPolicyEnrolledTarget?> ReadEnrolledTargetCoreAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand(
+            """
+            SELECT target_id, physical_target, namespace, namespace_uid, cluster_id,
+                   guard_digest, seal_epoch, profile_digest, pinned_guard_public_key_pem,
+                   registry_revision, authenticated_principal, actor_label, enrolled_at
+            FROM environment.platform_policy_enrolled_targets
+            WHERE singleton_id = true
+            """,
+            connection, transaction);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            return null;
+        return new PlatformPolicyEnrolledTarget(
+            reader.GetString(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.GetString(3),
+            reader.GetString(4),
+            reader.GetString(5),
+            reader.GetInt64(6),
+            reader.GetString(7),
+            reader.GetString(8),
+            reader.GetInt64(9),
+            reader.GetString(10),
+            reader.GetString(11),
+            reader.GetFieldValue<DateTimeOffset>(12));
     }
 
     private static async Task LockCoordinationRowAsync(

@@ -141,7 +141,7 @@ public static class PlannedRuntimeGrants
         // Step 4: column-scoped UPDATE grants belong only to the Projects role-assignment tables, which the
         // P1 initializer applies. These migration Jobs never grant them, so a plan that adds them to one of
         // these services stops here rather than silently granting less than it reviewed.
-        if (tables.Any(table => table.UpdateColumns is { Length: > 0 }))
+        if (service != "environment" && tables.Any(table => table.UpdateColumns is { Length: > 0 }))
             throw new InvalidOperationException(
                 $"The reviewed {service} plan has column-scoped UPDATE grants, which migration Jobs do not apply.");
         var crossSchemaFunctions = entry.TryGetProperty("crossSchemaFunctions", out var crossSchemaElement)
@@ -214,6 +214,14 @@ public static class PlannedRuntimeGrants
             if (table.LockColumn is not null)
                 await ExecuteAsync(connection, transaction,
                     $"GRANT UPDATE ({Quote(table.LockColumn)}) ON TABLE {relation} TO {role}", cancellationToken);
+            if (table.UpdateColumns is { Length: > 0 })
+            {
+                await ExecuteAsync(connection, transaction,
+                    $"REVOKE UPDATE ON TABLE {relation} FROM {role} RESTRICT", cancellationToken);
+                await ExecuteAsync(connection, transaction,
+                    $"GRANT UPDATE ({string.Join(", ", table.UpdateColumns.Select(Quote))}) ON TABLE {relation} TO {role}",
+                    cancellationToken);
+            }
         }
         foreach (var function in plan.Functions)
         {
@@ -392,6 +400,21 @@ public static class PlannedRuntimeGrants
                     ("role", plan.RuntimeRole), ("table", relation), ("column", table.LockColumn)) is not true)
                 throw new InvalidOperationException(
                     $"The {plan.Service} runtime role does not have exactly its planned UPDATE column on {plan.Schema}.{table.Table}.");
+            if (table.UpdateColumns is { Length: > 0 } &&
+                await ScalarAsync(connection, transaction, """
+                    SELECT NOT EXISTS (
+                        SELECT 1 FROM pg_catalog.pg_attribute a
+                        WHERE a.attrelid = pg_catalog.to_regclass(@table)
+                          AND a.attnum > 0 AND NOT a.attisdropped
+                          AND (
+                            (a.attname = ANY(@columns) AND NOT pg_catalog.has_column_privilege(@role, a.attrelid, a.attnum, 'UPDATE'))
+                            OR
+                            (NOT (a.attname = ANY(@columns)) AND pg_catalog.has_column_privilege(@role, a.attrelid, a.attnum, 'UPDATE'))
+                          ))
+                    """, cancellationToken,
+                    ("role", plan.RuntimeRole), ("table", relation), ("columns", table.UpdateColumns)) is not true)
+                throw new InvalidOperationException(
+                    $"The {plan.Service} runtime role does not have exactly its planned UPDATE columns on {plan.Schema}.{table.Table}.");
         }
         foreach (var table in plan.OwnerOnlyTables)
             foreach (var privilege in TablePrivileges)

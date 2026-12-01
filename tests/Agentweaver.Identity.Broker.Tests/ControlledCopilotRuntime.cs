@@ -85,6 +85,9 @@ internal sealed class ControlledCopilotRuntime : IAsyncDisposable
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource PermissionDecisionHandled { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public string? ExpectedPermissionDecisionKind { get; set; } = "approve-once";
+    public ConcurrentQueue<JsonElement> PermissionDecisions { get; } = [];
+    public SemaphoreSlim PermissionDecisionSignal { get; } = new(0);
     public Guid UsageEventId { get; } = Guid.NewGuid();
     public DateTimeOffset UsageTimestamp { get; } = DateTimeOffset.UtcNow;
     public RuntimeConnection Connection => RuntimeConnection.ForUri(
@@ -422,8 +425,10 @@ internal sealed class ControlledCopilotRuntime : IAsyncDisposable
                         case "session.permissions.handlePendingPermissionRequest":
                             Assert.Equal(_sessionId, parameters.GetProperty("sessionId").GetString());
                             Assert.False(string.IsNullOrWhiteSpace(parameters.GetProperty("requestId").GetString()));
-                            Assert.Equal("approve-once",
-                                parameters.GetProperty("result").GetProperty("kind").GetString());
+                            if (ExpectedPermissionDecisionKind is not null)
+                                Assert.Equal(ExpectedPermissionDecisionKind,
+                                    parameters.GetProperty("result").GetProperty("kind").GetString());
+                            PermissionDecisions.Enqueue(parameters.Clone());
                             if (parameters.GetProperty("requestId").GetString() == "read-permission")
                                 PermissionResponded.TrySetResult(parameters.Clone());
                             result = new { success = true, applied = true };
@@ -453,7 +458,10 @@ internal sealed class ControlledCopilotRuntime : IAsyncDisposable
                     RequestCompleted?.Invoke(method, requestElapsed.Elapsed);
                     Console.WriteLine($"Controlled native SDK {DateTimeOffset.UtcNow:O}: {method} response completed.");
                     if (method == "session.permissions.handlePendingPermissionRequest")
+                    {
                         PermissionDecisionHandled.TrySetResult();
+                        PermissionDecisionSignal.Release();
+                    }
                     if (method == "session.create" && EmitUsageAfterCreate)
                         await EmitUsageAsync(UsageData());
                     if (method == "session.send")

@@ -620,6 +620,212 @@ public sealed partial class RuntimeSessionRecoveryTests
         Assert.Contains(archive.Entries, entry => entry.FullName == "workspace/");
     }
 
+    [Fact]
+    public async Task RecoveryKeepsSavedMaterialAndOldReadInactiveAcrossFreshTurnWhileCheckingNewRead()
+    {
+        var workspaceRoot = Path.Combine(Path.GetTempPath(), "aw-2660-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspaceRoot);
+        try
+        {
+            var interruptedFixture = Path.Combine(workspaceRoot, "interrupted.txt");
+            var freshFixture = Path.Combine(workspaceRoot, "fresh.txt");
+            var deniedFixture = Path.Combine(workspaceRoot, "denied.txt");
+            await File.WriteAllTextAsync(interruptedFixture, "interrupted fixture content");
+            await File.WriteAllTextAsync(freshFixture, "fresh fixture content");
+            await File.WriteAllTextAsync(deniedFixture, "denied fixture content");
+
+            var registration = RuntimeCopilotSessionTests.Registration();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            const string savedToolResult = "{\"toolCallId\":\"saved-view-call\",\"path\":\"saved.txt\",\"content\":\"saved fixture content\"}";
+            byte[] bytes;
+            SdkSessionFacts facts;
+            var initialRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using (var external = new ControlledCopilotRuntime
+            {
+                ExpectedAvailableToolsCount = 7,
+                ExpectedPermissionDecisionKind = null,
+                BeforeTurnResponse = token => initialRelease.Task.WaitAsync(token)
+            })
+            {
+                await using var session = await RuntimeCopilotSessionTests.Factory(
+                    external, workingDirectory: workspaceRoot).CreateAsync(
+                    registration, registration.Binding.ModelSelectionReference!,
+                    RuntimeCopilotSessionTests.SdkCredential(), _ => Task.CompletedTask, timeout.Token,
+                    requireActionAuthority: (_, _) => Task.CompletedTask);
+                await external.InvokeNativeFilesAsync(
+                    "sessionFs.writeFile", "state/events.jsonl", "saved turn history\n", timeout.Token);
+                await external.InvokeNativeFilesAsync(
+                    "sessionFs.writeFile", "state/saved-tool-results.json", savedToolResult, timeout.Token);
+
+                // Seed an authorized invocation for interrupted-view-call before restart.
+                var initialTurn = session.SendTurnAsync("A bounded user request.", timeout.Token, Guid.NewGuid());
+                await external.TurnReceived.Task.WaitAsync(timeout.Token);
+                try
+                {
+                    await external.EmitPermissionRequestAsync(new
+                    {
+                        requestId = "initial-interrupted-hook",
+                        resolvedByHook = false,
+                        permissionRequest = new
+                        {
+                            kind = "hook",
+                            toolName = "view",
+                            toolCallId = "interrupted-view-call",
+                            toolArgs = new { path = "interrupted.txt" }
+                        }
+                    });
+                    await external.PermissionDecisionSignal.WaitAsync(timeout.Token);
+                    Assert.True(external.PermissionDecisions.TryDequeue(out var initialDecision));
+                    Assert.Equal("approve-once", initialDecision.GetProperty("result").GetProperty("kind").GetString());
+                }
+                finally
+                {
+                    initialRelease.TrySetResult();
+                }
+                await initialTurn;
+                facts = session.Facts;
+                bytes = await session.CaptureNativeCacheAsync(timeout.Token);
+            }
+
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var authorizedCalls = new List<RuntimeActionRequest>();
+            await using var replacement = new ControlledCopilotRuntime
+            {
+                ExpectedAvailableToolsCount = 7,
+                ExpectedPrompt = "Run a fresh turn and read fresh.txt",
+                ExpectedPermissionDecisionKind = null,
+                BeforeTurnResponse = token => release.Task.WaitAsync(token)
+            };
+            var replacementRegistration = registration with { RuntimeInstanceId = Guid.NewGuid() };
+            await using var resumed = await RuntimeCopilotSessionTests.Factory(
+                replacement, workingDirectory: workspaceRoot).CreateAsync(
+                replacementRegistration, replacementRegistration.Binding.ModelSelectionReference!,
+                RuntimeCopilotSessionTests.SdkCredential(), _ => Task.CompletedTask, timeout.Token,
+                Recovery(registration, facts, bytes),
+                requireActionAuthority: (request, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (request.ToolOwner?.CallId == "denied-view-call")
+                        throw new RuntimeAuthorizationException("policy_denied");
+                    authorizedCalls.Add(request);
+                    return Task.CompletedTask;
+                });
+
+            Assert.Equal(RuntimeSessionRecoveryMode.NativeCache, resumed.RecoveryMode);
+            var resumeRequest = Assert.Single(replacement.Requests, r => r.Method == "session.resume");
+            Assert.False(resumeRequest.Parameters.GetProperty("continuePendingWork").GetBoolean());
+
+            var restoredSavedResult = await replacement.InvokeNativeFilesAsync(
+                "sessionFs.readFile", "state/saved-tool-results.json", null, timeout.Token);
+            Assert.Equal(savedToolResult, restoredSavedResult.GetProperty("content").GetString());
+
+            var turn = resumed.SendTurnAsync("Run a fresh turn and read fresh.txt", timeout.Token, Guid.NewGuid());
+            await replacement.TurnReceived.Task.WaitAsync(timeout.Token);
+            try
+            {
+                // A stale secondary permission from the interrupted call cannot reuse an old approval.
+                await replacement.EmitPermissionRequestAsync(new
+                {
+                    requestId = "stale-interrupted-read",
+                    resolvedByHook = false,
+                    permissionRequest = new
+                    {
+                        kind = "read",
+                        toolCallId = "interrupted-view-call",
+                        path = interruptedFixture,
+                        intention = "Read the interrupted file."
+                    }
+                });
+                await replacement.PermissionDecisionSignal.WaitAsync(timeout.Token);
+                Assert.True(replacement.PermissionDecisions.TryDequeue(out var staleDecision));
+                Assert.NotEqual("approve-once", staleDecision.GetProperty("result").GetProperty("kind").GetString());
+                Assert.Empty(authorizedCalls);
+
+                // A new allowed read request runs current workspace and owner checks and is approved once.
+                var freshHook = await replacement.InvokeSdkCallbackAsync("hooks.invoke", new
+                {
+                    sessionId = resumed.Facts.SdkSessionId,
+                    hookType = "preToolUse",
+                    input = new
+                    {
+                        sessionId = resumed.Facts.SdkSessionId,
+                        timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        cwd = workspaceRoot,
+                        toolName = "view",
+                        toolArgs = new { path = "fresh.txt" }
+                    }
+                }, timeout.Token);
+                Assert.Equal("defer-to-hook", freshHook.GetProperty("output").GetProperty("permissionDecision").GetString());
+
+                await replacement.EmitPermissionRequestAsync(new
+                {
+                    requestId = "fresh-read-hook",
+                    resolvedByHook = false,
+                    permissionRequest = new
+                    {
+                        kind = "hook",
+                        toolName = "view",
+                        toolCallId = "fresh-view-call",
+                        toolArgs = new { path = "fresh.txt" }
+                    }
+                });
+                await replacement.PermissionDecisionSignal.WaitAsync(timeout.Token);
+                Assert.True(replacement.PermissionDecisions.TryDequeue(out var freshDecision));
+                Assert.Equal("approve-once", freshDecision.GetProperty("result").GetProperty("kind").GetString());
+
+                // A new denied read request is rejected by current authority.
+                var deniedHook = await replacement.InvokeSdkCallbackAsync("hooks.invoke", new
+                {
+                    sessionId = resumed.Facts.SdkSessionId,
+                    hookType = "preToolUse",
+                    input = new
+                    {
+                        sessionId = resumed.Facts.SdkSessionId,
+                        timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        cwd = workspaceRoot,
+                        toolName = "view",
+                        toolArgs = new { path = "denied.txt" }
+                    }
+                }, timeout.Token);
+                Assert.Equal("defer-to-hook", deniedHook.GetProperty("output").GetProperty("permissionDecision").GetString());
+
+                await replacement.EmitPermissionRequestAsync(new
+                {
+                    requestId = "denied-read-hook",
+                    resolvedByHook = false,
+                    permissionRequest = new
+                    {
+                        kind = "hook",
+                        toolName = "view",
+                        toolCallId = "denied-view-call",
+                        toolArgs = new { path = "denied.txt" }
+                    }
+                });
+                await replacement.PermissionDecisionSignal.WaitAsync(timeout.Token);
+                Assert.True(replacement.PermissionDecisions.TryDequeue(out var deniedDecision));
+                Assert.NotEqual("approve-once", deniedDecision.GetProperty("result").GetProperty("kind").GetString());
+            }
+            finally
+            {
+                release.TrySetResult();
+            }
+
+            Assert.Equal(replacement.AssistantResponse, await turn);
+            var authorized = Assert.Single(authorizedCalls);
+            Assert.Equal("tool.read", authorized.ActionId);
+            Assert.Equal("fresh-view-call", authorized.ToolOwner?.CallId);
+
+            var savedAfterTurn = await replacement.InvokeNativeFilesAsync(
+                "sessionFs.readFile", "state/saved-tool-results.json", null, timeout.Token);
+            Assert.Equal(savedToolResult, savedAfterTurn.GetProperty("content").GetString());
+        }
+        finally
+        {
+            if (Directory.Exists(workspaceRoot))
+                Directory.Delete(workspaceRoot, recursive: true);
+        }
+    }
+
     private static RuntimeSessionRecovery Recovery(
         RuntimeRegistration registration, SdkSessionFacts facts, byte[] bytes)
     {

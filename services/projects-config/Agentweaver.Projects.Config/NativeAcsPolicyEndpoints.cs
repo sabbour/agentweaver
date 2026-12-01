@@ -18,6 +18,16 @@ public sealed record NativeAcsPolicyValidationRequest
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record NativeAcsPolicyProviderHostRequestBinding
+{
+    public required Guid RequestId { get; init; }
+    public required string ProviderId { get; init; }
+    public required long ProviderRevision { get; init; }
+    public required string Host { get; init; }
+    public required int Port { get; init; }
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record NativeAcsPolicyWriteBody
 {
     public required long? ExpectedRevision { get; init; }
@@ -25,6 +35,8 @@ public sealed record NativeAcsPolicyWriteBody
     public required string IdempotencyKey { get; init; }
     public required string Reason { get; init; }
     public required string CorrelationId { get; init; }
+    public NativeAcsPolicyProviderHostRequestBinding? ProviderHostRequest { get; init; }
+    public Guid? PreparationId { get; init; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -59,6 +71,7 @@ public static class NativeAcsPolicyEndpoints
     private const string NewPolicyId = "canonical";
     // Head-advancing writes stay off until every included domain has a proven enforcer and profile check.
     internal const string HeadWritesEnabledSetting = "NativeAcsPolicy:HeadWritesEnabled";
+    internal const string GuardedPlatformCommitEnabledSetting = "NativeAcsPolicy:GuardedPlatformCommitEnabled";
     internal const string ProjectHeadWritesEnabledSetting = "NativeAcsPolicy:ProjectHeadWritesEnabled";
 
     public static IEndpointRouteBuilder MapNativeAcsPolicyEndpoints(this IEndpointRouteBuilder app)
@@ -309,7 +322,9 @@ public static class NativeAcsPolicyEndpoints
                     request.Artifact,
                     request.IdempotencyKey,
                     request.Reason,
-                    request.CorrelationId);
+                    request.CorrelationId,
+                    request.ProviderHostRequest,
+                    request.PreparationId);
                 NativeAcsPolicyStore.ValidateWriteMetadata(writeRequest);
                 NativeAcsPolicyStore.EnsureWriteAuthorized(caller, writeRequest);
                 // A retry of a committed request gets its receipt even when validation or writes are unavailable.
@@ -317,6 +332,27 @@ public static class NativeAcsPolicyEndpoints
                     .ConfigureAwait(false);
                 if (replay is not null)
                     return Results.Ok(replay);
+                if (writeRequest.PreparationId is not null)
+                {
+                    if (!configuration.GetValue<bool>(HeadWritesEnabledSetting) ||
+                        !configuration.GetValue<bool>(GuardedPlatformCommitEnabledSetting))
+                        return Results.Problem(
+                            title: "native_acs_policy_writes_unavailable",
+                            detail: "Policy head changes are not available on this deployment.",
+                            statusCode: StatusCodes.Status503ServiceUnavailable,
+                            extensions: new Dictionary<string, object?>
+                            {
+                                ["code"] = "native_acs_policy_writes_unavailable",
+                            });
+                    return Results.Problem(
+                        title: "native_acs_policy_writes_unavailable",
+                        detail: "Guarded Platform Policy commit continuation requires the Environment target registry and bounded owner retirement action.",
+                        statusCode: StatusCodes.Status503ServiceUnavailable,
+                        extensions: new Dictionary<string, object?>
+                        {
+                            ["code"] = "native_acs_policy_writes_unavailable",
+                        });
+                }
                 var preparationReplay = await policyStore.FindPreparationReplayAsync(
                     caller, writeRequest, cancellationToken).ConfigureAwait(false);
                 if (preparationReplay is not null)
@@ -501,7 +537,12 @@ public static class NativeAcsPolicyEndpoints
                     request.Artifact,
                     request.IdempotencyKey,
                     request.Reason,
-                    request.CorrelationId);
+                    request.CorrelationId,
+                    request.ProviderHostRequest);
+                if (writeRequest.ProviderHostRequest is not null)
+                    throw ProjectConfigException.Invalid(
+                        "native_acs_policy_invalid",
+                        "Provider host request binding is only supported for Platform Policy.");
                 NativeAcsPolicyStore.ValidateFirstProjectWriteMetadata(writeRequest);
                 NativeAcsPolicyStore.ValidateFirstProjectWriteArtifactBoundsAndHash(writeRequest.Artifact);
 

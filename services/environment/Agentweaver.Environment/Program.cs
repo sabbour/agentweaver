@@ -19,13 +19,19 @@ using Npgsql;
 using WorkloadIdentityCredential = AzureIdentity::Azure.Identity.WorkloadIdentityCredential;
 using static Program;
 
-// Starts the Environment API, or runs the explicitly requested database migration path before host startup.
+// Starts the Environment API, or runs an explicit database migration or target-registry maintenance command.
 var runMigrations = args.Length == 1 && args[0] == "--migrate";
 if (args.Contains("--migrate", StringComparer.Ordinal) && !runMigrations)
     throw new ArgumentException("The --migrate command must be used by itself.", nameof(args));
+var enrollTargetFile = args.Length == 2 && args[0] == "--enroll-platform-policy-target" ? args[1] : null;
+var withdrawTargetFile = args.Length == 2 && args[0] == "--withdraw-platform-policy-target" ? args[1] : null;
+if ((args.Contains("--enroll-platform-policy-target", StringComparer.Ordinal) && enrollTargetFile is null) ||
+    (args.Contains("--withdraw-platform-policy-target", StringComparer.Ordinal) && withdrawTargetFile is null))
+    throw new ArgumentException("Target enrollment and withdrawal commands require a single JSON file path.", nameof(args));
 
-var builder = WebApplication.CreateBuilder(runMigrations ? [] : args);
-if (runMigrations)
+var isMaintenanceCommand = runMigrations || enrollTargetFile is not null || withdrawTargetFile is not null;
+var builder = WebApplication.CreateBuilder(isMaintenanceCommand ? [] : args);
+if (isMaintenanceCommand)
 {
     var migration = EnvironmentPostgresDataSource.ReadMigrationConnection(builder.Configuration);
     var migrationCredential = EnvironmentPostgresDataSource.CreateCredential(migration);
@@ -41,24 +47,55 @@ if (runMigrations)
                     "__ef_migrations_history",
                     EnvironmentDbContext.Schema))
             .Options;
-        var supportedVersions = EnvironmentMigrator.ValidateMigrationCatalog(migrationOptions);
-        var runtimeRole = builder.Configuration["Environment:Migration:RuntimeRole"];
-        // The runner supplies a reviewed role and hash; validate both before any migration connection is used.
-        var plannedGrants = string.IsNullOrWhiteSpace(runtimeRole)
-            ? null
-            : PlannedRuntimeGrants.Load(
-                "environment",
-                EnvironmentDbContext.Schema,
-                runtimeRole,
-                builder.Configuration["Environment:Migration:PlanSha256"] ?? "",
-                supportedVersions);
-        await EnvironmentMigrator.MigrateAsync(migrationDataSource, migrationOptions);
-        if (plannedGrants is not null)
+        if (runMigrations)
         {
-            await using var grantConnection = await migrationDataSource.OpenConnectionAsync();
-            await PlannedRuntimeGrants.ApplyAndVerifyAsync(grantConnection, plannedGrants);
-            var applied = await EnvironmentMigrator.ReadAppliedVersionsAsync(migrationOptions);
-            Console.WriteLine(PlannedRuntimeGrants.FormatMarker(plannedGrants, applied));
+            var supportedVersions = EnvironmentMigrator.ValidateMigrationCatalog(migrationOptions);
+            var runtimeRole = builder.Configuration["Environment:Migration:RuntimeRole"];
+            // The runner supplies a reviewed role and hash; validate both before any migration connection is used.
+            var plannedGrants = string.IsNullOrWhiteSpace(runtimeRole)
+                ? null
+                : PlannedRuntimeGrants.Load(
+                    "environment",
+                    EnvironmentDbContext.Schema,
+                    runtimeRole,
+                    builder.Configuration["Environment:Migration:PlanSha256"] ?? "",
+                    supportedVersions);
+            await EnvironmentMigrator.MigrateAsync(migrationDataSource, migrationOptions);
+            if (plannedGrants is not null)
+            {
+                await using var grantConnection = await migrationDataSource.OpenConnectionAsync();
+                await PlannedRuntimeGrants.ApplyAndVerifyAsync(grantConnection, plannedGrants);
+                var applied = await EnvironmentMigrator.ReadAppliedVersionsAsync(migrationOptions);
+                Console.WriteLine(PlannedRuntimeGrants.FormatMarker(plannedGrants, applied));
+            }
+            return;
+        }
+
+        await EnvironmentMigrator.VerifyMigrationsAppliedAsync(migrationDataSource, migrationOptions);
+        var proofStore = new PlatformPolicyProofStore(migrationDataSource, TimeProvider.System);
+        if (enrollTargetFile is not null)
+        {
+            var json = await File.ReadAllTextAsync(enrollTargetFile);
+            var request = BuildEnrollmentRequestFromMaintenanceConfig(builder.Configuration, migration, json);
+            var enrolled = await proofStore.EnrollTargetAsync(request, CancellationToken.None);
+            Console.WriteLine($"Enrolled target '{enrolled.TargetId}' at registry revision {enrolled.RegistryRevision}.");
+            return;
+        }
+
+        if (withdrawTargetFile is not null)
+        {
+            var json = await File.ReadAllTextAsync(withdrawTargetFile);
+            var input = System.Text.Json.JsonSerializer.Deserialize<PlatformPolicyTargetWithdrawalOperationInput>(
+                json, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))
+                ?? throw new InvalidOperationException("The target withdrawal request JSON is invalid.");
+            var request = new PlatformPolicyTargetWithdrawalRequest(
+                input.TargetId,
+                input.ExpectedRegistryRevision,
+                FormatMaintenancePrincipal(migration),
+                input.ActorLabel);
+            var nextRevision = await proofStore.WithdrawTargetAsync(request, CancellationToken.None);
+            Console.WriteLine($"Withdrew target '{request.TargetId}' at registry revision {nextRevision}.");
+            return;
         }
     }
     finally
@@ -601,4 +638,50 @@ public partial class Program
         !string.IsNullOrWhiteSpace(value)
             ? value
             : throw new InvalidOperationException($"Missing required configuration '{name}'.");
+
+    internal static string FormatMaintenancePrincipal(EnvironmentPostgresConnection migration)
+    {
+        var pgRole = new NpgsqlConnectionStringBuilder(migration.ConnectionString).Username;
+        return $"workload-identity:{migration.TenantId}/{migration.ClientId};pg:{pgRole}";
+    }
+
+    internal static PlatformPolicyTargetEnrollmentRequest BuildEnrollmentRequestFromMaintenanceConfig(
+        IConfiguration configuration,
+        EnvironmentPostgresConnection migration,
+        string operationJson)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(migration);
+        var section = configuration.GetSection("Environment:PlatformPolicyProof:Maintenance");
+        var installedClusterId = Required(
+            section["ClusterId"], "Environment:PlatformPolicyProof:Maintenance:ClusterId");
+        var namespaceUid = Required(
+            section["NamespaceUid"], "Environment:PlatformPolicyProof:Maintenance:NamespaceUid");
+        var pinnedKeyPath = section["PinnedGuardPublicKeyPemPath"];
+        var pinnedGuardPublicKeyPem = !string.IsNullOrWhiteSpace(pinnedKeyPath)
+            ? (Path.IsPathFullyQualified(pinnedKeyPath)
+                ? File.ReadAllText(pinnedKeyPath)
+                : throw new InvalidOperationException(
+                    "Environment:PlatformPolicyProof:Maintenance:PinnedGuardPublicKeyPemPath must be an absolute path."))
+            : Required(
+                section["PinnedGuardPublicKeyPem"],
+                "Environment:PlatformPolicyProof:Maintenance:PinnedGuardPublicKeyPem");
+        var input = System.Text.Json.JsonSerializer.Deserialize<PlatformPolicyTargetEnrollmentOperationInput>(
+            operationJson, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))
+            ?? throw new InvalidOperationException("The target enrollment request JSON is invalid.");
+        return new PlatformPolicyTargetEnrollmentRequest(
+            input.TargetId,
+            input.PhysicalTarget,
+            input.Namespace,
+            namespaceUid,
+            installedClusterId,
+            input.ExpectedRegistryRevision,
+            input.SealEpoch,
+            input.GuardDigest,
+            input.ProfileDigest,
+            input.Attestation,
+            pinnedGuardPublicKeyPem,
+            FormatMaintenancePrincipal(migration),
+            input.ActorLabel);
+    }
 }

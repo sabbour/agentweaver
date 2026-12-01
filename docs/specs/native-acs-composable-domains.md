@@ -338,11 +338,19 @@ and [budget configuration](../guide/configure-providers.md#spend-budget-rules).
 
 ## Native tools, outbound MCP, and sandbox permissions
 
-Native recovery currently sets `ContinuePendingWork = false`: reopening a
-session does not continue its pending native work. For exact approved-call
-recovery, reuse the current pre-tool and permission hooks and outbound MCP
-catalog checks. Resume the saved call under current authority. A different
-call needs its own decision.
+Native recovery sets `ContinuePendingWork = false`: reopening a session restores
+committed conversation history and saved tool results through the existing
+recovery path, and leaves pending native reads stopped. It does not reuse the
+interrupted request or its approval.
+
+When the run can accept a new message, the user can ask for the read again.
+Keep the existing blocked or indeterminate status when recovery or accounting
+still prevents a new message.
+
+Treat the next read as new work: apply current Policy, owner permission, and
+workspace checks, and ask for a new approval where the existing permission path
+requires one. A denial stays a denial. For outbound MCP, reuse the current
+catalog checks.
 
 ### Shared policy controls
 
@@ -386,8 +394,10 @@ Actual outbound send and response scanning requires the v1.4.0
 [transport admission](https://github.com/sabbour/agentweaver/issues/1929) work.
 Scan Skills as content, not as MCP tool definitions.
 
-Use the [exact-input approval-resume contract](#native-model-use-guardrails-and-approvals)
-for a native tool call. Current hard denial still wins.
+After a restart, treat a new native tool call as fresh work under current
+Policy, owner permission, and workspace checks, and ask for a new approval
+where the existing permission path requires one. Do not reuse an interrupted
+request or its approval. Current hard denial still wins.
 
 ### Deliverable
 
@@ -426,17 +436,23 @@ request.
 ### Acceptance and tests
 
 Checked cases cover the tool and catalog controls already in use.
-Before marking this work complete, verify all requirements for resuming tool
-work after approval, roles, paths, and limits.
+Before marking this work complete, verify all requirements for fresh tool
+requests after restart, roles, paths, and limits.
 
 - [x] Configurable tool and sandbox permissions originate only from canonical native documents; forms, raw APIs, and facades cannot create another writer.
 - [x] Known and unknown tools, wrong tool, action, or catalog, call-identity mismatch, concurrent callbacks, secondary permission, read-only turns, cancellation, stale policy, registration or fence, and dependency or evidence failure deny as required.
 - [x] File traversal, outside-root paths, sibling-prefix paths, symlink escape, multi-hunk escape, missing exec working directory, disabled shell, bypass flags, and unsupported callback shapes fail closed. ACS `Allow` cannot bypass each local check.
 - [x] Policy evidence and errors do not leak credentials or raw content. A native effect does not begin after denial or required evidence failure.
-- Restart with an approved native `view` call pending. Observe one actual
-  file read for the saved call and no second read on replay. In separate
-  cases, change the call arguments or revoke authority before recovery and
-  observe zero file reads.
+- Controlled source check: verify that recovery keeps
+  `ContinuePendingWork = false`, restores saved material, sends no
+  continuation request for old work, rejects a stale callback from an
+  interrupted `view` call, and checks fresh allow and denial under current
+  Policy, owner permission, and workspace checks.
+- Deployed acceptance on [#2714](https://github.com/sabbour/agentweaver/issues/2714):
+  observe in a real runtime that restarting with a pending native `view` call
+  performs zero physical reads and produces no duplicate saved result for the
+  interrupted request, keeps saved results without reading again, and reads the
+  target when an allowed new request runs.
 
 Source checks:
 
