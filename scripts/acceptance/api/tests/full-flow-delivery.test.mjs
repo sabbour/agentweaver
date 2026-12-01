@@ -20,8 +20,10 @@ const requiredOperations = [
   'getAuthorizationContext', 'getRunSelection', 'getProjectCastingProposal', 'exportProjectCasting',
   'getProject', 'readProjectBacklog', 'readDecisions', 'readExecutionPlan',
   'formulateCastingProposal', 'confirmProjectCastingProposal',
-  'proposeOutcomeSpec', 'generateProjectWorkflow', 'readProjectWorkflowGenerationResult',
+  'proposeOutcomeSpec', 'generateProjectWorkflow',
+  'readProjectWorkflowGenerationJob', 'readProjectWorkflowGenerationResult',
   'selectWorkflow', 'captureBacklogTask', 'generateProjectWorkPlan',
+  'readProjectWorkPlanGenerationJob',
   'readProjectWorkPlanGenerationResult', 'readSessionTurnContent',
   'setProjectBacklogTaskState', 'claimBacklogTask', 'dispatchCoordinatorExecution',
   'readRunUsage', 'cancelProjectRun', 'readRunStatus', 'listProjectCastingProposals',
@@ -247,6 +249,14 @@ test('missing sign-in blocks before protected work', async () => {
                 plan: modelPlan(),
               },
             });
+        case 'readProjectWorkflowGenerationJob':
+            return ok({
+              jobId: workflowJobId,
+              projectId: input.target.projectId,
+              runId: input.target.runId,
+              sessionId: input.target.sessionId,
+              status: 'running',
+            });
           case 'readProjectBacklog':
             return ok({
               projectId: input.target.projectId,
@@ -463,6 +473,14 @@ test('runs the controlled casting-to-completion journey and exact cleanup', asyn
               sessionId: input.target.sessionId,
             },
           }));
+        case 'readProjectWorkflowGenerationJob':
+          return ok({
+            jobId: workflowJobId,
+            projectId: input.target.projectId,
+            runId: input.target.runId,
+            sessionId: input.target.sessionId,
+            status: 'running',
+          });
         case 'readProjectWorkflowGenerationResult':
           return ok({
             jobId: workflowJobId,
@@ -538,6 +556,14 @@ test('runs the controlled casting-to-completion journey and exact cleanup', asyn
             },
             acceptedSelectionHash,
             configurationRevision: input.expectedSelection.projectConfigurationRevision,
+          });
+        case 'readProjectWorkPlanGenerationJob':
+          return ok({
+            jobId: planJobId,
+            projectId: input.target.projectId,
+            runId: input.target.runId,
+            sessionId: input.target.sessionId,
+            status: 'running',
           });
         case 'readSessionTurnContent': {
           const eventId = args.find(value => value.startsWith('eventId='))?.slice(8);

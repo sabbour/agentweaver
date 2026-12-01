@@ -33,9 +33,11 @@ const REQUIRED_OPERATIONS = [
   'getAuthorizationContext', 'getRunSelection', 'getProjectCastingProposal', 'exportProjectCasting',
   'getProject', 'readProjectBacklog', 'readDecisions', 'readExecutionPlan',
   'formulateCastingProposal', 'confirmProjectCastingProposal',
-  'proposeOutcomeSpec', 'generateProjectWorkflow', 'readProjectWorkflowGenerationResult',
+  'proposeOutcomeSpec', 'generateProjectWorkflow',
+  'readProjectWorkflowGenerationJob', 'readProjectWorkflowGenerationResult',
   'selectWorkflow', 'captureBacklogTask',
-  'generateProjectWorkPlan', 'readProjectWorkPlanGenerationResult', 'readSessionTurnContent',
+  'generateProjectWorkPlan', 'readProjectWorkPlanGenerationJob',
+  'readProjectWorkPlanGenerationResult', 'readSessionTurnContent',
   'proposeWorkPlan', 'answerGate', 'setProjectBacklogTaskState',
   'claimBacklogTask', 'dispatchCoordinatorExecution', 'readRunUsage',
   'cancelProjectRun', 'readRunStatus', 'listProjectCastingProposals',
@@ -694,6 +696,15 @@ export async function runCase(options, env = process.env, dependencies = {}) {
       || workflowJob.sessionId !== input.target.sessionId) {
       throw new Error('The workflow generation job does not match the exact run.');
     }
+    const workflowStatus = await execute(
+      'read-workflow-generation-job',
+      invoke(input, 'readProjectWorkflowGenerationJob', {
+        pathValues: { projectId: input.target.projectId, jobId: workflowJob.jobId },
+      }).args);
+    if (workflowStatus.jobId?.toLowerCase() !== workflowJob.jobId.toLowerCase()
+      || workflowStatus.projectId !== input.target.projectId) {
+      throw new Error('The workflow generation status does not match the exact job.');
+    }
     const generationCall = invoke(input, 'readProjectWorkflowGenerationResult', {
       pathValues: { projectId: input.target.projectId, jobId: workflowJob.jobId },
     });
@@ -805,6 +816,15 @@ export async function runCase(options, env = process.env, dependencies = {}) {
       || planJob.runId !== input.target.runId
       || planJob.sessionId !== input.target.sessionId) {
       throw new Error('The work-plan generation job does not match the exact run.');
+    }
+    const planStatus = await execute(
+      'read-work-plan-generation-job',
+      invoke(input, 'readProjectWorkPlanGenerationJob', {
+        pathValues: { projectId: input.target.projectId, jobId: planJob.jobId },
+      }).args);
+    if (planStatus.jobId?.toLowerCase() !== planJob.jobId.toLowerCase()
+      || planStatus.projectId !== input.target.projectId) {
+      throw new Error('The work-plan generation status does not match the exact job.');
     }
     const planResultCall = invoke(input, 'readProjectWorkPlanGenerationResult', {
       pathValues: { projectId: input.target.projectId, jobId: planJob.jobId },

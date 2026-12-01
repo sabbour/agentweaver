@@ -64,6 +64,10 @@ public sealed class GatewayWorkflowGenerationTests
             Assert.Equal(ownerPath, route.OwnerPath);
             Assert.Equal(GatewayOwner.Orchestrator, route.Owner);
             Assert.True(route.ForwardTenantSelector);
+            Assert.Equal(
+                operationId is "generateProjectWorkflow" or "generateProjectWorkPlan" or
+                    "readProjectWorkPlanGenerationJob" or "readProjectWorkPlanGenerationResult",
+                route.ExcludeFromMcp);
             Assert.Equal(operationId is "generateProjectWorkflow" or "generateProjectWorkPlan",
                 route.HasJsonBody);
 

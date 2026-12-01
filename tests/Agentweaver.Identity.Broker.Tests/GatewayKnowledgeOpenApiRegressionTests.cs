@@ -348,6 +348,7 @@ public sealed class GatewayKnowledgeOpenApiRegressionTests
     private static readonly string[] IdempotentWriteOperationIds =
     [
         "createProjectRun",
+        "generateProjectWorkPlan",
         "generateProjectWorkflow",
         "cancelProjectRun",
         "sendProjectRunMessage",
@@ -392,7 +393,8 @@ public sealed class GatewayKnowledgeOpenApiRegressionTests
             Assert.True(header.GetProperty("required").GetBoolean());
 
             var schema = header.GetProperty("schema");
-            var workflowGeneration = operationId == "generateProjectWorkflow";
+            var workflowGeneration = operationId is
+                "generateProjectWorkflow" or "generateProjectWorkPlan";
             Assert.Equal("string", schema.GetProperty("type").GetString());
             Assert.Equal(1, schema.GetProperty("minLength").GetInt32());
             Assert.Equal(workflowGeneration ? 256 : 128, schema.GetProperty("maxLength").GetInt32());

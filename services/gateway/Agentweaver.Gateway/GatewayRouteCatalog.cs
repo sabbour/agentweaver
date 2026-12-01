@@ -466,12 +466,12 @@ public static class GatewayRouteCatalog
             "/projects/{projectId}/workflows/plans/generation-jobs/{jobId:guid}",
             "/api/projects/{projectId}/workflows/plans/generation-jobs/{jobId:guid}",
             "readProjectWorkPlanGenerationJob", "Read a work plan generation job",
-            forwardTenantSelector: true);
+            forwardTenantSelector: true, excludeFromMcp: true);
         Add("GET", GatewayOwner.Orchestrator,
             "/projects/{projectId}/workflows/plans/generation-jobs/{jobId:guid}/result",
             "/api/projects/{projectId}/workflows/plans/generation-jobs/{jobId:guid}/result",
             "readProjectWorkPlanGenerationResult", "Read a completed work plan generation result",
-            forwardTenantSelector: true);
+            forwardTenantSelector: true, excludeFromMcp: true);
         Add("GET", GatewayOwner.Projects, "/authorization/context", "/api/authorization/context",
             "getAuthorizationContext", "Read the caller's current authorization context",
             forwardTenantSelector: true);
