@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Agentweaver.Abstractions;
+using Agentweaver.Policy.Acs;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -590,6 +591,9 @@ internal sealed partial class NativeAcsPolicyStore(
             db, caller, request, scopeDigest, requestDigest, cancellationToken).ConfigureAwait(false);
         var currentHead = await LockPreparationHeadAsync(db, request, cancellationToken).ConfigureAwait(false);
         EnsureExpectedHead(request, currentHead);
+        if (receipt is not null && request.ProviderHostRequest is { } binding)
+            await ValidateProviderHostRequestAsync(db, binding, lockRows: false, cancellationToken)
+                .ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return receipt;
     }
@@ -620,11 +624,17 @@ internal sealed partial class NativeAcsPolicyStore(
                 db, caller, request, scopeDigest, requestDigest, cancellationToken).ConfigureAwait(false);
             var currentHead = await LockPreparationHeadAsync(db, request, cancellationToken).ConfigureAwait(false);
             EnsureExpectedHead(request, currentHead);
+            if (request.ProviderHostRequest is { } binding)
+                await ValidateProviderHostRequestAsync(db, binding, lockRows: true, cancellationToken)
+                    .ConfigureAwait(false);
             if (replay is not null)
             {
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return replay;
             }
+            if (request.ProviderHostRequest is { } newBinding)
+                await ValidatePreservedPolicyAndRequestedDestinationAsync(
+                    db, request, currentHead, newBinding, cancellationToken).ConfigureAwait(false);
 
             var preparationId = Guid.NewGuid();
             var now = timeProvider.GetUtcNow();
@@ -644,9 +654,11 @@ internal sealed partial class NativeAcsPolicyStore(
                     ApprovalState: ProjectGovernanceApprovalState.Pending,
                     PolicyRevision: currentHead?.Revision,
                     PolicyArtifactSha256: request.Artifact.ContentSha256,
-                    SelectedRule: null,
+                    SelectedRule: request.ProviderHostRequest is { } decisionBinding
+                        ? $"{decisionBinding.Host}:{decisionBinding.Port.ToString(CultureInfo.InvariantCulture)}"
+                        : null,
                     InterventionPoint: null,
-                    RequestId: null,
+                    RequestId: request.ProviderHostRequest?.RequestId.ToString("N"),
                     ActionId: null,
                     RunId: null,
                     AgentId: null,
@@ -1977,8 +1989,21 @@ internal sealed partial class NativeAcsPolicyStore(
         }, JsonOptions));
 
     // The request digest binds that slot to the expected revision and request metadata.
-    private static string RequestDigest(NativeAcsPolicyWriteRequest request) =>
-        Hash(JsonSerializer.SerializeToUtf8Bytes(new
+    private static string RequestDigest(NativeAcsPolicyWriteRequest request)
+    {
+        if (request.ProviderHostRequest is not { } binding)
+            return Hash(JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                request.ScopeType,
+                request.ScopeId,
+                request.PolicyId,
+                request.ExpectedRevision,
+                request.Artifact.ContentSha256,
+                request.Reason,
+                request.CorrelationId,
+            }, JsonOptions));
+
+        return Hash(JsonSerializer.SerializeToUtf8Bytes(new
         {
             request.ScopeType,
             request.ScopeId,
@@ -1987,7 +2012,16 @@ internal sealed partial class NativeAcsPolicyStore(
             request.Artifact.ContentSha256,
             request.Reason,
             request.CorrelationId,
+            ProviderHostRequest = new
+            {
+                binding.RequestId,
+                binding.ProviderId,
+                binding.ProviderRevision,
+                binding.Host,
+                binding.Port,
+            },
         }, JsonOptions));
+    }
 
     private static string Hash(byte[] bytes) =>
         Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -2034,6 +2068,246 @@ internal sealed partial class NativeAcsPolicyStore(
             throw ProjectConfigException.Invalid(
                 "native_acs_policy_invalid",
                 "The platform policy scope ID is invalid.");
+
+        if (request.ProviderHostRequest is { } binding)
+        {
+            if (request.ScopeType != NativeAcsPolicyScopeType.Platform ||
+                request.ScopeId != ProjectAuthorizationOwner.PlatformResourceId)
+                throw ProjectConfigException.Invalid(
+                    "native_acs_policy_invalid",
+                    "Provider host request binding is only supported for Platform Policy.");
+            if (binding.RequestId == Guid.Empty ||
+                string.IsNullOrWhiteSpace(binding.ProviderId) ||
+                binding.ProviderId.Length > ModelProviderDraftLimits.ProviderId ||
+                binding.ProviderRevision <= 0 ||
+                PlatformEgressHostValidator.Validate(binding.Host, binding.Port) is not null)
+                throw ProjectConfigException.Invalid(
+                    "native_acs_policy_invalid",
+                    "The provider host request binding is invalid.");
+        }
+    }
+
+    private static async Task ValidateProviderHostRequestAsync(
+        ProjectsConfigDbContext db,
+        NativeAcsPolicyProviderHostRequestBinding binding,
+        bool lockRows,
+        CancellationToken cancellationToken)
+    {
+        var hostRequestQuery = db.ModelProviderHostRequests.AsNoTracking()
+            .Where(item => item.RequestId == binding.RequestId);
+        if (lockRows)
+        {
+            var connection = (NpgsqlConnection)db.Database.GetDbConnection();
+            var transaction = (NpgsqlTransaction)db.Database.CurrentTransaction!.GetDbTransaction();
+            await using var lockCmd = new NpgsqlCommand(
+                """
+                SELECT 1
+                FROM projects_config.model_provider_host_requests
+                WHERE request_id = @request_id
+                FOR SHARE
+                """,
+                connection,
+                transaction);
+            lockCmd.Parameters.AddWithValue("request_id", binding.RequestId);
+            await lockCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var hostRequest = await hostRequestQuery.SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false)
+            ?? throw ProjectConfigException.NotFound("provider_host_request_not_found");
+
+        if (!string.Equals(hostRequest.ProviderId, binding.ProviderId, StringComparison.Ordinal) ||
+            hostRequest.ProviderRevision != binding.ProviderRevision ||
+            !string.Equals(hostRequest.Host, binding.Host, StringComparison.Ordinal) ||
+            hostRequest.Port != binding.Port)
+            throw ProjectConfigException.Invalid(
+                "provider_host_request_mismatch",
+                "The provider host request does not match the saved request.");
+
+        if (hostRequest.DeliveryState != ModelProviderHostRequestDeliveryState.Delivered)
+            throw ProjectConfigException.Conflict(
+                "provider_host_request_not_delivered",
+                "The provider host request has not been delivered to Environment.");
+
+        if (lockRows)
+        {
+            var connection = (NpgsqlConnection)db.Database.GetDbConnection();
+            var transaction = (NpgsqlTransaction)db.Database.CurrentTransaction!.GetDbTransaction();
+            await using var lockHeadCmd = new NpgsqlCommand(
+                """
+                SELECT 1
+                FROM projects_config.model_providers
+                WHERE provider_id = @provider_id
+                FOR SHARE
+                """,
+                connection,
+                transaction);
+            lockHeadCmd.Parameters.AddWithValue("provider_id", hostRequest.ProviderId);
+            await lockHeadCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var providerHead = await db.ModelProviderDrafts.AsNoTracking()
+            .SingleOrDefaultAsync(item => item.ProviderId == hostRequest.ProviderId, cancellationToken)
+            .ConfigureAwait(false);
+        if (providerHead is null ||
+            providerHead.State == ModelProviderDraftState.Disabled ||
+            providerHead.Scope != hostRequest.Scope ||
+            !string.Equals(providerHead.ProjectId, hostRequest.ProjectId, StringComparison.Ordinal) ||
+            providerHead.CurrentRevision != hostRequest.ProviderRevision)
+            throw ProjectConfigException.Conflict(
+                "provider_host_request_stale",
+                "The provider host request is no longer current.");
+
+        if (hostRequest.Scope == ModelProviderBindingScope.Project)
+        {
+            var project = await db.Projects.AsNoTracking()
+                .SingleOrDefaultAsync(item => item.ProjectId == hostRequest.ProjectId, cancellationToken)
+                .ConfigureAwait(false);
+            if (project is null ||
+                project.State != ProjectLifecycleState.Active ||
+                !string.Equals(project.TenantId, hostRequest.TenantId, StringComparison.Ordinal))
+                throw ProjectConfigException.Conflict(
+                    "provider_host_request_stale",
+                    "The provider host request project is no longer active.");
+        }
+    }
+
+    private static async Task ValidatePreservedPolicyAndRequestedDestinationAsync(
+        ProjectsConfigDbContext db,
+        NativeAcsPolicyWriteRequest request,
+        NativeAcsPolicyHeadSnapshot? currentHead,
+        NativeAcsPolicyProviderHostRequestBinding binding,
+        CancellationToken cancellationToken)
+    {
+        if (!TryInspectPlatformNetworkPolicy(request.Artifact, out var proposedNetwork))
+            throw ProjectConfigException.Invalid(
+                "native_acs_policy_invalid",
+                "The Platform Policy artifact must include a valid network policy for provider host approval.");
+
+        var requestedDestination = new PlatformEgressDestination(binding.Host, binding.Port);
+        if (currentHead is null)
+        {
+            var expectedApproved = proposedNetwork.SystemDestinations.Contains(requestedDestination)
+                ? ImmutableArray<PlatformEgressDestination>.Empty
+                : [requestedDestination];
+            if (!proposedNetwork.ApprovedDestinations.SequenceEqual(expectedApproved))
+                throw ProjectConfigException.Invalid(
+                    "provider_host_request_policy_scope_invalid",
+                    "Provider host request approval must include only the requested host and port.");
+            return;
+        }
+
+        var currentRevision = await db.NativeAcsPolicyRevisions.AsNoTracking()
+            .SingleOrDefaultAsync(item =>
+                item.ScopeType == request.ScopeType &&
+                item.ScopeId == request.ScopeId &&
+                item.PolicyId == currentHead.PolicyId &&
+                item.Revision == currentHead.Revision,
+                cancellationToken)
+            .ConfigureAwait(false)
+            ?? throw Corrupt("The current native ACS policy revision is unavailable.");
+        var currentFiles = await db.NativeAcsPolicyArtifactFiles.AsNoTracking()
+            .Where(item =>
+                item.ScopeType == request.ScopeType &&
+                item.ScopeId == request.ScopeId &&
+                item.PolicyId == currentHead.PolicyId &&
+                item.Revision == currentHead.Revision)
+            .ToArrayAsync(cancellationToken)
+            .ConfigureAwait(false);
+        var currentArtifact = ReconstructArtifact(
+            currentRevision,
+            currentFiles,
+            "The current native ACS policy artifact failed its integrity check.");
+
+        if (!currentArtifact.ManifestBytes.AsSpan().SequenceEqual(request.Artifact.ManifestBytes.AsSpan()) ||
+            currentArtifact.Files.Length != request.Artifact.Files.Length)
+            throw ProjectConfigException.Invalid(
+                "provider_host_request_policy_scope_invalid",
+                "Provider host request approval must preserve all other Platform Policy rules.");
+
+        var proposedByPath = request.Artifact.Files.ToDictionary(
+            file => file.RelativePath,
+            file => file,
+            StringComparer.Ordinal);
+        foreach (var currentFile in currentArtifact.Files)
+        {
+            if (!proposedByPath.TryGetValue(currentFile.RelativePath, out var proposedFile))
+                throw ProjectConfigException.Invalid(
+                    "provider_host_request_policy_scope_invalid",
+                    "Provider host request approval must preserve all other Platform Policy rules.");
+            if (!string.Equals(
+                    currentFile.RelativePath,
+                    "policy/data.json",
+                    StringComparison.Ordinal) &&
+                !currentFile.Bytes.AsSpan().SequenceEqual(proposedFile.Bytes.AsSpan()))
+                throw ProjectConfigException.Invalid(
+                    "provider_host_request_policy_scope_invalid",
+                    "Provider host request approval must preserve all other Platform Policy rules.");
+        }
+
+        if (!TryInspectPlatformNetworkPolicy(currentArtifact, out var currentNetwork))
+            throw Corrupt("The current native ACS policy network rules could not be read.");
+
+        if (proposedNetwork.Mode != currentNetwork.Mode ||
+            !string.Equals(proposedNetwork.CatalogRevision, currentNetwork.CatalogRevision, StringComparison.Ordinal) ||
+            !proposedNetwork.SystemDestinations.SequenceEqual(currentNetwork.SystemDestinations))
+            throw ProjectConfigException.Invalid(
+                "provider_host_request_policy_scope_invalid",
+                "Provider host request approval must preserve the existing Platform Policy network mode and system catalog.");
+
+        var expected = currentNetwork.SystemDestinations.Contains(requestedDestination) ||
+            currentNetwork.ApprovedDestinations.Contains(requestedDestination)
+            ? currentNetwork.ApprovedDestinations
+            : currentNetwork.ApprovedDestinations.Add(requestedDestination)
+                .OrderBy(destination => destination.Host, StringComparer.Ordinal)
+                .ThenBy(destination => destination.Port)
+                .ToImmutableArray();
+
+        if (!proposedNetwork.ApprovedDestinations.SequenceEqual(expected))
+            throw ProjectConfigException.Invalid(
+                "provider_host_request_policy_scope_invalid",
+                "Provider host request approval must preserve existing network rules and add only the requested host and port.");
+    }
+
+    private static bool TryInspectPlatformNetworkPolicy(
+        NativeAcsArtifact artifact,
+        out NativeAcsFiniteNetworkPolicy networkPolicy)
+    {
+        if (NativeAcsUnifiedPolicyProfile.IsCandidate(artifact))
+        {
+            var inspection = NativeAcsUnifiedPolicyProfile.Inspect(artifact);
+            if (inspection.IsValid && inspection.NetworkPolicy is not null)
+            {
+                networkPolicy = inspection.NetworkPolicy;
+                return true;
+            }
+            networkPolicy = null!;
+            return false;
+        }
+
+        if (NativeAcsComposableDomainsProfile.IsCandidate(artifact))
+        {
+            var inspection = NativeAcsComposableDomainsProfile.Inspect(artifact);
+            if (inspection.IsValid && inspection.NetworkPolicy is not null)
+            {
+                networkPolicy = inspection.NetworkPolicy;
+                return true;
+            }
+            networkPolicy = null!;
+            return false;
+        }
+
+        if (NativeAcsFiniteNetworkProfile.IsCandidate(artifact))
+        {
+            var result = NativeAcsFiniteNetworkProfile.Validate(artifact);
+            if (result.IsValid && result.Policy is not null)
+            {
+                networkPolicy = result.Policy;
+                return true;
+            }
+        }
+
+        networkPolicy = null!;
+        return false;
     }
 
     private static void ValidateArtifact(NativeAcsArtifact artifact)
