@@ -33,7 +33,7 @@ public sealed partial class ProjectsConfigPostgresTests
             ProjectAuthorizationOwner.PlatformResourceId,
             ProjectAuthorityRole.PlatformAdmin);
         var draftService = new ModelProviderDraftService(db, TimeProvider.System);
-        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         var providerId = "removal-provider-" + suffix;
         await draftService.SaveAsync(
             caller, ModelProviderBindingScope.Platform, null, providerId,
@@ -109,7 +109,7 @@ public sealed partial class ProjectsConfigPostgresTests
             ProjectAuthorizationOwner.PlatformResourceId,
             ProjectAuthorityRole.PlatformAdmin);
         var draftService = new ModelProviderDraftService(db, TimeProvider.System);
-        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         var providerA = "removal-a-" + suffix;
         var providerB = "removal-b-" + suffix;
         foreach (var provider in new[] { providerA, providerB })
@@ -149,7 +149,7 @@ public sealed partial class ProjectsConfigPostgresTests
             ProjectAuthorizationOwner.PlatformResourceId,
             ProjectAuthorityRole.PlatformAdmin);
         var draftService = new ModelProviderDraftService(db, TimeProvider.System);
-        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         var operationId = Guid.NewGuid();
         var providerId = "removal-reserve-" + suffix;
         await draftService.SaveAsync(
@@ -191,7 +191,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 Guid.NewGuid(), 0, "Pending provider", "openai",
                 "https://api.openai.com/v1", "gpt-5"),
             CancellationToken.None);
-        var removals = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removals = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         await removals.RemoveAsync(
             caller, ModelProviderBindingScope.Platform, null, providerId,
             new(Guid.NewGuid(), 1), CancellationToken.None);
@@ -257,7 +257,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Contains(pinnedRun.ModelSelections,
                 item => item.Selection.Reference == providerId);
 
-            var removal = await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
+            var removal = await new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck).RemoveAsync(
                 caller, ModelProviderBindingScope.Platform, null, providerId,
                 new(Guid.NewGuid(), provider.ProviderRevision), CancellationToken.None);
             var after = await service.GetPlatformRuntimeDefaultsAsync(caller, CancellationToken.None);
@@ -312,7 +312,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 Guid.NewGuid(), 0, "Bound provider", "openai",
                 "https://api.openai.com/v1", "gpt-5"),
             CancellationToken.None);
-        var removals = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removals = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         var request = new RemoveModelProviderRequest(Guid.NewGuid(), 1);
 
         var removeForbidden = await Assert.ThrowsAsync<ProjectConfigException>(() =>
@@ -363,7 +363,7 @@ public sealed partial class ProjectsConfigPostgresTests
 
         var existingOp = Guid.NewGuid();
         var existingRequest = new RemoveModelProviderRequest(existingOp, 1);
-        await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
+        await new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck).RemoveAsync(
             caller, ModelProviderBindingScope.Platform, null, providerId,
             existingRequest, CancellationToken.None);
 
@@ -479,7 +479,7 @@ public sealed partial class ProjectsConfigPostgresTests
         var firstPreflight = await pubService.PreflightAsync(preflightRequest, CancellationToken.None);
         Assert.NotEqual(Guid.Empty, firstPreflight.PreflightId);
 
-        await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
+        await new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck).RemoveAsync(
             caller, ModelProviderBindingScope.Platform, null, providerId,
             new(Guid.NewGuid(), 1), CancellationToken.None);
 
@@ -501,7 +501,7 @@ public sealed partial class ProjectsConfigPostgresTests
     public async Task FinalizeRejectsUnknownReceiptOutcomeBeforeDatabaseCall()
     {
         await using var db = CreateDbContext();
-        var service = new ModelProviderRemovalService(db, TimeProvider.System);
+        var service = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         var receipt = new ModelProviderRemovalReceipt(
             Guid.NewGuid(),
             ModelProviderBindingScope.Platform,
@@ -571,7 +571,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 CancellationToken.None);
 
         var removalOpId = Guid.NewGuid();
-        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         await removalService.RemoveAsync(
             platformAdmin, ModelProviderBindingScope.Project, project.ProjectId, providerId,
             new(removalOpId, 1), CancellationToken.None);
@@ -698,7 +698,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 .SetProperty(item => item.Revision, item => item.Revision + 1));
 
         var removalOperationId = Guid.NewGuid();
-        var removals = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removals = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         await removals.RemoveAsync(
             remover, ModelProviderBindingScope.Project, project.ProjectId, providerId,
             new(removalOperationId, 2), CancellationToken.None);
@@ -759,7 +759,7 @@ public sealed partial class ProjectsConfigPostgresTests
         {
             await runtimeDb.Database.ExecuteSqlRawAsync(
                 """SET ROLE "agentweaver-id-projects-config";""");
-            var runtimeRemovals = new ModelProviderRemovalService(runtimeDb, TimeProvider.System);
+            var runtimeRemovals = new ModelProviderRemovalService(runtimeDb, TimeProvider.System, ClearLegacyCheck);
             var accepted = await runtimeRemovals.RemoveAsync(
                 boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
                 request, CancellationToken.None);
@@ -845,7 +845,7 @@ public sealed partial class ProjectsConfigPostgresTests
             CancellationToken.None);
 
         var removalOpId = Guid.NewGuid();
-        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         await removalService.RemoveAsync(
             caller, ModelProviderBindingScope.Platform, null, providerId,
             new(removalOpId, 1), CancellationToken.None);
@@ -962,7 +962,7 @@ public sealed partial class ProjectsConfigPostgresTests
             CancellationToken.None);
 
         var existingOp = Guid.NewGuid();
-        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         await removalService.RemoveAsync(
             boundOwner, ModelProviderBindingScope.Project, project.ProjectId, providerId,
             new(existingOp, 1), CancellationToken.None);
@@ -1064,7 +1064,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 "https://api.openai.com/v1", "gpt-5"),
             CancellationToken.None);
 
-        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         var replayOp = Guid.NewGuid();
         var replayRequest = new RemoveModelProviderRequest(replayOp, 1);
         await removalService.RemoveAsync(
@@ -1132,7 +1132,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 "https://api.openai.com/v1", "gpt-5"),
             CancellationToken.None);
         var operationId = Guid.NewGuid();
-        await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
+        await new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck).RemoveAsync(
             caller, ModelProviderBindingScope.Platform, null, providerId,
             new(operationId, 1), CancellationToken.None);
         var removal = await db.ModelProviderRemovals.AsNoTracking()
@@ -1295,7 +1295,7 @@ public sealed partial class ProjectsConfigPostgresTests
             CancellationToken.None);
 
         var removalOpId = Guid.NewGuid();
-        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
         await removalService.RemoveAsync(
             caller, ModelProviderBindingScope.Platform, null, providerId,
             new(removalOpId, 1), CancellationToken.None);
@@ -1325,5 +1325,118 @@ public sealed partial class ProjectsConfigPostgresTests
             CancellationToken.None);
         Assert.Equal("cancelled", drained.Outcome);
         Assert.Equal(tenantId, drained.ResolvedTenant);
+    }
+
+    [Fact]
+    public async Task RemoveAsyncRejectsUnresolvedLegacyDisableClaimBeforeFencingAndFailsClosedWhenBrokerUnavailable()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "legacy-precheck-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "legacy-precheck-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var otherCaller = await SeedCallerAsync(
+            db, authority, "legacy-precheck-other-" + suffix, "other-tenant-" + suffix,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Tenant,
+            "other-tenant-" + suffix,
+            ProjectAuthorityRole.TenantAdmin);
+
+        var providerId = "legacy-precheck-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Legacy precheck provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var brokerCalls = 0;
+        var countingUnresolved = new DelegateLegacyCheckClient((_, _, _, _) =>
+        {
+            brokerCalls++;
+            return Task.FromResult(true);
+        });
+        var removalServiceWithLegacy = new ModelProviderRemovalService(db, TimeProvider.System, countingUnresolved);
+
+        // Unauthorized caller is rejected before Broker is called.
+        await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            removalServiceWithLegacy.RemoveAsync(
+                otherCaller, ModelProviderBindingScope.Platform, null, providerId,
+                new(Guid.NewGuid(), 1), CancellationToken.None));
+        Assert.Equal(0, brokerCalls);
+
+        // Missing provider or wrong revision is rejected before Broker is called.
+        var missing = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalServiceWithLegacy.RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, "missing-" + suffix,
+                new(Guid.NewGuid(), 1), CancellationToken.None));
+        Assert.Equal(404, missing.StatusCode);
+        Assert.Equal(0, brokerCalls);
+
+        var wrongRevision = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalServiceWithLegacy.RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                new(Guid.NewGuid(), 99), CancellationToken.None));
+        Assert.Equal(409, wrongRevision.StatusCode);
+        Assert.Equal(0, brokerCalls);
+
+        // Unresolved legacy DisablePending claim rejects with 409 and leaves provider unfenced and unqueued.
+        var rejected = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            removalServiceWithLegacy.RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                new(Guid.NewGuid(), 1), CancellationToken.None));
+        Assert.Equal(409, rejected.StatusCode);
+        Assert.Equal("model_provider_draft_conflict", rejected.Code);
+        Assert.Equal(1, brokerCalls);
+
+        var headAfterReject = await db.ModelProviderDrafts.AsNoTracking()
+            .SingleAsync(item => item.ProviderId == providerId);
+        Assert.Equal(0, headAfterReject.RemovalFence);
+        Assert.Equal(ModelProviderDraftState.Draft, headAfterReject.State);
+        Assert.Equal(1, headAfterReject.CurrentRevision);
+        Assert.False(await db.ModelProviderRemovals.AsNoTracking()
+            .AnyAsync(item => item.ProviderId == providerId));
+
+        // Unavailable Broker fails closed with 503 and leaves provider unfenced and unqueued.
+        var unavailableService = new ModelProviderRemovalService(db, TimeProvider.System);
+        var unavailable = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+            unavailableService.RemoveAsync(
+                caller, ModelProviderBindingScope.Platform, null, providerId,
+                new(Guid.NewGuid(), 1), CancellationToken.None));
+        Assert.Equal(503, unavailable.StatusCode);
+        Assert.Equal("provider_removal_unavailable", unavailable.Code);
+        Assert.False(await db.ModelProviderRemovals.AsNoTracking()
+            .AnyAsync(item => item.ProviderId == providerId));
+
+        // Once clear, removal is accepted and an exact retry succeeds even if Broker is later unavailable.
+        var acceptedOpId = Guid.NewGuid();
+        var clearService = new ModelProviderRemovalService(db, TimeProvider.System, ClearLegacyCheck);
+        var accepted = await clearService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new(acceptedOpId, 1), CancellationToken.None);
+        Assert.Equal("pending", accepted.Status);
+
+        var replayDuringOutage = await unavailableService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new(acceptedOpId, 1), CancellationToken.None);
+        Assert.Equal("pending", replayDuringOutage.Status);
+    }
+
+    private static readonly IModelProviderRemovalLegacyCheckClient ClearLegacyCheck =
+        new DelegateLegacyCheckClient((_, _, _, _) => Task.FromResult(false));
+
+    private sealed class DelegateLegacyCheckClient(
+        Func<ModelProviderBindingScope, string?, string, CancellationToken, Task<bool>> check)
+        : IModelProviderRemovalLegacyCheckClient
+    {
+        public Task<bool> HasUnresolvedLegacyDisableClaimAsync(
+            ModelProviderBindingScope scope, string? projectId, string providerId, CancellationToken cancellationToken) =>
+            check(scope, projectId, providerId, cancellationToken);
     }
 }
