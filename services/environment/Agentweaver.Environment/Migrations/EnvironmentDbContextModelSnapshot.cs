@@ -95,6 +95,32 @@ namespace Agentweaver.Environment.Migrations
                         });
                 });
 
+            modelBuilder.Entity("Agentweaver.Environment.EnvironmentEgressIngestionCursorRow", b =>
+                {
+                    b.Property<string>("SourceId")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)")
+                        .HasColumnName("source_id");
+
+                    b.Property<string>("RecordId")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("record_id");
+
+                    b.Property<DateTimeOffset>("TimeGenerated")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("time_generated");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("SourceId");
+
+                    b.ToTable("sandbox_egress_ingestion_cursors", "environment");
+                });
+
             modelBuilder.Entity("Agentweaver.Environment.EnvironmentLifecycleOperationRow", b =>
                 {
                     b.Property<Guid>("OperationId")

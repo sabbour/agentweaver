@@ -219,6 +219,13 @@ DNS flows from pods in namespace `agentweaver` with
 `agentweaver.io/workload=agenthost`. `allowed` records dropped and forwarded
 flows; `denied` records dropped flows. The collector adds source labels,
 destination addresses, and DNS names to the aggregation fields.
+The deploy sets
+`Environment__EgressAudit__ContainerNetworkLogs__ClusterResourceId` to the
+selected AKS resource. It sets
+`Environment__EgressAudit__ContainerNetworkLogs__Enabled` to `true` for
+`allowed` and `denied`, and to `false` for `off`. Environment queries that
+resource with its existing workload identity and atomically stores source
+flows and the durable cursor in PostgreSQL.
 
 When audit is on, the smoke pod gets a synthetic
 `agentweaver.dev/sandbox-owner` label and attempts a connection to

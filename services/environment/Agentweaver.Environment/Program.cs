@@ -131,6 +131,10 @@ var platformPolicyTopology = PlatformPolicyPeerComposition.Configure(
     new CiliumPlatformEgressOptions(ciliumOptions.Namespace, false, []));
 var azureFilesOptions = ReadAzureFilesOptions(builder.Configuration);
 var sandboxOptions = ReadSandboxOptions(builder.Configuration);
+var configuredEgressAuditOptions = EnvironmentEgressIngestionOptions.Read(builder.Configuration);
+var egressAuditOptions = platformPolicyTopology is null
+    ? configuredEgressAuditOptions
+    : configuredEgressAuditOptions with { Enabled = false };
 
 builder.Services.AddSingleton<TokenCredential>(_ =>
     EnvironmentPostgresDataSource.CreateCredential(runtime));
@@ -151,6 +155,15 @@ builder.Services.AddScoped<IEnvironmentLifecycleStore, EnvironmentLifecycleStore
 builder.Services.AddScoped<IEnvironmentProviderLifecycleReportStore, EnvironmentProviderLifecycleReportStore>();
 builder.Services.AddScoped<ISandboxLeaseStore, EnvironmentSandboxLeaseStore>();
 builder.Services.AddScoped<IEnvironmentEgressAuditStore, EnvironmentEgressAuditStore>();
+builder.Services.AddScoped<IEnvironmentEgressAuditImporterStore>(services =>
+    (IEnvironmentEgressAuditImporterStore)services.GetRequiredService<IEnvironmentEgressAuditStore>());
+builder.Services.AddSingleton(egressAuditOptions);
+builder.Services.AddSingleton<IContainerNetworkLogSource>(services =>
+    new AzureContainerNetworkLogSource(
+        services.GetRequiredService<TokenCredential>(),
+        services.GetRequiredService<EnvironmentEgressIngestionOptions>(),
+        services.GetRequiredService<TimeProvider>()));
+builder.Services.AddHostedService<EnvironmentEgressAuditImporter>();
 builder.Services.AddScoped<
     IEnvironmentRuntimeBootstrapProfileReplacementStore,
     EnvironmentRuntimeBootstrapProfileReplacementStore>();

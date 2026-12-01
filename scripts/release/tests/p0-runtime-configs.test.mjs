@@ -318,6 +318,10 @@ test('P0 service addresses and source-backed provider defaults are exact', () =>
   assert.equal(env.Environment__Sandbox__AgentSandbox__WorkspaceStorageProviderId, 'azure-files-csi');
   assert.equal(env.Environment__Sandbox__AgentSandbox__RuntimeClassName, 'kata-vm-isolation');
   assert.equal(env.Environment__Sandbox__AgentSandbox__ExpectedRuntimeHandler, 'kata');
+  assert.equal(env.Environment__EgressAudit__ContainerNetworkLogs__Enabled, 'false');
+  assert.equal(env.Environment__EgressAudit__ContainerNetworkLogs__ClusterResourceId,
+    '/subscriptions/90ab3701-83f0-4ba1-a90a-f2e68683adab/resourceGroups/agentweaver/' +
+      'providers/Microsoft.ContainerService/managedClusters/agentweaver-aks');
   assert.equal(env.Environment__Sandbox__AgentSandbox__CpuRequest, '1');
   assert.equal(env.Environment__Sandbox__AgentSandbox__MemoryRequest, '2Gi');
   assert.match(readFileSync(path.join(root, 'deploy', 'k8s', 'base', 'limitrange.yaml'), 'utf8')

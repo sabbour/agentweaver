@@ -41,11 +41,24 @@ and existing AKS installs default to `allowed`; explicit `off` and `denied`
 modes remain available. See the
 [deployment settings](https://github.com/sabbour/agentweaver/blob/v1/deploy/k8s/README.md#agenthost-egress-audit).
 
-Importing those logs into Environment is proposed. A future ingestion worker
-must set the flow's `WorkloadRef` from the `agentweaver.dev/sandbox-owner` label
-and advance its durable source cursor only after Environment commits the flow.
+The Environment background importer queries the AKS resource with the supported
+Azure Monitor Logs client and the existing workload identity. It reads the
+confirmed `TimeGenerated`, `UUID`, `TrafficDirection`, `Verdict`,
+`EgressFlowCount`, `IP`, `Layer4`, and `AdditionalFlowData` fields. The importer
+sets `WorkloadRef` from the collector's `source.labels` entry. A destination
+name is optional, so an address-only Kata record remains valid.
+
+The durable cursor stores `TimeGenerated` and `UUID`. Each PostgreSQL
+transaction inserts the complete flow batch and advances that cursor together.
+A failed query, parse, flow insert, or cursor update leaves the previous cursor
+in place. The next pass reads the same data again, and the existing stable flow
+ID removes duplicate records. The reader includes a 24-hour replay window for
+late Log Analytics ingestion. Unknown and missing owner fingerprints stay
+unattributed and do not appear in run results.
+
 The current [run egress read](#read-stored-run-egress) returns stored attributed
-flows with `coverage: "Unavailable"`, even when the collector is enabled.
+flows with `coverage: "Unavailable"`. Collector and importer configuration do
+not prove that a particular deployment has ingested live flow records.
 
 ## Platform egress snapshot compiler
 

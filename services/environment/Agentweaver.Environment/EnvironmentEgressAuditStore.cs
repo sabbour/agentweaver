@@ -32,6 +32,19 @@ public interface IEnvironmentEgressAuditStore
         CancellationToken cancellationToken);
 }
 
+public interface IEnvironmentEgressAuditImporterStore
+{
+    Task<EnvironmentEgressIngestionCursor?> ReadIngestionCursorAsync(
+        string sourceId,
+        CancellationToken cancellationToken);
+
+    Task ImportBatchAsync(
+        string sourceId,
+        EnvironmentEgressIngestionCursor? expectedCursor,
+        ContainerNetworkLogBatch batch,
+        CancellationToken cancellationToken);
+}
+
 public sealed class EnvironmentEgressAuditConflictException(string message) : InvalidOperationException(message);
 
 public sealed class EnvironmentEgressQueryException(string code, string message) : ArgumentException(message)
@@ -39,7 +52,9 @@ public sealed class EnvironmentEgressQueryException(string code, string message)
     public string Code { get; } = code;
 }
 
-public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) : IEnvironmentEgressAuditStore
+public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) :
+    IEnvironmentEgressAuditStore,
+    IEnvironmentEgressAuditImporterStore
 {
     private const int CursorVersion = 1;
     private const string CursorOrder = "firstSeen-desc,flowId-desc";
@@ -122,11 +137,24 @@ public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) : I
             LastSeen = flow.LastSeen.ToUniversalTime()
         };
         ValidateFlow(flow);
-        var flowId = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(flow)))
-            .ToLowerInvariant();
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var result = await AppendFlowInTransactionAsync(connection, transaction, flow, cancellationToken)
+            .ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return result;
+    }
 
+    private static async Task<EnvironmentEgressAuditWriteResult> AppendFlowInTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        EgressFlowObservation flow,
+        CancellationToken cancellationToken,
+        string? importedFlowId = null)
+    {
+        var flowId = importedFlowId ??
+            Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(flow)))
+                .ToLowerInvariant();
         await using (var flowLock = new NpgsqlCommand(
             "SELECT pg_advisory_xact_lock(hashtextextended(@flow_id, 0))",
             connection,
@@ -162,10 +190,7 @@ public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) : I
         }
 
         if (existingFlow)
-        {
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return new(flowId, attributed);
-        }
 
         if (flow.WorkloadRef is not null)
         {
@@ -210,9 +235,147 @@ public sealed class EnvironmentEgressAuditStore(NpgsqlDataSource dataSource) : I
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return new(flowId, attributed);
     }
+
+    public async Task<EnvironmentEgressIngestionCursor?> ReadIngestionCursorAsync(
+        string sourceId,
+        CancellationToken cancellationToken)
+    {
+        ValidateSourceId(sourceId);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT time_generated, record_id
+            FROM environment.sandbox_egress_ingestion_cursors
+            WHERE source_id = @source_id
+            """,
+            connection);
+        command.Parameters.AddWithValue("source_id", sourceId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? new(
+                reader.GetFieldValue<DateTimeOffset>(0).ToUniversalTime(),
+                reader.GetString(1))
+            : null;
+    }
+
+    public async Task ImportBatchAsync(
+        string sourceId,
+        EnvironmentEgressIngestionCursor? expectedCursor,
+        ContainerNetworkLogBatch batch,
+        CancellationToken cancellationToken)
+    {
+        ValidateSourceId(sourceId);
+        ArgumentNullException.ThrowIfNull(batch);
+        if (batch.Flows.Count == 0)
+            throw new ArgumentException("The ingestion batch must contain at least one flow.", nameof(batch));
+        if (batch.Cursor.TimeGenerated == default ||
+            string.IsNullOrWhiteSpace(batch.Cursor.RecordId) ||
+            batch.Cursor.RecordId.Length > 512 ||
+            batch.Cursor.RecordId.Any(char.IsControl))
+            throw new ArgumentException("The ingestion cursor is invalid.", nameof(batch));
+        if (expectedCursor is not null &&
+            (batch.Cursor.TimeGenerated < expectedCursor.TimeGenerated ||
+             batch.Cursor.TimeGenerated == expectedCursor.TimeGenerated &&
+             string.CompareOrdinal(batch.Cursor.RecordId, expectedCursor.RecordId) < 0))
+            throw new ArgumentException("The ingestion cursor cannot move backward.", nameof(batch));
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using (var sourceLock = new NpgsqlCommand(
+            "SELECT pg_advisory_xact_lock(hashtextextended(@source_id, 0))",
+            connection,
+            transaction))
+        {
+            sourceLock.Parameters.AddWithValue("source_id", sourceId);
+            await sourceLock.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await using (var current = new NpgsqlCommand(
+            """
+            SELECT time_generated, record_id
+            FROM environment.sandbox_egress_ingestion_cursors
+            WHERE source_id = @source_id
+            FOR UPDATE
+            """,
+            connection,
+            transaction))
+        {
+            current.Parameters.AddWithValue("source_id", sourceId);
+            await using var reader = await current.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            var found = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            var actual = found
+                ? new EnvironmentEgressIngestionCursor(
+                    reader.GetFieldValue<DateTimeOffset>(0).ToUniversalTime(),
+                    reader.GetString(1))
+                : null;
+            if (actual != expectedCursor)
+                throw new EnvironmentEgressAuditConflictException(
+                    "The ContainerNetworkLogs source cursor changed during ingestion.");
+        }
+
+        foreach (var item in batch.Flows)
+        {
+            if (item.Cursor.TimeGenerated == default ||
+                string.IsNullOrWhiteSpace(item.Cursor.RecordId) ||
+                item.Cursor.RecordId.Length > 512 ||
+                item.Cursor.RecordId.Any(char.IsControl))
+                throw new ArgumentException("The source flow cursor is invalid.", nameof(batch));
+            var normalized = item.Flow with
+            {
+                FirstSeen = item.Flow.FirstSeen.ToUniversalTime(),
+                LastSeen = item.Flow.LastSeen.ToUniversalTime()
+            };
+            ValidateFlow(normalized);
+            var importedFlowId = ComputeImportedFlowId(sourceId, item.Cursor);
+            await AppendFlowInTransactionAsync(
+                    connection, transaction, normalized, cancellationToken, importedFlowId)
+                .ConfigureAwait(false);
+        }
+
+        await using (var advance = new NpgsqlCommand(
+            """
+            INSERT INTO environment.sandbox_egress_ingestion_cursors
+                (source_id, time_generated, record_id, updated_at)
+            VALUES
+                (@source_id, @time_generated, @record_id, CURRENT_TIMESTAMP)
+            ON CONFLICT (source_id) DO UPDATE
+            SET time_generated = EXCLUDED.time_generated,
+                record_id = EXCLUDED.record_id,
+                updated_at = EXCLUDED.updated_at
+            """,
+            connection,
+            transaction))
+        {
+            advance.Parameters.AddWithValue("source_id", sourceId);
+            advance.Parameters.AddWithValue(
+                "time_generated",
+                batch.Cursor.TimeGenerated.ToUniversalTime());
+            advance.Parameters.AddWithValue("record_id", batch.Cursor.RecordId);
+            await advance.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void ValidateSourceId(string sourceId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceId) || sourceId.Length > 1024 ||
+            sourceId.Any(char.IsControl))
+            throw new ArgumentException("The egress ingestion source identifier is invalid.", nameof(sourceId));
+    }
+
+    private static string ComputeImportedFlowId(
+        string sourceId,
+        EnvironmentEgressIngestionCursor cursor) =>
+        Convert.ToHexString(SHA256.HashData(
+                JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    SourceId = sourceId,
+                    cursor.TimeGenerated,
+                    cursor.RecordId
+                })))
+            .ToLowerInvariant();
 
     private static void ValidateFlow(EgressFlowObservation flow)
     {

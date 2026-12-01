@@ -4672,6 +4672,14 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
       call.args[0] === 'create' && parse(call.options.input).kind === 'ContainerNetworkLog'));
 
     const allowedCalls = await run('allowed');
+    const enabledEnvironment = allowedCalls
+      .filter(call => call.args[0] === 'create' && parse(call.options.input).metadata?.name ===
+        'environment-runtime-config')
+      .map(call => parse(call.options.input))
+      .at(-1);
+    assert.equal(
+      enabledEnvironment.data.Environment__EgressAudit__ContainerNetworkLogs__Enabled,
+      'true');
     const allowed = allowedCalls.find(call => call.args[0] === 'create' &&
       parse(call.options.input).kind === 'ContainerNetworkLog');
     const allowedCollector = parse(allowed.options.input);
@@ -4717,7 +4725,6 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     assert.ok(offCalls.some(call => call.args[0] === 'delete' &&
       call.args[1] === 'containernetworklogs.acn.azure.com' &&
       call.args[2] === 'agentweaver-agenthost-egress'));
-
     const unownedOffCalls = await run('off', { networkLogResource: {
       ...ownedCollector, metadata: { name: ownedCollector.metadata.name, labels: {} },
     } });

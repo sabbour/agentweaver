@@ -41,6 +41,14 @@ internal sealed class EnvironmentUnattributedEgressFlowRow
     public DateTimeOffset RecordedAt { get; set; }
 }
 
+internal sealed class EnvironmentEgressIngestionCursorRow
+{
+    public string SourceId { get; set; } = "";
+    public DateTimeOffset TimeGenerated { get; set; }
+    public string RecordId { get; set; } = "";
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
 internal static class EnvironmentEgressAuditModel
 {
     public static void Configure(ModelBuilder modelBuilder)
@@ -132,6 +140,16 @@ internal static class EnvironmentEgressAuditModel
             entity.Property(row => row.RecordedAt).HasColumnName("recorded_at")
                 .HasDefaultValueSql("CURRENT_TIMESTAMP");
             entity.HasIndex(row => row.FirstSeen);
+        });
+
+        modelBuilder.Entity<EnvironmentEgressIngestionCursorRow>(entity =>
+        {
+            entity.ToTable("sandbox_egress_ingestion_cursors");
+            entity.HasKey(row => row.SourceId);
+            entity.Property(row => row.SourceId).HasColumnName("source_id").HasMaxLength(1024);
+            entity.Property(row => row.TimeGenerated).HasColumnName("time_generated");
+            entity.Property(row => row.RecordId).HasColumnName("record_id").HasMaxLength(512);
+            entity.Property(row => row.UpdatedAt).HasColumnName("updated_at");
         });
     }
 }

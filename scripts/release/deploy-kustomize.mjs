@@ -699,6 +699,17 @@ function agentHostEgressCollector(auditMode) {
   };
 }
 
+function stampEnvironmentEgressAudit(resources, auditMode) {
+  const runtime = resources.find(resource =>
+    resource.kind === 'ConfigMap' && resource.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
+  const enabled = 'Environment__EgressAudit__ContainerNetworkLogs__Enabled';
+  const resourceId = 'Environment__EgressAudit__ContainerNetworkLogs__ClusterResourceId';
+  if (!runtime?.data?.[resourceId]) {
+    fail(`ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} must name the AgentHost egress audit cluster.`);
+  }
+  runtime.data[enabled] = auditMode === 'off' ? 'false' : 'true';
+}
+
 async function reconcileAgentHostEgressCollector(exec, context, root, auditMode, log,
   deleteCollector = deleteContainerNetworkLog) {
   const resources = must(exec, 'kubectl', ['api-resources', '--api-group=acn.azure.com', '--output=name',
@@ -2737,6 +2748,7 @@ export async function deployKustomize(options, overrides = {}) {
       fail('Kustomize must render exactly the nine named v1 Deployments.');
     }
     if (!agentHostTuple) fail('No validated AgentHost image tuple is available for the runtime ConfigMaps.');
+    stampEnvironmentEgressAudit(resources, auditMode);
     if (modelBindings) {
       const merged = applyModelBindingsOverlay(resources, modelBindings);
       log(`Added environment model binding(s) ${merged.references.join(', ')} at revision ${merged.revision}.`);

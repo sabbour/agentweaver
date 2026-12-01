@@ -28,6 +28,8 @@ public sealed class EnvironmentDbContext(DbContextOptions<EnvironmentDbContext> 
         Set<EnvironmentAttributedEgressFlowRow>();
     internal DbSet<EnvironmentUnattributedEgressFlowRow> UnattributedEgressFlows =>
         Set<EnvironmentUnattributedEgressFlowRow>();
+    internal DbSet<EnvironmentEgressIngestionCursorRow> EgressIngestionCursors =>
+        Set<EnvironmentEgressIngestionCursorRow>();
     internal DbSet<RemoteMcpConnectionRow> RemoteMcpConnections => Set<RemoteMcpConnectionRow>();
     internal DbSet<RemoteMcpConnectionConfigurationRow> RemoteMcpConnectionConfigurations =>
         Set<RemoteMcpConnectionConfigurationRow>();

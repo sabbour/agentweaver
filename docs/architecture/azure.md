@@ -221,7 +221,7 @@ skipped, 13 Events versions, and 17 Environment versions. Roll out compatible
 Events & Sessions runtime and migration catalog versions together. The initializer
 compares that catalog with each migrator's compiled version list. The reviewed
 offline plan hash is
-`d90a15dc483c63029ba7da136aa9a239fd21e001dba9f537a19e69d116d5686b`.
+`618af4d4515b6fbd807f88aeeaa581a9ecdfc70f35c7d93955f1385ffdb96636`.
 It contains 165 tables, 14 row-lock columns, and 73 exact function signatures.
 The Projects & Config plan grants `SELECT, INSERT` and column-scoped
 `UPDATE (sequence, fence_generation, head_hash, updated_at)` on
@@ -367,7 +367,9 @@ The base NetworkPolicy denies traffic by default. The Foundation Probe overlay g
 The `ContainerNetworkLog` source selects AgentHost pods. Its `source.labels`
 aggregation field has a cluster-wide cardinality and cost effect. The
 Environment identity receives `Log Analytics Reader` at the workspace scope;
-the source does not grant it access to other workspaces.
+the source does not grant it access to other workspaces. Environment uses that
+identity to query the selected AKS resource and atomically store flow batches
+with a durable source cursor.
 
 The base Cilium policies allow internal owner calls by exact service DNS name on
 the service HTTPS port. The shared Broker-issuer policy also allows its selected
