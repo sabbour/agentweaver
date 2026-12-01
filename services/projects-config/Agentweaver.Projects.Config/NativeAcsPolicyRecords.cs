@@ -18,7 +18,8 @@ public sealed record NativeAcsPolicyWriteRequest(
     string IdempotencyKey,
     string Reason,
     string CorrelationId,
-    NativeAcsPolicyProviderHostRequestBinding? ProviderHostRequest = null);
+    NativeAcsPolicyProviderHostRequestBinding? ProviderHostRequest = null,
+    Guid? PreparationId = null);
 
 public sealed record NativeAcsPolicyWriteReceipt(
     NativeAcsPolicyScopeType ScopeType,

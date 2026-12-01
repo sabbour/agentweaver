@@ -23,6 +23,7 @@ internal sealed partial class NativeAcsPolicyStore(
     private const string PolicyRevisionEventType = "native_acs.policy_revision_committed.v1";
     private const string PlatformPolicyPreparationResourceType = "platform_policy";
     private const string PlatformPolicyPreparationDecisionType = "platform.policy.preparation.v1";
+    private const string PlatformPolicyCommitDecisionType = "platform.policy.commit.v1";
     private const int MaximumPolicySourceResponseBytes = 5_242_880;
     // A valid 1 MiB artifact with 3-digit byte arrays and PostgreSQL jsonb::text spacing can reach ~5.35 MB.
     private const int MaximumPreparationStorageJsonBytes = 5_500_000;
@@ -261,13 +262,15 @@ internal sealed partial class NativeAcsPolicyStore(
         if (request.ScopeType != NativeAcsPolicyScopeType.Platform ||
             request.ScopeId != ProjectAuthorizationOwner.PlatformResourceId ||
             preparationId == Guid.Empty ||
-            registryRevision <= 0)
+            registryRevision <= 0 ||
+            (request.PreparationId is { } selectedPreparationId && selectedPreparationId != preparationId))
             throw ProjectConfigException.Invalid("native_acs_policy_invalid", "The guarded Platform Policy write parameters are invalid.");
 
-        ValidateRequest(request);
-        var roleGrants = EnsureWriteAuthorized(caller, request);
-        var requestDigest = RequestDigest(request);
-        var scopeDigest = ScopeDigest(caller, request);
+        var commitRequest = request with { PreparationId = preparationId };
+        ValidateRequest(commitRequest);
+        var roleGrants = EnsureWriteAuthorized(caller, commitRequest);
+        var requestDigest = RequestDigest(commitRequest);
+        var scopeDigest = ScopeDigest(caller, commitRequest);
 
         await using var db = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await db.Database
@@ -321,6 +324,22 @@ internal sealed partial class NativeAcsPolicyStore(
                     cancellationToken)
                 .ConfigureAwait(false)
                 ?? throw ProjectConfigException.Conflict("The saved Platform Policy preparation was not found.");
+
+            if (!string.Equals(preparation.ActorIssuer, caller.Issuer, StringComparison.Ordinal) ||
+                !string.Equals(preparation.ActorId, caller.ActorId, StringComparison.Ordinal))
+                throw ProjectConfigException.Forbidden();
+
+            if (!string.Equals(
+                    preparation.RequestDigest,
+                    ComputePreparationRequestDigest(commitRequest),
+                    StringComparison.Ordinal))
+                throw ProjectConfigException.Conflict("The preparation request does not match the commit request.");
+
+            if (commitRequest.ProviderHostRequest is { } binding)
+            {
+                await ValidateProviderHostRequestAsync(db, binding, lockRows: true, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             string? currentContentSha256 = currentRevision is null
                 ? null
@@ -497,6 +516,47 @@ internal sealed partial class NativeAcsPolicyStore(
                 }, JsonOptions),
                 CreatedAt = now,
             });
+
+            await _governanceDecisions.AppendWithCurrentHeadInTransactionAsync(
+                npgsqlConnection,
+                npgsqlTransaction,
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                PlatformPolicyPreparationResourceType,
+                request.PolicyId,
+                scopeDigest,
+                new ProjectGovernanceDecisionInput(
+                    DecisionType: PlatformPolicyCommitDecisionType,
+                    Outcome: ProjectGovernanceOutcome.Approve,
+                    ApprovalState: ProjectGovernanceApprovalState.Approved,
+                    PolicyRevision: revision,
+                    PolicyArtifactSha256: request.Artifact.ContentSha256,
+                    SelectedRule: request.ProviderHostRequest is { } decisionBinding
+                        ? $"{decisionBinding.Host}:{decisionBinding.Port.ToString(CultureInfo.InvariantCulture)}"
+                        : null,
+                    InterventionPoint: null,
+                    RequestId: request.ProviderHostRequest?.RequestId.ToString("N"),
+                    ActionId: null,
+                    RunId: null,
+                    AgentId: null,
+                    RoleId: null,
+                    HumanEntraOid: null,
+                    TenantId: null,
+                    BrokerIssuer: caller.Issuer,
+                    BrokerSubject: caller.ActorId,
+                    EffectiveRoleRevisions:
+                    [
+                        new ProjectGovernanceRoleRevision(
+                            authorizingGrant.AssignmentId,
+                            authorizingGrant.Revision),
+                    ],
+                    OwnerReceiptId: preparationId.ToString("N"),
+                    OwnerReceiptPosition: sourceEpoch,
+                    CompilerGeneration: null,
+                    ApplicationGeneration: null,
+                    CorrelationId: request.CorrelationId,
+                    DecidedAt: now),
+                cancellationToken).ConfigureAwait(false);
 
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             var rechecked = await LockAndCheckAuthorityAsync(
@@ -1994,10 +2054,37 @@ internal sealed partial class NativeAcsPolicyStore(
             request.IdempotencyKey,
         }, JsonOptions));
 
+    private static string ComputePreparationRequestDigest(NativeAcsPolicyWriteRequest request) =>
+        RequestDigest(request.PreparationId is null ? request : request with { PreparationId = null });
+
     // The request digest binds that slot to the expected revision and request metadata.
     private static string RequestDigest(NativeAcsPolicyWriteRequest request)
     {
-        if (request.ProviderHostRequest is not { } binding)
+        var providerHostRequest = request.ProviderHostRequest is { } binding
+            ? new
+            {
+                binding.RequestId,
+                binding.ProviderId,
+                binding.ProviderRevision,
+                binding.Host,
+                binding.Port,
+            }
+            : null;
+        if (request.PreparationId is { } preparationId)
+            return Hash(JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                request.ScopeType,
+                request.ScopeId,
+                request.PolicyId,
+                request.ExpectedRevision,
+                request.Artifact.ContentSha256,
+                request.Reason,
+                request.CorrelationId,
+                ProviderHostRequest = providerHostRequest,
+                PreparationId = preparationId,
+            }, JsonOptions));
+
+        if (providerHostRequest is null)
             return Hash(JsonSerializer.SerializeToUtf8Bytes(new
             {
                 request.ScopeType,
@@ -2018,14 +2105,7 @@ internal sealed partial class NativeAcsPolicyStore(
             request.Artifact.ContentSha256,
             request.Reason,
             request.CorrelationId,
-            ProviderHostRequest = new
-            {
-                binding.RequestId,
-                binding.ProviderId,
-                binding.ProviderRevision,
-                binding.Host,
-                binding.Port,
-            },
+            ProviderHostRequest = providerHostRequest,
         }, JsonOptions));
     }
 
@@ -2074,6 +2154,19 @@ internal sealed partial class NativeAcsPolicyStore(
             throw ProjectConfigException.Invalid(
                 "native_acs_policy_invalid",
                 "The platform policy scope ID is invalid.");
+
+        if (request.PreparationId is { } preparationId)
+        {
+            if (preparationId == Guid.Empty)
+                throw ProjectConfigException.Invalid(
+                    "native_acs_policy_invalid",
+                    "The native ACS policy preparation ID is invalid.");
+            if (request.ScopeType != NativeAcsPolicyScopeType.Platform ||
+                request.ScopeId != ProjectAuthorizationOwner.PlatformResourceId)
+                throw ProjectConfigException.Invalid(
+                    "native_acs_policy_invalid",
+                    "Preparation selection is only supported for Platform Policy.");
+        }
 
         if (request.ProviderHostRequest is { } binding)
         {
