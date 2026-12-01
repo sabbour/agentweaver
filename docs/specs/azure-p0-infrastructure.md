@@ -181,11 +181,12 @@ Neither the template nor the deployment scripts grant a person AKS Cluster
 Admin or another replacement role. They do not enable local accounts or grant
 Azure permissions at resource-group or subscription scope.
 
-AKS enables ACNS security and leaves ACNS observability disabled. This
-security-only setting supports the foundation probe's FQDN-based egress filtering; it does not
-establish a deployed FQDN policy or prove enforcement. Runtime Kubernetes must
-be 1.29 or later. The template leaves `kubernetesVersion` empty so AKS selects
-its currently supported default instead of pinning an older release.
+AKS enables ACNS security and defaults ACNS observability to enabled for
+AgentHost egress audit. The security setting supports the foundation probe's
+FQDN-based egress filtering; it does not establish a deployed FQDN policy or
+prove enforcement. Runtime Kubernetes must be 1.29 or later. The template
+leaves `kubernetesVersion` empty so AKS selects its currently supported default
+instead of pinning an older release.
 
 ACNS has per-node/hour charges with a cluster-wide effect. Get a current
 regional quote for the security-only setting. Apply it through a guarded,
@@ -532,9 +533,9 @@ image, and workload operations; source definitions do not report their execution
 
 ## AgentHost flow audit
 
-The current installer defaults `agentHostEgressAudit` to `off`. Change the
-normal install path to enable and retain the Azure Monitor add-on, container
-logs, Advanced Container Networking Services (ACNS) forwarding to
+The normal installer defaults `agentHostEgressAudit` to `allowed`. It enables
+and retains the Azure Monitor add-on, container logs, Advanced Container
+Networking Services (ACNS) forwarding to
 `ContainerNetworkLogs`, and the AgentHost `ContainerNetworkLog` collector.
 Apply the same defaults when the installer uses an existing Azure Kubernetes
 Service (AKS) cluster. Reuse working monitoring settings and reconcile
@@ -562,4 +563,7 @@ distinct flows in two runs and observe their records in `ContainerNetworkLogs`.
 Verify that each flow appears only in its own run in the Web view and
 `agentweaver run egress`, and that a caller without access receives no records.
 Interrupt a failed write and confirm that replay from the saved cursor
-retains the flow once. Keep current retention behavior.
+retains the flow once. Keep current retention behavior. This live acceptance
+needs the proposed `ContainerNetworkLogs` ingestion worker and durable source
+cursor; the current source checks cover owner mapping, stored-flow isolation,
+deduplication, and failed-write retry without proving live Log Analytics data.

@@ -19,7 +19,7 @@ test('deployment uses supported source parameters, explicit subscription and inc
   assert.ok(!args.some(arg => arg.startsWith('operatorObjectId=') ||
     arg.startsWith('operatorRoleAssignmentName=')));
   assert.ok(args.includes('nodePoolCount=2'));
-  assert.ok(args.includes('enableContainerNetworkLogs=false'));
+  assert.ok(args.includes('enableContainerNetworkLogs=true'));
   const auditArgs = buildDeployArgs({ ...source, resourceGroup: fixture.resourceGroup, sourceSha: source.sha,
     deploymentName: 'candidate', subscription: ids.subscriptionId, agentHostEgressAudit: 'allowed' });
   assert.ok(auditArgs.includes('enableContainerNetworkLogs=true'));
@@ -38,9 +38,9 @@ test('offline dry-run never reads account or mutates', async () => {
   assert.equal(result.scope, 'infrastructure-only');
 });
 
-test('Azure deployment enables ACNS forwarding only for an enabled egress-audit mode', async () => {
+test('Azure deployment enables ACNS forwarding by default', async () => {
   const calls = [];
-  const result = await deploy({ ...fixture, execute: true, agentHostEgressAudit: 'allowed' }, {
+  const result = await deploy({ ...fixture, execute: true }, {
     sourceResolver: () => source,
     execAz: fakeAzure({}, calls),
   });
@@ -125,9 +125,12 @@ test('identity PostgreSQL bootstrap is a separate default-off deployment option'
   assert.equal(cliConfig({ 'bootstrap-identity-postgres': true }).bootstrapIdentityPostgres, true);
 });
 
-test('AgentHost egress audit is default-off and accepts only the three collection modes', () => {
-  assert.equal(cliOptions['agenthost-egress-audit'].default, 'off');
-  assert.equal(cliConfig({}).agentHostEgressAudit, 'off');
+test('AgentHost egress audit defaults on without changing narrow identity stages', () => {
+  assert.equal(cliOptions['agenthost-egress-audit'].default, undefined);
+  assert.equal(cliConfig({}).agentHostEgressAudit, 'allowed');
+  assert.equal(cliConfig({ 'identity-routing-only': true }).agentHostEgressAudit, 'off');
+  assert.equal(cliConfig({ 'bootstrap-identity-broker-config-only': true }).agentHostEgressAudit, 'off');
+  assert.equal(cliConfig({ 'agenthost-egress-audit': 'off' }).agentHostEgressAudit, 'off');
   assert.equal(cliConfig({ 'agenthost-egress-audit': 'denied' }).agentHostEgressAudit, 'denied');
   assert.throws(() => buildDeployArgs({ ...source, resourceGroup: fixture.resourceGroup, sourceSha: source.sha,
     deploymentName: 'candidate', subscription: ids.subscriptionId, agentHostEgressAudit: 'all' }),
@@ -649,8 +652,11 @@ test('deployment checks the approved account and resource group before what-if a
   assert.equal(result.receipt.operatorRoleAssignmentId, undefined);
   assert.deepEqual(calls.map(args => args.slice(0, 3)), [
     ['account', 'show', '-o'], ['group', 'show', '--name'],
+    ['aks', 'show', '--resource-group'], ['aks', 'show', '--resource-group'],
+    ['resource', 'show', '--ids'],
     ['deployment', 'group', 'what-if'], ['deployment', 'group', 'create'], ['aks', 'show', '--resource-group'],
-    ['aks', 'update', '--resource-group'],
+    ['aks', 'show', '--resource-group'], ['resource', 'show', '--ids'],
+    ['aks', 'update', '--resource-group'], ['aks', 'show', '--resource-group'],
   ]);
   assert.deepEqual(result.receipt.azureMonitorAddon, { action: 'adopted',
     workspaceResourceId: deploymentOutputs.foundationResources.value.monitorWorkspaceResourceId });
@@ -724,7 +730,6 @@ test('identity PostgreSQL bootstrap supports guarded AKS-only redeployment witho
   assert.equal(result.receipt.scope, 'aks-only');
   assert.equal(result.receipt.identityPostgresBootstrap.cleanup.podRemoved, true);
   assert.ok(!calls.some(args => args[0] === 'postgres' && args[1] === 'flexible-server' && args[2] === 'show'));
-  assert.ok(!calls.some(args => args[0] === 'resource' && args[1] === 'show'));
   assert.ok(calls.some(args => args[0] === 'identity' && args[1] === 'show'));
   assert.ok(!calls.some(args => args[0] === 'deployment' && args[2] === 'create' &&
     args.includes('infra/bicep/main.bicep')));

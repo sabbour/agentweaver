@@ -36,14 +36,16 @@ Audit records are append-only and have no automatic expiry.
 ## Flow collection and ingestion
 
 Deploy-time configuration enables the Azure Monitor `ContainerNetworkLog`
-collector and forwarding of AgentHost flow logs to Log Analytics. Collection
-defaults to `off`. See the [deployment settings](https://github.com/sabbour/agentweaver/blob/v1/deploy/k8s/README.md#agenthost-egress-audit).
+collector and forwarding of AgentHost flow logs to Log Analytics. Normal new
+and existing AKS installs default to `allowed`; explicit `off` and `denied`
+modes remain available. See the
+[deployment settings](https://github.com/sabbour/agentweaver/blob/v1/deploy/k8s/README.md#agenthost-egress-audit).
 
-Importing those logs into Environment is proposed. The ingestion worker would
-set the flow's `WorkloadRef` to the value of the `agentweaver.dev/sandbox-owner`
-label and advance its source cursor after Environment commits the flow. The
-current [run egress read](#read-stored-run-egress) returns stored attributed flows with
-`coverage: "Unavailable"`, even when the collector is enabled.
+Importing those logs into Environment is proposed. A future ingestion worker
+must set the flow's `WorkloadRef` from the `agentweaver.dev/sandbox-owner` label
+and advance its durable source cursor only after Environment commits the flow.
+The current [run egress read](#read-stored-run-egress) returns stored attributed
+flows with `coverage: "Unavailable"`, even when the collector is enabled.
 
 ## Platform egress snapshot compiler
 

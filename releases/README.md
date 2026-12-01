@@ -197,8 +197,9 @@ npm run azure:deploy-from-commit -- <full-lowercase-40-character-commit-sha> --e
 ```
 
 Pass `--agenthost-egress-audit <mode>` to select `off`, `allowed`, or `denied`.
-The default is `off`. Enabled modes require audit support in the selected
-source commit.
+The default is `allowed`; `--projects-config-only` defaults to `off` to avoid
+unrelated monitoring changes. Enabled modes require audit support in the
+selected source commit.
 
 For ACR, use:
 

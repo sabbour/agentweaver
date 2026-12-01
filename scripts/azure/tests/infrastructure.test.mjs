@@ -324,8 +324,8 @@ test('Bicep compilation and Kustomize rendering require no credentials or live t
     security: { enabled: true },
     observability: { enabled: "[parameters('enableContainerNetworkLogs')]" },
   });
-  assert.equal(aks.parameters.enableContainerNetworkLogs.defaultValue, false);
-  assert.equal(template.parameters.enableContainerNetworkLogs.defaultValue, false);
+  assert.equal(aks.parameters.enableContainerNetworkLogs.defaultValue, true);
+  assert.equal(template.parameters.enableContainerNetworkLogs.defaultValue, true);
   assert.equal(aksDeployment.properties.parameters.enableContainerNetworkLogs.value,
     "[parameters('enableContainerNetworkLogs')]");
   assert.deepEqual(cluster.properties.aadProfile, {

@@ -142,7 +142,7 @@ Model options:
   --provider-rate-card <file.json>     Enable the private Projects-to-Events rate-card channel.
 
 Audit option:
-  --agenthost-egress-audit <mode>      off, allowed, or denied. Default off.
+  --agenthost-egress-audit <mode>      off, allowed, or denied. Default allowed.
 
 Target option:
   --resource-group <name>              Registered install target. Default agentweaver. The selected
@@ -178,7 +178,7 @@ export function parseDeployKustomizeArgs(argv) {
   let providerHostRequest;
   let providerRateCard;
   let resourceGroup;
-  let agentHostEgressAudit = 'off';
+  let agentHostEgressAudit = 'allowed';
   let hasAgentHostEgressAudit = false;
   const removeModelBindings = [];
   for (let index = 0; index < argv.length; index += 1) {
@@ -2643,7 +2643,7 @@ export async function deployKustomize(options, overrides = {}) {
   const fetchImpl = overrides.fetchImpl ?? exec.fetchImpl ?? globalThis.fetch;
   const log = overrides.log ?? (message => console.log(message));
   const now = overrides.now ?? Date.now;
-  const auditMode = options.agentHostEgressAudit ?? 'off';
+  const auditMode = options.agentHostEgressAudit ?? 'allowed';
   if (!['off', 'allowed', 'denied'].includes(auditMode)) {
     fail('AgentHost egress audit must be off, allowed, or denied.');
   }

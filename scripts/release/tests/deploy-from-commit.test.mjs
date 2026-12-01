@@ -350,7 +350,7 @@ test('fetches v1, verifies all image labels, passes only digests, and leaves the
     assert.deepEqual(Object.keys(fixture.deployment.images), IMAGE_REPOSITORIES);
     assert.deepEqual(fixture.deployment.images, fixture.digests);
     assert.equal(fixture.deployment.root, fixture.worktreePath);
-    assert.equal(fixture.deployment.agentHostEgressAudit, 'off');
+    assert.equal(fixture.deployment.agentHostEgressAudit, 'allowed');
     assert.ok(fixture.calls.findIndex(({ name, args }) => name === 'npm' && args[0] === 'ci') <
       fixture.calls.findIndex(({ name }) => name === 'docker'));
     assert.deepEqual(fixture.calls.find(({ name, args }) => name === 'git' && args[0] === 'fetch').args,
@@ -561,7 +561,9 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
   };
   try {
     await assert.rejects(
-      deployFromCommit({ sourceSha, registry: 'ghcr.io/sabbour' }, {
+      deployFromCommit({
+        sourceSha, registry: 'ghcr.io/sabbour', agentHostEgressAudit: 'off',
+      }, {
         root,
         worktreePath: noMarkersOlderDeployer.worktreePath,
         exec: preWorktreeExec,
@@ -603,6 +605,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
           throw new Error('inner job cleanup failed');
         },
         deployModule: {
+          DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
@@ -628,6 +631,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
     await runDeploy(pcOnly, 'ghcr.io/sabbour', true, { projectsConfigOnly: true });
     assert.deepEqual(Object.keys(pcOnly.deployment.images), ['agentweaver.projects.config']);
     assert.equal(pcOnly.deployment.context, 'test-ctx');
+    assert.equal(pcOnly.deployment.agentHostEgressAudit, 'off');
   } finally {
     rmSync(pcOnly.testRoot, { recursive: true, force: true });
   }
@@ -645,7 +649,9 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
     return hist.exec(name, args, options);
   };
   try {
-    await deployFromCommit({ sourceSha, registry: 'ghcr.io/sabbour' }, {
+    await deployFromCommit({
+      sourceSha, registry: 'ghcr.io/sabbour', agentHostEgressAudit: 'off',
+    }, {
       root,
       worktreePath: hist.worktreePath,
       exec: histExec,
@@ -928,7 +934,9 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
   };
   try {
     await assert.rejects(
-      deployFromCommit({ sourceSha, registry: 'ghcr.io/sabbour' }, {
+      deployFromCommit({
+        sourceSha, registry: 'ghcr.io/sabbour', agentHostEgressAudit: 'off',
+      }, {
         root,
         worktreePath: histActive.worktreePath,
         exec: histActiveExec,

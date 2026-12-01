@@ -93,7 +93,7 @@ export function plan(config, { execAz = runAz, sourceResolver = resolveSource } 
   if (group.tags['agentweaver:owner'] !== source.owner || group.tags['agentweaver:cost-center'] !== source.costCenter) {
     throw new Error('Source parameter ownership differs from the actual target.');
   }
-  const auditMode = config.agentHostEgressAudit ?? 'off';
+  const auditMode = config.agentHostEgressAudit ?? 'allowed';
   const result = execAz(buildWhatIfArgs({ resourceGroup: config.resourceGroup, ...source,
     sourceSha: source.sha, subscription: config.subscriptionId,
     agentHostEgressAudit: auditMode }), { check: false });

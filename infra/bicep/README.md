@@ -162,20 +162,23 @@ grants no roles.
 
 ### ACNS flow-log forwarding
 
-The AgentHost egress audit mode defaults to `off`. Set
-`--agenthost-egress-audit allowed` or `--agenthost-egress-audit denied` on
-`scripts/azure/deploy.mjs` to enable ACNS flow-log forwarding to `<prefix>-law`.
+The AgentHost egress audit mode defaults to `allowed`, which forwards and
+collects dropped and forwarded flows to `<prefix>-law`. Pass
+`--agenthost-egress-audit denied` to collect only dropped flows or
+`--agenthost-egress-audit off` to disable forwarding and the workload deploy's
+collector reconciliation.
 The installer checks the Monitor add-on workspace and supported region pair
 before the what-if. `allowed` collects dropped and forwarded flows; `denied`
 collects dropped flows. The `off` mode disables flow-log forwarding and leaves
 the Azure Monitor add-on enabled.
 
 For `main.bicep`, the installer sets `enableContainerNetworkLogs` to match the
-audit mode. The AKS-only `aks-redeploy.bicep` does not update the AKS resource;
-the installer configures forwarding through a separate AKS update. The
-Kustomize deploy command creates the `ContainerNetworkLog` collector and runs
-the denied-flow smoke probe. The collector API requires Cilium and AKS
-Kubernetes 1.36 or later. See
+audit mode. Both the Bicep and installer defaults enable it. The AKS-only
+`aks-redeploy.bicep` does not update the AKS resource; the installer configures
+forwarding through a separate AKS update. The Kustomize deploy command
+reconciles the single `ContainerNetworkLog` collector and runs the denied-flow
+smoke probe. The collector API requires Cilium and AKS Kubernetes 1.36 or
+later. See
 [AgentHost egress audit](../../deploy/k8s/README.md#agenthost-egress-audit).
 
 The Environment identity receives `Log Analytics Reader` at the

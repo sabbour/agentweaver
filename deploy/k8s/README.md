@@ -207,10 +207,11 @@ endpoint response. The results are:
 
 ### AgentHost egress audit
 
-Set `--agenthost-egress-audit` to `allowed` or `denied` on
-`npm run deploy:kustomize` to collect AgentHost flow logs. The default is
-`off`. Use the same mode on `scripts/azure/deploy.mjs` to enable forwarding to
-the install Log Analytics workspace.
+`npm run deploy:kustomize` defaults `--agenthost-egress-audit` to `allowed` so
+normal installs collect AgentHost flow logs. Pass `denied` to collect only
+dropped flows or `off` to disable collection. Use the same mode on
+`scripts/azure/deploy.mjs` to control forwarding to the install Log Analytics
+workspace.
 
 The collector is the cluster-scoped
 `ContainerNetworkLog/agentweaver-agenthost-egress`. It selects TCP, UDP, and
