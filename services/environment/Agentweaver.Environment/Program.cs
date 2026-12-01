@@ -675,6 +675,7 @@ public partial class Program
             input.Namespace,
             namespaceUid,
             installedClusterId,
+            input.ExpectedRegistryRevision,
             input.SealEpoch,
             input.GuardDigest,
             input.ProfileDigest,
