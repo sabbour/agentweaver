@@ -76,6 +76,7 @@ Run the deployment-binding snapshot regressions:
 ```powershell
 dotnet test tests\Agentweaver.Projects.Config.Tests\Agentweaver.Projects.Config.Tests.csproj --configuration Release --filter FullyQualifiedName~DeploymentBindingsReadRequiresUnboundPlatformAdminAndReturnsOnlyByokSnapshot
 dotnet test tests\Agentweaver.Identity.Broker.Tests\Agentweaver.Identity.Broker.Tests.csproj --configuration Release --filter FullyQualifiedName~GatewayModelProviderDraftTests
+dotnet test tests\Agentweaver.Cli.Tests\Agentweaver.Cli.Tests.csproj --configuration Release --filter FullyQualifiedName~ProviderHostRequest
 Push-Location apps\web
 .\node_modules\.bin\vitest.cmd run src\v1\DeploymentByokBindings.test.tsx src\v1\PlatformSettingsPage.test.tsx --maxWorkers=2 --config vitest.config.ts
 Pop-Location
@@ -248,6 +249,9 @@ lock, exact historical replay, outbox relay retries, expired-lease recovery,
 mismatched receipts, Environment outage fallback on provider reads, receipt
 idempotency and immutability, stale-row cursor advancement, and `503` on
 unavailable proof.
+The CLI tests cover request paging, authority, owner status, exact Policy
+artifact changes, stale revisions, stable prepare and commit IDs, and replay
+after a lost response.
 
 To run the read-only native CLI readback case for one pending BYOK
 model-provider host request against an approved non-production Gateway, follow
