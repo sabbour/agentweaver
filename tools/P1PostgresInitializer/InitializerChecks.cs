@@ -867,6 +867,8 @@ internal static class InitializerChecks
                     ["SELECT", "INSERT"], HostRequestUpdateColumns, true),
                 ("projects-config", "projects_config", "native_acs_project_policy_baselines",
                     ["SELECT", "INSERT"], ProjectPolicyBaselineUpdateColumns, true),
+                ("environment", "environment", "platform_policy_coordination",
+                    ["SELECT"], ["epoch_high_water_mark", "coordination_generation", "updated_at"], false),
             ];
         var planned = services.SelectMany(service => service.Tables
             .Where(table => table.UpdateColumns is not { Length: 0 })
