@@ -229,6 +229,42 @@ public sealed class GatewayOpenApiParityTests
                  p["name"]?.GetValue<string>() == "X-Agentweaver-Project-Authorization");
         Assert.Null(schemas["VersionedProjectConfiguration"]?["properties"]?["charterScan"]);
 
+        JsonObject writePlatformPolicy = FindOperation(discovered, "writePlatformNativeAcsPolicy");
+        Assert.Equal("#/components/schemas/PlatformNativeAcsPolicyWriteRequest",
+            writePlatformPolicy["requestBody"]?["content"]?["application/json"]?["schema"]?["$ref"]?
+                .GetValue<string>());
+        Assert.Equal("#/components/schemas/NativeAcsPolicyPreparationResponse",
+            writePlatformPolicy["responses"]?["200"]?["content"]?["application/json"]?["schema"]?["$ref"]?
+                .GetValue<string>());
+        JsonObject platformWriteSchema = Assert.IsType<JsonObject>(schemas["PlatformNativeAcsPolicyWriteRequest"]);
+        Assert.False(platformWriteSchema["additionalProperties"]?.GetValue<bool>());
+        JsonObject platformWriteProps = Assert.IsType<JsonObject>(platformWriteSchema["properties"]);
+        Assert.NotNull(platformWriteProps["providerHostRequest"]);
+        Assert.NotNull(platformWriteProps["preparationId"]);
+
+        JsonObject writeProjectPolicy = FindOperation(discovered, "writeProjectNativeAcsPolicy");
+        Assert.Equal("#/components/schemas/NativeAcsPolicyWriteRequest",
+            writeProjectPolicy["requestBody"]?["content"]?["application/json"]?["schema"]?["$ref"]?
+                .GetValue<string>());
+        Assert.Equal("#/components/schemas/NativeAcsPolicyWriteReceipt",
+            writeProjectPolicy["responses"]?["200"]?["content"]?["application/json"]?["schema"]?["$ref"]?
+                .GetValue<string>());
+        JsonObject projectWriteSchema = Assert.IsType<JsonObject>(schemas["NativeAcsPolicyWriteRequest"]);
+        Assert.False(projectWriteSchema["additionalProperties"]?.GetValue<bool>());
+        JsonObject projectWriteProps = Assert.IsType<JsonObject>(projectWriteSchema["properties"]);
+        Assert.Null(projectWriteProps["providerHostRequest"]);
+        Assert.Null(projectWriteProps["preparationId"]);
+
+        JsonObject egressStatusProps = Assert.IsType<JsonObject>(schemas["ModelProviderEgressStatus"]?["properties"]);
+        Assert.NotNull(egressStatusProps["requestId"]);
+        Assert.NotNull(egressStatusProps["approvalStatus"]);
+        Assert.NotNull(egressStatusProps["preparationId"]);
+        Assert.NotNull(egressStatusProps["policyRevision"]);
+        JsonObject destinationProps = Assert.IsType<JsonObject>(schemas["PlatformEgressDestination"]?["properties"]);
+        Assert.NotNull(destinationProps["approvalStatus"]);
+        Assert.NotNull(destinationProps["preparationId"]);
+        Assert.NotNull(destinationProps["policyRevision"]);
+
         JsonObject updateProjectConfig = FindOperation(discovered, "updateProjectConfiguration");
         Assert.Equal("#/components/schemas/UpdateProjectConfigurationRequest",
             updateProjectConfig["requestBody"]?["content"]?["application/json"]?["schema"]?["$ref"]?

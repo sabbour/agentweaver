@@ -1,10 +1,15 @@
+extern alias EnvironmentService;
+
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Agentweaver.Abstractions;
 using Agentweaver.Policy.Acs;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
+using Env = EnvironmentService::Agentweaver.Environment;
 
 namespace Agentweaver.Projects.Config.Tests;
 
@@ -539,6 +544,273 @@ public sealed partial class ProjectsConfigPostgresTests
             await using var verify = test.CreateDbContext();
             Assert.Equal(0, await verify.NativeAcsPolicyPreparations.AsNoTracking().CountAsync());
             Assert.Equal(0, await verify.GovernanceDecisions.AsNoTracking().CountAsync());
+        }
+        finally
+        {
+            await isolated.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ProviderApprovalStatusDistinguishesSameHostRequestsIsolatesProjectsAndRecoversExactReplays()
+    {
+        var isolated = new ProjectsConfigPostgresFixture();
+        await isolated.InitializeAsync();
+        try
+        {
+            await using var envDataSource = await MigrateEnvironmentAndApplyCanonicalGrantsAsync(
+                isolated.DataSource, isolated.ConnectionString);
+            var test = new ProjectsConfigPostgresTests(isolated);
+            await using var db = test.CreateDbContext();
+            var authorityStore = new ProjectsConfigPrivilegedAuthorityStore(
+                test.CreateDbContextOptions(), TimeProvider.System);
+            var suffix = Guid.NewGuid().ToString("N");
+            var tenantId = "pub-approval-tenant-" + suffix;
+
+            var tenantAdmin = await SeedCallerAsync(
+                db, authorityStore, "pub-tadmin-" + suffix, tenantId,
+                ["api.read", "projects.admin"], ProjectAuthorityResourceType.Tenant,
+                tenantId, ProjectAuthorityRole.TenantAdmin);
+            var platformAdmin = await SeedCallerAsync(
+                db, authorityStore, "pub-padmin-" + suffix, tenantId,
+                ["api.read", "projects.admin"], ProjectAuthorityResourceType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId, ProjectAuthorityRole.PlatformAdmin);
+            var project = await new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System)
+                .CreateProjectAsync(tenantAdmin, "Pub Approval Project " + suffix, CancellationToken.None);
+            await SeedCallerAsync(
+                db, authorityStore, "pub-powner-" + suffix, tenantId,
+                ["api.read", "projects.admin"], ProjectAuthorityResourceType.Project,
+                project.ProjectId, ProjectAuthorityRole.Owner);
+            var projectOwner = await ResolveCallerAsync(
+                db, "pub-powner-" + suffix, tenantId, ["api.read", "projects.admin"],
+                boundProjectId: project.ProjectId);
+
+            var store = test.CreateNativeAcsStore();
+            var baseline = await store.WriteAsync(
+                platformAdmin,
+                new NativeAcsPolicyWriteRequest(
+                    NativeAcsPolicyScopeType.Platform,
+                    ProjectAuthorizationOwner.PlatformResourceId,
+                    "canonical",
+                    null,
+                    ProviderApprovalFiniteNetworkArtifact("Allowlist"),
+                    "pub-base-" + suffix,
+                    "Baseline",
+                    "pub-base-corr-" + suffix),
+                CancellationToken.None);
+            Assert.Equal(1, baseline.Revision);
+
+            // Seed two providers targeting the exact same host (api.openai.com:443), plus a third with delivery failure.
+            var draftService = new ModelProviderDraftService(db, TimeProvider.System);
+            var projectDraft = await draftService.SaveAsync(
+                projectOwner,
+                ModelProviderBindingScope.Project,
+                project.ProjectId,
+                "pub-proj-" + suffix,
+                new SaveModelProviderDraftRequest(
+                    Guid.NewGuid(), 0, "Project OpenAI", "openai", "https://api.openai.com/v1", "gpt-5"),
+                CancellationToken.None);
+            var platformDraft = await draftService.SaveAsync(
+                platformAdmin,
+                ModelProviderBindingScope.Platform,
+                null,
+                "pub-plat-" + suffix,
+                new SaveModelProviderDraftRequest(
+                    Guid.NewGuid(), 0, "Platform OpenAI", "openai", "https://api.openai.com/v1", "gpt-5"),
+                CancellationToken.None);
+            var failedDeliveryDraft = await draftService.SaveAsync(
+                platformAdmin,
+                ModelProviderBindingScope.Platform,
+                null,
+                "pub-fail-" + suffix,
+                new SaveModelProviderDraftRequest(
+                    Guid.NewGuid(), 0, "Failed Delivery OpenAI", "openai", "https://api.openai.com/v1", "gpt-5"),
+                CancellationToken.None);
+
+            var projectReqId = projectDraft.Egress!.RequestId!.Value;
+            var platformReqId = platformDraft.Egress!.RequestId!.Value;
+            var failedReqId = failedDeliveryDraft.Egress!.RequestId!.Value;
+
+            await db.ModelProviderHostRequests
+                .Where(r => r.RequestId == projectReqId || r.RequestId == platformReqId)
+                .ExecuteUpdateAsync(s => s.SetProperty(r => r.DeliveryState, ModelProviderHostRequestDeliveryState.Delivered));
+            await db.ModelProviderHostRequests
+                .Where(r => r.RequestId == failedReqId)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(r => r.DeliveryState, ModelProviderHostRequestDeliveryState.Failed)
+                    .SetProperty(r => r.FailureCode, "environment_rejected_400"));
+
+            // Project owner cannot prepare Platform Policy approval.
+            var projectBinding = new NativeAcsPolicyProviderHostRequestBinding
+            {
+                RequestId = projectReqId,
+                ProviderId = projectDraft.Binding.ProviderId,
+                ProviderRevision = projectDraft.Binding.ProviderRevision,
+                Host = "api.openai.com",
+                Port = 443,
+            };
+            var prepareArtifact = ProviderApprovalFiniteNetworkArtifact("Allowlist", "api.openai.com");
+            var prepareReq = new NativeAcsPolicyWriteRequest(
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                "canonical",
+                ExpectedRevision: 1,
+                prepareArtifact,
+                "pub-prep-" + suffix,
+                "Approve project OpenAI egress",
+                "pub-prep-corr-" + suffix,
+                projectBinding);
+            await Assert.ThrowsAsync<ProjectConfigException>(() =>
+                store.PrepareAsync(projectOwner, prepareReq, CancellationToken.None));
+
+            // Stale expected revision leaves Policy unchanged.
+            var stalePrep = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+                store.PrepareAsync(
+                    platformAdmin,
+                    prepareReq with { ExpectedRevision = 99, IdempotencyKey = "pub-prep-stale-" + suffix },
+                    CancellationToken.None));
+            Assert.Equal("revision_conflict", stalePrep.Code);
+
+            // PlatformAdmin prepares projectReqId.
+            var prepReceipt = await store.PrepareAsync(platformAdmin, prepareReq, CancellationToken.None);
+            Assert.False(prepReceipt.Replayed);
+            Assert.Equal("pending", prepReceipt.State);
+
+            // Exact replay of preparation returns original receipt.
+            var prepReplay = await store.PrepareAsync(platformAdmin, prepareReq, CancellationToken.None);
+            Assert.True(prepReplay.Replayed);
+            Assert.Equal(prepReceipt.PreparationId, prepReplay.PreparationId);
+
+            // Changed input under same preparation idempotency key conflicts.
+            var changedPrep = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+                store.PrepareAsync(
+                    platformAdmin,
+                    prepareReq with { Reason = "Changed reason" },
+                    CancellationToken.None));
+            Assert.Equal("idempotency_conflict", changedPrep.Code);
+
+            // Provider reads: projectReqId is "pending" (Project read hides preparationId/policyRevision),
+            // platformReqId (same host!) is null, failedReqId has deliveryStatus="failed" and approvalStatus=null.
+            var projReadPending = await draftService.ReadAsync(
+                projectOwner, ModelProviderBindingScope.Project, project.ProjectId,
+                projectDraft.Binding.ProviderId, CancellationToken.None);
+            Assert.Equal(projectReqId, projReadPending.Egress!.RequestId);
+            Assert.Equal("pending", projReadPending.Egress.ApprovalStatus);
+            Assert.Null(projReadPending.Egress.PreparationId);
+            Assert.Null(projReadPending.Egress.PolicyRevision);
+            Assert.False(projReadPending.Egress.CanApprove);
+
+            var platReadBeforeCommit = await draftService.ReadAsync(
+                platformAdmin, ModelProviderBindingScope.Platform, null,
+                platformDraft.Binding.ProviderId, CancellationToken.None);
+            Assert.Equal(platformReqId, platReadBeforeCommit.Egress!.RequestId);
+            Assert.Null(platReadBeforeCommit.Egress.ApprovalStatus);
+
+            var failedRead = await draftService.ReadAsync(
+                platformAdmin, ModelProviderBindingScope.Platform, null,
+                failedDeliveryDraft.Binding.ProviderId, CancellationToken.None);
+            Assert.Equal("failed", failedRead.Egress!.DeliveryStatus);
+            Assert.Null(failedRead.Egress.ApprovalStatus);
+
+            // Commit via guarded Platform commit with preparationId and separate retry key.
+            var proofStore = new Env.PlatformPolicyProofStore(envDataSource, TimeProvider.System);
+            var targetId = "pub-target-" + suffix;
+            var physicalTarget = "pub-cluster-" + suffix;
+            var nsUid = "pub-ns-" + suffix;
+            using var guardKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var attestation = new Env.PlatformPolicyClusterAttestation(
+                $"aks-{physicalTarget}", physicalTarget, "agentweaver", nsUid, V6Hash("guard"), 1, V6Hash("profile"),
+                Convert.ToBase64String(guardKey.SignData(
+                    Encoding.UTF8.GetBytes($"aks-{physicalTarget}\n{physicalTarget}\nagentweaver\n{nsUid}\n{V6Hash("guard")}\n1\n{V6Hash("profile")}"),
+                    HashAlgorithmName.SHA256)));
+            var enrolled = await proofStore.EnrollTargetAsync(new Env.PlatformPolicyTargetEnrollmentRequest(
+                targetId, physicalTarget, "agentweaver", nsUid, $"aks-{physicalTarget}", 0, 1,
+                V6Hash("guard"), V6Hash("profile"), attestation, guardKey.ExportSubjectPublicKeyInfoPem(),
+                "platform-maintainer", "test-maintainer"), CancellationToken.None);
+            var freezeId = Guid.NewGuid();
+            var freeze = await proofStore.FreezeEnrolledTargetAsync(new Env.PlatformPolicyEnrolledFreezeRequest(
+                freezeId, prepReceipt.PreparationId, enrolled.RegistryRevision, baseline.PolicyId,
+                2, prepareArtifact.ContentSha256, "uid-1", "10", 1, 0, "res-" + suffix,
+                PlatformEgressPolicy.Create(1, PlatformEgressMode.Allowlist,
+                    [new PlatformEgressDestination("api.openai.com", 443)], prepareArtifact.ContentSha256),
+                attestation), CancellationToken.None);
+            var claim = Assert.Single(freeze.Claims);
+            var holdId = Guid.NewGuid();
+            await proofStore.AcquireHoldAsync(new Env.PlatformPolicyProofHoldRequest(
+                holdId, targetId, physicalTarget, "agentweaver", nsUid, 1, V6Hash("guard"), V6Hash("profile"),
+                enrolled.RegistryRevision, prepReceipt.PreparationId.ToString("D"), claim.Reservation.ReservationId),
+                CancellationToken.None);
+            await proofStore.PinReservedPayloadAsync(
+                freezeId, targetId, holdId, V6Hash("pre"), V6Hash("req"), V6Hash("old"), CancellationToken.None);
+            var validSnapshotJson = $$"""
+                {
+                  "schemaVersion": 1,
+                  "SnapshotId": "{{V6Hash("snap")}}",
+                  "NamespaceUid": "{{nsUid}}",
+                  "listResourceVersions": { "networkPolicies": "1", "ciliumNetworkPolicies": "1", "ciliumClusterwideNetworkPolicies": "1" },
+                  "policies": [{ "apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy", "namespace": "agentweaver", "name": "agenthost-platform-egress", "uid": "uid-1", "resourceVersion": "11", "canonicalContent": "{}" }]
+                }
+                """;
+            await proofStore.PersistReceiptAsync(new Env.PlatformPolicyProofReceiptRequest(
+                Guid.NewGuid(), holdId, targetId, claim.Reservation.ReservationId,
+                freeze.SourceEpoch, 2, baseline.PolicyId, prepareArtifact.ContentSha256,
+                claim.Reservation.Policy.IntentHash, Env.PlatformEgressAcsCompiler.CompilerVersion,
+                Env.SystemOnlyPolicySetEvaluation.Version, Env.SystemOnlyPolicyCeiling.Version,
+                V6Hash("profile"), V6Hash("guard"), V6Hash("snap"), V6Hash("spec"),
+                "11", "uid-1", claim.Reservation.Generation, validSnapshotJson,
+                DateTimeOffset.UtcNow), CancellationToken.None);
+
+            var commitReq = prepareReq with
+            {
+                IdempotencyKey = "pub-commit-" + suffix,
+                PreparationId = prepReceipt.PreparationId,
+            };
+            var commitReceipt = await store.WriteGuardedPlatformAsync(
+                platformAdmin, commitReq, prepReceipt.PreparationId, enrolled.RegistryRevision, CancellationToken.None);
+            Assert.False(commitReceipt.Replayed);
+            Assert.Equal(2, commitReceipt.Revision);
+
+            // Exact replay of commit returns original write receipt.
+            var commitReplay = await store.WriteGuardedPlatformAsync(
+                platformAdmin, commitReq, prepReceipt.PreparationId, enrolled.RegistryRevision, CancellationToken.None);
+            Assert.True(commitReplay.Replayed);
+            Assert.Equal(2, commitReplay.Revision);
+            Assert.Equal(commitReceipt.AuditId, commitReplay.AuditId);
+
+            // Provider reads after commit:
+            // - projectReqId: approvalStatus="accepted", Project read still hides preparationId/policyRevision
+            // - platformReqId (same host!): approvalStatus=null (NOT accepted, NOT enforced!)
+            var projReadAccepted = await draftService.ReadAsync(
+                projectOwner, ModelProviderBindingScope.Project, project.ProjectId,
+                projectDraft.Binding.ProviderId, CancellationToken.None);
+            Assert.Equal("accepted", projReadAccepted.Egress!.ApprovalStatus);
+            Assert.Null(projReadAccepted.Egress.PreparationId);
+            Assert.Null(projReadAccepted.Egress.PolicyRevision);
+
+            var platReadAfterCommit = await draftService.ReadAsync(
+                platformAdmin, ModelProviderBindingScope.Platform, null,
+                platformDraft.Binding.ProviderId, CancellationToken.None);
+            Assert.Null(platReadAfterCommit.Egress!.ApprovalStatus);
+
+            // Proof read for Environment queue sees exact approvalStatus/preparationId/policyRevision for projectReqId
+            // and null for platformReqId (same host!).
+            var approvalMap = await NativeAcsPolicyStore.ReadProviderHostRequestApprovalStatusesAsync(
+                db, [projectReqId, platformReqId, failedReqId], CancellationToken.None);
+            Assert.Equal("accepted", approvalMap[projectReqId].ApprovalStatus);
+            Assert.Equal(prepReceipt.PreparationId, approvalMap[projectReqId].PreparationId);
+            Assert.Equal(2, approvalMap[projectReqId].PolicyRevision);
+            Assert.False(approvalMap.ContainsKey(platformReqId));
+            Assert.False(approvalMap.ContainsKey(failedReqId));
+
+            // When approval owner tables cannot be read, approval status degrades to "unavailable".
+            await db.Database.ExecuteSqlRawAsync(
+                "DROP TABLE projects_config.project_governance_decisions CASCADE;");
+            var unavailableRead = await draftService.ReadAsync(
+                platformAdmin, ModelProviderBindingScope.Platform, null,
+                platformDraft.Binding.ProviderId, CancellationToken.None);
+            Assert.Equal("unavailable", unavailableRead.Egress!.ApprovalStatus);
+            Assert.Null(unavailableRead.Egress.PreparationId);
+            Assert.Null(unavailableRead.Egress.PolicyRevision);
         }
         finally
         {

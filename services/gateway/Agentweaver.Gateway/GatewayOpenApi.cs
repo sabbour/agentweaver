@@ -115,7 +115,7 @@ internal static partial class GatewayOpenApi
             ["revokeProjectNativeAcsPolicyBaselineApproval"] = C(
                 "NativeAcsProjectPolicyBaselineRevokeRequest", "NativeAcsProjectPolicyBaselineReceipt", "200"),
             ["writePlatformNativeAcsPolicy"] = C(
-                "NativeAcsPolicyWriteRequest", "NativeAcsPolicyPreparationResponse", "200"),
+                "PlatformNativeAcsPolicyWriteRequest", "NativeAcsPolicyPreparationResponse", "200"),
             ["listPlatformByokProviderDrafts"] = C(null, "ModelProviderDraftPage", "200"),
             ["activatePlatformByokProviderDraft"] = C(
                 "ActivatePlatformModelProviderRequest", "PlatformModelDefaultSwitchResult", "200"),
@@ -2759,6 +2759,22 @@ else if (route.OperationId is
             ["expectedRevision", "artifact", "idempotencyKey", "reason", "correlationId"],
             ("expectedRevision", NullableInt()), ("artifact", Ref("NativeAcsArtifact")),
             ("idempotencyKey", Str()), ("reason", Str()), ("correlationId", Str())),
+        ["NativeAcsPolicyProviderHostRequestBinding"] = StrictObj(
+            ["requestId", "providerId", "providerRevision", "host", "port"],
+            ("requestId", Uuid()),
+            ("providerId", Str()),
+            ("providerRevision", new { type = "integer", format = "int64", minimum = 1L }),
+            ("host", Str()),
+            ("port", new { type = "integer", minimum = 1, maximum = 65535 })),
+        ["PlatformNativeAcsPolicyWriteRequest"] = StrictObj(
+            ["expectedRevision", "artifact", "idempotencyKey", "reason", "correlationId"],
+            ("expectedRevision", NullableInt()),
+            ("artifact", Ref("NativeAcsArtifact")),
+            ("idempotencyKey", Str()),
+            ("reason", Str()),
+            ("correlationId", Str()),
+            ("providerHostRequest", Nullable(Ref("NativeAcsPolicyProviderHostRequestBinding"))),
+            ("preparationId", NullableUuid())),
         ["NativeAcsDiagnostic"] = Obj(["code", "message"],
             ("code", Str()), ("message", Str()), ("relativePath", NullableStr()),
             ("line", NullableInt()), ("column", NullableInt())),
@@ -2979,7 +2995,11 @@ else if (route.OperationId is
             ("host", Str()), ("port", Int()),
             ("destinationState", Nullable(Enum("requested"))),
             ("canApprove", Bool()),
-            ("deliveryStatus", Enum("pending", "delivered", "failed", "unavailable"))),
+            ("deliveryStatus", Enum("pending", "delivered", "failed", "unavailable")),
+            ("requestId", NullableUuid()),
+            ("approvalStatus", Nullable(Enum("pending", "accepted", "enforced", "failed", "unavailable"))),
+            ("preparationId", NullableUuid()),
+            ("policyRevision", NullableInt())),
         ["PlatformEgressDestination"] = StrictObj(
             ["destinationId", "requestId", "host", "port", "state", "origin", "scope",
                 "projectId", "tenantId", "providerId", "providerRevision", "requestedBy", "requestedAt"],
@@ -2989,7 +3009,10 @@ else if (route.OperationId is
             ("origin", Enum("modelProvider")),
             ("scope", Enum("platform", "project")), ("projectId", NullableStr()),
             ("tenantId", Str()), ("providerId", Str()), ("providerRevision", Int()),
-            ("requestedBy", Str()), ("requestedAt", Date())),
+            ("requestedBy", Str()), ("requestedAt", Date()),
+            ("approvalStatus", Nullable(Enum("pending", "accepted", "enforced", "failed", "unavailable"))),
+            ("preparationId", NullableUuid()),
+            ("policyRevision", NullableInt())),
         ["PlatformEgressDestinationPage"] = StrictObj(
             ["destinations", "nextCursor"],
             ("destinations", Arr(Ref("PlatformEgressDestination"))), ("nextCursor", NullableStr())),

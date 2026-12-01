@@ -544,11 +544,12 @@ public static class NativeAcsPolicyEndpoints
                     request.IdempotencyKey,
                     request.Reason,
                     request.CorrelationId,
-                    request.ProviderHostRequest);
-                if (writeRequest.ProviderHostRequest is not null)
+                    request.ProviderHostRequest,
+                    request.PreparationId);
+                if (writeRequest.ProviderHostRequest is not null || writeRequest.PreparationId is not null)
                     throw ProjectConfigException.Invalid(
                         "native_acs_policy_invalid",
-                        "Provider host request binding is only supported for Platform Policy.");
+                        "Provider host request binding and preparation selection are only supported for Platform Policy.");
                 NativeAcsPolicyStore.ValidateFirstProjectWriteMetadata(writeRequest);
                 NativeAcsPolicyStore.ValidateFirstProjectWriteArtifactBoundsAndHash(writeRequest.Artifact);
 
