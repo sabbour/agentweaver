@@ -109,6 +109,12 @@ the requested host and port, the result, and whether the change is effective.
 Keep a pending or failed request visible so the administrator can recover
 without entering the provider key again.
 
+The current Web client shows `Pending` only when the owner reports a saved
+provider request that has not been accepted. It shows `Failed` for a failed
+host-request delivery and `Status unavailable` when the owner does not return
+exact status evidence. It does not show `Accepted` or `Enforced` from a
+provider save, a queue entry, or a Policy draft.
+
 The canonical Platform Policy writer (`PUT /api/policies/platform/`) accepts an
 optional `providerHostRequest` binding (`requestId`, `providerId`,
 `providerRevision`, `host`, `port`) and stores a `Pending` preparation after

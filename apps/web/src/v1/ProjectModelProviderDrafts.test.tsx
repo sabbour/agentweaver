@@ -496,12 +496,12 @@ describe('Project BYOK provider drafts', () => {
     render(<ProjectModelProviderDrafts projectId="project-1" tenantSelector="tenant-1" />);
     fireEvent.click(await screen.findByRole('button', { name: 'Customer model' }));
 
-    expect(await screen.findByText('Waiting to send')).toBeTruthy();
+    expect(await screen.findByText('Pending')).toBeTruthy();
     expect(screen.getByText('egress.override.example')).toBeTruthy();
     expect(screen.getByText('8443')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
-    expect(await screen.findByText('Received by Environment')).toBeTruthy();
+    expect(await screen.findByText('Pending')).toBeTruthy();
     expect(mocks.read).toHaveBeenCalledTimes(2);
     expect(mocks.read.mock.calls[1]).toEqual([
       'project-access-token',
@@ -558,7 +558,7 @@ describe('Project BYOK provider drafts', () => {
 
     render(<ProjectModelProviderDrafts projectId="project-1" tenantSelector="tenant-1" />);
     fireEvent.click(await screen.findByRole('button', { name: 'Customer model' }));
-    expect(await screen.findByText('Delivery failed')).toBeTruthy();
+    expect(await screen.findByText('Failed')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
     expect(await screen.findByText('Status unavailable')).toBeTruthy();

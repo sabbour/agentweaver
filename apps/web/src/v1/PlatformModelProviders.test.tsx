@@ -180,12 +180,12 @@ describe('PlatformModelProviders', () => {
     render(<PlatformModelProviders />);
 
     const row = async (name: string) => (await screen.findByText(name)).closest('li')!;
-    expect(within(await row('Pending provider')).getByText('Waiting to send')).toBeTruthy();
+    expect(within(await row('Pending provider')).getByText('Pending')).toBeTruthy();
     const delivered = within(await row('Delivered provider'));
-    expect(delivered.getByText('Received by Environment')).toBeTruthy();
+    expect(delivered.getByText('Pending')).toBeTruthy();
     expect(delivered.getByText('delivered.example')).toBeTruthy();
     expect(delivered.getByText('8443')).toBeTruthy();
-    expect(within(await row('Failed provider')).getByText('Delivery failed')).toBeTruthy();
+    expect(within(await row('Failed provider')).getByText('Failed')).toBeTruthy();
     expect(within(await row('Missing status provider')).getByText('Status unavailable')).toBeTruthy();
     expect(within(await row('Unavailable provider')).getByText('Status unavailable')).toBeTruthy();
     const mismatch = within(await row('Mismatched provider'));
@@ -209,9 +209,9 @@ describe('PlatformModelProviders', () => {
       .mockImplementationOnce(() => new Promise((resolve) => { finishStaleRefresh = resolve; }));
 
     const view = render(<PlatformModelProviders />);
-    expect(await screen.findByText('Waiting to send')).toBeTruthy();
+    expect(await screen.findByText('Pending')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-    expect(await screen.findByText('Received by Environment')).toBeTruthy();
+    expect(await screen.findByText('Pending')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(api.listPlatformByokProviderDrafts).toHaveBeenCalledTimes(3);
 
@@ -225,7 +225,7 @@ describe('PlatformModelProviders', () => {
     })])));
 
     expect(screen.queryByText('Stale provider')).toBeNull();
-    expect(screen.queryByText('Delivery failed')).toBeNull();
+    expect(screen.queryByText('Failed')).toBeNull();
     expect(api.createPlatformByokProviderDraft).not.toHaveBeenCalled();
     expect(api.updatePlatformByokProviderDraft).not.toHaveBeenCalled();
     expect(api.setPlatformByokProviderCredential).not.toHaveBeenCalled();
@@ -238,13 +238,13 @@ describe('PlatformModelProviders', () => {
       })]))
       .mockRejectedValueOnce(new GatewayError(403, { code: 'forbidden' }, 'Forbidden'));
     render(<PlatformModelProviders />);
-    expect(await screen.findByText('Received by Environment')).toBeTruthy();
+    expect(await screen.findByText('Pending')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
 
     expect(await screen.findByText(/rest of Platform Settings remains available/)).toBeTruthy();
     expect(screen.queryByText('model.example')).toBeNull();
-    expect(screen.queryByText('Received by Environment')).toBeNull();
+    expect(screen.queryByText('Pending')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Use for new runs' })).toBeNull();
   });
 

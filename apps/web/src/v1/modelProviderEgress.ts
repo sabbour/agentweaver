@@ -3,11 +3,11 @@ import type { ModelProviderEgressStatus } from './contracts';
 export function hostRequestStatusLabel(egress?: ModelProviderEgressStatus | null): string {
   if (!egress) return 'Status unavailable';
   if (egress.deliveryStatus === 'pending' && egress.destinationState === null)
-    return 'Waiting to send';
+    return 'Pending';
   if (egress.deliveryStatus === 'delivered' && egress.destinationState === 'requested')
-    return 'Received by Environment';
+    return 'Pending';
   if (egress.deliveryStatus === 'failed' && egress.destinationState === null)
-    return 'Delivery failed';
+    return 'Failed';
   return 'Status unavailable';
 }
 
