@@ -233,6 +233,30 @@ public sealed partial class ProjectsConfigPostgresTests
                 caller, providerId, initial.Revision, provider.ProviderRevision,
                 CancellationToken.None);
 
+            var tenantAdmin = await SeedCallerAsync(
+                db, authority, "removal-default-tenant-admin-" + suffix, tenantId,
+                ["api.read", "projects.admin"],
+                ProjectAuthorityResourceType.Tenant,
+                tenantId,
+                ProjectAuthorityRole.TenantAdmin);
+            var project = await service.CreateProjectAsync(
+                tenantAdmin, "Fallback project " + suffix, CancellationToken.None);
+            var orchestratorId = "removal-default-orch-" + suffix;
+            await SeedCallerAsync(
+                db, authority, orchestratorId, tenantId,
+                ["api.read", "projects.orchestrator"],
+                ProjectAuthorityResourceType.Project, project.ProjectId,
+                ProjectAuthorityRole.Orchestrator);
+            var pinnedRunId = "pinned-run-" + suffix;
+            var pinnedOrchestrator = await ResolveCallerAsync(
+                db, orchestratorId, tenantId, ["api.read", "projects.orchestrator"],
+                boundProjectId: project.ProjectId, boundRunId: pinnedRunId);
+            var pinnedRun = await service.AcceptInteractiveRunSelectionAsync(
+                pinnedOrchestrator, project.ProjectId, pinnedRunId,
+                new InteractiveRunSelectionRequest(project.ConfigurationRevision), CancellationToken.None);
+            Assert.Contains(pinnedRun.ModelSelections,
+                item => item.Selection.Reference == providerId);
+
             var removal = await new ModelProviderRemovalService(db, TimeProvider.System).RemoveAsync(
                 caller, ModelProviderBindingScope.Platform, null, providerId,
                 new(Guid.NewGuid(), provider.ProviderRevision), CancellationToken.None);
@@ -242,6 +266,21 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal(activated.SettingsRevision + 1, after.Revision);
             Assert.Equal(PlatformModelDefaultSwitchMode.ExplicitHosted,
                 after.Defaults!.ModelDefaultSwitch.Mode);
+
+            var replayedPin = await service.GetRunSelectionAsync(
+                pinnedOrchestrator, project.ProjectId, pinnedRunId, CancellationToken.None);
+            Assert.Contains(replayedPin.ModelSelections,
+                item => item.Selection.Reference == providerId);
+
+            var nextRunId = "next-run-" + suffix;
+            var nextOrchestrator = await ResolveCallerAsync(
+                db, orchestratorId, tenantId, ["api.read", "projects.orchestrator"],
+                boundProjectId: project.ProjectId, boundRunId: nextRunId);
+            var nextRun = await service.AcceptInteractiveRunSelectionAsync(
+                nextOrchestrator, project.ProjectId, nextRunId,
+                new InteractiveRunSelectionRequest(project.ConfigurationRevision), CancellationToken.None);
+            Assert.DoesNotContain(nextRun.ModelSelections,
+                item => item.Selection.Reference == providerId);
         });
 
     [Fact]
@@ -1204,5 +1243,87 @@ public sealed partial class ProjectsConfigPostgresTests
             using var exactHostResp = await client.SendAsync(exactHostReq);
             Assert.Equal(HttpStatusCode.OK, exactHostResp.StatusCode);
         }
+    }
+
+    [Fact]
+    public async Task DrainCredentialClaimAcceptsAuthorityOnlyDisablePreflightWithNullModeAndRejectsWrongOrStalePreflight()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "disable-preflight-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "disable-preflight-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+
+        var providerId = "disable-preflight-provider-" + suffix;
+        var otherProviderId = "disable-preflight-other-" + suffix;
+        var draftService = new ModelProviderDraftService(db, TimeProvider.System);
+        await draftService.SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Disable preflight provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+        await draftService.SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, otherProviderId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Other provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var preflightService = new ModelProviderCredentialPublicationV2Service(db, TimeProvider.System);
+        var disableOpId = Guid.NewGuid();
+        var disablePreflight = await preflightService.PreflightAsync(
+            new ModelProviderCredentialPublicationPreflightRequest(
+                disableOpId, ModelProviderBindingScope.Platform, null, providerId,
+                caller.Issuer, caller.ActorId, tenantId, null, null, "authority-only"),
+            CancellationToken.None);
+        var wrongProviderPreflight = await preflightService.PreflightAsync(
+            new ModelProviderCredentialPublicationPreflightRequest(
+                disableOpId, ModelProviderBindingScope.Platform, null, otherProviderId,
+                caller.Issuer, caller.ActorId, tenantId, null, null, "authority-only"),
+            CancellationToken.None);
+        var staleOpPreflight = await preflightService.PreflightAsync(
+            new ModelProviderCredentialPublicationPreflightRequest(
+                Guid.NewGuid(), ModelProviderBindingScope.Platform, null, providerId,
+                caller.Issuer, caller.ActorId, tenantId, null, null, "authority-only"),
+            CancellationToken.None);
+
+        var removalOpId = Guid.NewGuid();
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System);
+        await removalService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new(removalOpId, 1), CancellationToken.None);
+        var removal = await db.ModelProviderRemovals.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOpId);
+
+        foreach (var badPreflightId in new[] { wrongProviderPreflight.PreflightId, staleOpPreflight.PreflightId, Guid.NewGuid() })
+        {
+            var rejected = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+                removalService.DrainCredentialClaimAsync(
+                    new DrainModelProviderRemovalCredentialClaimRequest(
+                        removalOpId, removal.IntentFingerprint, disableOpId,
+                        ModelProviderBindingScope.Platform, null, providerId,
+                        caller.Issuer, caller.ActorId, tenantId,
+                        Guid.NewGuid(), 1, 1, badPreflightId, null, tenantId),
+                    CancellationToken.None));
+            Assert.Equal(409, rejected.StatusCode);
+            Assert.Equal("model_provider_credential_claim_unresolved", rejected.Code);
+        }
+
+        var drained = await removalService.DrainCredentialClaimAsync(
+            new DrainModelProviderRemovalCredentialClaimRequest(
+                removalOpId, removal.IntentFingerprint, disableOpId,
+                ModelProviderBindingScope.Platform, null, providerId,
+                caller.Issuer, caller.ActorId, tenantId,
+                Guid.NewGuid(), 1, 1, disablePreflight.PreflightId, null, tenantId),
+            CancellationToken.None);
+        Assert.Equal("cancelled", drained.Outcome);
+        Assert.Equal(tenantId, drained.ResolvedTenant);
     }
 }

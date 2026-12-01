@@ -198,6 +198,9 @@ internal sealed class ModelProviderRemovalSettlementService(
             (string.IsNullOrEmpty(claim.Tenant) && claim.PreflightId is null) ||
             (claim.ExpectedProviderRevision is null && claim.PreflightId is null))
             return false;
+        var preflightMode = string.Equals(claim.Purpose, "credential-disable", StringComparison.Ordinal)
+            ? null
+            : "draft-snapshot";
         var outcome = await client.DrainCredentialClaimAsync(
             new DrainModelProviderRemovalCredentialClaimRequest(
                 intent.OperationId,
@@ -213,7 +216,7 @@ internal sealed class ModelProviderRemovalSettlementService(
                 claim.ExpectedRevision,
                 claim.ExpectedProviderRevision,
                 claim.PreflightId,
-                "draft-snapshot",
+                preflightMode,
                 intent.TenantId),
             cancellationToken).ConfigureAwait(false);
         if (outcome.Outcome == "cancelled")
