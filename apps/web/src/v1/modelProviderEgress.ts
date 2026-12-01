@@ -5,7 +5,7 @@ export function hostRequestStatusLabel(egress?: ModelProviderEgressStatus | null
   if (egress.deliveryStatus === 'pending' && egress.destinationState === null)
     return 'Pending';
   if (egress.deliveryStatus === 'delivered' && egress.destinationState === 'requested')
-    return 'Pending';
+    return 'Received by Environment';
   if (egress.deliveryStatus === 'failed' && egress.destinationState === null)
     return 'Failed';
   return 'Status unavailable';

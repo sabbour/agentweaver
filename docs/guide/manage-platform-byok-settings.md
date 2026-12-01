@@ -142,9 +142,9 @@ The card also shows the host-request delivery from its provider response:
 
 | Delivery status | Meaning |
 | --- | --- |
-| **Waiting to send** | The request is pending. |
+| **Pending** | Environment delivery is pending. |
 | **Received by Environment** | Environment received the request. |
-| **Delivery failed** | Delivery to Environment failed. |
+| **Failed** | Environment delivery failed. |
 | **Status unavailable** | The response has no matching delivery status. |
 
 The card shows the returned host and port. It shows **Unavailable** when

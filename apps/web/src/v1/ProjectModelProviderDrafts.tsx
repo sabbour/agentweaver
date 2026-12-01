@@ -2081,7 +2081,13 @@ export function ProjectModelProviderDrafts({
                         )}
                       </dd>
                     </div>
-                    <div><dt>Host request status</dt><dd>{hostRequestStatusLabel(selectedProvider.egress)}</dd></div>
+                    <div>
+                      <dt>Host request delivery</dt>
+                      <dd>
+                        {hostRequestStatusLabel(selectedProvider.egress)}
+                        <div className="v1-muted">Approval status unavailable</div>
+                      </dd>
+                    </div>
                     <div><dt>Host request host</dt><dd>{hostRequestHostText(selectedProvider.egress)}</dd></div>
                     <div><dt>Host request port</dt><dd>{hostRequestPortText(selectedProvider.egress)}</dd></div>
                   </dl>

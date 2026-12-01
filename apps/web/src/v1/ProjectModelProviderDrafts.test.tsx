@@ -501,7 +501,8 @@ describe('Project BYOK provider drafts', () => {
     expect(screen.getByText('8443')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
-    expect(await screen.findByText('Pending')).toBeTruthy();
+    expect(await screen.findByText('Received by Environment')).toBeTruthy();
+    expect(screen.getByText('Approval status unavailable')).toBeTruthy();
     expect(mocks.read).toHaveBeenCalledTimes(2);
     expect(mocks.read.mock.calls[1]).toEqual([
       'project-access-token',

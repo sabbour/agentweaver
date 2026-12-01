@@ -2,5 +2,6 @@
 "Agentweaver.Web": patch
 ---
 
-Show provider host requests as Pending, Failed, or Status unavailable from
-exact owner evidence, including the administrator request queue.
+Show provider host requests with delivery evidence only. Pending and Failed
+describe delivery. Delivered receipts show Received by Environment and
+approval status unavailable.
