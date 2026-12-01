@@ -377,12 +377,17 @@ public sealed class PolicyCommandTests
         }
     }
 
-    [Fact]
-    public async Task ExportRejectsHashMismatchWithoutCreatingAFile()
+    [Theory]
+    [InlineData("manifest")]
+    [InlineData("companion")]
+    public async Task ExportRejectsHashMismatchWithoutCreatingAFile(string mutation)
     {
         var outputPath = NewOutputPath();
         var body = JsonNode.Parse(ShowBody(exact: false))!.AsObject();
-        body["artifact"]!["manifestBytes"]![0] = 66;
+        if (mutation == "manifest")
+            body["artifact"]!["manifestBytes"]![0] = 66;
+        else
+            body["artifact"]!["files"]![0]!["bytes"]![0] = 81;
         var fixture = new Fixture { Body = body.ToJsonString() };
         try
         {
@@ -426,6 +431,21 @@ public sealed class PolicyCommandTests
                 new byte[] { 67, 65, 78, 65, 82, 89 },
                 request.RootElement.GetProperty("artifact").GetProperty("manifestBytes")
                     .EnumerateArray().Select(value => value.GetByte()).ToArray());
+            var submittedArtifact = request.RootElement.GetProperty("artifact");
+            Assert.Equal(
+                JsonNode.Parse(await File.ReadAllTextAsync(inputPath))!["artifact"]!["contentSha256"]!
+                    .GetValue<string>(),
+                submittedArtifact.GetProperty("contentSha256").GetString());
+            var submittedFiles = submittedArtifact.GetProperty("files").EnumerateArray().ToArray();
+            Assert.Equal(2, submittedFiles.Length);
+            Assert.Equal("modules/network.rego", submittedFiles[0].GetProperty("relativePath").GetString());
+            Assert.Equal(
+                new byte[] { 80, 79, 76, 73, 67, 89 },
+                submittedFiles[0].GetProperty("bytes").EnumerateArray().Select(value => value.GetByte()).ToArray());
+            Assert.Equal("data/policy.json", submittedFiles[1].GetProperty("relativePath").GetString());
+            Assert.Equal(
+                new byte[] { 123, 34, 101, 110, 97, 98, 108, 101, 100, 34, 58, 116, 114, 117, 101, 125 },
+                submittedFiles[1].GetProperty("bytes").EnumerateArray().Select(value => value.GetByte()).ToArray());
             var result = JsonNode.Parse(fixture.Output.ToString())!.AsObject();
             Assert.Equal(["diagnostics", "isValid"], result.Select(pair => pair.Key).Order(StringComparer.Ordinal));
             Assert.True(result["isValid"]!.GetValue<bool>());
@@ -519,6 +539,13 @@ public sealed class PolicyCommandTests
             Assert.Equal(1, await fixture.Run("validate", "--scope", "platform", "--input", inputPath));
             Assert.Equal(0, fixture.RequestCount);
             Assert.DoesNotContain(Canary, fixture.Error.ToString(), StringComparison.Ordinal);
+
+            invalid = JsonNode.Parse(ExportInput(exact: false))!.AsObject();
+            invalid["artifact"]!["files"]![0]!["bytes"]![0] = 81;
+            await File.WriteAllTextAsync(inputPath, invalid.ToJsonString());
+            fixture = new Fixture();
+            Assert.Equal(1, await fixture.Run("validate", "--scope", "platform", "--input", inputPath));
+            Assert.Equal(0, fixture.RequestCount);
 
             await using (var stream = new FileStream(inputPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 stream.SetLength(64L * 1024 * 1024 + 1);
@@ -1040,11 +1067,20 @@ public sealed class PolicyCommandTests
         var inputPath = NewInputPath();
         await File.WriteAllTextAsync(inputPath, ExportInput(exact: false));
         var fixture = new Fixture();
+        string? firstRequestBody = null;
+        string? savedReceipt = null;
         fixture.ApplyResponse = (attempt, body, _) =>
         {
             if (attempt == 1)
+            {
+                firstRequestBody = body;
+                savedReceipt = PendingApplyReceipt(body, replayed: false);
                 throw new HttpRequestException(Canary);
-            return Task.FromResult(JsonResponse(HttpStatusCode.OK, PendingApplyReceipt(body, replayed: true)));
+            }
+            Assert.Equal(firstRequestBody, body);
+            var replayedReceipt = JsonNode.Parse(savedReceipt!)!.AsObject();
+            replayedReceipt["replayed"] = true;
+            return Task.FromResult(JsonResponse(HttpStatusCode.OK, replayedReceipt.ToJsonString()));
         };
         try
         {
@@ -1065,10 +1101,16 @@ public sealed class PolicyCommandTests
             var second = JsonNode.Parse(fixture.PolicyBody!)!.AsObject();
             Assert.Equal(firstKey, second["idempotencyKey"]!.GetValue<string>());
             Assert.Equal(firstCorrelation, second["correlationId"]!.GetValue<string>());
+            Assert.Equal(firstRequestBody, fixture.PolicyBody);
+            var saved = JsonNode.Parse(savedReceipt!)!.AsObject();
             var output = JsonNode.Parse(fixture.Output.ToString())!.AsObject();
             Assert.Equal("pending", output["state"]!.GetValue<string>());
             Assert.True(output["replayed"]!.GetValue<bool>());
             Assert.False(output.ContainsKey("revision"));
+            Assert.Equal(saved["preparationId"]!.GetValue<string>(), output["preparationId"]!.GetValue<string>());
+            Assert.Equal(
+                saved["proposedContentSha256"]!.GetValue<string>(),
+                output["proposedContentSha256"]!.GetValue<string>());
             Assert.Empty(Directory.GetFiles(fixture.PolicyApplyStateDirectory));
         }
         finally
@@ -1852,6 +1894,39 @@ public sealed class PolicyCommandTests
         fixture = new Fixture();
         Assert.Equal(1, await fixture.Run(command, "--scope", "project"));
         Assert.Equal(0, fixture.RequestCount);
+    }
+
+    [Fact]
+    public async Task UnsupportedScopeCommandsFailBeforeAnyHttpRequest()
+    {
+        var inputPath = NewInputPath();
+        await File.WriteAllTextAsync(inputPath, ProjectExportInput(exact: false));
+        try
+        {
+            var platformList = new Fixture();
+            Assert.Equal(1, await platformList.Run(
+                "list", "--scope", "platform", "--page-size", "20", "--cursor", "NEXT"));
+            Assert.Equal(0, platformList.RequestCount);
+            Assert.Equal(
+                "Use `--scope platform` for Platform commands or `--scope project` for Project reads." +
+                Environment.NewLine,
+                platformList.Error.ToString());
+
+            var projectApply = new Fixture();
+            Assert.Equal(1, await projectApply.Run(
+                "apply", "--scope", "project", "--project-id", ProjectId,
+                "--input", inputPath, "--expected-revision", "2", "--reason", "Prepare project policy"));
+            Assert.Equal(0, projectApply.RequestCount);
+            Assert.Equal(
+                "Use `--scope platform` for Platform commands or `--scope project` for Project reads." +
+                Environment.NewLine,
+                projectApply.Error.ToString());
+        }
+        finally
+        {
+            if (File.Exists(inputPath))
+                File.Delete(inputPath);
+        }
     }
 
     [Theory]

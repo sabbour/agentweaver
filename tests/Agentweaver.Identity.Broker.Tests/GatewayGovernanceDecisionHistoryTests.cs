@@ -133,6 +133,13 @@ public sealed partial class GatewayModelProviderDraftPostgresTests
         Assert.DoesNotContain("governanceDecisionId", required);
         Assert.DoesNotContain("governanceDecisionHash", required);
 
+        Assert.Null(await store.ReadAsync(
+            NativeAcsPolicyScopeType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            CancellationToken.None));
+        await using (var before = new ProjectsConfigDbContext(options))
+            Assert.Empty(await before.NativeAcsPolicyPreparations.AsNoTracking().ToArrayAsync());
+
         var bearer = CreateToken(key, subject, "api.read projects.admin");
         using var newPreparation = PolicyReceiptRequest(
             bearer, tenant, pendingRequest);
@@ -144,6 +151,11 @@ public sealed partial class GatewayModelProviderDraftPostgresTests
         Assert.True(newResponse.Headers.CacheControl?.NoStore);
         using var newPayload = JsonDocument.Parse(newResponseBody);
         Assert.False(newPayload.RootElement.GetProperty("replayed").GetBoolean());
+        Assert.Equal("pending", newPayload.RootElement.GetProperty("state").GetString());
+        Assert.Equal(
+            pendingArtifact.ContentSha256,
+            newPayload.RootElement.GetProperty("proposedContentSha256").GetString());
+        var pendingPreparationId = newPayload.RootElement.GetProperty("preparationId").GetGuid();
         Assert.Equal(JsonValueKind.Null,
             newPayload.RootElement.GetProperty("expectedHeadPolicyId").ValueKind);
         Assert.Equal(JsonValueKind.Null,
@@ -165,6 +177,11 @@ public sealed partial class GatewayModelProviderDraftPostgresTests
         Assert.True(pendingResponse.Headers.CacheControl?.NoStore);
         using var pendingPayload = JsonDocument.Parse(await pendingResponse.Content.ReadAsStringAsync());
         Assert.True(pendingPayload.RootElement.GetProperty("replayed").GetBoolean());
+        Assert.Equal("pending", pendingPayload.RootElement.GetProperty("state").GetString());
+        Assert.Equal(pendingPreparationId, pendingPayload.RootElement.GetProperty("preparationId").GetGuid());
+        Assert.Equal(
+            pendingArtifact.ContentSha256,
+            pendingPayload.RootElement.GetProperty("proposedContentSha256").GetString());
         Assert.Equal(JsonValueKind.Null,
             pendingPayload.RootElement.GetProperty("expectedHeadPolicyId").ValueKind);
         Assert.Equal(JsonValueKind.Null,
@@ -178,6 +195,19 @@ public sealed partial class GatewayModelProviderDraftPostgresTests
             NativeAcsPolicyScopeType.Platform,
             ProjectAuthorizationOwner.PlatformResourceId,
             CancellationToken.None));
+        await using (var verify = new ProjectsConfigDbContext(options))
+        {
+            var preparation = Assert.Single(
+                await verify.NativeAcsPolicyPreparations.AsNoTracking().ToArrayAsync());
+            Assert.Equal(pendingRequest.IdempotencyKey, preparation.IdempotencyKey);
+            Assert.Equal(pendingPreparationId, preparation.PreparationId);
+            Assert.Equal(pendingArtifact.ContentSha256, preparation.ProposedContentSha256);
+            Assert.Null(preparation.ExpectedHeadRevision);
+            Assert.Contains(
+                pendingArtifact.ContentSha256,
+                preparation.ArtifactJson,
+                StringComparison.Ordinal);
+        }
 
         var committedArtifact = PolicyReceiptArtifact();
         var committedRequest = new NativeAcsPolicyWriteRequest(
@@ -204,6 +234,50 @@ public sealed partial class GatewayModelProviderDraftPostgresTests
             committedPayload.RootElement.GetProperty("auditId").GetGuid());
         Assert.True(GatewayBacklogOpenApiTests.MatchesSchema(
             committedPayload.RootElement, pendingUnion, schemas));
+
+        var staleRequest = new NativeAcsPolicyWriteRequest(
+            NativeAcsPolicyScopeType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            "canonical",
+            null,
+            pendingArtifact,
+            "policy-stale-" + Guid.NewGuid().ToString("N"),
+            "Reject stale preparation",
+            "policy-stale-correlation-" + Guid.NewGuid().ToString("N"));
+        using var staleMessage = PolicyReceiptRequest(bearer, tenant, staleRequest);
+        using var staleResponse = await gateway.Client.SendAsync(staleMessage);
+        Assert.Equal(HttpStatusCode.Conflict, staleResponse.StatusCode);
+        using var staleBody = JsonDocument.Parse(await staleResponse.Content.ReadAsStringAsync());
+        Assert.Equal("revision_conflict", staleBody.RootElement.GetProperty("code").GetString());
+
+        await authority.RevokeRoleAssignmentAsync(
+            assignment.AssignmentId, assignment.Revision, "fixture-revoked-policy-writer");
+        var revokedRequest = new NativeAcsPolicyWriteRequest(
+            NativeAcsPolicyScopeType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            "canonical",
+            committedReceipt.Revision,
+            pendingArtifact,
+            "policy-revoked-" + Guid.NewGuid().ToString("N"),
+            "Reject revoked preparation",
+            "policy-revoked-correlation-" + Guid.NewGuid().ToString("N"));
+        using var revokedMessage = PolicyReceiptRequest(bearer, tenant, revokedRequest);
+        using var revokedResponse = await gateway.Client.SendAsync(revokedMessage);
+        Assert.Equal(HttpStatusCode.Forbidden, revokedResponse.StatusCode);
+
+        var headAfterDeniedRequests = await store.ReadAsync(
+            NativeAcsPolicyScopeType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            CancellationToken.None);
+        Assert.Equal(committedReceipt.Revision, headAfterDeniedRequests?.Revision);
+        Assert.Equal(committedReceipt.ContentSha256, headAfterDeniedRequests?.ContentSha256);
+        await using (var verify = new ProjectsConfigDbContext(options))
+        {
+            var preparation = Assert.Single(
+                await verify.NativeAcsPolicyPreparations.AsNoTracking().ToArrayAsync());
+            Assert.Equal(pendingPreparationId, preparation.PreparationId);
+            Assert.Equal(pendingRequest.IdempotencyKey, preparation.IdempotencyKey);
+        }
     }
 
     private static HttpRequestMessage PolicyReceiptRequest(
