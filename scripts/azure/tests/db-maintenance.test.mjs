@@ -35,7 +35,7 @@ const goodLogs = {
 const defaultSchemaRanges = {
   [digest('a')]: coreRange(),
   [digest('b')]: range(13, 13),
-  [digest('d')]: range(21, 21),
+  [digest('d')]: range(22, 22),
   [digest('f')]: range(10, 10),
 };
 
@@ -265,7 +265,7 @@ test('the reviewed plan includes 035 through 054, skips reserved Core 034, and m
   assert.ok(plan.coreVersions.includes(42));
   assert.equal(Math.max(...plan.coreVersions), 54);
   assert.deepEqual(plan.eventsVersions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
-  assert.deepEqual(plan.environmentVersions, Array.from({ length: 21 }, (_, index) => index + 1));
+  assert.deepEqual(plan.environmentVersions, Array.from({ length: 22 }, (_, index) => index + 1));
 });
 
 test('P1 migration manifests render one identity, one egress, and three fail-closed Jobs', () => {
@@ -894,7 +894,7 @@ test('the schema range comes from the readiness check in the migrator source', (
   const environmentSource = readFileSync(
     'services/environment/Agentweaver.Environment/EnvironmentMigrator.cs', 'utf8');
   assert.deepEqual(schemaRangeFromSource(environmentSource, 'Agentweaver.Environment'), range(22, 22));
-  assert.deepEqual(schemaRangeFromSource(environmentSource.replace('CurrentSchemaVersion = 21', 'CurrentSchemaVersion = 20'),
+  assert.deepEqual(schemaRangeFromSource(environmentSource.replace('CurrentSchemaVersion = 22', 'CurrentSchemaVersion = 20'),
     'Agentweaver.Environment'), range(20, 20));
   assert.equal(schemaRangeFromSource(environmentSource.replace('pending.Length > 0', 'pending.Length > 1'),
     'Agentweaver.Environment'), undefined);
