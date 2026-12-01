@@ -97,6 +97,25 @@ AgentHost uses its mounted service certificate for this direct owner request.
 Gateway-to-AgentHost and AgentHost-from-Gateway traffic is limited to HTTPS
 port 8443 by the corresponding Cilium policies.
 
+## Provider removal legacy-claim check channel
+
+Provider removal acceptance (`ProjectsConfig:ProviderRemovalAcceptanceEnabled`)
+and the private Broker legacy-claim check channel are disabled by default in
+`deploy/k8s/runtime-configs/`. Enabling `ProjectsConfig:ProviderRemovalAcceptanceEnabled`
+requires `ProjectsConfig:ProviderRemovalLegacyCheck:Tls` (`RuntimeServiceTlsOptions`
+with `LocalServiceName = "Projects"`, `PeerServiceName = "IdentityBroker"`,
+`PeerOwnerAddress` pointing to Broker's dedicated listener, and pinned
+certificates); Projects & Config fails startup if acceptance is enabled without
+that profile.
+
+On Identity Broker, `IdentityBroker:ProviderRemovalLegacyCheck:Tls`
+(`LocalServiceName = "IdentityBroker"`, `PeerServiceName = "Projects"`) and
+`Kestrel:Endpoints:ProviderRemovalLegacyCheck:Url` must be configured together
+on a dedicated port (separate from `8443` and `8444`) with matching
+`CiliumNetworkPolicy` ingress/egress between `projects-config` and
+`identity-broker`. Identity Broker fails startup if the Kestrel endpoint is
+configured without `IdentityBroker:ProviderRemovalLegacyCheck:Tls`.
+
 ## Private provider host-request channel
 
 The private channel between Projects & Config and Environment is disabled by

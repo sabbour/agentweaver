@@ -29,15 +29,20 @@ public static class ProviderRemovalLegacyCheckComposition
     public static bool AddProviderRemovalLegacyCheckTls(this WebApplicationBuilder builder)
     {
         var section = builder.Configuration.GetSection(SectionName);
+        var endpoints = builder.Configuration.GetSection("Kestrel:Endpoints");
         if (!section.Exists())
+        {
+            if (!string.IsNullOrWhiteSpace(endpoints[ListenerName + ":Url"]))
+                throw new InvalidOperationException(
+                    "Provider removal legacy check Kestrel endpoint requires IdentityBroker:ProviderRemovalLegacyCheck:Tls.");
             return false;
+        }
         var options = (section.GetSection("Tls").Get<RuntimeServiceTlsOptions>()
             ?? throw new InvalidOperationException("Provider removal legacy check requires an explicit TLS profile."))
             .Validate("IdentityBroker", "Projects");
         if (options.PeerCertificateSha256Pins!.Contains(
                 options.LocalCertificateSha256!, StringComparer.OrdinalIgnoreCase))
             throw new InvalidOperationException("The Projects peer requires a different service certificate.");
-        var endpoints = builder.Configuration.GetSection("Kestrel:Endpoints");
         if (!Uri.TryCreate(endpoints[ListenerName + ":Url"], UriKind.Absolute, out var address) ||
             !RuntimeContractValidation.IsHttpsEndpoint(address) || address.AbsolutePath != "/" ||
             address.Port != options.ListenerPort ||

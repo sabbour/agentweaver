@@ -2817,6 +2817,17 @@ public sealed class ModelProviderCredentialStorePostgresTests(PostgresContainerF
     }
 
     [Fact]
+    public void ProviderRemovalLegacyDisableCheckRejectsUnconfiguredKestrelListenerAtStartup()
+    {
+        var unconfiguredBuilder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder();
+        Assert.False(unconfiguredBuilder.AddProviderRemovalLegacyCheckTls());
+
+        var exposedListenerBuilder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder();
+        exposedListenerBuilder.Configuration["Kestrel:Endpoints:ProviderRemovalLegacyCheck:Url"] = "https://+:8446";
+        Assert.Throws<InvalidOperationException>(() => exposedListenerBuilder.AddProviderRemovalLegacyCheckTls());
+    }
+
+    [Fact]
     public async Task ProviderRemovalLegacyDisableCheckRequiresProjectsPeerAndDetectsOnlyUnresolvedLegacyRows()
     {
         var connectionString = await postgres.CreateMigratedDatabaseAsync();
