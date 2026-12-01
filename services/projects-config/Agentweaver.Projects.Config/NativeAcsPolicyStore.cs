@@ -589,11 +589,6 @@ internal sealed partial class NativeAcsPolicyStore(
         await LockAndCheckAuthorityAsync(db, caller, request, roleGrants, cancellationToken).ConfigureAwait(false);
         var receipt = await FindPreparationReceiptAsync(
             db, caller, request, scopeDigest, requestDigest, cancellationToken).ConfigureAwait(false);
-        var currentHead = await LockPreparationHeadAsync(db, request, cancellationToken).ConfigureAwait(false);
-        EnsureExpectedHead(request, currentHead);
-        if (receipt is not null && request.ProviderHostRequest is { } binding)
-            await ValidateProviderHostRequestAsync(db, binding, lockRows: false, cancellationToken)
-                .ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return receipt;
     }
@@ -622,16 +617,16 @@ internal sealed partial class NativeAcsPolicyStore(
                 db, caller, request, roleGrants, cancellationToken).ConfigureAwait(false);
             var replay = await FindPreparationReceiptAsync(
                 db, caller, request, scopeDigest, requestDigest, cancellationToken).ConfigureAwait(false);
-            var currentHead = await LockPreparationHeadAsync(db, request, cancellationToken).ConfigureAwait(false);
-            EnsureExpectedHead(request, currentHead);
-            if (request.ProviderHostRequest is { } binding)
-                await ValidateProviderHostRequestAsync(db, binding, lockRows: true, cancellationToken)
-                    .ConfigureAwait(false);
             if (replay is not null)
             {
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return replay;
             }
+            var currentHead = await LockPreparationHeadAsync(db, request, cancellationToken).ConfigureAwait(false);
+            EnsureExpectedHead(request, currentHead);
+            if (request.ProviderHostRequest is { } binding)
+                await ValidateProviderHostRequestAsync(db, binding, lockRows: true, cancellationToken)
+                    .ConfigureAwait(false);
             if (request.ProviderHostRequest is { } newBinding)
                 await ValidatePreservedPolicyAndRequestedDestinationAsync(
                     db, request, currentHead, newBinding, cancellationToken).ConfigureAwait(false);
@@ -2183,18 +2178,12 @@ internal sealed partial class NativeAcsPolicyStore(
                 "native_acs_policy_invalid",
                 "The Platform Policy artifact must include a valid network policy for provider host approval.");
 
-        var requestedDestination = new PlatformEgressDestination(binding.Host, binding.Port);
         if (currentHead is null)
-        {
-            var expectedApproved = proposedNetwork.SystemDestinations.Contains(requestedDestination)
-                ? ImmutableArray<PlatformEgressDestination>.Empty
-                : [requestedDestination];
-            if (!proposedNetwork.ApprovedDestinations.SequenceEqual(expectedApproved))
-                throw ProjectConfigException.Invalid(
-                    "provider_host_request_policy_scope_invalid",
-                    "Provider host request approval must include only the requested host and port.");
-            return;
-        }
+            throw ProjectConfigException.Conflict(
+                "provider_host_request_baseline_required",
+                "Platform Policy must have an existing network baseline before preparing provider host approval.");
+
+        var requestedDestination = new PlatformEgressDestination(binding.Host, binding.Port);
 
         var currentRevision = await db.NativeAcsPolicyRevisions.AsNoTracking()
             .SingleOrDefaultAsync(item =>

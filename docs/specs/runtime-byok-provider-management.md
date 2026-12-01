@@ -112,11 +112,12 @@ without entering the provider key again.
 The canonical Platform Policy writer (`PUT /api/policies/platform/`) accepts an
 optional `providerHostRequest` binding (`requestId`, `providerId`,
 `providerRevision`, `host`, `port`) and stores a `Pending` preparation after
-verifying current platform administrator authority, the delivered provider host
-request, the current provider revision, the expected Policy revision, and
-preserved other Policy rules. Exact authorized retries return the original
-preparation receipt. Guarded head-advancing commit and target-receipt
-enforcement remain separate follow-on work.
+verifying current platform administrator authority, an existing Platform Policy
+network baseline, the delivered provider host request, the current provider
+revision, the expected Policy revision, and preserved other Policy rules. Exact
+authorized retries return the original preparation receipt after checking current
+authority and the operation digest. Guarded head-advancing commit and
+target-receipt enforcement remain separate follow-on work.
 
 **Acceptance:** A project owner can see their request and cannot approve
 platform access. An administrator approves the exact request. A stale
