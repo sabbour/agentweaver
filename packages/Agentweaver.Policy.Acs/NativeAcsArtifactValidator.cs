@@ -441,6 +441,21 @@ public sealed class NativeAcsArtifactValidator
         ImmutableArray<NativeAcsDiagnostic>.Builder diagnostics,
         HashSet<string> definedRulePaths,
         int timeoutMilliseconds,
+        IReadOnlySet<string> allowedInputPaths) =>
+        ValidateInputFactsAsync(
+            relativePath,
+            module,
+            diagnostics,
+            definedRulePaths,
+            timeoutMilliseconds,
+            allowedInputPaths).GetAwaiter().GetResult();
+
+    private async Task<NativeAcsValidationDependencyFailure?> ValidateInputFactsAsync(
+        string relativePath,
+        string module,
+        ImmutableArray<NativeAcsDiagnostic>.Builder diagnostics,
+        HashSet<string> definedRulePaths,
+        int timeoutMilliseconds,
         IReadOnlySet<string> allowedInputPaths)
     {
         var startInfo = new ProcessStartInfo
@@ -462,60 +477,121 @@ public sealed class NativeAcsArtifactValidator
             if (process is null)
                 return NativeAcsValidationDependencyFailure.OpaUnavailable;
 
-            var outputTask = ReadBoundedAsync(process.StandardOutput, MaximumOpaAstCharacters);
-            var errorTask = ReadBoundedAsync(process.StandardError, MaximumOpaErrorCharacters);
-            process.StandardInput.Write(module);
-            process.StandardInput.Close();
+            using var deadlineCts = new CancellationTokenSource(timeoutMilliseconds);
+            var cancellationToken = deadlineCts.Token;
+            var outputTask = ReadBoundedAsync(process.StandardOutput, MaximumOpaAstCharacters, cancellationToken);
+            var errorTask = ReadBoundedAsync(process.StandardError, MaximumOpaErrorCharacters, cancellationToken);
+            var inputTask = WriteInputAsync(process.StandardInput, module, cancellationToken);
+            var exitTask = process.WaitForExitAsync(cancellationToken);
 
-            var stopwatch = Stopwatch.StartNew();
-            while (!process.HasExited &&
-                   !outputTask.IsCompleted &&
-                   stopwatch.ElapsedMilliseconds < timeoutMilliseconds)
-                Thread.Sleep(10);
-
-            if (outputTask.IsCompleted && outputTask.GetAwaiter().GetResult().Exceeded)
+            try
             {
-                if (!process.HasExited)
-                    process.Kill(entireProcessTree: true);
-                process.WaitForExit();
-                Add(diagnostics, "opa_output_limit", "OPA exceeded the Rego parse output limit.", relativePath);
+                await Task.WhenAny(outputTask, exitTask).ConfigureAwait(false);
+                if (outputTask.IsCompletedSuccessfully && outputTask.Result.Exceeded)
+                {
+                    TryStopProcess(process);
+                    deadlineCts.Cancel();
+                    ObserveFaults(inputTask, errorTask, exitTask);
+                    Add(diagnostics, "opa_output_limit", "OPA exceeded the Rego parse output limit.", relativePath);
+                    return null;
+                }
+
+                await exitTask.ConfigureAwait(false);
+                await inputTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                var (output, exceededLimit) = await outputTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (exceededLimit)
+                {
+                    Add(diagnostics, "opa_output_limit", "OPA exceeded the Rego parse output limit.", relativePath);
+                    return null;
+                }
+
+                var (error, errorExceeded) = await errorTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (process.ExitCode != 0)
+                {
+                    // Only a structured OPA parse error proves that the module is invalid.
+                    if (process.ExitCode != 1 || errorExceeded || !IsRegoParseError(error))
+                        return NativeAcsValidationDependencyFailure.OpaUnavailable;
+                    Add(diagnostics, "opa_parse", "OPA could not parse the Rego module.", relativePath);
+                    return null;
+                }
+
+                using var document = JsonDocument.Parse(output);
+                ValidateAstInputFacts(document.RootElement, relativePath, diagnostics, allowedInputPaths);
+                CollectRulePaths(document.RootElement, definedRulePaths);
                 return null;
             }
-
-            var remainingMilliseconds = Math.Max(0, timeoutMilliseconds - (int)stopwatch.ElapsedMilliseconds);
-            if (!process.HasExited && !process.WaitForExit(remainingMilliseconds))
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit();
+                TryStopProcess(process);
+                ObserveFaults(inputTask, outputTask, errorTask, exitTask);
                 return NativeAcsValidationDependencyFailure.OpaUnavailable;
             }
-
-            Task.WaitAll(outputTask, errorTask);
-            var (output, exceededLimit) = outputTask.Result;
-            if (exceededLimit)
+            catch (Exception exception) when (exception is not OutOfMemoryException)
             {
-                Add(diagnostics, "opa_output_limit", "OPA exceeded the Rego parse output limit.", relativePath);
-                return null;
+                TryStopProcess(process);
+                deadlineCts.Cancel();
+                ObserveFaults(inputTask, outputTask, errorTask, exitTask);
+                return NativeAcsValidationDependencyFailure.OpaUnavailable;
             }
-
-            if (process.ExitCode != 0)
-            {
-                // Only a structured OPA parse error proves that the module is invalid.
-                var (error, errorExceeded) = errorTask.Result;
-                if (process.ExitCode != 1 || errorExceeded || !IsRegoParseError(error))
-                    return NativeAcsValidationDependencyFailure.OpaUnavailable;
-                Add(diagnostics, "opa_parse", "OPA could not parse the Rego module.", relativePath);
-                return null;
-            }
-
-            using var document = JsonDocument.Parse(output);
-            ValidateAstInputFacts(document.RootElement, relativePath, diagnostics, allowedInputPaths);
-            CollectRulePaths(document.RootElement, definedRulePaths);
-            return null;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             return NativeAcsValidationDependencyFailure.OpaUnavailable;
+        }
+    }
+
+    private static async Task WriteInputAsync(
+        StreamWriter standardInput,
+        string module,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            // Write to BaseStream so StreamWriter holds no buffered characters that Dispose would flush synchronously.
+            var bytes = StrictUtf8.GetBytes(module);
+            await standardInput.BaseStream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+            await standardInput.BaseStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            standardInput.Close();
+        }
+        catch (IOException) when (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                standardInput.Close();
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    private static void TryStopProcess(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(500);
+            }
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+        }
+    }
+
+    private static void ObserveFaults(params Task[] tasks)
+    {
+        foreach (var task in tasks)
+        {
+            if (task.IsFaulted)
+                _ = task.Exception;
+            else if (!task.IsCompleted)
+                _ = task.ContinueWith(
+                    static completed => _ = completed.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
         }
     }
 
@@ -780,13 +856,14 @@ public sealed class NativeAcsArtifactValidator
 
     private static async Task<(string Text, bool Exceeded)> ReadBoundedAsync(
         TextReader reader,
-        int maximumCharacters)
+        int maximumCharacters,
+        CancellationToken cancellationToken)
     {
         var builder = new StringBuilder(Math.Min(maximumCharacters, 8192));
         var buffer = new char[8192];
         while (true)
         {
-            var count = await reader.ReadAsync(buffer.AsMemory()).ConfigureAwait(false);
+            var count = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
             if (count == 0)
                 return (builder.ToString(), false);
 

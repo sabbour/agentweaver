@@ -917,6 +917,58 @@ public sealed partial class ProjectsConfigPostgresTests
         }
     }
 
+    [ProjectNativeFact]
+    public async Task NativeAcsProjectValidationTimeoutReturnsDependencyUnavailableAndReleasesSlot()
+    {
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException();
+        var opaPath = Environment.GetEnvironmentVariable("ACS_OPA_PATH");
+        Assert.True(File.Exists(opaPath), "Set ACS_OPA_PATH to the pinned OPA executable.");
+        await using var db = CreateDbContext();
+        var authorityStore = new ProjectsConfigPrivilegedAuthorityStore(CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenant = "project-validation-timeout-" + suffix;
+        var subject = "project-validation-timeout-admin-" + suffix;
+        var admin = await SeedCallerAsync(db, authorityStore, subject, tenant, ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Tenant, tenant, ProjectAuthorityRole.TenantAdmin);
+        var project = await new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System)
+            .CreateProjectAsync(admin, "Validation timeout " + suffix, CancellationToken.None);
+        var onceMarker = Path.Combine(AppContext.BaseDirectory, "opa-timeout-" + suffix + ".once");
+        var wrapper = Path.Combine(AppContext.BaseDirectory, "opa-timeout-" + suffix + ".sh");
+        await File.WriteAllTextAsync(wrapper,
+            $"#!/bin/sh\nif [ \"$1\" = \"parse\" ] && [ ! -f \"{onceMarker}\" ]; then : > \"{onceMarker}\"; exec sleep 15; fi\n" +
+            $"exec \"{opaPath}\" \"$@\"\n");
+        File.SetUnixFileMode(wrapper,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        try
+        {
+            using var host = await StartNativeAcsPolicyEndpointHostAsync(fixture.DataSource, wrapper);
+            using var client = CreateProjectPolicyReader(host, subject, tenant);
+            client.DefaultRequestHeaders.Remove("X-Test-Scope");
+            client.DefaultRequestHeaders.Add("X-Test-Scope", "api.read projects.admin");
+            var artifact = NativeAcsComposableDomainsProfile.CreateProjectArtifact("""{"allowed_action_ids":[]}""");
+            var request = new NativeAcsPolicyValidationRequest { Artifact = artifact };
+            var path = $"/api/policies/projects/{project.ProjectId}/validate";
+
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            using var timedOut = await client.PostAsJsonAsync(path, request);
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Elapsed: {stopwatch.Elapsed}");
+            Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, timedOut.StatusCode);
+            using var timedOutJson = JsonDocument.Parse(await timedOut.Content.ReadAsStringAsync());
+            Assert.Equal("native_acs_dependency_unavailable", timedOutJson.RootElement.GetProperty("code").GetString());
+
+            using var recovered = await client.PostAsJsonAsync(path, request);
+            Assert.Equal(System.Net.HttpStatusCode.OK, recovered.StatusCode);
+        }
+        finally
+        {
+            File.Delete(wrapper);
+            File.Delete(onceMarker);
+        }
+    }
+
     [Fact]
     public async Task NativeAcsProjectPolicyReadsEnforceScopeAndReturnOnlyStoredSources()
     {

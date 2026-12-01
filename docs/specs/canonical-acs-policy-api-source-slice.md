@@ -208,7 +208,21 @@ is limited to 5,000 ms, and the pinned native validator has a separate
 10,000 ms total OPA deadline. The OPA work is therefore bounded by both passes,
 not by a single 5,000 ms request deadline. Treat a Rego module that exceeds
 these validation limits as an unavailable dependency, not as invalid input.
-Test the timeout and process cleanup behavior in both passes.
+
+The 5,000 ms per-artifact parse budget uses an internal deadline with unchanged
+public validator signatures. The budget covers stdin input writes and flushes,
+process exit, and bounded stdout/stderr reads together, including when a
+descendant process keeps an output pipe open after the parent exits. When the
+parse output limit is exceeded, the validator stops the owned process and
+returns `opa_output_limit`. When the deadline expires, the validator performs a
+best-effort process-tree kill if the parent process is still running, waits up
+to 500 ms for cleanup, and returns `OpaUnavailable` (`503`
+`native_acs_dependency_unavailable`), releasing the process validation slot for
+the next request. Cleanup targets the running process tree; descendants
+already reparented by the operating system are outside that tree. If OPA exits early on a syntax error and closes stdin before
+reading all input while the deadline has not expired, the validator preserves
+`opa_parse` classification from the exit code and stderr rather than reporting
+`OpaUnavailable`. Test the timeout and process cleanup behavior in both passes.
 
 The [exact-image gate](#package-and-exact-image-verification-gate) applies to
 this validator and future evaluator images.
@@ -261,7 +275,7 @@ separate evidence.
 | Reads return complete, hash-verified bytes to unbound PlatformAdmins with `api.read` without requiring `projects.admin`. | Projects & Config API tests |
 | The private Environment read rejects a wrong certificate DNS subject alternative name (SAN), an unpinned leaf certificate, or unavailable revocation status with no valid cached list. Environment cannot read Project Policy on that path. | Test each condition separately and verify that no Policy artifact is returned. |
 | Conflicting tenant assertions and multiple `X-Agentweaver-Tenant` headers are rejected. | Route tests verify that neither request returns Policy data or writes a revision. |
-| Invalid Rego returns `422`; unavailable, crashed, ambiguous, or timed-out OPA/native dependencies return typed `503`. Neither case writes rows. | Shared validator, endpoint, and PostgreSQL tests |
+| Invalid Rego returns `422`; unavailable, crashed, ambiguous, or timed-out OPA/native dependencies (including blocked stdin, open pipes after parent exit, and pass-2 deadlines) return typed `503` and release the validation slot for the next request. Early syntax-error broken pipes preserve `opa_parse`, and `opa_output_limit` stops the owned process. Neither case writes rows. | Shared validator, endpoint, and PostgreSQL tests |
 | CAS races, idempotent retry, current-authority recheck, audit, and outbox preserve atomicity. | PostgreSQL tests |
 | Owner and Gateway body and response bounds agree. Rate and concurrency limits reject excess work without a queue. | Route boundary and limiter tests |
 | Platform source operations leave runtime consumers, v4 data, and activation unchanged. | Source diff and focused regression tests |
