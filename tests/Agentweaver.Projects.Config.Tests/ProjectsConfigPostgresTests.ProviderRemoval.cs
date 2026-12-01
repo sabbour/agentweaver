@@ -1428,6 +1428,91 @@ public sealed partial class ProjectsConfigPostgresTests
         Assert.Equal("pending", replayDuringOutage.Status);
     }
 
+    [Fact]
+    public async Task LegacyCheckClientRejectsEmptyOrMalformedJsonAndRequiresExplicitBoolean()
+    {
+        await using var db = CreateDbContext();
+        var authority = new ProjectsConfigPrivilegedAuthorityStore(
+            CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "legacy-json-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authority, "legacy-json-admin-" + suffix, tenantId,
+            ["api.read", "projects.admin"],
+            ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            ProjectAuthorityRole.PlatformAdmin);
+        var providerId = "legacy-json-provider-" + suffix;
+        await new ModelProviderDraftService(db, TimeProvider.System).SaveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new SaveModelProviderDraftRequest(
+                Guid.NewGuid(), 0, "Legacy json provider", "openai",
+                "https://api.openai.com/v1", "gpt-5"),
+            CancellationToken.None);
+
+        var nextResponse = "{}";
+        using var handler = new StubLegacyCheckHandler(() => nextResponse);
+        using var http = new HttpClient(handler);
+        var client = new BrokerProviderRemovalLegacyCheckClient(
+            http, new Uri("https://identity-broker.test/internal/byok/provider-removals/legacy-disable-check"));
+        var removalService = new ModelProviderRemovalService(db, TimeProvider.System, client);
+
+        foreach (var badJson in new[] { "{}", """{"hasUnresolvedLegacyDisableClaim":"false"}""", """{"hasUnresolvedLegacyDisableClaim":null}""" })
+        {
+            nextResponse = badJson;
+            var error = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+                removalService.RemoveAsync(
+                    caller, ModelProviderBindingScope.Platform, null, providerId,
+                    new(Guid.NewGuid(), 1), CancellationToken.None));
+            Assert.Equal(503, error.StatusCode);
+            Assert.Equal("provider_removal_unavailable", error.Code);
+            var head = await db.ModelProviderDrafts.AsNoTracking().SingleAsync(item => item.ProviderId == providerId);
+            Assert.Equal(0, head.RemovalFence);
+        }
+
+        nextResponse = """{"hasUnresolvedLegacyDisableClaim":false}""";
+        var accepted = await removalService.RemoveAsync(
+            caller, ModelProviderBindingScope.Platform, null, providerId,
+            new(Guid.NewGuid(), 1), CancellationToken.None);
+        Assert.Equal("pending", accepted.Status);
+    }
+
+    [Fact]
+    public void LegacyCheckClientRegistrationFailsStartupWhenAcceptanceEnabledWithoutTlsProfile()
+    {
+        var services = new ServiceCollection();
+        var enabledConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [ModelProviderRemovalEndpoints.AcceptanceEnabledConfigKey] = "true",
+            })
+            .Build();
+        Assert.Throws<InvalidOperationException>(() =>
+            BrokerProviderRemovalLegacyCheckClient.Register(services, enabledConfig));
+
+        var disabledConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [ModelProviderRemovalEndpoints.AcceptanceEnabledConfigKey] = "false",
+            })
+            .Build();
+        BrokerProviderRemovalLegacyCheckClient.Register(services, disabledConfig);
+    }
+
+    private sealed class StubLegacyCheckHandler(Func<string> getJson) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(getJson(), Encoding.UTF8, "application/json"),
+            };
+            response.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
+            return Task.FromResult(response);
+        }
+    }
+
     private static readonly IModelProviderRemovalLegacyCheckClient ClearLegacyCheck =
         new DelegateLegacyCheckClient((_, _, _, _) => Task.FromResult(false));
 

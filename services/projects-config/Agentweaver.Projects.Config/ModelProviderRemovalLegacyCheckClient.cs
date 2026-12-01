@@ -128,9 +128,13 @@ internal sealed class BrokerProviderRemovalLegacyCheckClient : IModelProviderRem
 
     internal static void Register(IServiceCollection services, IConfiguration configuration)
     {
+        var acceptanceEnabled = configuration.GetValue<bool>(ModelProviderRemovalEndpoints.AcceptanceEnabledConfigKey);
         var section = configuration.GetSection(SectionName);
         if (!section.Exists())
         {
+            if (acceptanceEnabled)
+                throw new InvalidOperationException(
+                    $"{ModelProviderRemovalEndpoints.AcceptanceEnabledConfigKey} requires {SectionName}:Tls.");
             services.AddSingleton<IModelProviderRemovalLegacyCheckClient, UnavailableModelProviderRemovalLegacyCheckClient>();
             return;
         }

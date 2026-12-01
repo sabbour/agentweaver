@@ -43,9 +43,6 @@ spec:
             - name: hosted-catalog
               containerPort: 8444
               protocol: TCP
-            - name: legacy-removal
-              containerPort: 8446
-              protocol: TCP
           env:
             - name: ASPNETCORE_ENVIRONMENT
               value: Production
@@ -55,8 +52,6 @@ spec:
               value: https://+:8443
             - name: Kestrel__Endpoints__HostedModelCatalogCredentialUse__Url
               value: https://+:8444
-            - name: Kestrel__Endpoints__ProviderRemovalLegacyCheck__Url
-              value: https://+:8446
             - name: ASPNETCORE_Kestrel__Certificates__Default__Path
               value: /var/run/identity-broker-tls/tls.crt
             - name: ASPNETCORE_Kestrel__Certificates__Default__KeyPath

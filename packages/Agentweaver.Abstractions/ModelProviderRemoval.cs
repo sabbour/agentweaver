@@ -131,7 +131,8 @@ public sealed record LegacyDisableClaimCheckRequest(
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record LegacyDisableClaimCheckResponse(bool HasUnresolvedLegacyDisableClaim);
+public sealed record LegacyDisableClaimCheckResponse(
+    [property: JsonRequired] bool HasUnresolvedLegacyDisableClaim);
 
 public static class ModelProviderRemovalFingerprint
 {
