@@ -231,6 +231,49 @@ public sealed class PlatformPolicySourceGuardTests
                 await app.StopAsync();
             }
         }
+
+        // HeadWorkerPins allow committed-head reads and deny preparation reads, keeping Env/Writer pins unchanged.
+        using (var headWorkerListener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            headWorkerListener.Start();
+            var port = ((IPEndPoint)headWorkerListener.LocalEndpoint).Port;
+            headWorkerListener.Stop();
+            var values = certificates.Configuration(includePreparationWorkerPins: true, includeHeadWorkerPins: true);
+            values["urls"] = $"https://127.0.0.1:{port}";
+            var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+            builder.Configuration.Sources.Clear();
+            builder.Configuration.AddInMemoryCollection(values);
+            BrokerRunBindingTlsIdentity.Configure(builder, true, applyHttpsDefaults: false);
+            PlatformPolicySourceTls.Configure(builder, certificates.CaPath);
+            await using var app = builder.Build();
+            app.UsePlatformPolicySourceGuard(port);
+            app.MapGet(PlatformPolicySourceTls.RoutePath, () => Results.Text("head"));
+            app.MapGet(PlatformPolicySourceTls.PreparationRoutePattern, (string preparationId) => Results.Text($"prep:{preparationId}"));
+            await app.StartAsync();
+            try
+            {
+                using var headWorkerClient = CreateClient(certificates.HeadWorkerClient, certificates.ServerCertificate);
+                using var envClient = CreateClient(certificates.EnvironmentClient, certificates.ServerCertificate);
+                using var prepWorkerClient = CreateClient(certificates.PreparationWorkerClient, certificates.ServerCertificate);
+
+                using var hwOnHead = await headWorkerClient.GetAsync(values["urls"] + PlatformPolicySourceTls.RoutePath);
+                Assert.Equal(HttpStatusCode.OK, hwOnHead.StatusCode);
+
+                using var hwOnPrep = await headWorkerClient.GetAsync(values["urls"] + prepPath);
+                Assert.Equal(HttpStatusCode.Forbidden, hwOnPrep.StatusCode);
+                Assert.Equal("{\"code\":\"policy_source_peer_denied\"}", await hwOnPrep.Content.ReadAsStringAsync());
+
+                using var envOnHead = await envClient.GetAsync(values["urls"] + PlatformPolicySourceTls.RoutePath);
+                Assert.Equal(HttpStatusCode.OK, envOnHead.StatusCode);
+
+                using var prepOnPrep = await prepWorkerClient.GetAsync(values["urls"] + prepPath);
+                Assert.Equal(HttpStatusCode.OK, prepOnPrep.StatusCode);
+            }
+            finally
+            {
+                await app.StopAsync();
+            }
+        }
     }
 
     [Fact]

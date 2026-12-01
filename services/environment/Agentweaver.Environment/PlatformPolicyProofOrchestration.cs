@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Agentweaver.Abstractions;
+using Agentweaver.Identity;
 using Agentweaver.Policy.Acs;
 using Microsoft.AspNetCore.Http.Features;
 
@@ -110,7 +111,8 @@ internal sealed class PlatformPolicyProofOrchestrator(
     IPlatformPolicyReaderPeer? readerPeer = null,
     IPlatformPolicyWriterPeer? writerPeer = null,
     CiliumPlatformEgressProvider? egressProvider = null,
-    IPlatformPolicySourceReader? sourceClient = null) : IPlatformPolicyProofOrchestrator
+    IPlatformPolicySourceReader? sourceClient = null,
+    KubernetesSelfSubjectReviewClient? workerIdentityCheck = null) : IPlatformPolicyProofOrchestrator
 {
     public async Task<PlatformPolicyProofTriggerResponse> ProvePreparationAsync(
         PlatformPolicyProofTriggerRequest request,
@@ -155,11 +157,42 @@ internal sealed class PlatformPolicyProofOrchestrator(
                 $"The Platform Policy artifact cannot be compiled ({systemOnly.Failure?.Code ?? "invalid"}).");
         }
 
-        if (proofStore is null || coordinator is null || readerPeer is null)
+        if (proofStore is null || coordinator is null || readerPeer is null ||
+            writerPeer is null || egressProvider is null || sourceClient is null ||
+            workerIdentityCheck is null)
         {
             throw new PlatformPolicyProofException(
                 "policy_fence_unavailable",
-                "The Platform Policy proof coordinator is not configured on this Environment instance.");
+                "The Platform Policy Worker proof dependencies are not configured.");
+        }
+
+        await workerIdentityCheck.EnsureVerifiedAsync(cancellationToken).ConfigureAwait(false);
+
+        var sourceRead = await sourceClient.ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (sourceRead.IsSuccess && sourceRead.Observation is { } currentObs)
+        {
+            if (!string.Equals(currentObs.PolicyId, request.PolicyId, StringComparison.Ordinal) ||
+                request.NextRevision != checked(currentObs.Revision + 1L))
+            {
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict",
+                    "The Platform Policy proof request does not match the next revision of the committed head.");
+            }
+        }
+        else if (string.Equals(sourceRead.FailureCode, "native_acs_policy_not_found", StringComparison.Ordinal))
+        {
+            if (request.NextRevision != 1L)
+            {
+                throw new PlatformPolicyProofException(
+                    "policy_fence_conflict",
+                    "The first Platform Policy revision must be 1 when no committed head exists.");
+            }
+        }
+        else
+        {
+            throw new PlatformPolicyProofException(
+                "policy_source_unavailable",
+                $"The authoritative Platform Policy source is unavailable ({sourceRead.FailureCode ?? "unavailable"}).");
         }
 
         var enrolled = await proofStore.ReadEnrolledTargetAsync(cancellationToken).ConfigureAwait(false)
@@ -580,7 +613,7 @@ internal static class PlatformPolicyProofInternalEndpoints
             CancellationToken cancellationToken) =>
         {
             context.Response.Headers.CacheControl = "no-store";
-            if (!ProviderHostRequestEndpoints.TryRequirePeer(context, out var denied))
+            if (!TryRequireWorkerProjectsPeer(context, out var denied))
                 return denied!;
             if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } sizeFeature)
                 sizeFeature.MaxRequestBodySize = MaximumInternalBodyBytes;
@@ -616,7 +649,7 @@ internal static class PlatformPolicyProofInternalEndpoints
             CancellationToken cancellationToken) =>
         {
             context.Response.Headers.CacheControl = "no-store";
-            if (!ProviderHostRequestEndpoints.TryRequirePeer(context, out var denied))
+            if (!TryRequireWorkerProjectsPeer(context, out var denied))
                 return denied!;
             if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } sizeFeature)
                 sizeFeature.MaxRequestBodySize = MaximumInternalBodyBytes;
@@ -647,6 +680,24 @@ internal static class PlatformPolicyProofInternalEndpoints
         }).ExcludeFromDescription();
 
         return endpoints;
+    }
+
+    private static bool TryRequireWorkerProjectsPeer(HttpContext context, out IResult? denied)
+    {
+        try
+        {
+            IssueSyncServiceTransport.RequirePeer(context, PlatformPolicyPeerComposition.ProjectsChannelKey);
+            denied = null;
+            return true;
+        }
+        catch (RuntimeAuthorizationException)
+        {
+            denied = Results.Json(
+                new { code = "policy_fence_conflict", message = "Caller is not an authorized Projects peer." },
+                Json,
+                statusCode: StatusCodes.Status403Forbidden);
+            return false;
+        }
     }
 
     private static IResult ToErrorResult(PlatformPolicyProofException exception)

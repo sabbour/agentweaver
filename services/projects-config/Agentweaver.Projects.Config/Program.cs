@@ -358,11 +358,16 @@ if (providerHostRequestEnabled)
         services.GetRequiredService<IHttpClientFactory>(),
         services.GetRequiredKeyedService<Agentweaver.Identity.RuntimeServiceTlsIdentity>(
             HttpEnvironmentHostRequestClient.ChannelKey)));
+    builder.Services.AddHostedService<ModelProviderHostRequestRelay>();
+}
+var platformPolicyProofEnabled = Agentweaver.Identity.IssueSyncServiceTransport.AddChannel(builder,
+    HttpPlatformPolicyProofClient.ChannelKey, HttpPlatformPolicyProofClient.SectionName, "Projects", "PlatformPolicyWorker", false);
+if (platformPolicyProofEnabled)
+{
     builder.Services.AddScoped<IPlatformPolicyProofClient>(services => new HttpPlatformPolicyProofClient(
         services.GetRequiredService<IHttpClientFactory>(),
         services.GetRequiredKeyedService<Agentweaver.Identity.RuntimeServiceTlsIdentity>(
-            HttpEnvironmentHostRequestClient.ChannelKey)));
-    builder.Services.AddHostedService<ModelProviderHostRequestRelay>();
+            HttpPlatformPolicyProofClient.ChannelKey)));
 }
 HostedModelCatalogPublicationTls.Configure(builder, "/var/run/service-backend-ca/ca.crt",
     applyHttpsDefaults: !platformPolicySourceEnabled);

@@ -37,19 +37,25 @@ internal sealed class PlatformPolicySourceClientCertificateFixture : IDisposable
         Client = CreateLeaf(
             "environment.agentweaver.svc.cluster.local",
             [ClientAuthenticationOid, ServerAuthenticationOid]);
+        HeadWorkerClient = CreateLeaf(
+            "environment-platform-policy-worker.agentweaver.svc.cluster.local",
+            [ClientAuthenticationOid, ServerAuthenticationOid]);
         ProjectsServer = CreateLeaf("localhost", [ServerAuthenticationOid]);
         RemoteMcpIdentity = CreateLeaf(
             "environment.agentweaver.svc.cluster.local",
             [ClientAuthenticationOid, ServerAuthenticationOid]);
         ClientFiles = WriteFiles("source-client", Client);
+        HeadWorkerFiles = WriteFiles("head-worker-client", HeadWorkerClient);
         RemoteMcpFiles = WriteFiles("remote-mcp", RemoteMcpIdentity);
     }
 
     internal string BackendCaPath { get; }
     internal X509Certificate2 Client { get; }
+    internal X509Certificate2 HeadWorkerClient { get; }
     internal X509Certificate2 ProjectsServer { get; }
     internal X509Certificate2 RemoteMcpIdentity { get; }
     internal (string CertificatePath, string PrivateKeyPath) ClientFiles { get; }
+    internal (string CertificatePath, string PrivateKeyPath) HeadWorkerFiles { get; }
     internal (string CertificatePath, string PrivateKeyPath) RemoteMcpFiles { get; }
     internal string BackendCaSha256 => Fingerprint(_authority);
 

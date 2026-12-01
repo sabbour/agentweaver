@@ -6,6 +6,7 @@ using System.Text.Json;
 using Agentweaver.Abstractions;
 using Agentweaver.Policy.Acs;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using NpgsqlTypes;
 using Xunit;
@@ -178,9 +179,22 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
             IdempotencyKey = "idem-" + suffix,
         };
 
+        var tokenDir = Path.Combine(Directory.GetCurrentDirectory(), ".orch-ssr-tokens", suffix);
+        Directory.CreateDirectory(tokenDir);
+        var tokenPath = Path.Combine(tokenDir, "worker-token");
+        await File.WriteAllTextAsync(tokenPath, "worker-token-v1");
+        var workerIdentity = new PlatformPolicyRoleIdentity(
+            "worker", "agentweaver", "environment-platform-policy-worker", tokenPath);
+        var workerSsrClient = new KubernetesSelfSubjectReviewClient(
+            new HttpClient(new FakeSelfSubjectReviewHandler(workerIdentity.ExpectedUsername))
+            {
+                BaseAddress = new Uri("https://k8s.local/"),
+            },
+            workerIdentity);
+
         var fakeReader = new FakeReaderPeer(ciliumStore, nsUid);
         var fakeWriter = new FakeWriterPeer(ciliumStore);
-        var fakeSource = new FakeSourceReader(artifactV1, "canonical", 1);
+        var fakeSource = new FakeSourceReader(null, "canonical", 0, failureCode: "native_acs_policy_not_found");
         var coordinator = new PlatformPolicyProofCoordinator(
             null!,
             providerWithoutExactHost,
@@ -192,10 +206,22 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
         // 1. Uninitialized target fails closed.
         var uninitOrch = new PlatformPolicyProofOrchestrator(
             optionsWithoutExactHost, attestationConfig,
-            proofStore, coordinator, fakeReader, fakeWriter, providerWithoutExactHost, fakeSource);
+            proofStore, coordinator, fakeReader, fakeWriter, providerWithoutExactHost, fakeSource, workerSsrClient);
         var uninitEx = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             uninitOrch.ProvePreparationAsync(proveRequest, CancellationToken.None));
         Assert.Equal("policy_fence_unavailable", uninitEx.Code);
+
+        // 1b. Source failure fails closed before creating any freeze.
+        fakeSource.SetFailure("policy_source_unavailable");
+        var srcFailEx = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            uninitOrch.ProvePreparationAsync(proveRequest, CancellationToken.None));
+        Assert.Equal("policy_source_unavailable", srcFailEx.Code);
+
+        // 1c. Authenticated not-found (no first head) with NextRevision != 1 fails closed before freeze.
+        fakeSource.SetFailure("native_acs_policy_not_found");
+        var badFirstRevEx = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            uninitOrch.ProvePreparationAsync(proveRequest with { NextRevision = 2 }, CancellationToken.None));
+        Assert.Equal("policy_fence_conflict", badFirstRevEx.Code);
 
         // Enroll target.
         long currentCoordRev;
@@ -232,6 +258,7 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
         Assert.Equal(1, fakeWriter.ApplyCalls);
 
         // 3. Reconcile without ExactHostVerifiedForKata fails closed without calling writerPeer.
+        fakeSource.Set(artifactV1, "canonical", 1);
         var capFail = await uninitOrch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
         {
             PolicyId = "canonical",
@@ -249,7 +276,7 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
             ciliumStore, providerOptions, optionsWithExactHost, TimeProvider.System);
         var noSourceOrch = new PlatformPolicyProofOrchestrator(
             optionsWithExactHost, attestationConfig,
-            proofStore, coordinator, fakeReader, fakeWriter, providerWithExactHost, sourceClient: null);
+            proofStore, coordinator, fakeReader, fakeWriter, providerWithExactHost, sourceClient: null, workerSsrClient);
         var noSourceEx = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             noSourceOrch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
             {
@@ -284,7 +311,7 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
             proofStore: proofStore);
         var orch = new PlatformPolicyProofOrchestrator(
             optionsWithExactHost, attestationConfig,
-            proofStore, coordinator, fakeReader, writerPeerWithExactHost, providerWithExactHost, fakeSource);
+            proofStore, coordinator, fakeReader, writerPeerWithExactHost, providerWithExactHost, fakeSource, workerSsrClient);
 
         var applied = await orch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
         {
@@ -376,7 +403,7 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
             proofStore: proofStore);
         var racingOrch = new PlatformPolicyProofOrchestrator(
             optionsWithExactHost, attestationConfig,
-            proofStore, coordinator, fakeReader, racingWriterPeer, providerWithExactHost, fakeSource);
+            proofStore, coordinator, fakeReader, racingWriterPeer, providerWithExactHost, fakeSource, workerSsrClient);
         var writesBeforeRace = ciliumStore.Writes;
         var raceResult = await racingOrch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
         {
@@ -387,6 +414,220 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
         Assert.Equal("Failed", raceResult.Outcome);
         Assert.Equal("policy_readback_mismatch", raceResult.Code);
         Assert.Equal(writesBeforeRace, ciliumStore.Writes);
+    }
+
+    [Theory]
+    [InlineData(null, true, false)]
+    [InlineData(null, false, true)]
+    [InlineData("Reader", true, false)]
+    [InlineData("Writer", false, true)]
+    [InlineData("Worker", false, true)]
+    public void WorkerProjectsRouteConfigurationRejectsInvalidRoleOrMissingProfile(
+        string? role,
+        bool includeProjectsTls,
+        bool includeEndpoint)
+    {
+        var values = new Dictionary<string, string?>
+        {
+            ["Environment:PlatformPolicyProof:Role"] = role,
+        };
+        if (includeProjectsTls)
+            values["Environment:PlatformPolicyProof:ProjectsTls:ListenerPort"] = "8446";
+        if (includeEndpoint)
+            values["Kestrel:Endpoints:PlatformPolicyProof:Url"] = "https://127.0.0.1:8446";
+
+        var builder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder(
+            new Microsoft.AspNetCore.Builder.WebApplicationOptions { Args = [] });
+        builder.Configuration.AddInMemoryCollection(values);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            PlatformPolicyPeerComposition.Configure(
+                builder,
+                new Uri("https://k8s.local/"),
+                Path.Combine(Directory.GetCurrentDirectory(), "token"),
+                Path.Combine(Directory.GetCurrentDirectory(), "ca.crt"),
+                new CiliumEgressProviderOptions(
+                    "agentweaver", new Version(1, 0, 0), 1, "rev-1",
+                    ImmutableDictionary<string, ImmutableDictionary<string, string>>.Empty),
+                new CiliumPlatformEgressOptions("agentweaver", false, [])));
+    }
+
+    [Fact]
+    public async Task WorkerProjectsRouteWiresDistinctKestrelMtlsListenerAndIsolatesHostRequests()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("worker-route-mtls-");
+        try
+        {
+            using var workerCert = CreateSelfSignedLeaf("platform-policy-worker");
+            using var projectsCert = CreateSelfSignedLeaf("projects-config");
+            using var wrongPeerCert = CreateSelfSignedLeaf("environment-ordinary");
+
+            var workerCertPath = Path.Combine(tempDir.FullName, "worker.pem");
+            var workerKeyPath = Path.Combine(tempDir.FullName, "worker.key");
+            var readerCertPath = Path.Combine(tempDir.FullName, "reader.pem");
+            var readerKeyPath = Path.Combine(tempDir.FullName, "reader.key");
+            var writerCertPath = Path.Combine(tempDir.FullName, "writer.pem");
+            var writerKeyPath = Path.Combine(tempDir.FullName, "writer.key");
+            var projectsCertPath = Path.Combine(tempDir.FullName, "projects.pem");
+            var projectsKeyPath = Path.Combine(tempDir.FullName, "projects.key");
+            var caPath = Path.Combine(tempDir.FullName, "ca.crt");
+            var tokenPath = Path.Combine(tempDir.FullName, "token");
+
+            File.WriteAllText(caPath, workerCert.ExportCertificatePem());
+            File.WriteAllText(tokenPath, "worker-token");
+            WritePemAndKey(workerCert, workerCertPath, workerKeyPath);
+            WritePemAndKey(projectsCert, projectsCertPath, projectsKeyPath);
+            using var readerCert = CreateSelfSignedLeaf("reader");
+            using var writerCert = CreateSelfSignedLeaf("writer");
+            WritePemAndKey(readerCert, readerCertPath, readerKeyPath);
+            WritePemAndKey(writerCert, writerCertPath, writerKeyPath);
+
+            var workerPin = Convert.ToHexString(SHA256.HashData(workerCert.RawData)).ToLowerInvariant();
+            var projectsPin = Convert.ToHexString(SHA256.HashData(projectsCert.RawData)).ToLowerInvariant();
+            var readerPin = Convert.ToHexString(SHA256.HashData(readerCert.RawData)).ToLowerInvariant();
+            var writerPin = Convert.ToHexString(SHA256.HashData(writerCert.RawData)).ToLowerInvariant();
+
+            using var portProbe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            portProbe.Start();
+            var port = ((IPEndPoint)portProbe.LocalEndpoint).Port;
+            portProbe.Stop();
+
+            var builder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder(
+                new Microsoft.AspNetCore.Builder.WebApplicationOptions { Args = [] });
+            builder.Configuration.Sources.Clear();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Environment:PlatformPolicyProof:Role"] = "Worker",
+                ["Environment:PlatformPolicyProof:ServiceAccountTokenFile"] = tokenPath,
+                ["Kestrel:Endpoints:PlatformPolicyProof:Url"] = $"https://127.0.0.1:{port}",
+                ["Environment:PlatformPolicyProof:ProjectsTls:LocalServiceName"] = "PlatformPolicyWorker",
+                ["Environment:PlatformPolicyProof:ProjectsTls:LocalServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                ["Environment:PlatformPolicyProof:ProjectsTls:LocalCertificatePemPath"] = workerCertPath,
+                ["Environment:PlatformPolicyProof:ProjectsTls:LocalPrivateKeyPemPath"] = workerKeyPath,
+                ["Environment:PlatformPolicyProof:ProjectsTls:LocalCertificateSha256"] = workerPin,
+                ["Environment:PlatformPolicyProof:ProjectsTls:ListenerPort"] = port.ToString(),
+                ["Environment:PlatformPolicyProof:ProjectsTls:PeerServiceName"] = "Projects",
+                ["Environment:PlatformPolicyProof:ProjectsTls:PeerServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                ["Environment:PlatformPolicyProof:ProjectsTls:PeerOwnerAddress"] = "https://127.0.0.1:18443/",
+                ["Environment:PlatformPolicyProof:ProjectsTls:PeerCertificateSha256Pins:0"] = projectsPin,
+                ["Environment:PlatformPolicyProof:ReaderTls:LocalServiceName"] = "PlatformPolicyWorker",
+                ["Environment:PlatformPolicyProof:ReaderTls:LocalServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                ["Environment:PlatformPolicyProof:ReaderTls:LocalCertificatePemPath"] = readerCertPath,
+                ["Environment:PlatformPolicyProof:ReaderTls:LocalPrivateKeyPemPath"] = readerKeyPath,
+                ["Environment:PlatformPolicyProof:ReaderTls:LocalCertificateSha256"] = readerPin,
+                ["Environment:PlatformPolicyProof:ReaderTls:ListenerPort"] = "18444",
+                ["Environment:PlatformPolicyProof:ReaderTls:PeerServiceName"] = "PlatformPolicyReader",
+                ["Environment:PlatformPolicyProof:ReaderTls:PeerServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                ["Environment:PlatformPolicyProof:ReaderTls:PeerOwnerAddress"] = "https://127.0.0.1:18444/",
+                ["Environment:PlatformPolicyProof:ReaderTls:PeerCertificateSha256Pins:0"] = readerPin,
+                ["Environment:PlatformPolicyProof:WriterTls:LocalServiceName"] = "PlatformPolicyWorker",
+                ["Environment:PlatformPolicyProof:WriterTls:LocalServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                ["Environment:PlatformPolicyProof:WriterTls:LocalCertificatePemPath"] = writerCertPath,
+                ["Environment:PlatformPolicyProof:WriterTls:LocalPrivateKeyPemPath"] = writerKeyPath,
+                ["Environment:PlatformPolicyProof:WriterTls:LocalCertificateSha256"] = writerPin,
+                ["Environment:PlatformPolicyProof:WriterTls:ListenerPort"] = "18445",
+                ["Environment:PlatformPolicyProof:WriterTls:PeerServiceName"] = "PlatformPolicyWriter",
+                ["Environment:PlatformPolicyProof:WriterTls:PeerServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+                ["Environment:PlatformPolicyProof:WriterTls:PeerOwnerAddress"] = "https://127.0.0.1:18445/",
+                ["Environment:PlatformPolicyProof:WriterTls:PeerCertificateSha256Pins:0"] = writerPin,
+            });
+            builder.Services.AddSingleton(fixture.DataSource);
+            builder.Services.AddSingleton(TimeProvider.System);
+
+            var topology = PlatformPolicyPeerComposition.Configure(
+                builder,
+                new Uri("https://k8s.local/"),
+                tokenPath,
+                caPath,
+                new CiliumEgressProviderOptions(
+                    "agentweaver", new Version(1, 0, 0), 1, "rev-1",
+                    ImmutableDictionary<string, ImmutableDictionary<string, string>>.Empty),
+                new CiliumPlatformEgressOptions("agentweaver", false, []));
+            Assert.NotNull(topology);
+            Assert.True(topology!.ProjectsListenerEnabled);
+
+            Assert.Contains(builder.Services, d => d.ServiceType == typeof(IPlatformPolicyProofOrchestrator));
+
+            await using var app = builder.Build();
+            PlatformPolicyPeerComposition.Map(app, topology);
+
+            var workerTls = app.Services.GetRequiredKeyedService<Agentweaver.Identity.RuntimeServiceTlsIdentity>(
+                PlatformPolicyPeerComposition.ProjectsChannelKey);
+            Assert.NotNull(workerTls.Certificate);
+
+            // Verify pinned Projects cert passes RequirePeer while wrong-peer cert is rejected.
+            var okContext = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = app.Services };
+            okContext.Request.Scheme = "https";
+            okContext.Connection.LocalPort = port;
+            okContext.Features.Set<Microsoft.AspNetCore.Connections.Features.ITlsHandshakeFeature>(
+                new FakeTlsHandshakeFeature(System.Security.Authentication.SslProtocols.Tls13));
+            okContext.Features.Set<Microsoft.AspNetCore.Http.Features.ITlsConnectionFeature>(
+                new FakeTlsConnectionFeature(projectsCert));
+            Agentweaver.Identity.IssueSyncServiceTransport.RequirePeer(
+                okContext, PlatformPolicyPeerComposition.ProjectsChannelKey);
+
+            var badContext = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = app.Services };
+            badContext.Request.Scheme = "https";
+            badContext.Connection.LocalPort = port;
+            badContext.Features.Set<Microsoft.AspNetCore.Connections.Features.ITlsHandshakeFeature>(
+                new FakeTlsHandshakeFeature(System.Security.Authentication.SslProtocols.Tls13));
+            badContext.Features.Set<Microsoft.AspNetCore.Http.Features.ITlsConnectionFeature>(
+                new FakeTlsConnectionFeature(wrongPeerCert));
+            Assert.Throws<Agentweaver.Identity.RuntimeAuthorizationException>(() =>
+                Agentweaver.Identity.IssueSyncServiceTransport.RequirePeer(
+                    badContext, PlatformPolicyPeerComposition.ProjectsChannelKey));
+        }
+        finally
+        {
+            tempDir.Delete(recursive: true);
+        }
+    }
+
+#pragma warning disable SYSLIB0058
+    private sealed class FakeTlsHandshakeFeature(System.Security.Authentication.SslProtocols protocol)
+        : Microsoft.AspNetCore.Connections.Features.ITlsHandshakeFeature
+    {
+        public System.Security.Authentication.SslProtocols Protocol => protocol;
+        public System.Security.Authentication.CipherAlgorithmType CipherAlgorithm => default;
+        public int CipherStrength => 0;
+        public System.Security.Authentication.HashAlgorithmType HashAlgorithm => default;
+        public int HashStrength => 0;
+        public System.Security.Authentication.ExchangeAlgorithmType KeyExchangeAlgorithm => default;
+        public int KeyExchangeStrength => 0;
+    }
+#pragma warning restore SYSLIB0058
+
+    private sealed class FakeTlsConnectionFeature(
+        System.Security.Cryptography.X509Certificates.X509Certificate2 clientCertificate)
+        : Microsoft.AspNetCore.Http.Features.ITlsConnectionFeature
+    {
+        public System.Security.Cryptography.X509Certificates.X509Certificate2? ClientCertificate { get; set; } = clientCertificate;
+        public Task<System.Security.Cryptography.X509Certificates.X509Certificate2?> GetClientCertificateAsync(
+            CancellationToken cancellationToken) =>
+            Task.FromResult(ClientCertificate);
+    }
+
+    private static System.Security.Cryptography.X509Certificates.X509Certificate2 CreateSelfSignedLeaf(string cn)
+    {
+        using var key = RSA.Create(2048);
+        var req = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=" + cn, key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        req.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(false, false, 0, true));
+        req.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension(
+            new OidCollection { new Oid("1.3.6.1.5.5.7.3.2"), new Oid("1.3.6.1.5.5.7.3.1") }, true));
+        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        return System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12(
+            cert.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pfx),
+            null,
+            System.Security.Cryptography.X509Certificates.X509KeyStorageFlags.Exportable);
+    }
+
+    private static void WritePemAndKey(
+        System.Security.Cryptography.X509Certificates.X509Certificate2 cert, string certPath, string keyPath)
+    {
+        File.WriteAllText(certPath, cert.ExportCertificatePem());
+        using var key = System.Security.Cryptography.X509Certificates.RSACertificateExtensions.GetRSAPrivateKey(cert)!;
+        File.WriteAllText(keyPath, key.ExportPkcs8PrivateKeyPem());
     }
 
     private sealed class FakeCiliumPolicyResourceStore : ICiliumPolicyResourceStore
@@ -451,23 +692,36 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
     }
 
     private sealed class FakeSourceReader(
-        NativeAcsArtifact initialArtifact,
+        NativeAcsArtifact? initialArtifact,
         string initialPolicyId,
-        long initialRevision) : IPlatformPolicySourceReader
+        long initialRevision,
+        string? failureCode = null) : IPlatformPolicySourceReader
     {
-        private NativeAcsArtifact _artifact = initialArtifact;
+        private NativeAcsArtifact? _artifact = initialArtifact;
         private string _policyId = initialPolicyId;
         private long _revision = initialRevision;
+        private string? _failureCode = failureCode;
 
         public void Set(NativeAcsArtifact artifact, string policyId, long revision)
         {
             _artifact = artifact;
             _policyId = policyId;
             _revision = revision;
+            _failureCode = null;
         }
 
-        public Task<PlatformPolicySourceReadResult> ReadAsync(CancellationToken cancellationToken = default) =>
-            Task.FromResult(new PlatformPolicySourceReadResult(
+        public void SetFailure(string failureCode)
+        {
+            _artifact = null;
+            _failureCode = failureCode;
+        }
+
+        public Task<PlatformPolicySourceReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            if (_failureCode is not null || _artifact is null)
+                return Task.FromResult(new PlatformPolicySourceReadResult(null, _failureCode ?? "policy_source_unavailable"));
+
+            return Task.FromResult(new PlatformPolicySourceReadResult(
                 new PlatformPolicySourceObservation(
                     $"projects-config:platform:default:{_policyId}",
                     _revision.ToString(System.Globalization.CultureInfo.InvariantCulture),
@@ -479,6 +733,26 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
                     "pending",
                     null),
                 null));
+        }
+    }
+
+    private sealed class FakeSelfSubjectReviewHandler(string expectedUsername) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new
+                    {
+                        apiVersion = "authentication.k8s.io/v1",
+                        kind = "SelfSubjectReview",
+                        status = new { userInfo = new { username = expectedUsername } },
+                    }),
+                    Encoding.UTF8,
+                    "application/json"),
+            });
     }
 
     private sealed class FakeKubernetesHandler(FakeCiliumPolicyResourceStore store, Action? onGet = null) : HttpMessageHandler
