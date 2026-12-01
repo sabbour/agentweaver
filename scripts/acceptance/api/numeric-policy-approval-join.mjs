@@ -130,17 +130,34 @@ function subjectId(turnId, operationId, inputHash) {
   return `turn-${createHash('sha256').update(material).digest('hex')}`;
 }
 
+function commandBody(record) {
+  if (record?.response?.body !== undefined) return record.response.body;
+  if (typeof record?.stdout !== 'string') return null;
+  try {
+    const value = JSON.parse(record.stdout);
+    return value?.body ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function exactAttemptEvidence(commands, numericResult) {
   const record = commands.find(item => item?.id === 'observation-exact-attempt');
-  const binding = record?.response?.body?.binding;
-  const items = record?.response?.body?.history?.items;
+  const body = commandBody(record);
+  const binding = body?.binding;
+  const items = body?.history?.items;
+  const history = body?.history;
   if (!record || binding === null || typeof binding !== 'object' || Array.isArray(binding)) {
     throw new Error('The numeric evidence has no exact-attempt binding record.');
   }
   if (!Array.isArray(record.args)
     || !record.args.includes(`attemptId=${numericResult?.attemptId}`)
-    || !Array.isArray(items)) {
-    throw new Error('The numeric evidence has no exact-attempt query and response.');
+    || !Array.isArray(items)
+    || history?.exactAttempt !== true
+    || history?.complete !== true
+    || history?.nextCursor !== null
+    || history?.exactUnavailableReason !== null) {
+    throw new Error('The numeric evidence has no complete exact-attempt query and response.');
   }
   const denial = items.find(item => item?.factId === numericResult.denialFactId);
   const noSend = items.find(item => item?.factId === numericResult.factId);
@@ -211,8 +228,25 @@ export function joinPolicyApproval(numericInputValue, numericResult, policyValue
     [policy.target.rootSessionId === binding.rootSessionId, 'The exact numeric binding has another root session.'],
     [policy.target.executionFence === binding.currentExecutionFence, 'The exact numeric binding has another execution fence.'],
     [policy.target.acceptedSelectionHash === binding.acceptedSelectionHash, 'The exact numeric binding has another accepted selection.'],
+    [binding.isRoot === true
+      && binding.sessionExecutionFence === binding.currentExecutionFence,
+      'The exact numeric binding is not the current root-session binding.'],
+    [uuid(binding.runtimeInstanceId)
+      && positiveInteger(binding.registrationRevision),
+      'The exact numeric binding has no current runtime registration.'],
     [policy.approval.subjectId === expectedSubject, 'The Policy receipt subject does not match the exact turn, operation, and input hash.'],
     [policy.approval.requestId === `approval-${expectedSubject}`, 'The Policy receipt request does not match the exact turn subject.'],
+    [[denial, noSend].every(fact =>
+      fact?.projectId === binding.projectId
+      && fact?.runId === binding.runId
+      && fact?.sessionId === binding.sessionId
+      && fact?.executionFence === binding.currentExecutionFence
+      && fact?.acceptedSelectionHash === binding.acceptedSelectionHash
+      && uuid(fact?.runtimeInstanceId)
+      && positiveInteger(fact?.registrationRevision)
+      && fact?.runtimeInstanceId === binding.runtimeInstanceId
+      && fact?.registrationRevision === binding.registrationRevision),
+      'The exact denial or no-send fact does not match the exact response binding.'],
   ];
   const failure = checks.find(([matched]) => !matched);
   if (failure) {
@@ -243,6 +277,7 @@ export function joinPolicyApproval(numericInputValue, numericResult, policyValue
     dispatchId: numericResult.dispatchId,
     approvalRequestId: policy.approval.requestId,
     approvalSubjectId: policy.approval.subjectId,
+    approvalOperationId: policy.approval.operationId,
     approvalStateVersion: policy.approval.stateVersion,
     noSendFactId: numericResult.factId,
     conclusion: 'The Policy approval receipt, denied turn, dispatch, and complete no-send witness match the same current root-session authority.',
