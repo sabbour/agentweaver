@@ -17,7 +17,8 @@ public sealed record NativeAcsPolicyWriteRequest(
     NativeAcsArtifact Artifact,
     string IdempotencyKey,
     string Reason,
-    string CorrelationId);
+    string CorrelationId,
+    NativeAcsPolicyProviderHostRequestBinding? ProviderHostRequest = null);
 
 public sealed record NativeAcsPolicyWriteReceipt(
     NativeAcsPolicyScopeType ScopeType,

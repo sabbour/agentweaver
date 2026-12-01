@@ -18,6 +18,16 @@ public sealed record NativeAcsPolicyValidationRequest
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record NativeAcsPolicyProviderHostRequestBinding
+{
+    public required Guid RequestId { get; init; }
+    public required string ProviderId { get; init; }
+    public required long ProviderRevision { get; init; }
+    public required string Host { get; init; }
+    public required int Port { get; init; }
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record NativeAcsPolicyWriteBody
 {
     public required long? ExpectedRevision { get; init; }
@@ -25,6 +35,7 @@ public sealed record NativeAcsPolicyWriteBody
     public required string IdempotencyKey { get; init; }
     public required string Reason { get; init; }
     public required string CorrelationId { get; init; }
+    public NativeAcsPolicyProviderHostRequestBinding? ProviderHostRequest { get; init; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -309,7 +320,8 @@ public static class NativeAcsPolicyEndpoints
                     request.Artifact,
                     request.IdempotencyKey,
                     request.Reason,
-                    request.CorrelationId);
+                    request.CorrelationId,
+                    request.ProviderHostRequest);
                 NativeAcsPolicyStore.ValidateWriteMetadata(writeRequest);
                 NativeAcsPolicyStore.EnsureWriteAuthorized(caller, writeRequest);
                 // A retry of a committed request gets its receipt even when validation or writes are unavailable.
@@ -501,7 +513,12 @@ public static class NativeAcsPolicyEndpoints
                     request.Artifact,
                     request.IdempotencyKey,
                     request.Reason,
-                    request.CorrelationId);
+                    request.CorrelationId,
+                    request.ProviderHostRequest);
+                if (writeRequest.ProviderHostRequest is not null)
+                    throw ProjectConfigException.Invalid(
+                        "native_acs_policy_invalid",
+                        "Provider host request binding is only supported for Platform Policy.");
                 NativeAcsPolicyStore.ValidateFirstProjectWriteMetadata(writeRequest);
                 NativeAcsPolicyStore.ValidateFirstProjectWriteArtifactBoundsAndHash(writeRequest.Artifact);
 
