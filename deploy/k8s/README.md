@@ -126,8 +126,14 @@ Before its first Kubernetes write, the helper reads the exact
 DNS-only seed for AgentHost pods and kube-dns. If the policy exists, the helper
 does not change it. The policy stays outside the Kustomize bundle, so later
 deployments do not reset provider-owned rules. This seed does not activate the
-platform policy source or reconciler. The legacy `agenthost-model-egress`
-policy and its rendered model hosts remain unchanged.
+platform policy source or reconciler. In the default `legacy` egress mode, the
+`agenthost-model-egress` policy and its rendered model hosts remain unchanged.
+Pass `--egress-mode canonical` without `--execute` to render a plan-only
+canonical output that writes validated, sorted model hostnames into
+`ConfigMap/environment-runtime-config`, omits `agenthost-model-egress`, and
+keeps the DNS-only `agenthost-platform-egress` seed. Passing
+`--egress-mode canonical` with `--execute` stops before any cluster or database
+writes.
 
 The Azure managed identity, its federated identity credential, and the Broker
 database principal and permissions must already exist. The helper does not

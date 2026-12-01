@@ -2,10 +2,16 @@
 
 The installer currently includes `agenthost-model-egress.yaml` in
 [Kustomize](../../deploy/k8s/base/kustomization.yaml) and stamps deploy-time
-destinations into it. The canonical Policy provider owns the replacement
-configuration for targets that use it. The handoff of deploy-time provider
-input and the canonical cutover are pending in current scope. Existing legacy
-access grants remain until the target completes the safe handoff.
+destinations into it in the default `legacy` egress mode. The canonical Policy
+provider owns the replacement configuration for targets that use it.
+In plan-only `canonical` mode (`--egress-mode canonical` without `--execute`),
+the installer validates, deduplicates, and sorts the model hosts from the final
+AgentHost configuration into the Environment runtime configuration, omits
+`agenthost-model-egress.yaml` from that render, and keeps the DNS-only
+`agenthost-platform-egress` seed. Running `--egress-mode canonical` with
+`--execute` stops before any cluster or database writes until the guarded proof
+route and target prerequisites are ready. Existing legacy access grants remain
+until the target completes the safe handoff.
 
 After implementation, a target using canonical Policy will pass deploy-time
 destinations as provider input rather than editing a second writable policy.
