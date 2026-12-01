@@ -207,6 +207,127 @@ public sealed class NativeAcsPolicyTests
         }
     }
 
+    [NativeAcsFact]
+    public void ParseTimeoutCoversBlockedLargeStdin()
+    {
+        var largeModule = ConversionModule + "\n" + new string('#', 160 * 1024);
+        var opaPath = CreateOpaWrapper(RequirePinnedOpa(), "exec sleep 15", subcommand: "parse");
+        try
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var result = new NativeAcsArtifactValidator(opaPath).Validate(CreateArtifact(largeModule));
+
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Elapsed: {stopwatch.Elapsed}");
+            Assert.False(result.IsValid);
+            Assert.Equal(NativeAcsValidationDependencyFailure.OpaUnavailable, result.DependencyFailure);
+        }
+        finally
+        {
+            File.Delete(opaPath);
+        }
+    }
+
+    [NativeAcsFact]
+    public void ParseTimeoutBoundsPipeHeldOpenAfterParentExit()
+    {
+        var childPidPath = Path.Combine(AppContext.BaseDirectory, $"acs-opa-{Guid.NewGuid():N}.pid");
+        var opaPath = CreateOpaWrapper(
+            RequirePinnedOpa(),
+            $"sleep 15 & echo $! > \"{childPidPath}\"; exit 0",
+            subcommand: "parse");
+        try
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var result = new NativeAcsArtifactValidator(opaPath).Validate(CreateArtifact(ConversionModule));
+
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Elapsed: {stopwatch.Elapsed}");
+            Assert.False(result.IsValid);
+            Assert.Equal(NativeAcsValidationDependencyFailure.OpaUnavailable, result.DependencyFailure);
+        }
+        finally
+        {
+            if (File.Exists(childPidPath) &&
+                int.TryParse(File.ReadAllText(childPidPath).Trim(), out var childPid))
+            {
+                try
+                {
+                    using var child = Process.GetProcessById(childPid);
+                    child.Kill();
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            File.Delete(childPidPath);
+            File.Delete(opaPath);
+        }
+    }
+
+    [NativeAcsFact]
+    public void LargeEarlySyntaxErrorBrokenPipeYieldsOpaParse()
+    {
+        var largeInvalidModule = "package invalid\nthis is not valid rego\n" + new string('#', 160 * 1024);
+        var opaPath = CreateOpaWrapper(
+            RequirePinnedOpa(),
+            "echo '{\"errors\":[{\"code\":\"rego_parse_error\",\"message\":\"rego_parse_error: unexpected identifier\"}]}' >&2; exit 1",
+            subcommand: "parse");
+        try
+        {
+            var result = new NativeAcsArtifactValidator(opaPath).Validate(CreateArtifact(largeInvalidModule));
+
+            Assert.False(result.IsValid);
+            Assert.Null(result.DependencyFailure);
+            Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "opa_parse");
+        }
+        finally
+        {
+            File.Delete(opaPath);
+        }
+    }
+
+    [NativeAcsFact]
+    public void ParseOutputLimitStopsOwnedProcessAndReturnsDiagnostic()
+    {
+        var opaPath = CreateOpaWrapper(
+            RequirePinnedOpa(),
+            "dd if=/dev/zero bs=65536 count=70 2>/dev/null | tr '\\0' 'a'; sleep 15",
+            subcommand: "parse");
+        try
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var result = new NativeAcsArtifactValidator(opaPath).Validate(CreateArtifact(ConversionModule));
+
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Elapsed: {stopwatch.Elapsed}");
+            Assert.False(result.IsValid);
+            Assert.Null(result.DependencyFailure);
+            Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "opa_output_limit");
+        }
+        finally
+        {
+            File.Delete(opaPath);
+        }
+    }
+
+    [NativeAcsFact]
+    public void Pass2NativeOpaTimeoutRemainsFinite()
+    {
+        var opaPath = CreateOpaWrapper(RequirePinnedOpa(), "exec sleep 20", subcommand: "version");
+        try
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var result = new NativeAcsArtifactValidator(opaPath).Validate(CreateArtifact(ConversionModule));
+
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(20), $"Elapsed: {stopwatch.Elapsed}");
+            Assert.False(result.IsValid);
+            Assert.Equal(NativeAcsValidationDependencyFailure.OpaUnavailable, result.DependencyFailure);
+        }
+        finally
+        {
+            File.Delete(opaPath);
+        }
+    }
+
     [Theory]
     [InlineData("opa_timeout", NativeAcsValidationDependencyFailure.OpaUnavailable)]
     [InlineData("opa_invalid_executable", NativeAcsValidationDependencyFailure.OpaUnavailable)]
