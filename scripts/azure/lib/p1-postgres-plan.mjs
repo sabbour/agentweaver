@@ -70,7 +70,7 @@ const GROUPS = {
     'SELECT,INSERT': 'project_configuration_revisions platform_runtime_revisions project_run_selections project_skill_content_revisions project_skill_import_idempotency project_skill_content_revocations project_skill_trust_evidence project_skill_admissions project_skill_refresh_receipts project_skill_refresh_audit_intents project_role_assignments authority_audit model_provider_revisions model_provider_reference_reservations model_provider_credential_operations model_provider_credential_preflights model_provider_host_requests native_acs_policy_heads native_acs_policy_preparations native_acs_policy_revisions native_acs_policy_artifact_files native_acs_policy_idempotency native_acs_policy_change_audit native_acs_policy_outbox native_acs_project_policy_baselines project_governance_decision_stream_heads project_governance_decisions project_governance_decision_outbox project_governance_decision_checkpoints',
   },
   environment: {
-    SELECT: '__ef_migrations_history',
+    SELECT: '__ef_migrations_history platform_policy_enrolled_targets',
     'SELECT,UPDATE': 'platform_policy_coordination',
     'SELECT,INSERT,UPDATE': 'owners owner_effects workspace_volume_cleanup sandbox_leases sandbox_provider_attempts sandbox_late_resource_cleanups remote_mcp_connections p1_creation_links platform_policy_freezes platform_policy_target_generations platform_policy_abort_handoffs',
     'SELECT,INSERT,UPDATE,DELETE': 'platform_policy_active_claims',
@@ -1526,7 +1526,7 @@ export function buildP1PostgresPlan(targetName = 'agentweaver') {
     // 051 adds immutable native-child rebind receipts; 052 indexes accepted_runs(tenant_id, run_id, project_id).
     coreVersions: [...Array.from({ length: 16 }, (_, index) => index + 1), 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53],
     // Bind each owner migration catalog into the reviewed plan hash.
-    environmentVersions: Array.from({ length: 19 }, (_, index) => index + 1),
+    environmentVersions: Array.from({ length: 20 }, (_, index) => index + 1),
     eventsVersions: Array.from({ length: 13 }, (_, index) => index + 1),
     executionRequirements: [
       'Exact reviewed source and actual Core merge are present in the current base.',

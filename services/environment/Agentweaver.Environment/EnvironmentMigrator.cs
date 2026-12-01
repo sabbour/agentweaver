@@ -8,7 +8,7 @@ namespace Agentweaver.Environment;
 public static class EnvironmentMigrator
 {
     private const string LockName = "agentweaver.environment.migrate";
-    private const int CurrentSchemaVersion = 19;
+    private const int CurrentSchemaVersion = 20;
     private static readonly string[] SupportedMigrationIds =
     [
         "20261006150000_InitialEnvironmentLifecycle",
@@ -30,6 +30,7 @@ public static class EnvironmentMigrator
         "20261123100433_RemoteMcpCatalogScanEvidence",
         "20261125000200_AddPlatformEgressDestinationsAndHostRequests",
         "20261128203353_PlatformPolicyActiveClaimsAndFence",
+        "20261201130000_PlatformPolicyEnrolledTargets",
     ];
 
     /// <summary>Ordered versions assigned to the EF migration history for maintenance planning.</summary>
@@ -84,6 +85,7 @@ public static class EnvironmentMigrator
                AND pg_catalog.to_regclass('"environment"."platform_policy_target_generations"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."platform_policy_active_claims"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."platform_policy_abort_handoffs"') IS NOT NULL
+               AND pg_catalog.to_regclass('"environment"."platform_policy_enrolled_targets"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."sandbox_owner_mappings"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."sandbox_egress_flows_attributed"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."sandbox_egress_flows_unattributed"') IS NOT NULL
