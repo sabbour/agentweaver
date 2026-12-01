@@ -1,0 +1,31 @@
+{
+  "contractVersion": 1,
+  "caseId": "policy-approved-model-turn",
+  "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "targetCommit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "apphostSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "target": {
+    "tenantId": "replace-with-approved-tenant-id",
+    "actorId": "replace-with-approved-actor-id",
+    "projectId": "00000000-0000-4000-8000-000000000001",
+    "runId": "00000000-0000-4000-8000-000000000002",
+    "rootSessionId": "replace-with-root-session-id",
+    "sessionId": "replace-with-root-session-id",
+    "acceptedSelectionHash": "replace-with-64-character-accepted-selection-hash",
+    "executionFence": 1
+  },
+  "approval": {
+    "requestId": "approval-turn-64-character-subject-hash",
+    "kind": "approval",
+    "subjectId": "turn-64-character-subject-hash",
+    "actorId": "replace-with-approved-actor-id",
+    "fence": 1,
+    "choiceId": "approve",
+    "freeformAnswer": null,
+    "stateVersion": 1,
+    "turnId": "replace-with-owner-turn-id",
+    "operationId": "00000000-0000-4000-8000-000000000003",
+    "dispatchId": "00000000-0000-4000-8000-000000000004",
+    "inputHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  }
+}
