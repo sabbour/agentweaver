@@ -22,5 +22,23 @@ of resources the case changes.
 The existing `cp-runtime-byok-egress` entry in the
 [critical-path fixture](../../tests/fixtures/critical-paths.json) remains
 read-only. It covers `listPlatformEgressDestinations` under
-`/platform/egress/destinations`. If a separate runner implements these journeys,
-list its exercised operations in that runner's case documentation or evidence.
+`/platform/egress/destinations`. The separate
+[`runtime-provider-egress-journeys` case](../../scripts/acceptance/api/runtime-provider-egress-journeys.mjs)
+exercises the normal provider commands and these Gateway operations:
+
+- provider writes and reads: `createPlatformByokProviderDraft`,
+  `readPlatformByokProviderDraft`, `readProjectByokProviderDraft`,
+  `setPlatformByokProviderCredential`, `listPlatformByokProviderDrafts`,
+  `disablePlatformByokProviderCredential`, and `removePlatformByokProvider`;
+- default activation: `activatePlatformByokProviderDraft` and
+  `deactivatePlatformByokProviderDraft`;
+- Policy and host approval: `listPlatformEgressDestinations`,
+  `readPlatformNativeAcsPolicy`, `writePlatformNativeAcsPolicy`, and
+  `listPlatformGovernanceDecisions`;
+- run evidence: `getAuthorizationContext`, `getRunSelection`, `readDecisions`,
+  `dispatchCoordinatorExecution`, `readRuntimeObservationV2`, `readRunStatus`,
+  and `readRunUsage`.
+
+The runner's local dry run creates no evidence and sends no request. The project
+denial journey depends on the deployed #2659 enforcement contract to return one
+exact provider-host denial paired with complete native no-send evidence.
