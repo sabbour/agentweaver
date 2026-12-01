@@ -478,16 +478,16 @@ internal sealed class LocalPlatformPolicyWriterPeer(
 
             try
             {
-                if (proofStore is not null)
+                if (proofStore is null)
+                    return new PlatformPolicyApplySavedOperationResult(false, null, "policy_fence_unavailable");
+
+                var enrolled = await proofStore.ReadEnrolledTargetAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (enrolled is null ||
+                    !string.Equals(enrolled.TargetId, request.TargetId, StringComparison.Ordinal) ||
+                    !string.Equals(enrolled.Namespace, request.Namespace, StringComparison.Ordinal))
                 {
-                    var enrolled = await proofStore.ReadEnrolledTargetAsync(cancellationToken)
-                        .ConfigureAwait(false);
-                    if (enrolled is null ||
-                        !string.Equals(enrolled.TargetId, request.TargetId, StringComparison.Ordinal) ||
-                        !string.Equals(enrolled.Namespace, request.Namespace, StringComparison.Ordinal))
-                    {
-                        return new PlatformPolicyApplySavedOperationResult(false, null, "policy_fence_conflict");
-                    }
+                    return new PlatformPolicyApplySavedOperationResult(false, null, "policy_fence_conflict");
                 }
 
                 var raw = await rawStore.GetRawAsync(request.Namespace, request.PolicyName, cancellationToken)
@@ -505,7 +505,11 @@ internal sealed class LocalPlatformPolicyWriterPeer(
                 }
 
                 var status = await provider.ApplyCommittedAsync(
-                    request.CommittedPolicy, request.SourceEpoch.Value, cancellationToken).ConfigureAwait(false);
+                    request.CommittedPolicy,
+                    request.SourceEpoch.Value,
+                    request.ExpectedObjectUid,
+                    request.ExpectedResourceVersion,
+                    cancellationToken).ConfigureAwait(false);
                 var applied = status.State is PlatformEgressApplyState.Accepted or PlatformEgressApplyState.Enforced;
                 return new PlatformPolicyApplySavedOperationResult(applied, status, applied ? null : status.Message);
             }

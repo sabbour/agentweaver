@@ -119,17 +119,22 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
     public async Task<PlatformEgressStatus> ApplyAsync(
         PlatformEgressPolicy policy,
         CancellationToken cancellationToken) =>
-        await ApplyCoreAsync(policy, sourceEpoch: null, cancellationToken).ConfigureAwait(false);
+        await ApplyCoreAsync(policy, sourceEpoch: null, expectedUid: null, expectedResourceVersion: null, cancellationToken)
+            .ConfigureAwait(false);
 
     internal Task<PlatformEgressStatus> ApplyCommittedAsync(
         PlatformEgressPolicy policy,
         long sourceEpoch,
+        string expectedUid,
+        string expectedResourceVersion,
         CancellationToken cancellationToken) =>
-        ApplyCoreAsync(policy, sourceEpoch, cancellationToken);
+        ApplyCoreAsync(policy, sourceEpoch, expectedUid, expectedResourceVersion, cancellationToken);
 
     private async Task<PlatformEgressStatus> ApplyCoreAsync(
         PlatformEgressPolicy policy,
         long? sourceEpoch,
+        string? expectedUid,
+        string? expectedResourceVersion,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -139,6 +144,15 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
             .ConfigureAwait(false));
         if (current is null)
             return Failed("policy_object_missing");
+        if (string.IsNullOrWhiteSpace(current.Metadata.Uid))
+            return Failed("invalid_object_uid");
+        if (string.IsNullOrWhiteSpace(current.Metadata.ResourceVersion))
+            return Failed("invalid_resource_version");
+        if (expectedUid is not null && !string.Equals(current.Metadata.Uid, expectedUid, StringComparison.Ordinal))
+            return Failed("stale_object_uid");
+        if (expectedResourceVersion is not null &&
+            !string.Equals(current.Metadata.ResourceVersion, expectedResourceVersion, StringComparison.Ordinal))
+            return Failed("stale_resource_version");
         var currentGeneration = ReadGeneration(current);
         if (currentGeneration is null)
             return Failed("invalid_applied_generation");
@@ -151,23 +165,21 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
                 : Failed("generation_conflict");
         if (currentGeneration > policy.Generation)
             return Failed("stale_generation");
-        if (string.IsNullOrWhiteSpace(current.Metadata.Uid))
-            return Failed("invalid_object_uid");
-        if (string.IsNullOrWhiteSpace(current.Metadata.ResourceVersion))
-            return Failed("invalid_resource_version");
 
+        var targetUid = expectedUid ?? current.Metadata.Uid;
+        var targetResourceVersion = expectedResourceVersion ?? current.Metadata.ResourceVersion;
         try
         {
             desired = desired with
             {
                 Metadata = desired.Metadata with
                 {
-                    Uid = current.Metadata.Uid,
-                    ResourceVersion = current.Metadata.ResourceVersion,
+                    Uid = targetUid,
+                    ResourceVersion = targetResourceVersion,
                 },
             };
             var replaced = await _store.ReplaceAsync(
-                    desired, current.Metadata.Uid, current.Metadata.ResourceVersion, cancellationToken)
+                    desired, targetUid, targetResourceVersion, cancellationToken)
                 .ConfigureAwait(false);
             return Observe(Normalize(replaced)!);
         }
