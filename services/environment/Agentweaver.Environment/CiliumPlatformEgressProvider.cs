@@ -118,6 +118,18 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
 
     public async Task<PlatformEgressStatus> ApplyAsync(
         PlatformEgressPolicy policy,
+        CancellationToken cancellationToken) =>
+        await ApplyCoreAsync(policy, sourceEpoch: null, cancellationToken).ConfigureAwait(false);
+
+    internal Task<PlatformEgressStatus> ApplyCommittedAsync(
+        PlatformEgressPolicy policy,
+        long sourceEpoch,
+        CancellationToken cancellationToken) =>
+        ApplyCoreAsync(policy, sourceEpoch, cancellationToken);
+
+    private async Task<PlatformEgressStatus> ApplyCoreAsync(
+        PlatformEgressPolicy policy,
+        long? sourceEpoch,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -130,7 +142,7 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
         var currentGeneration = ReadGeneration(current);
         if (currentGeneration is null)
             return Failed("invalid_applied_generation");
-        var desired = Render(current, policy);
+        var desired = Render(current, policy, sourceEpoch);
         if (currentGeneration == policy.Generation)
             return CiliumEgressPolicyAdapter.SameSpec(current.Spec, desired.Spec) &&
                 Annotations(current).GetValueOrDefault(IntentHashAnnotation) == policy.IntentHash &&
@@ -399,6 +411,9 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
     /// Reads the mode and hosts back from the spec, renders them again, and requires the same spec and
     /// the same intent hash as the annotations. Any difference is <c>readback_mismatch</c>.
     /// </summary>
+    internal PlatformEgressStatus ObserveDocument(CiliumNetworkPolicyDocument actual) =>
+        Observe(Normalize(actual)!);
+
     private PlatformEgressStatus Observe(CiliumNetworkPolicyDocument actual)
     {
         if (actual.Spec is { Egress.IsDefault: true })

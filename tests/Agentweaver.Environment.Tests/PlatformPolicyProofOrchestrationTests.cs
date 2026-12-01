@@ -180,6 +180,7 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
 
         var fakeReader = new FakeReaderPeer(ciliumStore, nsUid);
         var fakeWriter = new FakeWriterPeer(ciliumStore);
+        var fakeSource = new FakeSourceReader(artifactV1, "canonical", 1);
         var coordinator = new PlatformPolicyProofCoordinator(
             null!,
             providerWithoutExactHost,
@@ -190,8 +191,8 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
 
         // 1. Uninitialized target fails closed.
         var uninitOrch = new PlatformPolicyProofOrchestrator(
-            optionsWithoutExactHost, TimeProvider.System, attestationConfig,
-            proofStore, coordinator, fakeReader, providerWithoutExactHost);
+            optionsWithoutExactHost, attestationConfig,
+            proofStore, coordinator, fakeReader, fakeWriter, providerWithoutExactHost, fakeSource);
         var uninitEx = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
             uninitOrch.ProvePreparationAsync(proveRequest, CancellationToken.None));
         Assert.Equal("policy_fence_unavailable", uninitEx.Code);
@@ -214,6 +215,7 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
         Assert.Equal(targetId, proved.TargetId);
         Assert.False(proved.Replayed);
         Assert.Equal(1, fakeWriter.ApplyCalls);
+
         var current = await proofStore.ReadCurrentReceiptAsync(targetId, proved.ReceiptId, CancellationToken.None);
         Assert.NotNull(current);
 
@@ -229,7 +231,7 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
         Assert.Equal(proved.ReceiptId, replayed.ReceiptId);
         Assert.Equal(1, fakeWriter.ApplyCalls);
 
-        // 3. Reconcile without ExactHostVerifiedForKata fails closed (no false Enforced).
+        // 3. Reconcile without ExactHostVerifiedForKata fails closed without calling writerPeer.
         var capFail = await uninitOrch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
         {
             PolicyId = "canonical",
@@ -239,21 +241,56 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
         }, CancellationToken.None);
         Assert.Equal("Failed", capFail.Outcome);
         Assert.Equal("capability_unavailable", capFail.Code);
+        Assert.Equal(1, fakeWriter.ApplyCalls);
 
-        // 4. Reconcile with ExactHostVerifiedForKata applies Allowlist + DeployTimeModelHosts and verifies readback.
+        // 3b. Reconcile without authoritative sourceClient fails closed without calling writerPeer.
         var optionsWithExactHost = optionsWithoutExactHost with { ExactHostVerifiedForKata = true };
         var providerWithExactHost = new CiliumPlatformEgressProvider(
             ciliumStore, providerOptions, optionsWithExactHost, TimeProvider.System);
+        var noSourceOrch = new PlatformPolicyProofOrchestrator(
+            optionsWithExactHost, attestationConfig,
+            proofStore, coordinator, fakeReader, fakeWriter, providerWithExactHost, sourceClient: null);
+        var noSourceEx = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            noSourceOrch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
+            {
+                PolicyId = "canonical",
+                Revision = 1,
+                ContentSha256 = artifactV1.ContentSha256,
+                Artifact = artifactV1,
+            }, CancellationToken.None));
+        Assert.Equal("policy_source_unavailable", noSourceEx.Code);
+        Assert.Equal(1, fakeWriter.ApplyCalls);
+
+        // 3c. Reconcile with mismatched authoritative source revision fails closed without calling writerPeer.
+        var mismatchEx = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            uninitOrch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
+            {
+                PolicyId = "canonical",
+                Revision = 99,
+                ContentSha256 = artifactV1.ContentSha256,
+                Artifact = artifactV1,
+            }, CancellationToken.None));
+        Assert.Equal("policy_fence_conflict", mismatchEx.Code);
+        Assert.Equal(1, fakeWriter.ApplyCalls);
+
+        // 4. Reconcile with ExactHostVerifiedForKata uses dedicated writerPeer (CommittedReconcile) and verifies readback.
+        var writerPeerWithExactHost = new LocalPlatformPolicyWriterPeer(
+            providerWithExactHost,
+            new KubernetesCiliumPolicyResourceStore(new HttpClient(new FakeKubernetesHandler(ciliumStore))
+            {
+                BaseAddress = new Uri("https://k8s.local/"),
+            }),
+            identityCheck: null,
+            proofStore: proofStore);
         var orch = new PlatformPolicyProofOrchestrator(
-            optionsWithExactHost, TimeProvider.System, attestationConfig,
-            proofStore, coordinator, fakeReader, providerWithExactHost);
+            optionsWithExactHost, attestationConfig,
+            proofStore, coordinator, fakeReader, writerPeerWithExactHost, providerWithExactHost, fakeSource);
 
         var applied = await orch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
         {
             PolicyId = "canonical",
             Revision = 1,
             ContentSha256 = artifactV1.ContentSha256,
-            Artifact = artifactV1,
         }, CancellationToken.None);
         Assert.Equal("Applied", applied.Outcome);
         Assert.Null(applied.Code);
@@ -263,6 +300,8 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
         Assert.Contains(
             ciliumStore.Current!.Spec.Egress.SelectMany(e => e.ToFqDns ?? []),
             fqdn => fqdn.MatchName == "deploy.openai.azure.com");
+        Assert.False(string.IsNullOrWhiteSpace(
+            ciliumStore.Current!.Metadata.Annotations![CiliumPlatformEgressProvider.SourceEpochAnnotation]));
 
         // Second pass converges with no extra write.
         var writesBeforeConverge = ciliumStore.Writes;
@@ -271,19 +310,18 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
             PolicyId = "canonical",
             Revision = 1,
             ContentSha256 = artifactV1.ContentSha256,
-            Artifact = artifactV1,
         }, CancellationToken.None);
         Assert.Equal("Converged", converged.Outcome);
         Assert.Equal(writesBeforeConverge, ciliumStore.Writes);
 
         // 5. Revoking api.openai.com removes it on the next reconcile pass.
         var artifactV2 = CreateArtifact("Allowlist", []);
+        fakeSource.Set(artifactV2, "canonical", 2);
         var revoked = await orch.ReconcileCommittedAsync(new PlatformPolicyReconcileTriggerRequest
         {
             PolicyId = "canonical",
             Revision = 2,
             ContentSha256 = artifactV2.ContentSha256,
-            Artifact = artifactV2,
         }, CancellationToken.None);
         Assert.Equal("Applied", revoked.Outcome);
         Assert.DoesNotContain(
@@ -292,6 +330,26 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
         Assert.Contains(
             ciliumStore.Current!.Spec.Egress.SelectMany(e => e.ToFqDns ?? []),
             fqdn => fqdn.MatchName == "deploy.openai.azure.com");
+
+        // 6. Invalid egress-generation annotation rejects before FreezeEnrolledTargetAsync.
+        var savedAnnotations = ciliumStore.Current!.Metadata.Annotations!;
+        ciliumStore.Current = ciliumStore.Current! with
+        {
+            Metadata = ciliumStore.Current.Metadata with
+            {
+                Annotations = savedAnnotations.SetItem(CiliumPlatformEgressProvider.GenerationAnnotation, "not-a-number"),
+            },
+        };
+        var invalidAnnotEx = await Assert.ThrowsAsync<PlatformPolicyProofException>(() =>
+            orch.ProvePreparationAsync(new PlatformPolicyProofTriggerRequest
+            {
+                PreparationId = Guid.NewGuid(),
+                PolicyId = "canonical",
+                NextRevision = 3,
+                Artifact = artifactV2,
+                IdempotencyKey = "idem-bad-annot-" + suffix,
+            }, CancellationToken.None));
+        Assert.Equal("policy_readback_mismatch", invalidAnnotEx.Code);
     }
 
     private sealed class FakeCiliumPolicyResourceStore : ICiliumPolicyResourceStore
@@ -353,6 +411,71 @@ public sealed class PlatformPolicyProofOrchestrationTests(EnvironmentPostgresFix
             throw new NotSupportedException();
 
         public string SerializeCurrent() => JsonSerializer.Serialize(Current, JsonOptions);
+    }
+
+    private sealed class FakeSourceReader(
+        NativeAcsArtifact initialArtifact,
+        string initialPolicyId,
+        long initialRevision) : IPlatformPolicySourceReader
+    {
+        private NativeAcsArtifact _artifact = initialArtifact;
+        private string _policyId = initialPolicyId;
+        private long _revision = initialRevision;
+
+        public void Set(NativeAcsArtifact artifact, string policyId, long revision)
+        {
+            _artifact = artifact;
+            _policyId = policyId;
+            _revision = revision;
+        }
+
+        public Task<PlatformPolicySourceReadResult> ReadAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PlatformPolicySourceReadResult(
+                new PlatformPolicySourceObservation(
+                    $"projects-config:platform:default:{_policyId}",
+                    _revision.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    _policyId,
+                    _revision,
+                    _artifact.ContentSha256,
+                    DateTimeOffset.UtcNow,
+                    _artifact,
+                    "pending",
+                    null),
+                null));
+    }
+
+    private sealed class FakeKubernetesHandler(FakeCiliumPolicyResourceStore store) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(store.SerializeCurrent(), Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (request.Method == HttpMethod.Put)
+            {
+                var body = await request.Content!.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                var doc = JsonSerializer.Deserialize<CiliumNetworkPolicyDocument>(
+                    body, KubernetesCiliumPolicyResourceStore.WireJsonOptions)!;
+                var replaced = await store.ReplaceAsync(
+                    doc, doc.Metadata.Uid!, doc.Metadata.ResourceVersion!, cancellationToken).ConfigureAwait(false);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(replaced, KubernetesCiliumPolicyResourceStore.WireJsonOptions),
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.MethodNotAllowed);
+        }
     }
 
     private sealed class FakeReaderPeer(

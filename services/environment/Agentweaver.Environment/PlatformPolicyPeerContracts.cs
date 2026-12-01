@@ -222,6 +222,7 @@ public enum PlatformPolicySavedOperationKind
 {
     ReservedUpdate = 1,
     AbortMarker = 2,
+    CommittedReconcile = 3,
 }
 
 public sealed record PlatformPolicyApplySavedOperationRequest(
@@ -231,7 +232,11 @@ public sealed record PlatformPolicyApplySavedOperationRequest(
     string PolicyName,
     PlatformEgressApplyReservation? Reservation,
     byte[]? GuardedPayloadBytes,
-    PlatformPolicyAbortHandoffRecord? AbortHandoff);
+    PlatformPolicyAbortHandoffRecord? AbortHandoff,
+    PlatformEgressPolicy? CommittedPolicy = null,
+    string? ExpectedObjectUid = null,
+    string? ExpectedResourceVersion = null,
+    long? SourceEpoch = null);
 
 public sealed record PlatformPolicyApplySavedOperationResult(
     bool Applied,
@@ -449,6 +454,60 @@ internal sealed class LocalPlatformPolicyWriterPeer(
                 await rawStore.PutRawMarkerAsync(
                     request.Namespace, request.PolicyName, markerBytes, cancellationToken).ConfigureAwait(false);
                 return new PlatformPolicyApplySavedOperationResult(true, null, null);
+            }
+            catch (PlatformPolicyProofException exception)
+            {
+                return new PlatformPolicyApplySavedOperationResult(false, null, exception.Code);
+            }
+            catch (CiliumPolicyException exception)
+            {
+                return new PlatformPolicyApplySavedOperationResult(false, null, exception.Code);
+            }
+        }
+
+        if (request.Kind == PlatformPolicySavedOperationKind.CommittedReconcile)
+        {
+            if (request.CommittedPolicy is null ||
+                string.IsNullOrWhiteSpace(request.ExpectedObjectUid) ||
+                string.IsNullOrWhiteSpace(request.ExpectedResourceVersion) ||
+                request.SourceEpoch is not > 0 ||
+                rawStore is null)
+            {
+                return new PlatformPolicyApplySavedOperationResult(false, null, "policy_readback_mismatch");
+            }
+
+            try
+            {
+                if (proofStore is not null)
+                {
+                    var enrolled = await proofStore.ReadEnrolledTargetAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    if (enrolled is null ||
+                        !string.Equals(enrolled.TargetId, request.TargetId, StringComparison.Ordinal) ||
+                        !string.Equals(enrolled.Namespace, request.Namespace, StringComparison.Ordinal))
+                    {
+                        return new PlatformPolicyApplySavedOperationResult(false, null, "policy_fence_conflict");
+                    }
+                }
+
+                var raw = await rawStore.GetRawAsync(request.Namespace, request.PolicyName, cancellationToken)
+                    .ConfigureAwait(false);
+                if (raw is null)
+                    return new PlatformPolicyApplySavedOperationResult(false, null, "policy_object_missing");
+
+                var baseline = JsonSerializer.Deserialize<CiliumNetworkPolicyDocument>(
+                    raw.Value.GetRawText(), KubernetesCiliumPolicyResourceStore.WireJsonOptions);
+                if (baseline is null ||
+                    !string.Equals(baseline.Metadata.Uid, request.ExpectedObjectUid, StringComparison.Ordinal) ||
+                    !string.Equals(baseline.Metadata.ResourceVersion, request.ExpectedResourceVersion, StringComparison.Ordinal))
+                {
+                    return new PlatformPolicyApplySavedOperationResult(false, null, "policy_readback_mismatch");
+                }
+
+                var status = await provider.ApplyCommittedAsync(
+                    request.CommittedPolicy, request.SourceEpoch.Value, cancellationToken).ConfigureAwait(false);
+                var applied = status.State is PlatformEgressApplyState.Accepted or PlatformEgressApplyState.Enforced;
+                return new PlatformPolicyApplySavedOperationResult(applied, status, applied ? null : status.Message);
             }
             catch (PlatformPolicyProofException exception)
             {

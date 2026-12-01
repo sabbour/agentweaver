@@ -58,7 +58,7 @@ public interface IPlatformPolicyProofOrchestrator
 }
 
 internal sealed class PlatformPolicySourceAdapter(
-    PlatformPolicySourceHttpClient sourceClient,
+    IPlatformPolicySourceReader sourceClient,
     CiliumPlatformEgressOptions options) : IPlatformEgressPolicySource
 {
     public async Task<PlatformEgressPolicySnapshot?> GetAdmittedAsync(CancellationToken cancellationToken)
@@ -75,41 +75,6 @@ internal sealed class PlatformPolicySourceAdapter(
             obs.SourceRevision,
             checkpoint,
             options.ValidatedDeployTimeModelHosts());
-        return compilation.IsSuccess ? compilation.Snapshot : null;
-    }
-}
-
-internal sealed class CommittedArtifactPolicySource(
-    NativeAcsArtifact artifact,
-    string policyId,
-    long revision,
-    string contentSha256,
-    string admissionCheckpoint,
-    ImmutableArray<PlatformEgressDestination> deployTimeModelHosts,
-    PlatformPolicySourceHttpClient? sourceClient) : IPlatformEgressPolicySource
-{
-    public async Task<PlatformEgressPolicySnapshot?> GetAdmittedAsync(CancellationToken cancellationToken)
-    {
-        if (sourceClient is not null)
-        {
-            var read = await sourceClient.ReadAsync(cancellationToken).ConfigureAwait(false);
-            if (!read.IsSuccess || read.Observation is null)
-                return null;
-            var obs = read.Observation;
-            if (!string.Equals(obs.PolicyId, policyId, StringComparison.Ordinal) ||
-                obs.Revision != revision ||
-                !string.Equals(obs.ContentSha256, contentSha256, StringComparison.Ordinal))
-                return null;
-        }
-
-        var sourceId = $"projects-config:platform:default:{policyId}";
-        var sourceRevision = revision.ToString(CultureInfo.InvariantCulture);
-        var compilation = PlatformPolicyCompilationHelper.CompileWithDeployHosts(
-            artifact,
-            sourceId,
-            sourceRevision,
-            admissionCheckpoint,
-            deployTimeModelHosts);
         return compilation.IsSuccess ? compilation.Snapshot : null;
     }
 }
@@ -139,13 +104,13 @@ internal static class PlatformPolicyCompilationHelper
 
 internal sealed class PlatformPolicyProofOrchestrator(
     CiliumPlatformEgressOptions ciliumOptions,
-    TimeProvider timeProvider,
     IConfiguration configuration,
     PlatformPolicyProofStore? proofStore = null,
     PlatformPolicyProofCoordinator? coordinator = null,
     IPlatformPolicyReaderPeer? readerPeer = null,
+    IPlatformPolicyWriterPeer? writerPeer = null,
     CiliumPlatformEgressProvider? egressProvider = null,
-    PlatformPolicySourceHttpClient? sourceClient = null) : IPlatformPolicyProofOrchestrator
+    IPlatformPolicySourceReader? sourceClient = null) : IPlatformPolicyProofOrchestrator
 {
     public async Task<PlatformPolicyProofTriggerResponse> ProvePreparationAsync(
         PlatformPolicyProofTriggerRequest request,
@@ -248,8 +213,14 @@ internal sealed class PlatformPolicyProofOrchestrator(
                 ?? throw new PlatformPolicyProofException(
                     "policy_readback_mismatch", "The current CiliumNetworkPolicy document could not be parsed.");
 
-            var observedGeneration = CiliumPlatformEgressProvider.ReadGeneration(namedDoc) ?? 0L;
-            var observedSourceEpoch = CiliumPlatformEgressProvider.ReadSourceEpoch(namedDoc) ?? 0L;
+            var observedGeneration = CiliumPlatformEgressProvider.ReadGeneration(namedDoc)
+                ?? throw new PlatformPolicyProofException(
+                    "policy_readback_mismatch",
+                    "The current CiliumNetworkPolicy egress generation annotation is invalid.");
+            var observedSourceEpoch = CiliumPlatformEgressProvider.ReadSourceEpoch(namedDoc)
+                ?? throw new PlatformPolicyProofException(
+                    "policy_readback_mismatch",
+                    "The current CiliumNetworkPolicy egress source epoch annotation is invalid.");
             var nextGeneration = checked(observedGeneration + 1L);
             var barrierPolicy = PlatformEgressPolicy.Create(
                 nextGeneration,
@@ -329,65 +300,211 @@ internal sealed class PlatformPolicyProofOrchestrator(
                 "policy_source_invalid", "The Platform Policy reconcile request is incomplete.");
         }
 
-        if (egressProvider is null)
+        if (sourceClient is null)
         {
             throw new PlatformPolicyProofException(
-                "policy_fence_unavailable", "The Cilium platform egress provider is not configured.");
+                "policy_source_unavailable", "The authoritative Platform Policy source client is not configured.");
         }
 
-        IPlatformEgressPolicySource policySource;
-        if (request.Artifact is not null)
-        {
-            string computedHash;
-            try
-            {
-                computedHash = NativeAcsArtifactHash.Compute(request.Artifact);
-            }
-            catch (ArgumentException)
-            {
-                throw new PlatformPolicyProofException(
-                    "policy_source_invalid", "The Platform Policy artifact failed its integrity check.");
-            }
-
-            if (!string.Equals(computedHash, request.ContentSha256, StringComparison.Ordinal) ||
-                !string.Equals(computedHash, request.Artifact.ContentSha256, StringComparison.Ordinal))
-            {
-                throw new PlatformPolicyProofException(
-                    "policy_source_invalid", "The Platform Policy artifact hash does not match its content.");
-            }
-
-            var checkpoint = string.IsNullOrWhiteSpace(request.AdmissionCheckpoint)
-                ? $"projects-config:platform:default:{request.PolicyId}:r{request.Revision.ToString(CultureInfo.InvariantCulture)}"
-                : request.AdmissionCheckpoint;
-
-            policySource = new CommittedArtifactPolicySource(
-                request.Artifact,
-                request.PolicyId,
-                request.Revision,
-                request.ContentSha256,
-                checkpoint,
-                ciliumOptions.ValidatedDeployTimeModelHosts(),
-                sourceClient);
-        }
-        else if (sourceClient is not null)
-        {
-            policySource = new PlatformPolicySourceAdapter(sourceClient, ciliumOptions);
-        }
-        else
+        var sourceRead = await sourceClient.ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (!sourceRead.IsSuccess || sourceRead.Observation is not { } observation)
         {
             throw new PlatformPolicyProofException(
-                "policy_source_invalid", "Neither a committed artifact nor a Platform Policy source client is available.");
+                "policy_source_unavailable",
+                $"The authoritative Platform Policy source is unavailable ({sourceRead.FailureCode ?? "unavailable"}).");
         }
 
-        var reconciler = new PlatformEgressReconciler(policySource, egressProvider, timeProvider);
-        var result = await reconciler.ReconcileAsync(cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(observation.PolicyId, request.PolicyId, StringComparison.Ordinal) ||
+            observation.Revision != request.Revision ||
+            !string.Equals(observation.ContentSha256, request.ContentSha256, StringComparison.Ordinal))
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_conflict",
+                "The committed Platform Policy head does not match the reconcile request.");
+        }
+
+        if (proofStore is null || readerPeer is null || writerPeer is null || egressProvider is null)
+        {
+            throw new PlatformPolicyProofException(
+                "policy_fence_unavailable", "The Platform Policy writer or proof store is not configured.");
+        }
+
+        var enrolled = await proofStore.ReadEnrolledTargetAsync(cancellationToken).ConfigureAwait(false)
+            ?? throw new PlatformPolicyProofException(
+                "policy_fence_unavailable", "No enrolled Platform Policy target is registered.");
+
+        var checkpoint = string.IsNullOrWhiteSpace(request.AdmissionCheckpoint)
+            ? $"projects-config:platform:default:{observation.PolicyId}:r{observation.Revision.ToString(CultureInfo.InvariantCulture)}"
+            : request.AdmissionCheckpoint;
+
+        var compilation = PlatformPolicyCompilationHelper.CompileWithDeployHosts(
+            observation.Artifact,
+            observation.SourceId,
+            observation.SourceRevision,
+            checkpoint,
+            ciliumOptions.ValidatedDeployTimeModelHosts());
+        if (!compilation.IsSuccess || compilation.Snapshot is not { } snapshot || snapshot.Validate() is not null)
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Failed),
+                compilation.Failure?.Code ?? "policy_source_invalid",
+                null,
+                null,
+                null,
+                false);
+        }
+
+        if (!PlatformEgressCapabilities.CanApply(egressProvider.Descriptor.AdvertisedCapabilities, snapshot.Mode))
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Failed),
+                "capability_unavailable",
+                null,
+                null,
+                null,
+                false);
+        }
+
+        var intentHash = PlatformEgressPolicy.ComputeIntentHash(snapshot.Mode, snapshot.Destinations);
+        var namedBefore = await readerPeer.ReadNamedRawAsync(
+            new PlatformPolicyReadNamedRequest(
+                enrolled.Namespace,
+                enrolled.NamespaceUid,
+                CiliumPlatformEgressProvider.PolicyName),
+            cancellationToken).ConfigureAwait(false);
+        if (namedBefore.NamedPolicy is null)
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Failed),
+                "policy_object_missing",
+                null,
+                null,
+                null,
+                false);
+        }
+
+        var beforeDoc = JsonSerializer.Deserialize<CiliumNetworkPolicyDocument>(
+            namedBefore.NamedPolicy.Content,
+            KubernetesCiliumPolicyResourceStore.WireJsonOptions);
+        if (beforeDoc is null)
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Failed),
+                "policy_readback_mismatch",
+                null,
+                null,
+                null,
+                false);
+        }
+
+        var currentStatus = egressProvider.ObserveDocument(beforeDoc);
+        if (currentStatus.Matches(intentHash, snapshot.SourceHash))
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Converged),
+                null,
+                currentStatus.Generation,
+                currentStatus.IntentHash,
+                currentStatus.SourceHash,
+                false);
+        }
+
+        if (CiliumPlatformEgressProvider.ReadGeneration(beforeDoc) is not { } observedGeneration ||
+            CiliumPlatformEgressProvider.ReadSourceEpoch(beforeDoc) is not { } observedSourceEpoch)
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Failed),
+                "policy_readback_mismatch",
+                null,
+                null,
+                null,
+                false);
+        }
+        var sourceEpoch = observedSourceEpoch > 0 ? observedSourceEpoch : 1L;
+        var drift = observedGeneration > 0 &&
+            string.Equals(currentStatus.SourceHash, snapshot.SourceHash, StringComparison.Ordinal);
+        var desiredPolicy = PlatformEgressPolicy.Create(
+            checked(observedGeneration + 1L),
+            snapshot.Mode,
+            snapshot.Destinations,
+            snapshot.SourceHash);
+
+        var applyResult = await writerPeer.ApplySavedOperationAsync(
+            new PlatformPolicyApplySavedOperationRequest(
+                PlatformPolicySavedOperationKind.CommittedReconcile,
+                enrolled.TargetId,
+                enrolled.Namespace,
+                CiliumPlatformEgressProvider.PolicyName,
+                Reservation: null,
+                GuardedPayloadBytes: null,
+                AbortHandoff: null,
+                CommittedPolicy: desiredPolicy,
+                ExpectedObjectUid: namedBefore.NamedPolicy.Uid,
+                ExpectedResourceVersion: namedBefore.NamedPolicy.ResourceVersion,
+                SourceEpoch: sourceEpoch),
+            cancellationToken).ConfigureAwait(false);
+
+        if (!applyResult.Applied)
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Failed),
+                applyResult.ErrorCode ?? "apply_failed",
+                applyResult.Status?.Generation,
+                applyResult.Status?.IntentHash,
+                applyResult.Status?.SourceHash,
+                false);
+        }
+
+        var namedAfter = await readerPeer.ReadNamedRawAsync(
+            new PlatformPolicyReadNamedRequest(
+                enrolled.Namespace,
+                enrolled.NamespaceUid,
+                CiliumPlatformEgressProvider.PolicyName),
+            cancellationToken).ConfigureAwait(false);
+        if (namedAfter.NamedPolicy is null)
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Failed),
+                "policy_readback_mismatch",
+                null,
+                null,
+                null,
+                false);
+        }
+
+        var afterDoc = JsonSerializer.Deserialize<CiliumNetworkPolicyDocument>(
+            namedAfter.NamedPolicy.Content,
+            KubernetesCiliumPolicyResourceStore.WireJsonOptions);
+        if (afterDoc is null)
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Failed),
+                "policy_readback_mismatch",
+                null,
+                null,
+                null,
+                false);
+        }
+
+        var readbackStatus = egressProvider.ObserveDocument(afterDoc);
+        if (!readbackStatus.Matches(intentHash, snapshot.SourceHash))
+        {
+            return new PlatformPolicyReconcileTriggerResponse(
+                nameof(PlatformEgressReconcileOutcome.Failed),
+                "policy_readback_mismatch",
+                readbackStatus.Generation,
+                readbackStatus.IntentHash,
+                readbackStatus.SourceHash,
+                false);
+        }
+
         return new PlatformPolicyReconcileTriggerResponse(
-            result.Outcome.ToString(),
-            result.Code,
-            result.Status?.Generation,
-            result.Status?.IntentHash,
-            result.Status?.SourceHash,
-            result.DriftCorrected);
+            nameof(PlatformEgressReconcileOutcome.Applied),
+            null,
+            readbackStatus.Generation,
+            readbackStatus.IntentHash,
+            readbackStatus.SourceHash,
+            drift);
     }
 
     private static PlatformPolicyClusterAttestation ReadAttestation(IConfiguration configuration)

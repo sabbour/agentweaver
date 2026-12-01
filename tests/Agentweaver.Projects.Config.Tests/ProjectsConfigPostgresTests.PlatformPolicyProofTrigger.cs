@@ -77,7 +77,48 @@ public sealed partial class ProjectsConfigPostgresTests
                 PreparationId = prepReceipt.PreparationId,
             };
 
-            // 1. When proof trigger fails closed, PUT returns 503 and does not advance the head.
+            // 1. Missing proof client fails 503 for new commit without advancing the head.
+            using (var noClientHost = await StartNativeAcsPolicyEndpointHostAsync(
+                isolated.DataSource,
+                opaPath: null,
+                headWritesEnabled: true,
+                guardedPlatformCommitEnabled: true))
+            using (var noClientHttp = CreatePlatformPolicyWriter(noClientHost, subject, tenantId))
+            {
+                using var noClientResp = await noClientHttp.PutAsJsonAsync("/api/policies/platform/", commitBody);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, noClientResp.StatusCode);
+                Assert.Equal(head.Revision, (await policyStore.ReadPlatformHeadAsync(CancellationToken.None))!.Revision);
+            }
+
+            // 2. Mismatched preparation binding (reason, actor) rejects BEFORE calling ProvePreparationAsync.
+            var proveCallCount = 0;
+            var countingClient = new StubPlatformPolicyProofClient((_, _) =>
+            {
+                proveCallCount++;
+                return Task.FromResult(new PlatformPolicyProofTriggerClientResult(0, Guid.Empty, "t", Guid.Empty, 0, false));
+            });
+            using (var preflightHost = await StartNativeAcsPolicyEndpointHostAsync(
+                isolated.DataSource,
+                opaPath: null,
+                headWritesEnabled: true,
+                guardedPlatformCommitEnabled: true,
+                configureServices: services => services.AddSingleton<IPlatformPolicyProofClient>(countingClient)))
+            {
+                using var wrongReasonHttp = CreatePlatformPolicyWriter(preflightHost, subject, tenantId);
+                using var wrongReasonResp = await wrongReasonHttp.PutAsJsonAsync(
+                    "/api/policies/platform/",
+                    commitBody with { Reason = "Tampered reason" });
+                Assert.Equal(HttpStatusCode.Conflict, wrongReasonResp.StatusCode);
+                Assert.Equal(0, proveCallCount);
+
+                // Non-positive registryRevision from proof fails 503 without committing.
+                using var zeroRevResp = await wrongReasonHttp.PutAsJsonAsync("/api/policies/platform/", commitBody);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, zeroRevResp.StatusCode);
+                Assert.Equal(1, proveCallCount);
+                Assert.Equal(head.Revision, (await policyStore.ReadPlatformHeadAsync(CancellationToken.None))!.Revision);
+            }
+
+            // 3. When proof trigger fails closed, PUT returns 503 and does not advance the head.
             var failingClient = new StubPlatformPolicyProofClient(
                 proveAsync: (_, _) => throw new ProjectConfigException(
                     "policy_fence_unavailable", "No enrolled Platform Policy target is registered.", 503));
