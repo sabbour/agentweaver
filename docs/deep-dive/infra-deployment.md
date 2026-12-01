@@ -108,8 +108,9 @@ Environment schema version 14 adds the Sandbox owner mapping and attributed
 and unattributed egress-flow tables. The reviewed runtime-grant plan permits
 only `SELECT, INSERT` on those tables. The runtime cannot update, delete, or
 truncate audit rows. The migration and grant-plan change are source changes;
-the maintenance Job applies them during a later deployment. This slice does
-not collect flow logs or expire audit records.
+the maintenance Job applies them during a later deployment. Installation
+can forward `ContainerNetworkLogs` and create the owned collector, but the
+application does not yet import those logs or expire audit records.
 
 ### Understand the Azure foundation
 
@@ -120,7 +121,9 @@ dedicated resource group and defines:
   PostgreSQL subnets, and private-endpoint subnets.
 - AKS with managed Microsoft Entra access, OpenID Connect (OIDC) and workload
   identity, Azure role-based access control (RBAC), and
-  Cilium networking.
+  Cilium networking. Normal new-cluster installs enable ACNS flow-log
+  forwarding. Existing-cluster installs reconcile the same forwarding through
+  the guarded AKS update path.
 - Microsoft Entra-only PostgreSQL Flexible Server.
 - RBAC-based core Key Vault and private Blob storage with private
   `platform-artifacts` and `session-material` containers. The optional BYOK

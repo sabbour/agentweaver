@@ -295,6 +295,28 @@ The CLI tests check exact GET dispatch, escaped run IDs and cursors, tenant
 headers, unbound default and `projects.admin` credentials, live-contract drift,
 stdout and stderr separation, page shape, and error exits.
 
+Run the egress installation and persistence checks:
+
+```powershell
+node --test scripts\azure\tests\deploy.test.mjs scripts\azure\tests\plan.test.mjs scripts\azure\tests\infrastructure.test.mjs
+node --test scripts\release\tests\deploy-from-commit.test.mjs scripts\release\tests\simple-workflows.test.mjs
+dotnet test tests\Agentweaver.Environment.Tests\Agentweaver.Environment.Tests.csproj --configuration Release --filter "FullyQualifiedName~EnvironmentEgressAuditPostgresTests"
+```
+
+The Node tests use controlled Azure and Kubernetes transports. They check the
+`allowed` default for new and existing AKS paths, the single owned
+`ContainerNetworkLog`, exact-source forwarding, readiness gates, and explicit
+`off` behavior for narrow stages. The PostgreSQL tests check owner mapping
+retention, run isolation, append-only flow identity, replay deduplication, and
+retry after an injected write failure.
+
+These source checks do not exercise a Log Analytics ingestion worker. Live
+acceptance must generate distinct flows in two runs, prove that Web and CLI
+return only the caller's attributed run, and prove that a failed batch resumes
+from its durable source cursor without losing or duplicating a record. That
+journey needs the proposed `ContainerNetworkLogs` importer before it can run
+against an approved non-production AKS target.
+
 ## Run the standard test suites
 
 Run the following commands to restore, build, and test the main .NET and Node.js

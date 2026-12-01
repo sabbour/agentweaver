@@ -111,7 +111,12 @@ does not prove that the region has VM capacity.
 The AKS API uses managed Microsoft Entra ID authentication and Azure RBAC,
 with local accounts disabled. The deployment keeps PostgreSQL, Key Vault,
 Blob Storage, VNet/private endpoints, and Monitor in their approved target
-and region.
+and region. Normal new-cluster and existing-AKS installs default AgentHost
+egress audit to `allowed`. They enable Azure Monitor forwarding, configure
+ACNS `ContainerNetworkLogs` forwarding to the install workspace, and reconcile
+the single Agentweaver-owned collector during the workload deployment.
+These checked-in settings are configuration evidence, not evidence that an
+operator applied them to a live cluster.
 
 The foundation creates the private `platform-artifacts` and `session-material`
 Blob containers. The Foundation Probe keeps its account-scoped Blob data role;
@@ -165,6 +170,22 @@ Kubernetes context:
    the fixture's expected value.
 5. Confirm the relevant telemetry when the deployed service integration
    requires it.
+
+For live AgentHost egress acceptance, verify the settings as a separate
+deployment evidence record. Confirm the Azure Monitor add-on, ACNS forwarding,
+the Log Analytics workspace, `ama-logs` readiness on each sandbox node, and the
+owned `ContainerNetworkLog`. Then use an approved non-production target to
+generate distinct flows in two runs. Confirm that Web and
+`agentweaver run egress` return only the caller's own run and that an
+unauthorized caller gets no records. Inject a failed flow write and confirm
+that retry starts from the saved source cursor, retains the flow once, and
+creates no duplicate.
+
+The live journey cannot run yet because no
+`ContainerNetworkLogs`-to-Environment ingestion worker or durable source
+cursor is implemented. The existing PostgreSQL tests prove owner mapping,
+stored-run isolation, stable flow identity, and retry after an injected store
+failure. They do not prove live collection or cursor recovery.
 
 Record concise, sanitized results and the observed source and image versions.
 Preserve the external data services and all resources outside the approved

@@ -10,7 +10,7 @@ test('what-if uses identical source and account/ownership guards without mutatio
   assert.equal(result.status, 0);
   assert.equal(JSON.parse(result.stdout).nestedDeploymentChanges, undefined);
   assert.ok(calls.at(-1).includes('what-if'));
-  assert.ok(calls.at(-1).includes('enableContainerNetworkLogs=false'));
+  assert.ok(calls.at(-1).includes('enableContainerNetworkLogs=true'));
   assert.ok(!calls.some(args => args.includes('create')));
   for (const args of calls) assert.equal(args[args.indexOf('--subscription') + 1], ids.subscriptionId);
 });
@@ -58,9 +58,9 @@ test('AKS-only what-if lists the nested federated credential create-or-update op
   assert.deepEqual(output.changes, []);
   assert.deepEqual(output.postDeploymentChanges, [{
     operation: 'ACNS ContainerNetworkLogs forwarding update',
-    agentHostEgressAudit: 'off',
+    agentHostEgressAudit: 'allowed',
     command: ['az', 'aks', 'update', '--resource-group', 'agentweaver', '--name', 'agentweaver-aks',
-      '--disable-container-network-logs', '-o', 'none'],
+      '--enable-acns', '--enable-container-network-logs', '-o', 'none'],
   }]);
   assert.match(nestedChanges.note, /top-level what-if omits resources/);
   assert.match(nestedChanges.note, /existing FIC and node pool state was not queried/);

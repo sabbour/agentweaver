@@ -11,7 +11,7 @@ and cluster, Entra-only PostgreSQL, and Key Vault, Blob Storage, and Azure
 Monitor resources. PostgreSQL, Key Vault, and Blob use private networking;
 Azure Monitor uses a private query path and an explicit ingestion path.
 Blob creates private `platform-artifacts` and `session-material` containers.
-ACNS observability defaults to off. The AgentHost egress-audit option can
+ACNS observability defaults to enabled for AgentHost audit. Normal installs
 forward selected flows to the `ContainerNetworkLogs` table. The Environment
 identity has `Log Analytics Reader` on the install workspace.
 
@@ -360,7 +360,7 @@ all 14 exact tables and their migration-role ownership.
 Tests use disposable restricted PostgreSQL principals for this source definition.
 It creates no new Azure identity or live role grant and does not run the operator bootstrap.
 
-AKS exposes a public API endpoint protected by managed Entra authentication and Azure RBAC; local accounts are disabled. The cluster keeps Azure Linux nodes, Cilium networking, OIDC/workload identity, and ACNS security. ACNS observability defaults to off; the egress-audit option enables flow-log forwarding to the install workspace. The source leaves `kubernetesVersion` empty. Runtime acceptance requires Kubernetes 1.29 or later; `ContainerNetworkLog` collection requires Cilium and AKS Kubernetes 1.36 or later.
+AKS exposes a public API endpoint protected by managed Entra authentication and Azure RBAC; local accounts are disabled. The cluster keeps Azure Linux nodes, Cilium networking, OIDC/workload identity, and ACNS security. ACNS observability and AgentHost flow-log forwarding default to enabled for the install workspace; explicit `off` and `denied` modes remain available. The source leaves `kubernetesVersion` empty. Runtime acceptance requires Kubernetes 1.29 or later; `ContainerNetworkLog` collection requires Cilium and AKS Kubernetes 1.36 or later.
 
 The base NetworkPolicy denies traffic by default. The Foundation Probe overlay grants its own egress. The base does not provide telemetry exporter egress.
 

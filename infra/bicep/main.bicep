@@ -86,7 +86,7 @@ param nodePoolVmSize string = 'Standard_D2s_v5'
 param kataVmSize string = 'Standard_D4s_v5'
 
 @description('Enable ACNS observability for AgentHost egress audit collection.')
-param enableContainerNetworkLogs bool = false
+param enableContainerNetworkLogs bool = true
 
 @description('Optional new AKS managed resource group name.')
 param nodeResourceGroup string = ''

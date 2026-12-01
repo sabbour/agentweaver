@@ -42,7 +42,7 @@ const GUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export function buildDeployArgs({
   resourceGroup, template, parametersFile, deploymentName, subscription, sourceSha, sourceTree, sourceHash,
   scope = 'infrastructure-only', nodePoolCount, newFoundation = false, nodeResourceGroup,
-  agentHostEgressAudit = 'off',
+  agentHostEgressAudit = 'allowed',
 }) {
   if (!['off', 'allowed', 'denied'].includes(agentHostEgressAudit)) {
     throw new Error('AgentHost egress audit must be off, allowed, or denied.');
@@ -322,7 +322,8 @@ export async function deploy(config, {
       config.verifyBrokerReadiness || config.registerBrokerCallback || config.confirmBrokerCallback) {
     throw new Error('Identity routing inputs require the separate --bootstrap-identity-routing option.');
   }
-  const auditMode = config.agentHostEgressAudit ?? 'off';
+  const auditMode = config.agentHostEgressAudit ??
+    (config.identityRoutingOnly || config.bootstrapIdentityBrokerConfigOnly ? 'off' : 'allowed');
   if (!['off', 'allowed', 'denied'].includes(auditMode)) {
     throw new Error('AgentHost egress audit must be off, allowed, or denied.');
   }
@@ -718,7 +719,8 @@ export async function deploy(config, {
 export function cliConfig(values) {
   return { resourceGroup: values['resource-group'], template: values.template, parametersFile: values.parameters,
     newFoundation: values['new-foundation'] ?? false,
-    agentHostEgressAudit: values['agenthost-egress-audit'] ?? 'off',
+    agentHostEgressAudit: values['agenthost-egress-audit'] ??
+      (values['identity-routing-only'] || values['bootstrap-identity-broker-config-only'] ? 'off' : 'allowed'),
     repoRoot: process.cwd(), execute: values.execute, subscriptionId: values.subscription,
     allowedSubscriptionId: values['allowed-subscription'], tenantId: values.tenant, allowedTenantId: values['allowed-tenant'],
     bootstrapIdentityPostgres: values['bootstrap-identity-postgres'] ?? false,
@@ -798,7 +800,7 @@ export async function setupIdentityBrokerProviders(config, dependencies = {}) {
 export const cliOptions = {
   'resource-group': { type: 'string' }, template: { type: 'string', default: 'infra/bicep/main.bicep' },
   'new-foundation': { type: 'boolean', default: false },
-  'agenthost-egress-audit': { type: 'string', default: 'off' },
+  'agenthost-egress-audit': { type: 'string' },
   parameters: { type: 'string' }, subscription: { type: 'string' }, 'allowed-subscription': { type: 'string' },
   tenant: { type: 'string' }, 'allowed-tenant': { type: 'string' },
   'bootstrap-identity-postgres': { type: 'boolean', default: false },

@@ -33,7 +33,7 @@ import { applyTargetValues, targetValuePairs } from '../target-values.mjs';
 import { run } from '../../azure/lib/exec.mjs';
 
 const deployKustomize = (options, overrides = {}) =>
-  realDeployKustomize(options, {
+  realDeployKustomize({ agentHostEgressAudit: 'off', ...options }, {
     verifyImageCapability: async () => {},
     deleteMaintenanceLease: overrides.deleteMaintenanceLease ?? overrides.exec?.deleteMaintenanceLease ?? (async () => {}),
     ...overrides,
@@ -4657,6 +4657,20 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     return calls;
   };
   try {
+    const defaultCalls = [];
+    await realDeployKustomize({ imageTag: selectedTag }, {
+      root: directory,
+      exec: fakeExec(defaultCalls, {
+        networkLogApiAvailable: true,
+        ...auditReadiness,
+      }),
+      log() {},
+      verifyImageCapability: async () => {},
+      deleteMaintenanceLease: async () => {},
+    });
+    assert.ok(defaultCalls.some(call =>
+      call.args[0] === 'create' && parse(call.options.input).kind === 'ContainerNetworkLog'));
+
     const allowedCalls = await run('allowed');
     const allowed = allowedCalls.find(call => call.args[0] === 'create' &&
       parse(call.options.input).kind === 'ContainerNetworkLog');
@@ -4944,7 +4958,7 @@ test('v9: deployKustomize acquires Lease first, scales down incompatible project
       }
     };
     const deletedLeases = [];
-    await realDeployKustomize({ imageManifest: manifestPath }, {
+    await realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
       root: directory,
       exec,
       sleep: async () => {},
@@ -5004,7 +5018,7 @@ test('v9: deployKustomize reuses heldMaintenanceRunId without nested Lease and r
       }
       return reuseExec(cmd, args, opts);
     };
-    await realDeployKustomize({ imageManifest: manifestPath }, {
+    await realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
       root: directory,
       exec: reuseWrappedExec,
       sleep: async () => {},
@@ -5032,7 +5046,7 @@ test('v9: deployKustomize reuses heldMaintenanceRunId without nested Lease and r
       return baseRetainExec(cmd, args, opts);
     };
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec: retainExec,
         deleteMaintenanceLease: baseRetainExec.deleteMaintenanceLease,
@@ -5086,7 +5100,7 @@ test('v9: unrelated Gateway-only deploy neither acquires Lease nor runs Project 
       return baseGwExec(cmd, args, opts);
     };
     let compatCheckedForGateway = false;
-    await realDeployKustomize({ imageManifest: partialManifestPath }, {
+    await realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: partialManifestPath }, {
       root: directory,
       exec: gwExec,
       sleep: async () => {},
@@ -5122,7 +5136,7 @@ test('v9: unrelated Gateway-only deploy neither acquires Lease nor runs Project 
       return basePcExec(cmd, args, opts);
     };
     await assert.rejects(
-      realDeployKustomize({ imageManifest: pcManifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: pcManifestPath }, {
         root: directory,
         exec: pcExec,
         deleteMaintenanceLease: basePcExec.deleteMaintenanceLease,
@@ -5194,7 +5208,7 @@ test('v9: activateRuntimeConfig keeps projects-config at 0 during cutover even i
       }
     };
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec,
         deleteMaintenanceLease: baseExec.deleteMaintenanceLease,
@@ -5245,7 +5259,7 @@ test('v9: wait failure settles Job, runs real Pair A verifier without override, 
       return baseActiveExec(cmd, args, opts);
     };
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec: activeExec,
         deleteMaintenanceLease: baseActiveExec.deleteMaintenanceLease,
@@ -5270,7 +5284,7 @@ test('v9: wait failure settles Job, runs real Pair A verifier without override, 
       return baseSettledExec(cmd, args, opts);
     };
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec: settledExec,
         deleteMaintenanceLease: baseSettledExec.deleteMaintenanceLease,
@@ -5364,7 +5378,7 @@ test('v9: deployKustomize Lease release proves UID and resourceVersion precondit
       const calls = [];
       const baseExec = fakeExec(calls);
       await assert.rejects(
-        realDeployKustomize({ imageManifest: manifestPath }, {
+        realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
           root: directory,
           exec: baseExec,
           deleteMaintenanceLease: async ({ apiPath, uid, resourceVersion }) => {
@@ -5421,7 +5435,7 @@ test('v9: deployKustomize recovers scaled-down projects-config when consumeGuard
         }
       };
       await assert.rejects(
-        realDeployKustomize({ imageManifest: manifestPath }, {
+        realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
           root: directory,
           exec,
           deleteMaintenanceLease: baseExec.deleteMaintenanceLease,
@@ -5481,7 +5495,7 @@ test('v9: deployKustomize interrupted retry at zero replicas reads saved annotat
       }
     };
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec,
         deleteMaintenanceLease: baseExec.deleteMaintenanceLease,
@@ -5521,7 +5535,7 @@ test('v9: deployKustomize propagates retain-Lease to heldMaintenanceRunId owner 
     };
     let retainedNotified = false;
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec: retainExec,
         heldMaintenanceRunId: 'outer-run-123',
@@ -5570,7 +5584,7 @@ test('v9: deployKustomize propagates retain-Lease to heldMaintenanceRunId owner 
       return baseRecoverExec(cmd, args, opts);
     };
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec: recoverExec,
         deleteMaintenanceLease: baseRecoverExec.deleteMaintenanceLease,
@@ -5613,7 +5627,7 @@ test('v9: deployKustomize cleans up Job on consumeGuardRequired failure and reta
       return baseReqExec(cmd, args, opts);
     };
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec: reqFailExec,
         deleteMaintenanceLease: baseReqExec.deleteMaintenanceLease,
@@ -5645,7 +5659,7 @@ test('v9: deployKustomize cleans up Job on consumeGuardRequired failure and reta
     };
     let pairARetained = false;
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec: pairAFailExec,
         heldMaintenanceRunId: 'outer-run-123',
@@ -5693,7 +5707,7 @@ test('v9: deployKustomize cleans up Job on consumeGuardRequired failure and reta
     };
     let rolloutRetained = false;
     await assert.rejects(
-      realDeployKustomize({ imageManifest: manifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: manifestPath }, {
         root: directory,
         exec: rolloutExec,
         heldMaintenanceRunId: 'outer-run-123',
@@ -5777,7 +5791,7 @@ test('v9: incompatible image rejects before collector reconciliation and lost wa
     const brokerOnlyCalls = [];
     const baseBrokerOnlyExec = fakeExec(brokerOnlyCalls);
     let brokerOnlyCompatChecked = false;
-    await realDeployKustomize({ imageManifest: brokerManifestPath }, {
+    await realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: brokerManifestPath }, {
       root: directory,
       exec: baseBrokerOnlyExec,
       sleep: async () => {},
@@ -5820,7 +5834,7 @@ test('v9: incompatible image rejects before collector reconciliation and lost wa
       return baseBrokerExec(cmd, args, opts);
     };
     await assert.rejects(
-      realDeployKustomize({ imageManifest: brokerManifestPath }, {
+      realDeployKustomize({ agentHostEgressAudit: 'off', imageManifest: brokerManifestPath }, {
         root: directory,
         exec: brokerExec,
         heldMaintenanceRunId: 'outer-run-123',

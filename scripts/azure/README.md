@@ -740,8 +740,8 @@ limit, and the sandbox node limit, see
 ## ACNS security source setting
 
 AKS opts into Advanced Container Networking Services (ACNS) with security
-enabled. Observability defaults to disabled; the AgentHost egress audit mode
-enables it when requested. Security-only ACNS supports fully qualified domain
+enabled. Observability and the AgentHost egress audit mode default to enabled
+with `allowed`. Security-only ACNS supports fully qualified domain
 name (FQDN) egress filtering. Runtime Kubernetes must be version 1.29 or later.
 The template leaves `kubernetesVersion` empty so AKS selects its currently
 supported default rather than pinning an older version.
@@ -753,7 +753,8 @@ apply to a cluster or prove FQDN enforcement. Applying it requires separate expl
 approval of the exact target and cost, a current regional quote, and a guarded,
 reviewed update. No Azure operation is part of source validation.
 
-`--agenthost-egress-audit` accepts `off`, `allowed`, or `denied`; the default is
+`--agenthost-egress-audit` accepts `off`, `allowed`, or `denied`; the default
+is `allowed` for normal installs. Narrow identity-only stages default to
 `off`. The installer checks the add-on workspace and region pair before
 infrastructure writes. It enables ACNS flow-log forwarding only for the
 `<prefix>-law` workspace. The Environment identity receives `Log Analytics
@@ -764,8 +765,9 @@ Pass the same option to `plan.mjs`. Infrastructure-only plans include the
 Bicep parameter. AKS-only plans show the selected mode and the later `az aks
 update` command in `postDeploymentChanges`.
 `azure:deploy-from-commit` accepts the same option and passes it to the
-Kustomize helper from the selected commit. Its default is `off`; enabled modes
-require audit support in that source commit.
+Kustomize helper from the selected commit. Its default is `allowed`; the narrow
+`--projects-config-only` stage defaults to `off`. Enabled modes require audit
+support in that source commit.
 The `source.labels` aggregation field is cluster-wide and increases log
 cardinality and cost. Log Analytics also charges for ingested flow-log volume.
 

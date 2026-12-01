@@ -31,7 +31,7 @@ export const DEPLOY_FROM_COMMIT_USAGE =
   '[--registry <registry>] [--resource-group <name>] [--projects-config-only] [--model-bindings <file.json>] ' +
   '[--remove-model-binding <reference>]... [--provider-host-request <file.json>] ' +
   '[--provider-rate-card <file.json>] [--agenthost-egress-audit <mode>] --execute\n' +
-  'Audit mode: off, allowed, or denied. Default: off.';
+  'Audit mode: off, allowed, or denied. Default: allowed (off for --projects-config-only).';
 
 function fail(message) {
   throw new Error(`Commit deployment: ${message}`);
@@ -352,15 +352,16 @@ async function verifyLiveExactPairA(
 
 export async function deployFromCommit({
   sourceSha, registry = DEFAULT_REGISTRY, modelBindings, removeModelBindings, providerHostRequest,
-  providerRateCard, resourceGroup, agentHostEgressAudit = 'off', projectsConfigOnly = false,
+  providerRateCard, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
 }, overrides = {}) {
   if (!SHA.test(sourceSha ?? '')) fail('source SHA must be a lowercase full 40-character commit SHA.');
+  const auditMode = agentHostEgressAudit ?? (projectsConfigOnly ? 'off' : 'allowed');
   try {
     parseRegistryTarget(registry);
   } catch {
     fail('registry must be ghcr.io/sabbour or an Azure Container Registry login server.');
   }
-  if (!['off', 'allowed', 'denied'].includes(agentHostEgressAudit)) {
+  if (!['off', 'allowed', 'denied'].includes(auditMode)) {
     fail('AgentHost egress audit must be off, allowed, or denied.');
   }
 
@@ -514,7 +515,7 @@ export async function deployFromCommit({
     if (resourceGroup !== undefined && deployModule?.DEPLOY_KUSTOMIZE_TARGET_OPTION !== true) {
       fail(`source ${sourceSha} predates install target selection; select a newer source commit.`);
     }
-    if (agentHostEgressAudit !== 'off' && deployModule?.DEPLOY_KUSTOMIZE_AUDIT_OPTION !== true) {
+    if (auditMode !== 'off' && deployModule?.DEPLOY_KUSTOMIZE_AUDIT_OPTION !== true) {
       fail(`source ${sourceSha} predates AgentHost egress audit support; select a newer source commit.`);
     }
     if (deployModule?.DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION !== true) {
@@ -552,7 +553,8 @@ export async function deployFromCommit({
     }
     try {
       result = await deployKustomize(
-        { imageManifest, registry, ...modelOptions, ...hostRequestOptions, ...rateCardOptions, agentHostEgressAudit,
+        { imageManifest, registry, ...modelOptions, ...hostRequestOptions, ...rateCardOptions,
+          agentHostEgressAudit: auditMode,
           ...(resourceGroup === undefined ? {} : { resourceGroup }) },
         {
           root: worktreePath,

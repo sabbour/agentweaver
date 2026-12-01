@@ -41,7 +41,7 @@ param nodeResourceGroup string = ''
 param appRoutingDnsZoneResourceIds array = []
 
 @description('Enable ACNS observability for AgentHost egress audit collection.')
-param enableContainerNetworkLogs bool = false
+param enableContainerNetworkLogs bool = true
 
 var clusterName = '${namePrefix}-aks'
 var networkContributorRoleId = '4d97b98b-1d4f-4787-a291-c67834d212e7'
