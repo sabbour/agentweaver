@@ -377,12 +377,8 @@ public sealed class AuthorizedRuntimeSession : IAsyncDisposable
         return new Guid(System.Security.Cryptography.SHA256.HashData(material).AsSpan(0, 16));
     }
 
-    private static Guid CreateA2AActionEventId(Guid messageId)
-    {
-        var material = System.Text.Encoding.UTF8.GetBytes(
-            $"agentweaver:a2a:action:{messageId:N}");
-        return new Guid(System.Security.Cryptography.SHA256.HashData(material).AsSpan(0, 16));
-    }
+    private static Guid CreateA2AActionEventId(Guid messageId) =>
+        RuntimeActionContract.CreateA2AActionEventId(messageId);
 
     private sealed record RuntimeNumericLimitSourceSnapshot(
         Guid GrantId, long GrantRevision, string RegistrationHash, string SourceHash, string SdkSessionIdHash);

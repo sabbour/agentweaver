@@ -156,6 +156,18 @@ public sealed record RuntimeObservationV2Fact(
     [JsonRequired]
     public string? AssociationId { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ApprovalOperationId { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ApprovalRequestId { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ApprovalSubjectId { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ApprovalStateVersion { get; init; }
+
     public RuntimeObservationV2Fact Validate()
     {
         var isCreditGuard = Kind == RuntimeObservationFactKind.CreditGuardChanged;
@@ -173,6 +185,17 @@ public sealed record RuntimeObservationV2Fact(
             hasCheckpoint != (WorkPlanId is not null) ||
             hasCheckpoint != (AssociationId is not null) ||
             CheckpointRevision is < 1 || CheckpointDecisionStateVersion is < 1;
+        var hasApproval = ApprovalOperationId is not null;
+        var approvalFieldsInvalid = hasApproval != (ApprovalRequestId is not null) ||
+            hasApproval != (ApprovalSubjectId is not null) ||
+            hasApproval != (ApprovalStateVersion is not null) ||
+            hasApproval &&
+                (Kind is not (RuntimeObservationFactKind.Denied or RuntimeObservationFactKind.NativeNoSend) ||
+                 ApprovalOperationId == Guid.Empty ||
+                 string.IsNullOrWhiteSpace(ApprovalRequestId) ||
+                 string.IsNullOrWhiteSpace(ApprovalSubjectId) ||
+                 ApprovalRequestId != "approval-" + ApprovalSubjectId ||
+                 ApprovalStateVersion is < 1);
         var limitFieldsInvalid = isCreditGuard
             ? LimitKind is not null || ConfiguredValue is not null ||
                 Unit != "nanoAiu" || Scope != "copilotRun" || ObservedValue is null
@@ -193,6 +216,7 @@ public sealed record RuntimeObservationV2Fact(
                 : AccountedThroughLedgerEventCount is not null ||
                     SoftWarningEmitted is not null || HardCapExhausted is not null) ||
             checkpointFieldsInvalid ||
+            approvalFieldsInvalid ||
             limitFieldsInvalid ||
             Kind == RuntimeObservationFactKind.CoverageStarted &&
                 (AttemptId is not null || DispatchId is not null || LimitKind is not null ||

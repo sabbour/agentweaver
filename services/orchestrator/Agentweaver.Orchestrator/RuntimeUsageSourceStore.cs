@@ -604,8 +604,13 @@ internal sealed class RuntimeUsageSourceStore(
             connection, transaction, dispatch, admission, source.Receipt, cancellationToken).ConfigureAwait(false);
         if (dispatch.State != "prepared")
             throw new RuntimeAuthorizationException("runtime_native_turn_indeterminate");
+        var approvedHandoff = await ReadApprovedNativeHandoffWithinTransactionAsync(
+            connection, transaction, registration, dispatch, message.MessageId,
+            admission.PromptHash, cancellationToken)
+            .ConfigureAwait(false);
         var checkpointHash = await RequireNativeCheckpointAsync(
-            connection, transaction, registration, admission, dispatch, cancellationToken, rebind)
+            connection, transaction, registration, admission, dispatch, cancellationToken, rebind,
+            approvedNativeHandoff: approvedHandoff is not null)
             .ConfigureAwait(false);
         var binding = registration.Binding;
         if (RequiresCopilotCreditSnapshot(binding))
@@ -634,7 +639,8 @@ internal sealed class RuntimeUsageSourceStore(
                 var denial = await RecordNativeCreditDenialAsync(
                     connection, transaction, registration, source.Receipt, message.MessageId,
                     RuntimeCreditLimitDenialStage.NativeTurnBegin, checkpointHash, creditDecision,
-                    dispatch.State, dispatch.OwnerRevision, cancellationToken).ConfigureAwait(false);
+                    dispatch.State, dispatch.OwnerRevision, cancellationToken, approvedHandoff)
+                    .ConfigureAwait(false);
                 observationFacts.Add(RuntimeObservationV2Store.CreditDenialFact(registration, denial));
                 return new(null, denial);
             }
@@ -865,6 +871,61 @@ internal sealed class RuntimeUsageSourceStore(
                 guardUpdatedAt));
     }
 
+    private sealed record ApprovedNativeHandoffEvidence(
+        Guid OperationId,
+        string RequestId,
+        string SubjectId,
+        long ApprovalStateVersion);
+
+    private async Task<ApprovedNativeHandoffEvidence?> ReadApprovedNativeHandoffWithinTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        RuntimeRegistration registration,
+        NativeDispatch dispatch,
+        Guid dispatchId,
+        string promptHash,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT approval.operation_id, approval.approval_state_version
+            FROM {_schema}.runtime_native_approval_suspensions approval
+            JOIN {_decisions} approval_decision
+              ON approval_decision.project_id = approval.project_id
+             AND approval_decision.run_id = approval.run_id
+             AND approval_decision.session_id = @root
+             AND approval_decision.state_version = approval.approval_state_version
+            WHERE approval.project_id = @project
+              AND approval.run_id = @run
+              AND approval.session_id = @child
+              AND approval.owner_turn_id = @turn
+              AND approval.operation_id IN (@operation, @action_operation)
+              AND approval.request_hash = @prompt_hash
+              AND approval.execution_fence = @fence
+              AND approval.approval_state_version IS NOT NULL
+            LIMIT 1
+            """, connection, transaction);
+        command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, registration.Binding.ProjectId);
+        command.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, registration.Binding.RunId);
+        command.Parameters.AddWithValue("root", NpgsqlDbType.Varchar, dispatch.RootSessionId);
+        command.Parameters.AddWithValue("child", NpgsqlDbType.Varchar, dispatch.ChildSessionId);
+        command.Parameters.AddWithValue("turn", NpgsqlDbType.Varchar, registration.Binding.TurnId);
+        command.Parameters.AddWithValue("operation", NpgsqlDbType.Uuid, dispatchId);
+        command.Parameters.AddWithValue("action_operation", NpgsqlDbType.Uuid,
+            RuntimeActionContract.CreateA2AActionEventId(dispatchId));
+        command.Parameters.AddWithValue("prompt_hash", NpgsqlDbType.Char, promptHash);
+        command.Parameters.AddWithValue("fence", NpgsqlDbType.Bigint, registration.Binding.ExecutionFence);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            return null;
+        var operationId = reader.GetGuid(0);
+        var stateVersion = reader.GetInt64(1);
+        var subjectId = RuntimeNativeApprovalOwnerStore.SubjectId(
+            registration.Binding.TurnId, operationId, promptHash);
+        var requestId = RuntimeNativeApprovalOwnerStore.RequestId(
+            registration.Binding.TurnId, operationId, promptHash);
+        return new(operationId, requestId, subjectId, stateVersion);
+    }
+
     /// <summary>
     /// Seals and appends deterministic hard-credit-denial evidence to the outbox.
     /// </summary>
@@ -872,7 +933,7 @@ internal sealed class RuntimeUsageSourceStore(
         NpgsqlConnection connection, NpgsqlTransaction transaction, RuntimeRegistration registration,
         RuntimeSdkSourceReceipt source, Guid dispatchId, RuntimeCreditLimitDenialStage stage,
         string checkpointHash, NativeCreditDecision decision, string dispatchState, long dispatchRevision,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, ApprovedNativeHandoffEvidence? approvedHandoff = null)
     {
         var hardLimit = registration.Binding.CopilotHardCreditLimit
             ?? throw new RuntimeAuthorizationException("runtime_native_credit_denial_invalid");
@@ -890,7 +951,13 @@ internal sealed class RuntimeUsageSourceStore(
             checkpointHash, hardLimit, decision.ObservedCredits, decision.LedgerEventCount,
             decision.LedgerDigest, decision.CostIdentity,
             decision.GuardRevisionBefore, decision.GuardRevisionAfter,
-            dispatchState, dispatchRevision, dispatchState, dispatchRevision, recordedAt, string.Empty));
+            dispatchState, dispatchRevision, dispatchState, dispatchRevision, recordedAt, string.Empty)
+        {
+            ApprovalOperationId = approvedHandoff?.OperationId,
+            ApprovalRequestId = approvedHandoff?.RequestId,
+            ApprovalSubjectId = approvedHandoff?.SubjectId,
+            ApprovalStateVersion = approvedHandoff?.ApprovalStateVersion
+        });
         RuntimeNativeDenialContract.ValidateDenial(denial, registration, source);
         var eventId = NativeCreditDenialEventId(denial);
         await _outbox.EnqueueAsync(connection, transaction, new OutboxEvent(
@@ -1705,8 +1772,13 @@ internal sealed class RuntimeUsageSourceStore(
         if (dispatch.State != "prepared" ||
             dispatch.OwnerRevision != request.Denial.DispatchRevisionAfter)
             throw new RuntimeAuthorizationException("runtime_native_credit_denial_conflict");
+        var approvedHandoff = await ReadApprovedNativeHandoffWithinTransactionAsync(
+            connection, transaction, registration, dispatch, request.Denial.DispatchId,
+            expectedAdmission.PromptHash, cancellationToken)
+            .ConfigureAwait(false);
         var checkpointHash = await RequireNativeCheckpointAsync(
-            connection, transaction, registration, expectedAdmission, dispatch, cancellationToken, rebind)
+            connection, transaction, registration, expectedAdmission, dispatch, cancellationToken, rebind,
+            approvedNativeHandoff: approvedHandoff is not null)
             .ConfigureAwait(false);
         if (checkpointHash != storedDenial.CheckpointHash ||
             RuntimeNativeDenialContract.DispatchHash(
@@ -2262,8 +2334,13 @@ internal sealed class RuntimeUsageSourceStore(
         RuntimeNativeTurnContract.ValidateRecorded(recorded);
         if (recorded.Observation.CompletedAt > timeProvider.GetUtcNow())
             throw new RuntimeAuthorizationException("runtime_native_turn_observation_invalid");
+        var approvedHandoff = await ReadApprovedNativeHandoffWithinTransactionAsync(
+            connection, transaction, registration, dispatch, admission.MessageId,
+            admission.PromptHash, cancellationToken)
+            .ConfigureAwait(false);
         await RequireNativeCheckpointAsync(
-            connection, transaction, registration, admission, dispatch, cancellationToken, rebind)
+            connection, transaction, registration, admission, dispatch, cancellationToken, rebind,
+            approvedNativeHandoff: approvedHandoff is not null)
             .ConfigureAwait(false);
         await RequireUniqueNativeUsageAsync(
             connection, transaction, admission, recorded.Observation, cancellationToken).ConfigureAwait(false);
@@ -3214,7 +3291,7 @@ internal sealed class RuntimeUsageSourceStore(
                                   AND approval.run_id = checkpoint.run_id
                                   AND approval.session_id = @child
                                   AND approval.owner_turn_id = @turn
-                                  AND approval.operation_id = @operation
+                                  AND approval.operation_id IN (@operation, @action_operation)
                                   AND approval.request_hash = @prompt_hash
                                   AND NOT EXISTS (
                                       SELECT 1 FROM {_decisions} later_decision
@@ -3256,6 +3333,8 @@ internal sealed class RuntimeUsageSourceStore(
         command.Parameters.AddWithValue("child", NpgsqlDbType.Varchar, dispatch.ChildSessionId);
         command.Parameters.AddWithValue("turn", NpgsqlDbType.Varchar, registration.Binding.TurnId);
         command.Parameters.AddWithValue("operation", NpgsqlDbType.Uuid, admission.MessageId);
+        command.Parameters.AddWithValue("action_operation", NpgsqlDbType.Uuid,
+            RuntimeActionContract.CreateA2AActionEventId(admission.MessageId));
         command.Parameters.AddWithValue("prompt_hash", NpgsqlDbType.Char, admission.PromptHash);
         var json = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         if (json is not string payload)

@@ -295,21 +295,26 @@ internal sealed class RuntimeNativeApprovalOwnerStore(
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var exists = new NpgsqlCommand($"""
-            SELECT approval_state_version, consumed_at, execution_fence
+            SELECT approval_state_version, consumed_at, execution_fence,
+                project_id, run_id, session_id, request_hash
             FROM {_table}
             WHERE owner_turn_id = @turn AND operation_id = @operation
-                AND project_id = @project AND run_id = @run AND session_id = @session
-                AND request_hash = @request_hash
             """, connection);
         exists.Parameters.AddWithValue("turn", NpgsqlDbType.Varchar, registration.Binding.TurnId);
         exists.Parameters.AddWithValue("operation", NpgsqlDbType.Uuid, request.EventId);
-        exists.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, registration.Binding.ProjectId);
-        exists.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, registration.Binding.RunId);
-        exists.Parameters.AddWithValue("session", NpgsqlDbType.Varchar, registration.Binding.SessionId);
-        exists.Parameters.AddWithValue("request_hash", NpgsqlDbType.Char, request.InputHash);
         await using var reader = await exists.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken))
             return false;
+        var approvalFence = reader.GetInt64(2);
+        var storedProjectId = reader.GetString(3);
+        var storedRunId = reader.GetString(4);
+        var storedSessionId = reader.GetString(5);
+        var storedRequestHash = reader.GetString(6).TrimEnd();
+        if (storedProjectId != registration.Binding.ProjectId ||
+            storedRunId != registration.Binding.RunId ||
+            storedSessionId != registration.Binding.SessionId ||
+            storedRequestHash != request.InputHash)
+            throw new RuntimeAuthorizationException("runtime_native_policy_approval_binding_changed");
         if (reader.IsDBNull(0))
         {
             await reader.DisposeAsync().ConfigureAwait(false);
@@ -337,7 +342,7 @@ internal sealed class RuntimeNativeApprovalOwnerStore(
         }
         if (!reader.IsDBNull(1))
             throw new RuntimeAuthorizationException("runtime_native_policy_approval_already_consumed");
-        if (reader.GetInt64(2) != registration.Binding.ExecutionFence)
+        if (approvalFence != registration.Binding.ExecutionFence)
             throw new RuntimeAuthorizationException("runtime_native_policy_approval_stale");
         if (await reader.ReadAsync(cancellationToken))
             throw new RuntimeAuthorizationException("runtime_native_policy_approval_stale");
@@ -513,12 +518,18 @@ internal sealed class RuntimeNativeApprovalOwnerStore(
         turnId.GetString() == registration.Binding.TurnId &&
         digest.GetString() == request.InputHash;
 
-    internal static string SubjectId(string turnId, RuntimeActionRequest request)
+    internal static string SubjectId(string turnId, RuntimeActionRequest request) =>
+        SubjectId(turnId, request.EventId, request.InputHash);
+
+    internal static string SubjectId(string turnId, Guid operationId, string requestHash)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(
-            $"{turnId}\n{request.EventId:N}\n{request.InputHash}"));
+            $"{turnId}\n{operationId:N}\n{requestHash}"));
         return $"turn-{Convert.ToHexStringLower(hash)}";
     }
+
+    internal static string RequestId(string turnId, Guid operationId, string requestHash) =>
+        "approval-" + SubjectId(turnId, operationId, requestHash);
 
     private static string Hash(IEnumerable<JsonElement> inputs) =>
         Convert.ToHexStringLower(SHA256.HashData(
