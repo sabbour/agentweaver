@@ -38,12 +38,18 @@ Record identifiers and digests, not model replies. Match the generated
 workflow artifact ID and definition hash to the confirmed workflow. Match the
 stored reply hash to the completion evidence for each child result.
 
-The checked-in `full-flow-delivery` case requires a public model-backed
-WorkPlan operation that returns the exact native request, stored reply, and
-content digest. The current Gateway does not expose that operation. The runner
-therefore returns `blocked` before a protected write. Events admission through
-`sendProjectRunMessage` is not accepted as model completion evidence because it
-does not bind an Events message ID to a native model request.
+The checked-in `full-flow-delivery` case uses the public WorkPlan generation
+operation. The service derives its prompt from the exact confirmed outcome,
+workflow, and task revision. It persists the native request ID before sending,
+returns the exact stored reply and digest, and cannot replace an unresolved
+request with another key. Events admission through `sendProjectRunMessage` is
+not model completion evidence.
+
+The planner and generated child turns are text-only. The runtime denies every
+tool call, including read tools. The runner resolves every plan item to an open
+model-only workflow step, validates the full plan with the existing decision
+contract, and reads back the proposal and confirmation before any backlog
+state change, claim, or dispatch.
 
 ## Failures and acceptance
 

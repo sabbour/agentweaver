@@ -126,7 +126,7 @@ public sealed class AuthorizedRuntimeSession : IAsyncDisposable
     public async Task<string> SendTurnAsync(
         string prompt, RuntimeSessionMaterialHttpClient material, CancellationToken cancellationToken,
         Guid? userEventId = null, bool readOnlyToolsOnly = false,
-        RuntimeUsageSourceHttpClient? usageSource = null)
+        RuntimeUsageSourceHttpClient? usageSource = null, bool denyAllTools = false)
     {
         if (Registration.Binding.WorkflowStepId is not null)
             throw new RuntimeAuthorizationException("runtime_native_turn_admission_required");
@@ -202,12 +202,12 @@ public sealed class AuthorizedRuntimeSession : IAsyncDisposable
             if (coordinatorRoot && userEventId is not null)
             {
                 nativeTurn = await _session.SendTurnWithNativeReceiptAsync(
-                    prompt, cancellationToken, userEventId, readOnlyToolsOnly).ConfigureAwait(false);
+                    prompt, cancellationToken, userEventId, readOnlyToolsOnly, denyAllTools).ConfigureAwait(false);
                 answer = nativeTurn.Response;
             }
             else
                 answer = await _session.SendTurnAsync(
-                    prompt, cancellationToken, userEventId, readOnlyToolsOnly).ConfigureAwait(false);
+                    prompt, cancellationToken, userEventId, readOnlyToolsOnly, denyAllTools).ConfigureAwait(false);
             var assistantMaterial = await CommitTurnContentAsync(
                 material,
                 userEventId is { } messageId ? CreateA2AAssistantEventId(messageId) : Guid.NewGuid(),
@@ -672,7 +672,9 @@ public sealed class AuthorizedRuntimeSession : IAsyncDisposable
                 .ConfigureAwait(false);
             await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
             var turn = await _session.SendTurnWithNativeReceiptAsync(
-                prompt, cancellationToken, message.MessageId).ConfigureAwait(false);
+                prompt, cancellationToken, message.MessageId,
+                request.Message.Metadata.ReadOnlyToolsOnly,
+                request.Message.Metadata.DenyAllTools).ConfigureAwait(false);
             await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
             var recorded = await source.RecordNativeTurnAsync(this, admission, turn.Receipt, cancellationToken)
                 .ConfigureAwait(false);

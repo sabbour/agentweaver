@@ -14,7 +14,8 @@ internal static class MafExecutionDispatchRequestBuilder
         string prompt,
         string workPlanId,
         string associationId,
-        string? workItemBindingSha256)
+        string? workItemBindingSha256,
+        bool denyAllTools = false)
     {
         var proof = new RuntimeHostSessionProof(
             1,
@@ -28,7 +29,7 @@ internal static class MafExecutionDispatchRequestBuilder
             RuntimeContractValidation.NativeSessionId(registration.Binding),
             "user",
             [new("text", prompt)],
-            new(proof, AddressedMessageDeliveryMode.Enqueue)
+            new(proof, AddressedMessageDeliveryMode.Enqueue, DenyAllTools: denyAllTools)
             {
                 ChildDispatch = new(1, workPlanId, associationId)
                 {

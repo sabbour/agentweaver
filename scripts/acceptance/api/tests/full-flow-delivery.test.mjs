@@ -5,10 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  buildPrompt,
   inspectModelPlan,
   pollExactCompletion,
-  requireModelPlanCorrelation,
   runCase,
   validateInput,
 } from '../full-flow-delivery.mjs';
@@ -141,34 +139,8 @@ test('rejects fixed, platform, and build-test workflow steps', () => {
     candidate.steps[1][field] = field === 'fixedWork' ? {} : 'buildTest';
     assert.throws(
       () => inspectModelPlan(JSON.stringify(modelPlan()), candidate),
-      /prohibited plan item/);
+      /non-model step/);
   }
-});
-
-test('builds the prompt from the exact saved outcome, workflow, and task', () => {
-  const outcomeSpec = {
-    id: 'outcome-1',
-    goal: 'Describe the saved task.',
-    desiredOutcome: 'One exact model plan.',
-    scope: 'One synthetic task.',
-    assumptions: [],
-    clarifyingQuestions: [],
-  };
-  const task = {
-    reference: { taskId: example.expectedTask.taskId },
-    title: example.expectedTask.title,
-    description: example.expectedTask.description,
-  };
-  const prompt = buildPrompt(example, { outcomeSpec }, workflow(), task);
-  assert.match(prompt, /"id":"outcome-1"/);
-  assert.match(prompt, /"workflowId":"WORKFLOW_ID"/);
-  assert.match(prompt, /"taskId":"TASK_ID"/);
-});
-
-test('blocks Events admission without a real model-plan correlation operation', () => {
-  assert.throws(
-    () => requireModelPlanCorrelation(),
-    /Events root-message admission is not a substitute/);
 });
 
 test('polls a pending completion when the CLI reports HTTP 404 with exit code one', async () => {
@@ -185,7 +157,7 @@ test('polls a pending completion when the CLI reports HTTP 404 with exit code on
   assert.equal(result.requestId.length, 36);
 });
 
-test('blocks the controlled case before any protected write when correlation is absent', async () => {
+test('missing sign-in blocks before protected work', async () => {
   const scratch = path.join(directory, `.full-flow-${randomUUID()}`);
   await mkdir(scratch);
   try {
@@ -208,7 +180,7 @@ test('blocks the controlled case before any protected write when correlation is 
       if (args[0] === 'auth' && args[1] === 'status') {
         const bound = args.includes('projects.orchestrator');
         return record(JSON.stringify({
-          isSignedIn: true,
+          isSignedIn: !bound,
           tenantId: input.target.tenantId,
           projectId: bound ? input.target.projectId : null,
           runId: bound ? input.target.runId : null,

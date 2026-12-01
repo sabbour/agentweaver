@@ -92,6 +92,10 @@ internal static partial class GatewayOpenApi
                 "GenerateProjectWorkflowRequest", "WorkflowGenerationJobEnvelope", "202"),
             ["readProjectWorkflowGenerationJob"] = C(null, "WorkflowGenerationJobStatusEnvelope", "200"),
             ["readProjectWorkflowGenerationResult"] = C(null, "WorkflowGenerationJobResult", "200"),
+            ["generateProjectWorkPlan"] = C(
+                "GenerateProjectWorkPlanRequest", "WorkPlanGenerationJobEnvelope", "202"),
+            ["readProjectWorkPlanGenerationJob"] = C(null, "WorkPlanGenerationJobEnvelope", "200"),
+            ["readProjectWorkPlanGenerationResult"] = C(null, "WorkPlanGenerationJobResult", "200", "404"),
             ["getPlatformRuntimeDefaults"] = C(null, "VersionedPlatformRuntimeDefaults", "200"),
             ["updatePlatformRuntimeDefaults"] = C("UpdatePlatformRuntimeDefaultsRequest", "VersionedPlatformRuntimeDefaults", "200"),
             ["getPlatformComponents"] = C(null, "PlatformComponentReport", "200"),
@@ -403,7 +407,8 @@ internal static partial class GatewayOpenApi
                 },
             ]).ToArray();
         if (route.OperationId is
-            "formulateCastingProposal" or "analyzeCastingProposal" or "generateProjectWorkflow")
+            "formulateCastingProposal" or "analyzeCastingProposal" or
+            "generateProjectWorkflow" or "generateProjectWorkPlan")
             parameters = parameters.Append(new
             {
                 name = "X-Agentweaver-Project-Authorization",
@@ -450,7 +455,7 @@ internal static partial class GatewayOpenApi
                 },
             }).ToArray();
         }
-        if (route.OperationId == "generateProjectWorkflow")
+        if (route.OperationId is "generateProjectWorkflow" or "generateProjectWorkPlan")
         {
             parameters = parameters.Append(new
             {
@@ -563,7 +568,8 @@ internal static partial class GatewayOpenApi
                         "createProjectNativeAcsPolicyBaselineApproval" or "revokeProjectNativeAcsPolicyBaselineApproval" or
                         "writePlatformNativeAcsPolicy" or
                         "readAcceptedRunSkillRefreshInputs" or "refreshAcceptedRunSkill" or
-                        "readProjectWorkflowGenerationJob" or "readProjectWorkflowGenerationResult" ||
+                        "readProjectWorkflowGenerationJob" or "readProjectWorkflowGenerationResult" or
+                        "readProjectWorkPlanGenerationJob" or "readProjectWorkPlanGenerationResult" ||
                         route.OperationId is "getAuthorizationTargetContext" or
                             "readPlatformByokProviderCredential" or
                             "readPlatformByokProviderCredentialOperation" or
@@ -628,10 +634,11 @@ internal static partial class GatewayOpenApi
         }
         if (route.OperationId == "dispatchCoordinatorExecution")
             responses["413"] = ProblemResponse("The dispatch request exceeds the 256 KiB body limit.");
-        if (route.OperationId == "generateProjectWorkflow")
+        if (route.OperationId is "generateProjectWorkflow" or "generateProjectWorkPlan")
         {
             responses["202"] = JsonResponse(
-                Ref("WorkflowGenerationJobEnvelope"),
+                Ref(route.OperationId == "generateProjectWorkflow"
+                    ? "WorkflowGenerationJobEnvelope" : "WorkPlanGenerationJobEnvelope"),
                 "The owner accepted or reattached the generation job. This does not mean generation is complete.",
                 new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -795,7 +802,10 @@ internal static partial class GatewayOpenApi
         else if (route.OperationId is
             "generateProjectWorkflow" or
             "readProjectWorkflowGenerationJob" or
-            "readProjectWorkflowGenerationResult")
+            "readProjectWorkflowGenerationResult" or
+            "generateProjectWorkPlan" or
+            "readProjectWorkPlanGenerationJob" or
+            "readProjectWorkPlanGenerationResult")
         {
             responses["400"] = ProblemResponse("The request body, query, or idempotency key is invalid.");
             responses["404"] = ProblemResponse("The project, accepted run, or job is not visible to the caller.");
@@ -805,6 +815,8 @@ internal static partial class GatewayOpenApi
                 "The owner, accepted run, runtime, or completed result is unavailable.");
             if (route.OperationId == "generateProjectWorkflow")
                 responses["413"] = ProblemResponse("The request body exceeds 64 KiB.");
+            if (route.OperationId == "generateProjectWorkPlan")
+                responses["413"] = ProblemResponse("The request body exceeds 16 KiB.");
         }
         else if (route.OperationId is "readProjectMetrics" or "readProjectUsage")
         {
@@ -1349,9 +1361,12 @@ else if (route.OperationId is
         else if (route.OperationId is
             "generateProjectWorkflow" or
             "readProjectWorkflowGenerationJob" or
-            "readProjectWorkflowGenerationResult")
+            "readProjectWorkflowGenerationResult" or
+            "generateProjectWorkPlan" or
+            "readProjectWorkPlanGenerationJob" or
+            "readProjectWorkPlanGenerationResult")
         {
-            description += route.OperationId == "generateProjectWorkflow"
+            description += route.OperationId is "generateProjectWorkflow" or "generateProjectWorkPlan"
                 ? " This accepted operation creates or reattaches one durable workflow-generation job. The run-bound " +
                   "Authorization bearer supplies run authority. The separate, unbound " +
                   "X-Agentweaver-Project-Authorization bearer supplies current writeProjects authority for this exact " +
@@ -3409,6 +3424,10 @@ else if (route.OperationId is
         ["GenerateProjectWorkflowRequest"] = StrictObj(
             ["runId", "sessionId", "expectedDecisionStateVersion", "prompt"],
             ("runId", Str()), ("sessionId", Str()), ("expectedDecisionStateVersion", Int()), ("prompt", Str())),
+        ["GenerateProjectWorkPlanRequest"] = StrictObj(
+            ["runId", "sessionId", "expectedDecisionStateVersion", "workflowJobId", "taskId", "taskRevision"],
+            ("runId", Str()), ("sessionId", Str()), ("expectedDecisionStateVersion", Int()),
+            ("workflowJobId", Uuid()), ("taskId", Str()), ("taskRevision", Int())),
         ["WorkflowGenerationArtifactSummary"] = StrictObj(
             ["artifactId", "workflowId", "definitionRevision"],
             ("artifactId", Uuid()), ("workflowId", Str()), ("definitionRevision", Str())),
@@ -3446,6 +3465,19 @@ else if (route.OperationId is
                 "configurationRevision", "acceptedSelectionHash"],
             ("jobId", Uuid()), ("artifactId", Uuid()), ("workflowDefinition", Ref("WorkflowDefinition")),
             ("definitionSha256", Str()), ("nativeCompletion", Ref("RuntimeRootTurnCompletionEvidence")),
+            ("configurationRevision", Int()), ("acceptedSelectionHash", Str())),
+        ["WorkPlanGenerationJobEnvelope"] = StrictObj(
+            ["jobId", "status", "projectId", "runId", "sessionId", "createdAt", "updatedAt",
+                "statusUrl", "resultUrl", "workPlanId", "failure"],
+            ("jobId", Uuid()), ("status", Enum("queued", "running", "completed", "failed", "cancelled")),
+            ("projectId", Str()), ("runId", Str()), ("sessionId", Str()),
+            ("createdAt", Date()), ("updatedAt", Date()), ("statusUrl", Str()), ("resultUrl", Str()),
+            ("workPlanId", NullableStr()), ("failure", NullableRef("WorkflowGenerationFailure"))),
+        ["WorkPlanGenerationJobResult"] = StrictObj(
+            ["jobId", "workflowJobId", "taskId", "taskRevision", "plan", "nativeCompletion",
+                "configurationRevision", "acceptedSelectionHash"],
+            ("jobId", Uuid()), ("workflowJobId", Uuid()), ("taskId", Str()), ("taskRevision", Int()),
+            ("plan", Ref("WorkPlan")), ("nativeCompletion", Ref("RuntimeRootTurnCompletionEvidence")),
             ("configurationRevision", Int()), ("acceptedSelectionHash", Str())),
         ["WorkflowDefinition"] = Obj(["id", "revision", "catalogVersion", "origin", "maximumWorkItems", "steps"],
             ("id", Str()), ("revision", Str()), ("catalogVersion", Str()), ("origin", Enum("builtIn", "generated")),
@@ -3623,6 +3655,8 @@ else if (route.OperationId is
             ("expectedStateVersion", Int()), ("idempotencyKey", Str()), ("requestId", Str()), ("revisedPlan", Ref("WorkPlan"))),
         ["WorkPlan"] = Obj(["id", "workflowId", "definitionRevision", "catalogVersion", "items"],
             ("id", Str()), ("workflowId", Str()), ("definitionRevision", Str()), ("catalogVersion", Str()),
+            ("denyAllTools", Bool()),
+            ("textOnlyGenerationJobId", Nullable(Uuid())),
             ("items", Arr(Obj(["id", "workflowStepId", "title", "task", "roleId", "agentId", "phase", "modelSelectionReference", "isolationProviderId", "isolationChoice", "dependsOn", "declaredOutputs"],
                 ("id", Str()), ("workflowStepId", Str()), ("title", Str()), ("task", Str()), ("roleId", Str()),
                 ("agentId", Str()), ("phase", Str()), ("modelSelectionReference", Str()),

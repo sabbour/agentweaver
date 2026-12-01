@@ -785,7 +785,8 @@ public static partial class CoordinationEndpoints
                     intent.AssociationId,
                     plan.Plan.Items.SingleOrDefault(item => item.Id == intent.AssociationId) is { } workItem
                         ? HashWorkItemBinding(workItem)
-                        : null);
+                        : null,
+                    plan.Plan.DenyAllTools);
                 if (IsWallTimeLimitReached())
                     return null;
                 var sendActor = await CreateRuntimeActorAsync(token).ConfigureAwait(false);

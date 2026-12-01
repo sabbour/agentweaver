@@ -73,5 +73,6 @@
     <EmbeddedResource Include="Migrations\051_native_child_rebind.sql" />
     <EmbeddedResource Include="Migrations\052_accepted_runs_tenant_run_index.sql" />
     <EmbeddedResource Include="Migrations\053_runtime_native_approval_suspensions.sql" />
+    <EmbeddedResource Include="Migrations\054_work_plan_generation_jobs.sql" />
   </ItemGroup>
 </Project>

@@ -25,6 +25,10 @@ public static partial class CoordinationEndpoints
             .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(64 * 1024));
         routes.MapGet("/generation-jobs/{jobId:guid}", ReadWorkflowGenerationJobAsync);
         routes.MapGet("/generation-jobs/{jobId:guid}/result", ReadWorkflowGenerationResultAsync);
+        routes.MapPost("/plans/generate", SubmitWorkPlanGenerationAsync)
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(16 * 1024));
+        routes.MapGet("/plans/generation-jobs/{jobId:guid}", ReadWorkPlanGenerationJobAsync);
+        routes.MapGet("/plans/generation-jobs/{jobId:guid}/result", ReadWorkPlanGenerationResultAsync);
         return endpoints;
     }
 
@@ -518,7 +522,7 @@ internal sealed class WorkflowGenerationBackgroundService(
             });
 }
 
-internal sealed class WorkflowGenerationExecutor(
+internal sealed partial class WorkflowGenerationExecutor(
     WorkflowGenerationJobStore jobs,
     ProjectsRunSelectionClient projects,
     CoordinationOwnerStore sessions,
@@ -542,7 +546,15 @@ internal sealed class WorkflowGenerationExecutor(
         jobs.WithExecutionLockAsync(
             work.ProjectId,
             work.JobId,
-            token => ExecuteOwnedAsync(work, token),
+            async token =>
+            {
+                var kind = await jobs.ReadJobKindAsync(work.ProjectId, work.JobId, token)
+                    .ConfigureAwait(false);
+                if (kind == "work-plan")
+                    await ExecutePlanOwnedAsync(work, token).ConfigureAwait(false);
+                else
+                    await ExecuteOwnedAsync(work, token).ConfigureAwait(false);
+            },
             cancellationToken);
 
     private async Task ExecuteOwnedAsync(WorkflowGenerationWork work, CancellationToken cancellationToken)
@@ -1003,7 +1015,8 @@ internal static class WorkflowGenerationExecution
         job.Status is "queued" or "running" &&
         job.ExecutionPhase is "queued" or "pre-send" or "send-admitted" ||
         job.Status == "failed" && job.ExecutionPhase == "send-admitted" &&
-        job.FailureCode == "workflow_generation_outcome_indeterminate";
+        job.FailureCode is "workflow_generation_outcome_indeterminate"
+            or "work_plan_generation_outcome_indeterminate";
 
     internal static string RequestFingerprint(
         GenerateProjectWorkflowRequest request,

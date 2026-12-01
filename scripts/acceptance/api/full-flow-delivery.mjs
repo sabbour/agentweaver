@@ -1,14 +1,18 @@
 #!/usr/bin/env node
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, stat } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { appendRedactedJsonLine, serializeRedactedJsonLine } from '../../harness-shared/safe-jsonl.mjs';
+import { TURN_READ_OPERATION } from './turn-digest.mjs';
+import { validateCompletedDispatch, validateRunUsage } from './task-model-completion.mjs';
 
 const CASE_ID = 'full-flow-delivery';
 const MAX_OUTPUT = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT_MS = 60_000;
+const DISPATCH_TIMEOUT_MS = 10 * 60_000;
 const POLL_INTERVAL_MS = 1_000;
 const POLL_TIMEOUT_MS = 120_000;
 const TARGET_KEYS = [
@@ -29,6 +33,11 @@ const REQUIRED_OPERATIONS = [
   'getAuthorizationContext', 'getRunSelection', 'getProjectCastingProposal', 'exportProjectCasting',
   'getProject', 'readProjectBacklog', 'readDecisions', 'readExecutionPlan',
   'readProjectWorkflowGenerationResult',
+  'generateProjectWorkPlan', 'readProjectWorkPlanGenerationResult', 'readSessionTurnContent',
+  'proposeWorkPlan', 'answerGate', 'setProjectBacklogTaskState',
+  'claimBacklogTask', 'dispatchCoordinatorExecution', 'readRunUsage',
+  'cancelProjectRun', 'readRunStatus', 'listProjectCastingProposals',
+  'rejectProjectCastingProposal', 'updateProject',
 ];
 const USAGE = 'Use --input <case.json> --output <new-evidence-directory> [--dry-run].';
 
@@ -126,6 +135,14 @@ export function validateInput(value) {
       'maxWallTimeSeconds', 'maxPromptTokens',
     ])
     || !Object.values(value.expectedSelection.runLimits).every(Number.isSafeInteger)
+    || value.expectedSelection.runLimits.maxModelTurns < 1
+    || value.expectedSelection.runLimits.maxToolCalls < 0
+    || value.expectedSelection.runLimits.maxChildren < 1
+    || value.expectedSelection.runLimits.maxConcurrentChildren < 1
+    || value.expectedSelection.runLimits.maxConcurrentChildren
+      > value.expectedSelection.runLimits.maxChildren
+    || value.expectedSelection.runLimits.maxWallTimeSeconds < 1
+    || value.expectedSelection.runLimits.maxPromptTokens < 1024
     || !exactKeys(value.expectedCasting, ['proposalId', 'revision', 'contentSha256'])
     || !isUuid(value.expectedCasting.proposalId)
     || !Number.isSafeInteger(value.expectedCasting.revision)
@@ -292,6 +309,11 @@ export function inspectModelPlan(text, workflow) {
   if (stepsById.size !== steps.length) {
     throw new Error('The confirmed workflow contains duplicate step IDs.');
   }
+  if (steps.some(step =>
+    step.mode !== 'open' || step.fixedWork != null || step.platformGate != null
+      || step.buildTestCommand != null)) {
+    throw new Error('The confirmed workflow contains a non-model step.');
+  }
   for (const item of reply.items) {
     const serialized = JSON.stringify(item).toLowerCase();
     const step = stepsById.get(item.workflowStepId);
@@ -311,25 +333,11 @@ export function inspectModelPlan(text, workflow) {
   return reply;
 }
 
-export function buildPrompt(input, decisions, workflow, task) {
-  if (!decisions?.outcomeSpec) {
-    throw new BlockedCaseError(
-      'The public decision readback does not expose the exact confirmed outcome required for the model prompt.');
-  }
-  return [
-    'Return only one JSON work plan.',
-    'Use the exact saved artifacts and one synthetic task below.',
-    'Do not include command, tool, or write steps.',
-    `confirmed outcome: ${JSON.stringify(decisions.outcomeSpec)}`,
-    `confirmed workflow: ${JSON.stringify(workflow)}`,
-    `confirmed work plan identity: ${JSON.stringify({
-      id: input.expectedTask.workPlanId,
-      workflowId: workflow.id,
-      definitionRevision: workflow.revision,
-      catalogVersion: workflow.catalogVersion,
-    })}`,
-    `backlog task: ${JSON.stringify(task)}`,
-  ].join('\n');
+function isDeepEqualPlan(reply, durablePlan) {
+  const { denyAllTools, textOnlyGenerationJobId, ...rest } = durablePlan ?? {};
+  return denyAllTools === true
+    && isUuid(textOnlyGenerationJobId)
+    && isDeepStrictEqual(reply, rest);
 }
 
 function invoke(input, operationId, {
@@ -403,6 +411,9 @@ function requireSelection(selection, input) {
     || selection.runId !== input.target.runId
     || selection.projectConfigurationRevision !== expected.projectConfigurationRevision
     || selection.modelSelection?.reference !== expected.modelSelectionReference
+    || selection.modelSelection?.sourceMode !== 'byok'
+    || binding?.sourceMode !== 'byok'
+    || binding?.modelSelectionReference !== expected.modelSelectionReference
     || binding?.modelId !== expected.modelId
     || Object.entries(expected.runLimits).some(([key, value]) => selection.runLimits?.[key] !== value)) {
     throw new Error('The accepted selection does not match the full-flow case.');
@@ -434,16 +445,12 @@ function requireTask(graph, input) {
   if (task.revision !== input.expectedTask.revision
     || task.title !== input.expectedTask.title
     || task.description !== input.expectedTask.description
+    || task.state !== 'backlog'
     || task.lifecycle !== 'open'
     || task.isArchived !== false) {
     throw new Error('The backlog task does not match the exact confirmed task.');
   }
   return task;
-}
-
-export function requireModelPlanCorrelation() {
-  throw new BlockedCaseError(
-    'The public Gateway contract has no model-backed work-plan generation operation that returns exact native completion evidence; Events root-message admission is not a substitute.');
 }
 
 export async function pollExactCompletion(read, sleep, clock, {
@@ -475,6 +482,9 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     throw new Error('The configured apphost hash does not match the approved case input.');
   }
   const runner = dependencies.runCommand ?? runCommand;
+  const sleep = dependencies.sleep
+    ?? (delay => new Promise(resolve => setTimeout(resolve, delay)));
+  const clock = dependencies.clock ?? Date.now;
   if (options.dryRun) return { exitCode: 0, status: 'validated-not-run', result: null, outputPath };
 
   const records = [];
@@ -484,10 +494,30 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     records.push({ step, index: ++stepIndex, record });
     return json ? apiBody(record, step, expected) : record;
   };
+  const executeUncertain = async (
+    step, args, expected = [200], recover = null, timeoutMs = COMMAND_TIMEOUT_MS) => {
+    let last;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      last = runner(cliPath, args, env, timeoutMs);
+      records.push({ step: `${step}-${attempt + 1}`, index: ++stepIndex, record: last });
+      if (last.error || last.timedOut || last.signal || last.exitCode !== 0) continue;
+      const response = parseJson(last.stdout, step);
+      if (expected.includes(response?.status) && response.body != null) return response.body;
+      continue;
+    }
+    if (recover) {
+      const recovered = await recover();
+      if (recovered !== undefined) return recovered;
+    }
+    throw new Error(`${step} lost its response after exact replay.`);
+  };
 
   let status = 'failed';
   let blocked = false;
   let failure = null;
+  let mutationsStarted = false;
+  let result = null;
+  let cleanup = { status: 'not-started', run: null, proposals: 0, projectState: null };
   await mkdir(outputPath, { recursive: false, mode: 0o700 });
   const commandsPath = path.join(outputPath, 'commands.jsonl');
   const resultFile = await open(path.join(outputPath, 'result.json'), 'wx', 0o600);
@@ -579,38 +609,406 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     });
     const decisions = await execute('decisions', decisionsCall.args);
     if (decisions.outcomeConfirmed !== true || decisions.workflowConfirmed !== true
-      || decisions.canDispatch !== true || decisions.pendingGate !== null) {
-      throw new Error('The outcome, workflow, and plan are not confirmed for dispatch.');
-    }
-    const planCall = invoke(input, 'readExecutionPlan', {
-      pathValues: {
-        projectId: input.target.projectId,
-        runId: input.target.runId,
-        sessionId: input.target.sessionId,
-      },
-    });
-    const executionPlan = await execute('execution-plan', planCall.args);
-    requireExecutionPlan(executionPlan, input);
-    if (executionPlan.decisionStateVersion !== decisions.stateVersion) {
-      throw new Error('The saved execution plan and decision state versions differ.');
+      || decisions.canDecompose !== true || decisions.canDispatch === true
+      || decisions.pendingGate !== null) {
+      throw new Error('The outcome and workflow are not ready for exact plan generation.');
     }
     const backlogCall = invoke(input, 'readProjectBacklog', {
       projectScope: true,
       pathValues: { projectId: input.target.projectId },
     });
     const task = requireTask(await execute('backlog-readback', backlogCall.args), input);
+    const generationKey = randomUUID();
+    const planGenerationCall = invoke(input, 'generateProjectWorkPlan', {
+      pathValues: { projectId: input.target.projectId },
+      headers: [['Idempotency-Key', generationKey]],
+      body: {
+        runId: input.target.runId,
+        sessionId: input.target.sessionId,
+        expectedDecisionStateVersion: decisions.stateVersion,
+        workflowJobId: input.expectedWorkflow.jobId,
+        taskId: task.reference.taskId,
+        taskRevision: task.revision,
+      },
+    });
+    mutationsStarted = true;
+    const planJob = await executeUncertain(
+      'generate-work-plan', planGenerationCall.args, [202]);
+    if (!isUuid(planJob.jobId)
+      || planJob.projectId !== input.target.projectId
+      || planJob.runId !== input.target.runId
+      || planJob.sessionId !== input.target.sessionId) {
+      throw new Error('The work-plan generation job does not match the exact run.');
+    }
+    const planResultCall = invoke(input, 'readProjectWorkPlanGenerationResult', {
+      pathValues: { projectId: input.target.projectId, jobId: planJob.jobId },
+    });
+    const planResult = await pollExactCompletion(async () => {
+      const read = runner(cliPath, planResultCall.args, env, COMMAND_TIMEOUT_MS);
+      records.push({
+        step: 'read-work-plan-generation-result',
+        index: ++stepIndex,
+        record: read,
+      });
+      if (read.error || read.timedOut || read.signal) {
+        throw new Error('The exact work-plan result command failed.');
+      }
+      const response = parseJson(read.stdout, 'work-plan generation result');
+      return { ...response, exitCode: read.exitCode };
+    }, sleep, clock);
+    const completion = planResult.nativeCompletion;
+    if (planResult.jobId?.toLowerCase() !== planJob.jobId.toLowerCase()
+      || planResult.workflowJobId?.toLowerCase() !== input.expectedWorkflow.jobId
+      || planResult.taskId !== input.expectedTask.taskId
+      || planResult.taskRevision !== input.expectedTask.revision
+      || completion?.requestId === undefined
+      || completion.modelSelectionReference !== input.expectedSelection.modelSelectionReference
+      || completion.modelId !== input.expectedSelection.modelId
+      || !sameHash(completion.acceptedSelectionHash, generation.acceptedSelectionHash)
+      || !sameHash(planResult.acceptedSelectionHash, completion.acceptedSelectionHash)
+      || completion.assistantMaterial?.eventId === undefined
+      || planResult.plan?.denyAllTools !== true
+      || planResult.plan?.textOnlyGenerationJobId?.toLowerCase() !== planJob.jobId.toLowerCase()) {
+      throw new Error('The work-plan result does not match the exact request and accepted selection.');
+    }
+    const planTurnCall = invoke(input, TURN_READ_OPERATION, {
+      pathValues: {
+        projectId: input.target.projectId,
+        runId: input.target.runId,
+        sessionId: input.target.sessionId,
+        eventId: completion.assistantMaterial.eventId,
+      },
+    });
+    const planTurn = await execute('read-model-work-plan', planTurnCall.args);
+    const planOutputHash = createHash('sha256').update(planTurn.text).digest('hex');
+    if (planTurn.eventId?.toLowerCase() !== completion.assistantMaterial.eventId.toLowerCase()
+      || !sameHash(completion.outputSha256, planOutputHash)
+      || !sameHash(completion.assistantMaterial.contentSha256, planOutputHash)) {
+      throw new Error('The stored model reply does not match the exact completion digest.');
+    }
+    const modelPlan = inspectModelPlan(planTurn.text, generation.workflowDefinition);
+    if (!isDeepEqualPlan(modelPlan, planResult.plan)) {
+      throw new Error('The generated plan result differs from the exact stored model reply.');
+    }
+    if (modelPlan.workflowId !== input.expectedWorkflow.workflowId
+      || modelPlan.definitionRevision !== input.expectedWorkflow.definitionRevision
+      || modelPlan.id !== input.expectedTask.workPlanId) {
+      throw new Error('The exact model plan has the wrong workflow or plan identity.');
+    }
 
-    requireModelPlanCorrelation();
+    const proposeKey = randomUUID();
+    const proposeId = `full-flow-plan-${randomUUID()}`;
+    const proposeCall = invoke(input, 'proposeWorkPlan', {
+      pathValues: {
+        projectId: input.target.projectId,
+        runId: input.target.runId,
+        sessionId: input.target.sessionId,
+      },
+      body: {
+        expectedStateVersion: decisions.stateVersion,
+        idempotencyKey: proposeKey,
+        requestId: proposeId,
+        plan: planResult.plan,
+      },
+    });
+    const proposed = await executeUncertain('propose-exact-plan', proposeCall.args);
+    if (proposed.accepted !== true || proposed.pendingGate?.kind !== 'workPlanConfirmation'
+      || !proposed.pendingGate.allowedChoices?.includes('approve')
+      || proposed.pendingGate.authorizedActorId !== input.expectedActorId) {
+      throw new Error('The exact model plan was not saved for confirmation.');
+    }
+    const confirmCall = invoke(input, 'answerGate', {
+      pathValues: {
+        projectId: input.target.projectId,
+        runId: input.target.runId,
+        sessionId: input.target.sessionId,
+        requestId: proposed.pendingGate.requestId,
+      },
+      body: {
+        expectedStateVersion: proposed.stateVersion,
+        idempotencyKey: randomUUID(),
+        choiceId: 'approve',
+        freeformAnswer: null,
+      },
+    });
+    const confirmed = await executeUncertain('confirm-exact-plan', confirmCall.args);
+    if (confirmed.accepted !== true || confirmed.pendingGate !== null) {
+      throw new Error('The exact model plan was not confirmed.');
+    }
+    const decisionReadback = await execute('decision-readback', decisionsCall.args);
+    if (!decisionReadback.canDispatch || decisionReadback.stateVersion !== confirmed.stateVersion) {
+      throw new Error('The confirmed plan is not ready for backlog dispatch.');
+    }
+    const planReadCall = invoke(input, 'readExecutionPlan', {
+      pathValues: {
+        projectId: input.target.projectId,
+        runId: input.target.runId,
+        sessionId: input.target.sessionId,
+      },
+    });
+    const executionPlan = await execute('execution-plan-readback', planReadCall.args);
+    requireExecutionPlan(executionPlan, input);
+    if (!isDeepStrictEqual(executionPlan.workPlan.plan, planResult.plan)
+      || executionPlan.decisionStateVersion !== decisionReadback.stateVersion) {
+      throw new Error('The confirmed plan readback does not match the exact model reply.');
+    }
+    const readyCall = invoke(input, 'setProjectBacklogTaskState', {
+      projectScope: true,
+      pathValues: { projectId: input.target.projectId, taskId: input.expectedTask.taskId },
+      body: {
+        state: 'ready',
+        expectedGraphRevision: input.expectedTask.graphRevision,
+        expectedTaskRevision: input.expectedTask.revision,
+      },
+    });
+    const ready = await executeUncertain(
+      'mark-task-ready', readyCall.args, [200], async () => {
+        const graph = await execute('read-ready-task-recovery', backlogCall.args);
+        const recovered = graph.tasks?.find(item =>
+          item.reference?.taskId === input.expectedTask.taskId);
+        return recovered?.state === 'ready'
+          && recovered.revision === input.expectedTask.revision + 1
+          ? graph
+          : undefined;
+      });
+    const readyTask = ready.tasks?.find(item =>
+      item.reference?.taskId === input.expectedTask.taskId);
+    if (!readyTask || readyTask.state !== 'ready') {
+      throw new Error('The exact task was not marked ready.');
+    }
+    const claimCall = invoke(input, 'claimBacklogTask', {
+      pathValues: {
+        projectId: input.target.projectId,
+        runId: input.target.runId,
+        taskId: input.expectedTask.taskId,
+      },
+      body: {
+        expectedGraphRevision: ready.revision,
+        expectedTaskRevision: readyTask.revision,
+        idempotencyKey: randomUUID(),
+      },
+    });
+    const claim = await executeUncertain('claim-exact-task', claimCall.args);
+    if (claim.task?.taskId !== input.expectedTask.taskId
+      || !isUuid(claim.claimId) || claim.taskRevision !== readyTask.revision
+      || claim.runId !== input.target.runId
+      || claim.rootSessionId !== input.target.sessionId) {
+      throw new Error('The task claim does not match the exact task and run.');
+    }
+    const taskInput = {
+      ...input,
+      expectedTask: {
+        ...input.expectedTask,
+        taskRevision: readyTask.revision,
+        claimId: claim.claimId,
+      },
+      expectedDecisionStateVersion: executionPlan.decisionStateVersion,
+    };
+    const dispatchDeadline = clock()
+      + input.expectedSelection.runLimits.maxWallTimeSeconds * 1000
+      + POLL_TIMEOUT_MS;
+    let dispatch = null;
+    let completed = null;
+    do {
+      if (clock() >= dispatchDeadline) break;
+      const dispatchCall = invoke(input, 'dispatchCoordinatorExecution', {
+        pathValues: {
+          projectId: input.target.projectId,
+          runId: input.target.runId,
+          sessionId: input.target.sessionId,
+        },
+        body: {
+          expectedStateVersion: executionPlan.decisionStateVersion,
+          workPlanId: input.expectedTask.workPlanId,
+        },
+        timeoutMs: DISPATCH_TIMEOUT_MS,
+      });
+      dispatch = await executeUncertain(
+        'dispatch-exact-task', dispatchCall.args, [200], null,
+        Math.min(DISPATCH_TIMEOUT_MS, dispatchDeadline - clock()));
+      completed = validateCompletedDispatch(
+        dispatch, taskInput, executionPlan.decisionStateVersion);
+      if (completed === null) await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+    } while (completed === null);
+    if (completed === null) {
+      throw new Error('The task dispatch did not complete before its fresh deadline.');
+    }
+    const childTurnCall = invoke(input, TURN_READ_OPERATION, {
+      pathValues: {
+        projectId: input.target.projectId,
+        runId: input.target.runId,
+        sessionId: completed.childSessionId,
+        eventId: completed.assistantEventId,
+      },
+    });
+    const childTurn = await execute('read-exact-child-reply', childTurnCall.args);
+    if (childTurn.eventId?.toLowerCase() !== completed.assistantEventId.toLowerCase()
+      || childTurn.identity?.sessionId !== completed.childSessionId
+      || !sameHash(completed.childOutputSha256,
+        createHash('sha256').update(childTurn.text).digest('hex'))) {
+      throw new Error('The saved child reply does not match the exact child completion digest.');
+    }
+    const usageCall = invoke(input, 'readRunUsage', {
+      pathValues: { projectId: input.target.projectId, runId: input.target.runId },
+    });
+    const usage = validateRunUsage(
+      await execute('read-run-usage', usageCall.args),
+      taskInput,
+      completed,
+      selection.runLimits?.spendBudgets ?? []);
+    result = {
+      caseId: CASE_ID,
+      sourceCommit: input.sourceCommit,
+      targetCommit: input.targetCommit,
+      status: 'pending-cleanup',
+      request: {
+        jobId: planJob.jobId,
+        requestId: completion.requestId,
+        assistantEventId: completion.assistantMaterial.eventId,
+        promptSha256: completion.promptSha256,
+        outputSha256: completion.outputSha256,
+      },
+      plan: {
+        workPlanId: planResult.plan.id,
+        workflowJobId: input.expectedWorkflow.jobId,
+        definitionSha256: input.expectedWorkflow.definitionSha256,
+      },
+      dispatch: {
+        taskId: completed.taskId,
+        claimId: completed.claimId,
+        childSessionId: completed.childSessionId,
+        childAssistantEventId: completed.assistantEventId,
+        childOutputSha256: completed.childOutputSha256,
+      },
+      usage,
+    };
   } catch (error) {
     blocked = error instanceof BlockedCaseError;
     failure = error instanceof Error ? error.message : String(error);
   } finally {
-    const finalResult = {
+    if (mutationsStarted) {
+      try {
+        const cancelCall = invoke(input, 'cancelProjectRun', {
+          projectScope: true,
+          pathValues: { projectId: input.target.projectId, runId: input.target.runId },
+          headers: [['Idempotency-Key', randomUUID()]],
+          body: { reason: 'full-flow-delivery acceptance cleanup' },
+        });
+        const statusCall = invoke(input, 'readRunStatus', {
+          pathValues: { projectId: input.target.projectId, runId: input.target.runId },
+        });
+        cleanup.run = await executeUncertain(
+          'cancel-owned-run', cancelCall.args, [200],
+          async () => {
+            const recovered = await execute('read-cancel-recovery', statusCall.args);
+            return ['cancelled', 'completed', 'failed'].includes(recovered.executionState)
+              ? { runId: recovered.runId, state: recovered.executionState }
+              : undefined;
+          });
+        const cleanupDeadline = clock() + POLL_TIMEOUT_MS;
+        let statusRead = null;
+        do {
+          statusRead = await execute('read-owned-run-status', statusCall.args);
+          if (statusRead.runtimeCleanup?.state !== 'complete') {
+            await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+          }
+        } while (statusRead.runtimeCleanup?.state !== 'complete'
+          && clock() <= cleanupDeadline);
+        if (!['cancelled', 'completed', 'failed'].includes(statusRead.executionState)
+          || statusRead.runtimeCleanup?.state !== 'complete'
+          || statusRead.runtimeCleanup.pending !== 0
+          || statusRead.runtimeCleanup.complete !== statusRead.runtimeCleanup.total) {
+          throw new Error('The case-owned runtime cleanup did not complete.');
+        }
+        cleanup.runtime = {
+          state: statusRead.runtimeCleanup.state,
+          total: statusRead.runtimeCleanup.total,
+          pending: statusRead.runtimeCleanup.pending,
+          complete: statusRead.runtimeCleanup.complete,
+        };
+        const proposalsCall = invoke(input, 'listProjectCastingProposals', {
+          projectScope: true,
+          pathValues: { projectId: input.target.projectId },
+        });
+        const proposals = await execute('list-owned-proposals', proposalsCall.args);
+        for (const proposal of Array.isArray(proposals) ? proposals : []) {
+          if (proposal.state !== 'pending'
+            || proposal.proposalId?.toLowerCase() !== input.expectedCasting.proposalId) continue;
+          const rejectCall = invoke(input, 'rejectProjectCastingProposal', {
+            projectScope: true,
+            pathValues: {
+              projectId: input.target.projectId,
+              proposalId: proposal.proposalId,
+            },
+            body: { expectedDraftRevision: proposal.draftRevision },
+          });
+          const rejected = await executeUncertain(
+            'reject-owned-proposal', rejectCall.args, [200],
+            async () => {
+              const recovered = await execute(
+                'read-rejected-proposal-recovery', proposalsCall.args);
+              const found = recovered.find(item =>
+                item.proposalId?.toLowerCase() === proposal.proposalId.toLowerCase());
+              return found?.state === 'rejected' ? found : undefined;
+            });
+          if (rejected.state !== 'rejected') {
+            throw new Error('The case-owned casting proposal was not rejected.');
+          }
+          cleanup.proposals += 1;
+        }
+        const proposalReadback = await execute('read-owned-proposals', proposalsCall.args);
+        if (proposalReadback.some(proposal =>
+          proposal.state === 'pending'
+            && proposal.proposalId?.toLowerCase() === input.expectedCasting.proposalId)) {
+          throw new Error('The case-owned casting proposal remains pending.');
+        }
+        const projectCall = invoke(input, 'getProject', {
+          projectScope: true,
+          pathValues: { projectId: input.target.projectId },
+        });
+        const project = await execute('read-owned-project', projectCall.args);
+        const archiveCall = invoke(input, 'updateProject', {
+          projectScope: true,
+          pathValues: { projectId: input.target.projectId },
+          body: {
+            expectedRevision: project.revision,
+            name: project.name,
+            state: 'archived',
+          },
+        });
+        await executeUncertain(
+          'archive-owned-project', archiveCall.args, [200],
+          async () => {
+            const recovered = await execute('read-archive-recovery', projectCall.args);
+            return recovered.state === 'archived' ? recovered : undefined;
+          });
+        const archived = await execute('read-archived-project', projectCall.args);
+        if (archived.projectId !== input.target.projectId || archived.state !== 'archived') {
+          throw new Error('The case-owned project was not archived.');
+        }
+        cleanup.projectState = 'archived';
+        cleanup.status = 'complete';
+      } catch (cleanupError) {
+        cleanup.status = 'failed';
+        cleanup.failure = cleanupError instanceof Error
+          ? cleanupError.message
+          : String(cleanupError);
+        failure ??= cleanup.failure;
+      }
+    } else {
+      cleanup.status = 'not-required';
+    }
+    if (result) {
+      result.cleanup = cleanup;
+      result.status = failure ? (blocked ? 'blocked' : 'failed') : 'passed';
+    }
+    const finalResult = result ?? {
       caseId: CASE_ID,
       sourceCommit: input.sourceCommit,
       targetCommit: input.targetCommit,
       status: failure ? (blocked ? 'blocked' : 'failed') : 'blocked',
       failure,
+      cleanup,
     };
     for (const { step, index, record } of records) {
       await appendRedactedJsonLine(commandsPath, {
@@ -631,7 +1029,13 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     status = finalResult.status;
     await resultFile.close();
   }
-  return { exitCode: status === 'blocked' ? 2 : 1, status, result: null, outputPath, failure };
+  return {
+    exitCode: status === 'passed' ? 0 : status === 'blocked' ? 2 : 1,
+    status,
+    result,
+    outputPath,
+    failure,
+  };
 }
 
 async function readJsonInput(inputPath) {

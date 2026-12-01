@@ -1622,7 +1622,8 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
                             turn.Token,
                             pending.MessageId,
                             pending.Request.Message.Metadata.ReadOnlyToolsOnly,
-                            _usageSource)
+                            _usageSource,
+                            pending.Request.Message.Metadata.DenyAllTools)
                             .ConfigureAwait(false);
                     await session.FlushUsageAsync(turn.Token).ConfigureAwait(false);
                     RequireAvailable();

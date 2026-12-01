@@ -691,6 +691,22 @@ public sealed class RuntimeCopilotToolCallAuthorizationTests
     }
 
     [Fact]
+    public async Task TextOnlyTurnRejectsViewAndEveryEnabledTool()
+    {
+        var turns = ActiveTurn(readOnlyToolsOnly: true, denyAllTools: true);
+        var authorization = new RuntimeCopilotToolCallAuthorization(
+            RuntimeCopilotSessionTests.Registration(), SessionId(),
+            (_, _) => Task.CompletedTask, turns, new(), WorkspaceRoot);
+
+        var hook = await authorization.OnPreToolUseAsync(
+            Create<PreToolUseHookInput>(HookInput(SessionId(), "view")),
+            CreateHookInvocation(SessionId()));
+        Assert.Equal("deny", hook?.PermissionDecision);
+        Rejected(await authorization.OnPermissionRequestAsync(
+            PermissionRequest("view", "text-only-view"), CurrentInvocation()));
+    }
+
+    [Fact]
     public async Task RepeatedInvocationCannotReuseAllowAfterAuthorityRevocation()
     {
         var checks = 0;
@@ -799,10 +815,11 @@ public sealed class RuntimeCopilotToolCallAuthorizationTests
         new(RuntimeCopilotSessionTests.Registration(), SessionId(), authority, turns ?? ActiveTurn(),
             new RuntimeNativeCallSequence(), WorkspaceRoot);
 
-    private static RuntimeCopilotTurnObserver ActiveTurn(bool readOnlyToolsOnly = false)
+    private static RuntimeCopilotTurnObserver ActiveTurn(
+        bool readOnlyToolsOnly = false, bool denyAllTools = false)
     {
         var turns = new RuntimeCopilotTurnObserver();
-        _ = turns.Begin(CancellationToken.None, Guid.NewGuid(), readOnlyToolsOnly);
+        _ = turns.Begin(CancellationToken.None, Guid.NewGuid(), readOnlyToolsOnly, denyAllTools);
         return turns;
     }
 

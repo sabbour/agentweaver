@@ -48,6 +48,52 @@ public sealed class WorkflowGenerationJobStorePostgresTests(CoordinationPostgres
     }
 
     [Fact]
+    public async Task WorkPlanRetryCannotReplaceExactTaskWithAnotherKey()
+    {
+        var create = CreatePlan("plan-key");
+        var first = await _store.CreatePlanOrGetAsync(create, CancellationToken.None);
+        Assert.Equal(WorkflowGenerationCreateDisposition.Created, first.Disposition);
+
+        var sameKey = create with
+        {
+            Common = create.Common with
+            {
+                JobId = Guid.NewGuid(),
+                NativeRequestId = Guid.NewGuid()
+            }
+        };
+        var replay = await _store.CreatePlanOrGetAsync(sameKey, CancellationToken.None);
+        Assert.Equal(WorkflowGenerationCreateDisposition.Existing, replay.Disposition);
+        Assert.Equal(first.Job.JobId, replay.Job.JobId);
+        Assert.Equal(first.Job.NativeRequestId, replay.Job.NativeRequestId);
+
+        var differentKey = create with
+        {
+            Common = create.Common with
+            {
+                JobId = Guid.NewGuid(),
+                NativeRequestId = Guid.NewGuid(),
+                IdempotencyKey = "another-plan-key"
+            }
+        };
+        var conflict = await _store.CreatePlanOrGetAsync(differentKey, CancellationToken.None);
+        Assert.Equal(WorkflowGenerationCreateDisposition.Existing, conflict.Disposition);
+        Assert.Equal(first.Job.JobId, conflict.Job.JobId);
+    }
+
+    private static WorkPlanGenerationJobCreate CreatePlan(string key)
+    {
+        var workflowJobId = Guid.NewGuid();
+        var common = Create(key) with
+        {
+            Prompt = "exact owner-derived plan prompt",
+            PromptSha256 = WorkflowGenerationJobStore.Hash("exact owner-derived plan prompt"),
+            RequestFingerprint = WorkflowGenerationJobStore.Hash("exact plan request")
+        };
+        return new(common, workflowJobId, "task-1", 3);
+    }
+
+    [Fact]
     public async Task ConcurrentRetryAndLostAcceptanceReplyReuseOneJobAndNativeRequest()
     {
         var create = Create("same-key");
@@ -700,7 +746,7 @@ public sealed class WorkflowGenerationJobStorePostgresTests(CoordinationPostgres
         }
     }
 
-    private WorkflowGenerationJobCreate Create(string idempotencyKey, Guid? runtimeInstanceId = null)
+    private static WorkflowGenerationJobCreate Create(string idempotencyKey, Guid? runtimeInstanceId = null)
     {
         const string prompt = "Create a safe workflow.";
         return new WorkflowGenerationJobCreate(

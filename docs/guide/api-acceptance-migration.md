@@ -320,13 +320,13 @@ authorized follow-up.
 
 ## Run the full workflow delivery case
 
-The `full-flow-delivery` case preflights one saved casting, generated workflow,
+The `full-flow-delivery` case joins one saved casting, generated workflow,
 backlog task, exact model-generated WorkPlan, child completion, priced usage,
 and owned cleanup. It uses normal `agentweaver` sign-in and the native CLI
-apphost. The current Gateway does not expose a model-backed WorkPlan operation
-with exact native completion evidence. The case returns `blocked` before a
-protected write when that operation is absent. Events message admission is not
-used as completion evidence.
+apphost. The WorkPlan operation derives its prompt from the exact confirmed
+outcome, workflow, and saved task. It returns the native request ID, assistant
+event, and reply digest. Events message admission is not used as completion
+evidence.
 
 Copy
 `scripts/acceptance/api/examples/full-flow-delivery.json` outside the
@@ -344,13 +344,22 @@ node scripts\acceptance\api\full-flow-delivery.mjs `
 The case requires one unbound `projects.admin` sign-in and one
 `projects.orchestrator` sign-in bound to the exact project and run. It reads
 the exact project ownership, saved casting, generated workflow and backlog
-task. The runner does not send a root message or change task state. Its plan
-validator resolves every workflow step and rejects fixed, platform, build-test,
-command, tool, or write work. The validator and pending-completion poller are
-tested independently while the model-plan operation remains absent.
+task. It generates one persisted plan request for those records and polls the
+exact result. A pending read returns HTTP 404. The runner reads the saved
+assistant reply before parsing the plan.
+It rejects unknown, fixed, platform, build-test, command, tool, or write steps.
 
-The blocked case still writes `commands.jsonl` and `result.json`. The result
-records the source gap and the commands that completed before the block.
+The runner proposes the exact generated plan and confirms that same plan. It
+then reads the saved proposal and confirmed execution plan before it marks the
+task ready, claims it, or dispatches it. The planner and generated child turns
+use a service-owned text-only restriction. The runtime denies every tool call
+for those turns.
+
+After dispatch, the runner verifies child identity, reply digests, priced BYOK
+usage, and accepted spend budgets. It cancels the case-owned run, waits for
+complete runtime cleanup, resolves only the case-owned proposal, archives the
+project, and reads those states back. The evidence directory contains
+`commands.jsonl` and `result.json`; it does not contain model reply text.
 
 ## Run task model completion
 

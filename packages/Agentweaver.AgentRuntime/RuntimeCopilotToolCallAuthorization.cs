@@ -33,6 +33,8 @@ internal sealed class RuntimeCopilotToolCallAuthorization(
         if (input.SessionId != sessionId || invocation.SessionId != sessionId ||
             ActionForTool(input.ToolName) is not { } action)
             return Task.FromResult<PreToolUseHookOutput?>(Deny("runtime_tool_not_registered"));
+        if (turns.DenyAllTools)
+            return Task.FromResult<PreToolUseHookOutput?>(Deny("runtime_tool_text_only"));
         // Generation may inspect files, but it must not inherit this run's write or shell capabilities.
         if (turns.ReadOnlyToolsOnly && input.ToolName != "view")
             return Task.FromResult<PreToolUseHookOutput?>(Deny("runtime_tool_read_only"));
@@ -64,6 +66,8 @@ internal sealed class RuntimeCopilotToolCallAuthorization(
         try
         {
             var context = ReadContext();
+            if (context.DenyAllTools)
+                return PermissionDecision.Reject("runtime_tool_text_only");
             NativeToolCall call;
             RuntimeActionRequest? secondary = null;
             if (request is PermissionRequestHook hook &&
@@ -238,7 +242,7 @@ internal sealed class RuntimeCopilotToolCallAuthorization(
         if (turns.ActiveA2AMessageId is not { } messageId || messageId == Guid.Empty)
             throw new RuntimeAuthorizationException("runtime_native_turn_unavailable");
         token.ThrowIfCancellationRequested();
-        return new(messageId, token, turns.ReadOnlyToolsOnly);
+        return new(messageId, token, turns.ReadOnlyToolsOnly, turns.DenyAllTools);
     }
 
     private void RequireContext(ActiveContext expected)
@@ -324,7 +328,8 @@ internal sealed class RuntimeCopilotToolCallAuthorization(
     private static PreToolUseHookOutput Deny(string reason) =>
         new() { PermissionDecision = "deny", PermissionDecisionReason = reason };
 
-    private sealed record ActiveContext(Guid MessageId, CancellationToken Token, bool ReadOnlyToolsOnly);
+    private sealed record ActiveContext(
+        Guid MessageId, CancellationToken Token, bool ReadOnlyToolsOnly, bool DenyAllTools);
 
     private sealed record NativeToolCall(Guid MessageId, string CallId, RuntimeActionRequest Request)
     {

@@ -751,7 +751,9 @@ public sealed record RuntimeA2AMetadata(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     bool ContinueAfterCallerDisconnect = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    bool ReadOnlyToolsOnly = false)
+    bool ReadOnlyToolsOnly = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    bool DenyAllTools = false)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public RuntimeA2AChildDispatchBinding? ChildDispatch { get; init; }

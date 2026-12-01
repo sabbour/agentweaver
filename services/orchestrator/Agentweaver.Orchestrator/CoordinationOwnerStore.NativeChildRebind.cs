@@ -197,7 +197,7 @@ internal sealed partial class CoordinationOwnerStore
                     "checkpoint_recovery_native_rebind_conflict", StatusCodes.Status409Conflict);
             var effectiveRequest = MafExecutionDispatchRequestBuilder.Build(
                 registration, readiness, member.MessageId, prompt, manifest.WorkPlanId,
-                member.AssociationId, member.WorkItemBindingSha256);
+                member.AssociationId, member.WorkItemBindingSha256, plan.Plan.DenyAllTools);
             var effectiveRequestHash = RuntimeNativeTurnContract.RequestHash(effectiveRequest);
             var origin = NativeChildRebindOriginFingerprint.Create(manifest, member);
             if (origin.RequestHash != native.RequestHash ||

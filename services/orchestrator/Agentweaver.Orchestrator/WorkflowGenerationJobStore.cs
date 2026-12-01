@@ -35,6 +35,165 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         return (bool)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
     }
 
+    internal async Task<bool> IsPlanAvailableAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT EXISTS (
+                SELECT 1 FROM {_schema}.coordination_schema_migrations WHERE version = 54)
+                AND to_regclass(@table) IS NOT NULL
+            """, connection);
+        command.Parameters.AddWithValue("table", NpgsqlDbType.Text, $"{schema}.workflow_generation_jobs");
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+    }
+
+    internal async Task<string?> ReadJobKindAsync(
+        string projectId, Guid jobId, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            $"SELECT job_kind FROM {_table} WHERE project_id = @project AND job_id = @job", connection);
+        command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
+        command.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+    }
+
+    internal async Task<WorkflowGenerationCreateResult> CreatePlanOrGetAsync(
+        WorkPlanGenerationJobCreate create,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var existing = await ReadPlanByIdempotencyKeyAsync(
+                create.Common.TenantId, create.Common.ProjectId, create.Common.ActorIssuer,
+                create.Common.ActorId, create.Common.IdempotencyKey, cancellationToken)
+                .ConfigureAwait(false);
+            if (existing is not null)
+                return ComparePlanCreate(existing, create);
+
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var command = new NpgsqlCommand($"""
+                INSERT INTO {_table}
+                    (job_kind, workflow_job_id, task_id, task_revision, job_id, native_request_id,
+                     project_id, run_id, session_id, tenant_id, actor_issuer, actor_id,
+                     idempotency_key, request_fingerprint, prompt, prompt_sha256,
+                     expected_decision_state_version, configuration_revision,
+                     accepted_selection_hash, execution_fence, runtime_instance_id,
+                     registration_revision, model_selection_reference)
+                VALUES
+                    ('work-plan', @workflowJob, @task, @taskRevision, @job, @nativeRequest,
+                     @project, @run, @session, @tenant, @issuer, @actor, @key, @fingerprint,
+                     @prompt, @promptHash, @decisionVersion, @configurationRevision,
+                     @selectionHash, @fence, @runtime, @registrationRevision, @model)
+                """, connection);
+            AddPlanCreateParameters(command, create);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            var created = await ReadPlanAsync(
+                create.Common.ProjectId, create.Common.JobId, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("The work-plan generation job was not stored.");
+            return new WorkflowGenerationCreateResult(created.ToCommon(), WorkflowGenerationCreateDisposition.Created);
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            var existing = await ReadPlanByIdempotencyKeyAsync(
+                create.Common.TenantId, create.Common.ProjectId, create.Common.ActorIssuer,
+                create.Common.ActorId, create.Common.IdempotencyKey, cancellationToken)
+                .ConfigureAwait(false);
+            existing ??= await ReadPlanByExactScopeAsync(create, cancellationToken).ConfigureAwait(false);
+            if (existing is null) throw;
+            return ComparePlanCreate(existing, create);
+        }
+    }
+
+    internal async Task<WorkPlanGenerationJob?> ReadPlanAsync(
+        string projectId, Guid jobId, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = CreatePlanReadCommand(
+            connection, null, "project_id = @project AND job_id = @job");
+        command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
+        command.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadPlanJob(reader) : null;
+        }
+        catch (JsonException exception)
+        {
+            throw new CoordinationException(
+                "work_plan_generation_result_unavailable", StatusCodes.Status503ServiceUnavailable,
+                exception);
+        }
+    }
+
+    internal async Task<WorkPlanGenerationJob?> ReadPlanByIdempotencyKeyAsync(
+        string tenantId,
+        string projectId,
+        string actorIssuer,
+        string actorId,
+        string idempotencyKey,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = CreatePlanReadCommand(
+            connection, null,
+            "tenant_id = @tenant AND project_id = @project AND actor_issuer = @issuer " +
+            "AND actor_id = @actor AND idempotency_key = @key");
+        command.Parameters.AddWithValue("tenant", NpgsqlDbType.Varchar, tenantId);
+        command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
+        command.Parameters.AddWithValue("issuer", NpgsqlDbType.Varchar, actorIssuer);
+        command.Parameters.AddWithValue("actor", NpgsqlDbType.Varchar, actorId);
+        command.Parameters.AddWithValue("key", NpgsqlDbType.Varchar, idempotencyKey);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadPlanJob(reader) : null;
+        }
+        catch (JsonException exception)
+        {
+            throw new CoordinationException(
+                "work_plan_generation_result_unavailable", StatusCodes.Status503ServiceUnavailable,
+                exception);
+        }
+    }
+
+    internal async Task<WorkPlanGenerationJob?> TryBeginPlanExecutionAsync(
+        string projectId, Guid jobId, CancellationToken cancellationToken)
+    {
+        var executable = await TryBeginExecutionCoreAsync(projectId, jobId, cancellationToken).ConfigureAwait(false);
+        return executable ? await ReadPlanAsync(projectId, jobId, cancellationToken).ConfigureAwait(false) : null;
+    }
+
+    internal async Task<bool> CompletePlanAsync(
+        string projectId,
+        Guid jobId,
+        WorkPlanGenerationJobResult result,
+        CancellationToken cancellationToken)
+    {
+        var job = await ReadPlanAsync(projectId, jobId, cancellationToken).ConfigureAwait(false);
+        if (job is null ||
+            !HasValidPlanResult(job, result) ||
+            !await HasPersistedCompletionAsync(job.ToCommon(), result.NativeCompletion, cancellationToken)
+                .ConfigureAwait(false))
+            return false;
+        var serialized = JsonSerializer.Serialize(result, JsonOptions);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            UPDATE {_table}
+            SET status = 'completed', execution_phase = 'quiesced',
+                failure_code = NULL, failure_message = NULL,
+                result_json = @result::jsonb, updated_at = clock_timestamp()
+            WHERE project_id = @project AND job_id = @job AND job_kind = 'work-plan'
+              AND (status = 'running' OR
+                   (status = 'failed' AND failure_code = 'work_plan_generation_outcome_indeterminate'))
+              AND execution_phase = 'send-admitted'
+            """, connection);
+        command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
+        command.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
+        command.Parameters.AddWithValue("result", NpgsqlDbType.Jsonb, serialized);
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
+    }
+
     internal async Task<WorkflowGenerationCreateResult> CreateOrGetAsync(
         WorkflowGenerationJobCreate create,
         CancellationToken cancellationToken)
@@ -180,6 +339,15 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         Guid jobId,
         CancellationToken cancellationToken)
     {
+        var executable = await TryBeginExecutionCoreAsync(projectId, jobId, cancellationToken).ConfigureAwait(false);
+        return executable ? await ReadAsync(projectId, jobId, cancellationToken).ConfigureAwait(false) : null;
+    }
+
+    private async Task<bool> TryBeginExecutionCoreAsync(
+        string projectId,
+        Guid jobId,
+        CancellationToken cancellationToken)
+    {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         // Only queued jobs transition here; an admitted request keeps its state for recovery.
         await using (var update = new NpgsqlCommand($"""
@@ -192,17 +360,23 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
             update.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
             await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        await using var command = CreateReadCommand(
-            connection, null, "project_id = @project AND job_id = @job");
+        await using var command = new NpgsqlCommand($"""
+            SELECT status, execution_phase, failure_code
+            FROM {_table}
+            WHERE project_id = @project AND job_id = @job
+            """, connection);
         command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
         command.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        var job = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadJob(reader) : null;
-        return job is { Status: "running", ExecutionPhase: "pre-send" or "send-admitted" } ||
-            job is { Status: "failed", ExecutionPhase: "send-admitted",
-                FailureCode: "workflow_generation_outcome_indeterminate" }
-            ? job
-            : null;
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            return false;
+        var status = reader.GetString(0);
+        var phase = reader.GetString(1);
+        var failureCode = reader.IsDBNull(2) ? null : reader.GetString(2);
+        return status == "running" && phase is "pre-send" or "send-admitted" ||
+            status == "failed" && phase == "send-admitted" &&
+            failureCode is "workflow_generation_outcome_indeterminate"
+                or "work_plan_generation_outcome_indeterminate";
     }
 
     internal async Task<bool> MarkSendAdmittedAsync(
@@ -305,7 +479,8 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
             WHERE project_id = @project AND job_id = @job
               AND (status IN ('queued', 'running') OR
                    (status = 'failed' AND execution_phase = 'send-admitted' AND
-                    failure_code = 'workflow_generation_outcome_indeterminate'))
+                    failure_code IN ('workflow_generation_outcome_indeterminate',
+                                     'work_plan_generation_outcome_indeterminate')))
             """, connection);
         command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
         command.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
@@ -705,8 +880,16 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         WorkflowGenerationJob job,
         WorkflowGenerationJobResult? result,
         CancellationToken cancellationToken)
+        => result?.NativeCompletion is not null &&
+            await HasPersistedCompletionAsync(job, result.NativeCompletion, cancellationToken)
+                .ConfigureAwait(false);
+
+    internal async Task<bool> HasPersistedCompletionAsync(
+        WorkflowGenerationJob job,
+        RuntimeRootTurnCompletionEvidence evidence,
+        CancellationToken cancellationToken)
     {
-        if (result?.NativeCompletion is null)
+        if (evidence is null)
             return false;
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var command = new NpgsqlCommand($"""
@@ -726,7 +909,7 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         {
             var stored = JsonSerializer.Deserialize<RuntimeRootTurnCompletionLedgerReceipt>(storedJson, JsonOptions);
             return stored is not null &&
-                HasSameCompletionEvidence(stored.Validate().Completion.ToEvidence(), result.NativeCompletion);
+                HasSameCompletionEvidence(stored.Validate().Completion.ToEvidence(), evidence);
         }
         catch (Exception exception) when (exception is JsonException or RuntimeAuthorizationException)
         {
@@ -746,7 +929,23 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
                    registration_revision, model_selection_reference, status, execution_phase,
                    failure_code, failure_message, result_json::text, created_at, updated_at
             FROM {_table}
-            WHERE {where}
+            WHERE job_kind = 'workflow' AND {where}
+            """, connection, transaction);
+
+    private NpgsqlCommand CreatePlanReadCommand(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        string where) =>
+        new($"""
+            SELECT job_id, native_request_id, project_id, run_id, session_id, tenant_id,
+                   actor_issuer, actor_id, idempotency_key, request_fingerprint, prompt,
+                   prompt_sha256, expected_decision_state_version, configuration_revision,
+                   accepted_selection_hash, execution_fence, runtime_instance_id,
+                   registration_revision, model_selection_reference, workflow_job_id,
+                   task_id, task_revision, status, execution_phase, failure_code,
+                   failure_message, result_json::text, created_at, updated_at
+            FROM {_table}
+            WHERE job_kind = 'work-plan' AND {where}
             """, connection, transaction);
 
     private async Task<WorkflowGenerationJob?> ReadByKeyAsync(
@@ -805,5 +1004,115 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
             result,
             reader.GetFieldValue<DateTimeOffset>(24),
             reader.GetFieldValue<DateTimeOffset>(25));
+    }
+
+    private static WorkPlanGenerationJob ReadPlanJob(NpgsqlDataReader reader)
+    {
+        WorkPlanGenerationJobResult? result = null;
+        if (!reader.IsDBNull(26))
+            result = JsonSerializer.Deserialize<WorkPlanGenerationJobResult>(reader.GetString(26), JsonOptions);
+        return new(
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+            reader.GetString(4), reader.GetString(5), reader.GetString(6), reader.GetString(7),
+            reader.GetString(8), reader.GetString(9), reader.GetString(10), reader.GetString(11),
+            reader.GetInt64(12), reader.GetInt64(13), reader.GetString(14), reader.GetInt64(15),
+            reader.GetGuid(16), reader.GetInt64(17), reader.GetString(18), reader.GetGuid(19),
+            reader.GetString(20), reader.GetInt64(21), reader.GetString(22), reader.GetString(23),
+            reader.IsDBNull(24) ? null : reader.GetString(24),
+            reader.IsDBNull(25) ? null : reader.GetString(25), result,
+            reader.GetFieldValue<DateTimeOffset>(27), reader.GetFieldValue<DateTimeOffset>(28));
+    }
+
+    private static void AddPlanCreateParameters(
+        NpgsqlCommand command, WorkPlanGenerationJobCreate create)
+    {
+        var common = create.Common;
+        command.Parameters.AddWithValue("workflowJob", NpgsqlDbType.Uuid, create.WorkflowJobId);
+        command.Parameters.AddWithValue("task", NpgsqlDbType.Varchar, create.TaskId);
+        command.Parameters.AddWithValue("taskRevision", NpgsqlDbType.Bigint, create.TaskRevision);
+        command.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, common.JobId);
+        command.Parameters.AddWithValue("nativeRequest", NpgsqlDbType.Uuid, common.NativeRequestId);
+        command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, common.ProjectId);
+        command.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, common.RunId);
+        command.Parameters.AddWithValue("session", NpgsqlDbType.Varchar, common.SessionId);
+        command.Parameters.AddWithValue("tenant", NpgsqlDbType.Varchar, common.TenantId);
+        command.Parameters.AddWithValue("issuer", NpgsqlDbType.Varchar, common.ActorIssuer);
+        command.Parameters.AddWithValue("actor", NpgsqlDbType.Varchar, common.ActorId);
+        command.Parameters.AddWithValue("key", NpgsqlDbType.Varchar, common.IdempotencyKey);
+        command.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Char, common.RequestFingerprint);
+        command.Parameters.AddWithValue("prompt", NpgsqlDbType.Text, common.Prompt);
+        command.Parameters.AddWithValue("promptHash", NpgsqlDbType.Char, common.PromptSha256);
+        command.Parameters.AddWithValue(
+            "decisionVersion", NpgsqlDbType.Bigint, common.ExpectedDecisionStateVersion);
+        command.Parameters.AddWithValue(
+            "configurationRevision", NpgsqlDbType.Bigint, common.ConfigurationRevision);
+        command.Parameters.AddWithValue("selectionHash", NpgsqlDbType.Char, common.AcceptedSelectionHash);
+        command.Parameters.AddWithValue("fence", NpgsqlDbType.Bigint, common.ExecutionFence);
+        command.Parameters.AddWithValue("runtime", NpgsqlDbType.Uuid, common.RuntimeInstanceId);
+        command.Parameters.AddWithValue(
+            "registrationRevision", NpgsqlDbType.Bigint, common.RegistrationRevision);
+        command.Parameters.AddWithValue(
+            "model", NpgsqlDbType.Varchar, common.ModelSelectionReference);
+    }
+
+    private static WorkflowGenerationCreateResult ComparePlanCreate(
+        WorkPlanGenerationJob job, WorkPlanGenerationJobCreate create)
+    {
+        var same = job.WorkflowJobId == create.WorkflowJobId &&
+            job.TaskId == create.TaskId && job.TaskRevision == create.TaskRevision &&
+            job.RunId == create.Common.RunId && job.SessionId == create.Common.SessionId &&
+            job.RequestFingerprint == create.Common.RequestFingerprint;
+        return new(job.ToCommon(), same
+            ? WorkflowGenerationCreateDisposition.Existing
+            : WorkflowGenerationCreateDisposition.Conflict);
+    }
+
+    private async Task<WorkPlanGenerationJob?> ReadPlanByExactScopeAsync(
+        WorkPlanGenerationJobCreate create,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = CreatePlanReadCommand(connection, null, """
+            tenant_id = @tenant AND project_id = @project
+            AND actor_issuer = @issuer AND actor_id = @actor
+            AND run_id = @run AND session_id = @session
+            AND workflow_job_id = @workflowJob
+            AND task_id = @task AND task_revision = @taskRevision
+            """);
+        command.Parameters.AddWithValue("tenant", NpgsqlDbType.Varchar, create.Common.TenantId);
+        command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, create.Common.ProjectId);
+        command.Parameters.AddWithValue("issuer", NpgsqlDbType.Varchar, create.Common.ActorIssuer);
+        command.Parameters.AddWithValue("actor", NpgsqlDbType.Varchar, create.Common.ActorId);
+        command.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, create.Common.RunId);
+        command.Parameters.AddWithValue("session", NpgsqlDbType.Varchar, create.Common.SessionId);
+        command.Parameters.AddWithValue("workflowJob", NpgsqlDbType.Uuid, create.WorkflowJobId);
+        command.Parameters.AddWithValue("task", NpgsqlDbType.Varchar, create.TaskId);
+        command.Parameters.AddWithValue("taskRevision", NpgsqlDbType.Bigint, create.TaskRevision);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadPlanJob(reader) : null;
+    }
+
+    internal static bool HasValidPlanResult(
+        WorkPlanGenerationJob job, WorkPlanGenerationJobResult? result)
+    {
+        if (result is null ||
+            result.JobId != job.JobId ||
+            result.WorkflowJobId != job.WorkflowJobId ||
+            result.TaskId != job.TaskId ||
+            result.TaskRevision != job.TaskRevision ||
+            result.NativeCompletion is null ||
+            result.NativeCompletion.RequestId != job.NativeRequestId ||
+            result.NativeCompletion.PromptSha256 != job.PromptSha256 ||
+            result.NativeCompletion.RuntimeInstanceId != job.RuntimeInstanceId ||
+            result.NativeCompletion.RegistrationRevision != job.RegistrationRevision ||
+            result.NativeCompletion.ExecutionFence != job.ExecutionFence ||
+            result.NativeCompletion.AcceptedSelectionHash != job.AcceptedSelectionHash ||
+            result.NativeCompletion.ModelSelectionReference != job.ModelSelectionReference ||
+            result.ConfigurationRevision != job.ConfigurationRevision ||
+            result.AcceptedSelectionHash != job.AcceptedSelectionHash ||
+            !result.Plan.DenyAllTools ||
+            result.Plan.TextOnlyGenerationJobId != job.JobId)
+            return false;
+        return result.Plan.Id.Length > 0 && result.Plan.Items.Length > 0;
     }
 }
