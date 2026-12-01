@@ -338,11 +338,19 @@ and [budget configuration](../guide/configure-providers.md#spend-budget-rules).
 
 ## Native tools, outbound MCP, and sandbox permissions
 
-Native recovery currently sets `ContinuePendingWork = false`: reopening a
-session does not continue its pending native work. For exact approved-call
-recovery, reuse the current pre-tool and permission hooks and outbound MCP
-catalog checks. Resume the saved call under current authority. A different
-call needs its own decision.
+Native recovery sets `ContinuePendingWork = false`: reopening a session restores
+committed conversation history and saved tool results through the existing
+recovery path, and leaves pending native reads stopped. It does not reuse the
+interrupted request or its approval.
+
+When the run can accept a new message, the user can ask for the read again.
+Keep the existing blocked or indeterminate status when recovery or accounting
+still prevents a new message.
+
+Treat the next read as new work: apply current Policy, owner permission, and
+workspace checks, and ask for a new approval where the existing permission path
+requires one. A denial stays a denial. For outbound MCP, reuse the current
+catalog checks.
 
 ### Shared policy controls
 
@@ -433,10 +441,13 @@ work after approval, roles, paths, and limits.
 - [x] Known and unknown tools, wrong tool, action, or catalog, call-identity mismatch, concurrent callbacks, secondary permission, read-only turns, cancellation, stale policy, registration or fence, and dependency or evidence failure deny as required.
 - [x] File traversal, outside-root paths, sibling-prefix paths, symlink escape, multi-hunk escape, missing exec working directory, disabled shell, bypass flags, and unsupported callback shapes fail closed. ACS `Allow` cannot bypass each local check.
 - [x] Policy evidence and errors do not leak credentials or raw content. A native effect does not begin after denial or required evidence failure.
-- Restart with an approved native `view` call pending. Observe one actual
-  file read for the saved call and no second read on replay. In separate
-  cases, change the call arguments or revoke authority before recovery and
-  observe zero file reads.
+- Restart with a pending native `view` call and saved tool results. Verify
+  that recovery keeps `ContinuePendingWork = false`, restores saved results
+  without reading again, and produces zero reads and zero new results for the
+  interrupted request, including during a later turn. Verify that a new allowed
+  request reads its target under current Policy, owner permission, and workspace
+  checks, and that current denial prevents the read. Keep these source checks
+  separate from live release acceptance.
 
 Source checks:
 
