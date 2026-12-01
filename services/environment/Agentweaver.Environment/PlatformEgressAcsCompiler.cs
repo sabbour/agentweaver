@@ -13,7 +13,15 @@ public static class PlatformEgressAcsCompiler
         NativeAcsArtifact artifact,
         string sourceId,
         string sourceRevision,
-        string admissionCheckpoint)
+        string admissionCheckpoint) =>
+        Compile(artifact, sourceId, sourceRevision, admissionCheckpoint, deployTimeModelHosts: default);
+
+    public static PlatformEgressCompilationResult Compile(
+        NativeAcsArtifact artifact,
+        string sourceId,
+        string sourceRevision,
+        string admissionCheckpoint,
+        ImmutableArray<PlatformEgressDestination> deployTimeModelHosts)
     {
         ArgumentNullException.ThrowIfNull(artifact);
         if (string.IsNullOrWhiteSpace(sourceId) ||
@@ -25,9 +33,51 @@ public static class PlatformEgressAcsCompiler
         if (!candidateResult.IsSuccess)
             return Failed(candidateResult.Failure!.Code);
 
-        var candidate = candidateResult.Candidate!;
-        var destinations = candidate.ApprovedDestinations
+        return FinalizeSnapshot(candidateResult.Candidate!, admissionCheckpoint, deployTimeModelHosts);
+    }
+
+    internal static PlatformEgressCompilationResult CompileComposed(
+        NativeAcsArtifact artifact,
+        string sourceId,
+        string sourceRevision,
+        string admissionCheckpoint,
+        ImmutableArray<PlatformEgressDestination> deployTimeModelHosts = default)
+    {
+        ArgumentNullException.ThrowIfNull(artifact);
+        if (string.IsNullOrWhiteSpace(sourceId) ||
+            string.IsNullOrWhiteSpace(sourceRevision) ||
+            string.IsNullOrWhiteSpace(admissionCheckpoint))
+            return Failed("source_metadata_invalid");
+
+        var candidateResult = CompileComposedCandidate(artifact, sourceId, sourceRevision);
+        if (!candidateResult.IsSuccess)
+            return Failed(candidateResult.Failure!.Code);
+
+        return FinalizeSnapshot(candidateResult.Candidate!, admissionCheckpoint, deployTimeModelHosts);
+    }
+
+    private static PlatformEgressCompilationResult FinalizeSnapshot(
+        PlatformEgressCompilationCandidate candidate,
+        string admissionCheckpoint,
+        ImmutableArray<PlatformEgressDestination> deployTimeModelHosts)
+    {
+        IEnumerable<PlatformEgressDestination> approved = candidate.ApprovedDestinations;
+        if (candidate.Mode == PlatformEgressMode.Allowlist && !deployTimeModelHosts.IsDefaultOrEmpty)
+        {
+            foreach (var host in deployTimeModelHosts)
+            {
+                if (host is null)
+                    return Failed("destination_host_invalid");
+                var error = PlatformEgressHostValidator.Validate(host.Host, host.Port);
+                if (error is not null)
+                    return Failed(error.Code);
+            }
+            approved = approved.Concat(deployTimeModelHosts);
+        }
+
+        var destinations = approved
             .Concat(candidate.SystemDestinations)
+            .Distinct()
             // Canonical ordering keeps the compiled snapshot stable when input order changes.
             .OrderBy(destination => destination.Host, StringComparer.Ordinal)
             .ThenBy(destination => destination.Port)

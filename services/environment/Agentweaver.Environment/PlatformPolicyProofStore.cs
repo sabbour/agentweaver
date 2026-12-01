@@ -472,14 +472,14 @@ public sealed partial class PlatformPolicyProofStore(NpgsqlDataSource dataSource
         ValidateText(targetId, 256, "target ID");
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = new NpgsqlCommand(
-            $"""
+            $$"""
             SELECT r.receipt_id,r.hold_id,r.target_id,r.reservation_id,r.source_epoch,r.source_revision,
                    r.source_id,r.source_hash,r.intent_hash,r.compiler_id,r.evaluator_version,r.ceiling_version,
                    r.profile_digest,r.guard_digest,r.snapshot_id,r.spec_digest,r.post_write_resource_version,
                    r.object_uid,r.policy_generation,r.snapshot_json,r.request_fingerprint,r.evidence_at,
                    r.receipt_eligibility_version
-            FROM {Receipts} r
-            JOIN {Holds} h ON h.hold_id = r.hold_id AND h.target_id = r.target_id
+            FROM {{Receipts}} r
+            JOIN {{Holds}} h ON h.hold_id = r.hold_id AND h.target_id = r.target_id
             JOIN environment.platform_policy_freezes f ON f.preparation_id::text = h.preparation_id
             JOIN environment.platform_policy_active_claims c
               ON c.freeze_id = f.freeze_id
@@ -624,11 +624,11 @@ public sealed partial class PlatformPolicyProofStore(NpgsqlDataSource dataSource
         {
             await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
             await using var command = new NpgsqlCommand(
-                $"""
+                $$"""
                 SELECT EXISTS (
                     SELECT 1
-                    FROM {Holds} h
-                    JOIN {Receipts} r ON r.hold_id=h.hold_id AND r.target_id=h.target_id
+                    FROM {{Holds}} h
+                    JOIN {{Receipts}} r ON r.hold_id=h.hold_id AND r.target_id=h.target_id
                     JOIN environment.platform_policy_freezes f ON f.preparation_id::text = h.preparation_id
                     JOIN environment.platform_policy_active_claims c
                       ON c.freeze_id = f.freeze_id

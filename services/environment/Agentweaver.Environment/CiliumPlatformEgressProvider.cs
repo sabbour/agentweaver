@@ -12,10 +12,40 @@ namespace Agentweaver.Environment;
 /// While false, the provider does not advertise <see cref="PlatformEgressCapabilities.ExactHost"/>.
 /// </param>
 /// <param name="AdditionalExcludedRanges">Cluster pod and service ranges in canonical CIDR form.</param>
+/// <param name="DeployTimeModelHosts">Optional deploy-time model hosts (HTTPS port 443) merged into Allowlist snapshots.</param>
 public sealed record CiliumPlatformEgressOptions(
     string Namespace,
     bool ExactHostVerifiedForKata,
-    ImmutableArray<string> AdditionalExcludedRanges);
+    ImmutableArray<string> AdditionalExcludedRanges,
+    ImmutableArray<PlatformEgressDestination> DeployTimeModelHosts = default)
+{
+    public ImmutableArray<PlatformEgressDestination> ValidatedDeployTimeModelHosts()
+    {
+        if (DeployTimeModelHosts.IsDefaultOrEmpty)
+            return [];
+
+        var seen = new HashSet<PlatformEgressDestination>();
+        var builder = ImmutableArray.CreateBuilder<PlatformEgressDestination>(DeployTimeModelHosts.Length);
+        foreach (var destination in DeployTimeModelHosts)
+        {
+            if (destination is null)
+                throw new ArgumentException("Deploy-time model host entries must not be null.", nameof(DeployTimeModelHosts));
+            var error = PlatformEgressHostValidator.Validate(destination.Host, destination.Port);
+            if (error is not null)
+                throw new ArgumentException(error.Message, nameof(DeployTimeModelHosts));
+            if (!seen.Add(destination))
+                throw new ArgumentException(
+                    $"Duplicate deploy-time model host '{destination.Host}:{destination.Port}'.",
+                    nameof(DeployTimeModelHosts));
+            builder.Add(destination);
+        }
+
+        return builder
+            .OrderBy(item => item.Host, StringComparer.Ordinal)
+            .ThenBy(item => item.Port)
+            .ToImmutableArray();
+    }
+}
 
 /// <summary>
 /// Applies the platform egress policy to <c>CiliumNetworkPolicy/agenthost-platform-egress</c>.
@@ -58,6 +88,7 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
         ArgumentNullException.ThrowIfNull(options);
         _store = store;
         _options = options;
+        _ = options.ValidatedDeployTimeModelHosts();
         _time = time;
         _reservationReader = reservationReader;
         var ranges = PlatformEgressExcludedRanges.Create(
@@ -485,7 +516,7 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
             ]);
 
     /// <summary>Returns 0 when the object has no generation annotation, and null when the annotation is invalid.</summary>
-    private static long? ReadGeneration(CiliumNetworkPolicyDocument policy)
+    internal static long? ReadGeneration(CiliumNetworkPolicyDocument policy)
     {
         if (!Annotations(policy).TryGetValue(GenerationAnnotation, out var value))
             return 0;
@@ -495,7 +526,7 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
             : null;
     }
 
-    private static long? ReadSourceEpoch(CiliumNetworkPolicyDocument policy)
+    internal static long? ReadSourceEpoch(CiliumNetworkPolicyDocument policy)
     {
         if (!Annotations(policy).TryGetValue(SourceEpochAnnotation, out var value))
             return 0;

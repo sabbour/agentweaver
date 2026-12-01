@@ -546,7 +546,7 @@ internal static class ProviderHostRequestEndpoints
         return endpoints;
     }
 
-    private static bool TryRequirePeer(HttpContext context, out IResult? denied)
+    internal static bool TryRequirePeer(HttpContext context, out IResult? denied)
     {
         try
         {
