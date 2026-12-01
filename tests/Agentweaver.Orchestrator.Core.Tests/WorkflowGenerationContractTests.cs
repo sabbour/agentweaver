@@ -136,6 +136,25 @@ public sealed class WorkflowGenerationContractTests
     }
 
     [Fact]
+    public void ProposalRequiresTheExactCurrentBacklogTaskAndRevision()
+    {
+        var task = new BacklogTaskSnapshot(
+            new("project", "task-1"), 3, BacklogTaskState.Backlog,
+            Title: "Saved task");
+        var graph = BacklogDependencyGraph.Create(new(
+            "project", 4, [task], [])).Value!;
+
+        Assert.True(CoordinationEndpoints.IsExactPlanTaskCurrent(graph, "task-1", 3));
+        Assert.False(CoordinationEndpoints.IsExactPlanTaskCurrent(graph, "task-2", 3));
+        Assert.False(CoordinationEndpoints.IsExactPlanTaskCurrent(graph, "task-1", 4));
+        Assert.False(CoordinationEndpoints.IsExactPlanTaskCurrent(
+            BacklogDependencyGraph.Create(new(
+                "project", 5, [task with { State = BacklogTaskState.Ready }], [])).Value!,
+            "task-1",
+            3));
+    }
+
+    [Fact]
     public void AmbiguousPlanSendStaysIndeterminateWithoutAReplacementSend()
     {
         var invalidReceipt = new CoordinationException(

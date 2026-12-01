@@ -733,6 +733,33 @@ public sealed class BacklogOwnerStorePostgresTests : IAsyncLifetime
         Assert.NotNull(current);
         var candidate = current!;
         Assert.Equal(candidate.ClaimTaskRevision, candidate.TaskRevision);
+        Assert.Null(await _backlog.ReadTaskCompletionCandidateAsync(
+            task.ProjectId,
+            receipt.RunId,
+            receipt.RootSessionId,
+            receipt.SelectionHash,
+            receipt.ExecutionFence,
+            CancellationToken.None,
+            "another-task",
+            candidate.TaskRevision));
+        Assert.Null(await _backlog.ReadTaskCompletionCandidateAsync(
+            task.ProjectId,
+            receipt.RunId,
+            receipt.RootSessionId,
+            receipt.SelectionHash,
+            receipt.ExecutionFence,
+            CancellationToken.None,
+            task.TaskId,
+            candidate.TaskRevision + 1));
+        Assert.NotNull(await _backlog.ReadTaskCompletionCandidateAsync(
+            task.ProjectId,
+            receipt.RunId,
+            receipt.RootSessionId,
+            receipt.SelectionHash,
+            receipt.ExecutionFence,
+            CancellationToken.None,
+            task.TaskId,
+            candidate.TaskRevision));
 
         var edited = await _backlog.SetTaskContentAsync(
             task,

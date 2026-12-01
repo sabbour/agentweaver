@@ -18,6 +18,7 @@ public static partial class CoordinationEndpoints
         CoordinatorDecisionCurrentState current,
         WorkPlan plan,
         WorkflowGenerationJobStore jobs,
+        BacklogOwnerStore backlog,
         CancellationToken cancellationToken)
     {
         if (plan.TextOnlyGenerationJobId is not { } jobId)
@@ -48,6 +49,22 @@ public static partial class CoordinationEndpoints
                 JsonSerializer.Serialize(job.Result.Plan, WorkPlanGenerationExecution.HashJsonOptions))
             throw new CoordinationException(
                 "work_plan_generation_result_mismatch", StatusCodes.Status409Conflict);
+        var graph = await backlog.ReadGraphAsync(identity.ProjectId, cancellationToken)
+            .ConfigureAwait(false);
+        if (graph.Value is null || !IsExactPlanTaskCurrent(graph.Value, job.TaskId, job.TaskRevision))
+            throw new CoordinationException(
+                "work_plan_generation_task_stale", StatusCodes.Status409Conflict);
+    }
+
+    internal static bool IsExactPlanTaskCurrent(
+        BacklogDependencyGraph graph, string taskId, long taskRevision)
+    {
+        var matches = graph.Tasks.Where(task => task.Reference.TaskId == taskId).ToArray();
+        return matches.Length == 1 &&
+            matches[0].Revision == taskRevision &&
+            matches[0].State == BacklogTaskState.Backlog &&
+            !matches[0].IsArchived &&
+            matches[0].Lifecycle == BacklogTaskLifecycle.Open;
     }
 
     private static Task<IResult> SubmitWorkPlanGenerationAsync(

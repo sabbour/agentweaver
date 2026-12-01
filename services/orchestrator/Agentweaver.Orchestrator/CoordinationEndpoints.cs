@@ -871,6 +871,7 @@ public static partial class CoordinationEndpoints
         CoordinatorDecisionOwnerStore decisions,
         CoordinatorRunSelectionContextStore runSelectionContexts,
         WorkflowGenerationJobStore workPlanJobs,
+        BacklogOwnerStore backlog,
         CancellationToken cancellationToken) =>
         ExecuteAsync(async () =>
         {
@@ -893,7 +894,7 @@ public static partial class CoordinationEndpoints
             var current = await decisions.ReadCurrentAsync(
                 actor, identity, selection, cancellationToken).ConfigureAwait(false);
             await RequireTextOnlyGeneratedPlanAsync(
-                actor, identity, selection, current, request.Plan, workPlanJobs,
+                actor, identity, selection, current, request.Plan, workPlanJobs, backlog,
                 cancellationToken).ConfigureAwait(false);
             await RequireUnchangedAuthorizedSelectionAsync(
                 context, projectId, runId, selection, projects, cancellationToken).ConfigureAwait(false);
