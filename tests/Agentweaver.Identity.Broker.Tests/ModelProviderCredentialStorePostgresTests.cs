@@ -2816,6 +2816,160 @@ public sealed class ModelProviderCredentialStorePostgresTests(PostgresContainerF
         }
     }
 
+    [Fact]
+    public async Task ProviderRemovalClaimsMigrationDownRestoresPredecessorRulesAndBlocksUnsafeRows()
+    {
+        var blockedConnection = await postgres.CreateMigratedDatabaseAsync();
+        var providerId = "provider-mig-down-" + Guid.NewGuid().ToString("N");
+        var identity = Identity() with { ProviderId = providerId };
+        await using (var setupDb = CreateDb(blockedConnection))
+            await Store(setupDb).RecordReferenceAsync(Record(Guid.NewGuid(), 0, identity, Ref("provider-key", 'a')));
+
+        var disableOpId = Guid.NewGuid();
+        await using (var setupDb = CreateDb(blockedConnection))
+        {
+            await Store(setupDb).ClaimDisableAsync(new ClaimModelProviderCredentialDisable(
+                disableOpId, 1, 1, identity.Scope, identity.ProjectId, identity.ProviderId,
+                "owner-actor", "https://issuer.example/", Guid.NewGuid(), "tenant-writer"));
+        }
+
+        // Down() must refuse before any mutations when a DisablePending row has a non-null tenant.
+        await using (var blockedDb = CreateDb(blockedConnection))
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                blockedDb.GetService<IMigrator>().MigrateAsync("20261127112141_AddCredentialDisablePreflightId"));
+            var pg = Assert.IsType<PostgresException>(error.InnerException);
+            Assert.Equal("55000", pg.SqlState);
+            Assert.True(await blockedDb.Database.SqlQueryRaw<bool>(
+                "SELECT to_regclass('identity_broker.model_provider_removal_claims') IS NOT NULL AS \"Value\"")
+                .SingleAsync());
+        }
+
+        // Down() succeeds on a clean DB and restores predecessor constraint and trigger rules.
+        var cleanConnection = await postgres.CreateMigratedDatabaseAsync();
+        await using (var db = CreateDb(cleanConnection))
+        {
+            await db.GetService<IMigrator>().MigrateAsync("20261127112141_AddCredentialDisablePreflightId");
+            Assert.False(await db.Database.SqlQueryRaw<bool>(
+                "SELECT to_regclass('identity_broker.model_provider_removal_claims') IS NOT NULL AS \"Value\"")
+                .SingleAsync());
+
+            var slotId = Guid.NewGuid();
+            var opId = Guid.NewGuid();
+            var fp = new string('a', 64);
+            var insertWithTenant = await Assert.ThrowsAsync<PostgresException>(() =>
+                db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO identity_broker.model_provider_credential_write_claims (
+                        operation_id, credential_slot_id, scope, project_id, provider_id,
+                        vault_source, vault_uri, secret_name, expected_revision, request_fingerprint,
+                        actor_id, state, claimed_at, pending_secret_version,
+                        expected_provider_revision, purpose, issuer, tenant, preflight_id)
+                    VALUES (
+                        {opId}, {slotId}, 'Platform', NULL, 'provider-old-rule',
+                        'Existing', {ExistingVault}, 'provider-key', 1, {fp},
+                        'broker:actor', 'DisablePending', now(), {new string('b', 32)},
+                        1, 'credential-disable', 'https://issuer.example/', 'tenant-writer', {Guid.NewGuid()})
+                    """));
+            Assert.Equal("23514", insertWithTenant.SqlState);
+        }
+    }
+
+    [Fact]
+    public async Task ProviderRemovalSettlementOmitsModeForDisablePreflightAndDeniesOn409()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var providerId = "provider-drain-mode-" + Guid.NewGuid().ToString("N");
+        var identity = Identity() with { Scope = ModelProviderCredentialScope.Platform, ProjectId = null, ProviderId = providerId };
+        await using (var setupDb = CreateDb(connectionString))
+            await Store(setupDb).RecordReferenceAsync(Record(Guid.NewGuid(), 0, identity, Ref("provider-key", 'a')));
+
+        var disableOpId = Guid.NewGuid();
+        var preflightId = Guid.NewGuid();
+        await using (var setupDb = CreateDb(connectionString))
+        {
+            var acquired = await Store(setupDb).ClaimDisableAsync(new ClaimModelProviderCredentialDisable(
+                disableOpId, 1, 1, identity.Scope, identity.ProjectId, identity.ProviderId,
+                "owner-actor", "https://issuer.example/", preflightId, "tenant-writer"));
+            Assert.Equal(ModelProviderCredentialWriteClaimStatus.DisablePending, acquired.Status);
+        }
+
+        var removalOpId = Guid.NewGuid();
+        var intent = new ModelProviderRemovalIntent(
+            removalOpId, ModelProviderBindingScope.Platform, null, providerId, 1,
+            "tenant-removal", "https://issuer.example/", "actor-removal",
+            new string('b', 64), identity.CredentialSlotId, new string('e', 64));
+
+        using var rsa = RSA.Create(2048);
+        using var certificate = new CertificateRequest(
+            "CN=removal-drain-mode.test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+
+        // Wrong or stale preflight (409 from Projects.Config) must deny settlement without completing.
+        var denyHandler = new RemovalDrainStatusHandler((_, _) =>
+            Task.FromResult((HttpStatusCode.Conflict, """{"code":"model_provider_credential_claim_unresolved"}""")));
+        using (var denyHttp = new HttpClient(denyHandler))
+        {
+            await using var denyDb = CreateDb(connectionString);
+            var denyClient = new BrokerModelProviderRemovalClient(
+                BrokerRunBindingAuthorityTests.CreateOptions(), certificate, denyHttp, TimeProvider.System);
+            var denyService = new ModelProviderRemovalSettlementService(
+                denyDb, Store(denyDb), denyClient, TimeProvider.System);
+            await Assert.ThrowsAsync<HttpRequestException>(() =>
+                denyService.SettleAsync(intent, CancellationToken.None));
+            var pendingClaim = await denyDb.ModelProviderRemovalClaims.AsNoTracking()
+                .SingleAsync(item => item.OperationId == removalOpId);
+            Assert.Equal(ModelProviderRemovalState.Pending, pendingClaim.State);
+        }
+
+        // Settlement for credential-disable must not hardcode draft-snapshot preflightMode.
+        JsonElement? capturedMode = null;
+        Guid? capturedPreflightId = null;
+        var allowHandler = new RemovalDrainAndReceiptHandler((path, body) =>
+        {
+            if (path.EndsWith("/drain-credential-claim", StringComparison.Ordinal))
+            {
+                capturedMode = body.RootElement.TryGetProperty("preflightMode", out var modeProp)
+                    ? modeProp.Clone()
+                    : null;
+                capturedPreflightId = body.RootElement.GetProperty("preflightId").GetGuid();
+                return Task.FromResult<string?>(
+                    $$"""{"operationId":"{{disableOpId:D}}","outcome":"cancelled","resolvedTenant":"tenant-writer"}""");
+            }
+            return Task.FromResult<string?>(null);
+        });
+
+        using var allowHttp = new HttpClient(allowHandler);
+        await using var allowDb = CreateDb(connectionString);
+        var allowClient = new BrokerModelProviderRemovalClient(
+            BrokerRunBindingAuthorityTests.CreateOptions(), certificate, allowHttp, TimeProvider.System);
+        var allowService = new ModelProviderRemovalSettlementService(
+            allowDb, Store(allowDb), allowClient, TimeProvider.System);
+
+        Assert.True(await allowService.SettleAsync(intent, CancellationToken.None));
+        Assert.Equal(preflightId, capturedPreflightId);
+        Assert.True(capturedMode is null || capturedMode.Value.ValueKind == JsonValueKind.Null);
+        var settledClaim = await allowDb.ModelProviderRemovalClaims.AsNoTracking()
+            .SingleAsync(item => item.OperationId == removalOpId);
+        Assert.Equal(ModelProviderRemovalState.Completed, settledClaim.State);
+    }
+
+    private sealed class RemovalDrainStatusHandler(
+        Func<string, JsonDocument, Task<(HttpStatusCode Status, string Body)>> onRequest) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            using var body = JsonDocument.Parse(
+                await request.Content!.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+            var (status, json) = await onRequest(path, body).ConfigureAwait(false);
+            return new HttpResponseMessage(status)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+            };
+        }
+    }
+
     private sealed class RemovalDrainAndReceiptHandler(
         Func<string, JsonDocument, Task<string?>> onRequest) : HttpMessageHandler
     {
