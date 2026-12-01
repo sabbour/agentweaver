@@ -27,7 +27,6 @@ public static partial class CoordinationEndpoints
         runs.MapPost("/{runId}/cancel", CancelProjectRunAsync);
         runs.MapPost("/{runId}/messages", SendProjectRunMessageAsync)
             .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(256 * 1024));
-        runs.MapGet("/{runId}/messages/{messageId:guid}/completion", ReadProjectRunMessageCompletionAsync);
         var coordination = app.MapGroup("/api/projects/{projectId}/runs/{runId}/coordination")
             .RequireAuthorization();
         coordination.MapPost("/root", AcceptRootAsync);
@@ -1657,37 +1656,6 @@ public static partial class CoordinationEndpoints
                 recipientSessionId,
                 "accepted",
                 new ProjectRunMessageSender(actor.Issuer, actor.Subject)));
-        }, cancellationToken);
-
-    /// <summary>Reads exact native completion evidence for one admitted project-run message.</summary>
-    private static Task<IResult> ReadProjectRunMessageCompletionAsync(
-        string projectId,
-        string runId,
-        Guid messageId,
-        HttpContext context,
-        OrchestratorOptions options,
-        ProjectsRunSelectionClient projects,
-        CoordinationOwnerStore store,
-        CancellationToken cancellationToken) =>
-        ExecuteAsync(async () =>
-        {
-            RequireProjectRunRequestShape(context, noBody: true);
-            context.Response.Headers.CacheControl = "no-store";
-            var actor = RequireOwnerActor(context, options, projectId, runId, options.Audience);
-            var selection = await projects.ReadAcceptedSelectionWithAuthorityAsync(
-                context, projectId, runId, cancellationToken).ConfigureAwait(false);
-            var completion = await store.ReadProjectRunMessageCompletionAsync(
-                actor,
-                projectId,
-                runId,
-                messageId,
-                selection.Selection.Snapshot,
-                cancellationToken).ConfigureAwait(false);
-            await RequireUnchangedAuthorizedSelectionAsync(
-                context, projectId, runId, selection, projects, cancellationToken).ConfigureAwait(false);
-            return completion is null
-                ? Results.NotFound()
-                : Results.Ok(new ProjectRunMessageCompletion(messageId, completion));
         }, cancellationToken);
 
     /// <summary>

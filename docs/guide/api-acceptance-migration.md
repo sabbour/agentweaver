@@ -320,11 +320,13 @@ authorized follow-up.
 
 ## Run the full workflow delivery case
 
-The `full-flow-delivery` case joins one saved casting, generated workflow,
-backlog task, confirmed WorkPlan, exact root-model reply, child completion,
-priced usage, and owned cleanup. It uses normal `agentweaver` sign-in and the
-native CLI apphost. The input identifies artifacts that the operator already
-saved or confirmed; the runner does not create a fixture plan.
+The `full-flow-delivery` case preflights one saved casting, generated workflow,
+backlog task, exact model-generated WorkPlan, child completion, priced usage,
+and owned cleanup. It uses normal `agentweaver` sign-in and the native CLI
+apphost. The current Gateway does not expose a model-backed WorkPlan operation
+with exact native completion evidence. The case returns `blocked` before a
+protected write when that operation is absent. Events message admission is not
+used as completion evidence.
 
 Copy
 `scripts/acceptance/api/examples/full-flow-delivery.json` outside the
@@ -341,24 +343,14 @@ node scripts\acceptance\api\full-flow-delivery.mjs `
 
 The case requires one unbound `projects.admin` sign-in and one
 `projects.orchestrator` sign-in bound to the exact project and run. It reads
-the saved casting and execution plan, sends one idempotent root message, and
-reads `readProjectRunMessageCompletion` with that message's Events ID. The
-completion names the exact assistant event and output digest. The runner reads
-that event and rejects the case before task dispatch when the reply differs
-from the confirmed plan or any plan item contains a command, tool, or write
-step.
+the exact project ownership, saved casting, generated workflow and backlog
+task. The runner does not send a root message or change task state. Its plan
+validator resolves every workflow step and rejects fixed, platform, build-test,
+command, tool, or write work. The validator and pending-completion poller are
+tested independently while the model-plan operation remains absent.
 
-After completion, the runner verifies the child receipt and identity, fully
-priced BYOK usage, and every accepted spend budget from the run selection. It
-does not add a runner spending cap. It cancels the case-owned run, waits for
-complete runtime cleanup, rejects pending case-owned casting proposals,
-archives the project, and reads the archived state back. A missing sign-in
-returns `blocked` before a protected write. A lost root-message response is
-retried with the same idempotency key and still resolves to one durable
-message.
-
-The evidence directory contains `commands.jsonl` and `result.json`. The result
-records identifiers and hashes. It does not record the model reply text.
+The blocked case still writes `commands.jsonl` and `result.json`. The result
+records the source gap and the commands that completed before the block.
 
 ## Run task model completion
 

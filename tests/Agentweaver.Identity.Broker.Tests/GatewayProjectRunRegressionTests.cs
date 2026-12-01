@@ -176,26 +176,6 @@ public sealed class GatewayProjectRunRegressionTests
     }
 
     [Fact]
-    public async Task ServedOpenApiDescribesProjectRunMessageCompletionReadback()
-    {
-        await using var gateway = await StartAsync();
-        using var response = await gateway.Client.GetAsync("/openapi/v1.json");
-        response.EnsureSuccessStatusCode();
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-
-        var operation = document.RootElement.GetProperty("paths")
-            .GetProperty("/api/v1/projects/{projectId}/runs/{runId}/messages/{messageId}/completion")
-            .GetProperty("get");
-        Assert.Equal("readProjectRunMessageCompletion", operation.GetProperty("operationId").GetString());
-        Assert.Equal("Orchestrator", operation.GetProperty("x-agentweaver-owner").GetString());
-        Assert.Equal(
-            "#/components/schemas/ProjectRunMessageCompletion",
-            operation.GetProperty("responses").GetProperty("200").GetProperty("content")
-                .GetProperty("application/json").GetProperty("schema").GetProperty("$ref").GetString());
-
-    }
-
-    [Fact]
     public async Task HistoricalTurnReadUsesEventsOwnerAndExposesOnlyTextAndIdentity()
     {
         await using var gateway = await StartAsync();

@@ -775,11 +775,6 @@ public static class GatewayRouteCatalog
         Add("POST", GatewayOwner.Orchestrator, "/projects/{projectId}/runs/{runId}/messages",
             "/api/projects/{projectId}/runs/{runId}/messages", "sendProjectRunMessage", "Send a message to a run",
             body: true, maximumRequestBodyBytes: 256 * 1024, forwardTenantSelector: true);
-        Add("GET", GatewayOwner.Orchestrator,
-            "/projects/{projectId}/runs/{runId}/messages/{messageId:guid}/completion",
-            "/api/projects/{projectId}/runs/{runId}/messages/{messageId:guid}/completion",
-            "readProjectRunMessageCompletion", "Read a project run message completion",
-            forwardTenantSelector: true);
 
         var coordination = "/projects/{projectId}/runs/{runId}/coordination";
         void Coordination(
