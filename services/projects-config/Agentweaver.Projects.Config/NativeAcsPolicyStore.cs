@@ -589,6 +589,11 @@ internal sealed partial class NativeAcsPolicyStore(
         await LockAndCheckAuthorityAsync(db, caller, request, roleGrants, cancellationToken).ConfigureAwait(false);
         var receipt = await FindPreparationReceiptAsync(
             db, caller, request, scopeDigest, requestDigest, cancellationToken).ConfigureAwait(false);
+        if (request.ProviderHostRequest is null)
+        {
+            var currentHead = await LockPreparationHeadAsync(db, request, cancellationToken).ConfigureAwait(false);
+            EnsureExpectedHead(request, currentHead);
+        }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return receipt;
     }
@@ -617,19 +622,25 @@ internal sealed partial class NativeAcsPolicyStore(
                 db, caller, request, roleGrants, cancellationToken).ConfigureAwait(false);
             var replay = await FindPreparationReceiptAsync(
                 db, caller, request, scopeDigest, requestDigest, cancellationToken).ConfigureAwait(false);
-            if (replay is not null)
+            if (replay is not null && request.ProviderHostRequest is not null)
             {
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return replay;
             }
             var currentHead = await LockPreparationHeadAsync(db, request, cancellationToken).ConfigureAwait(false);
             EnsureExpectedHead(request, currentHead);
+            if (replay is not null)
+            {
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return replay;
+            }
             if (request.ProviderHostRequest is { } binding)
+            {
                 await ValidateProviderHostRequestAsync(db, binding, lockRows: true, cancellationToken)
                     .ConfigureAwait(false);
-            if (request.ProviderHostRequest is { } newBinding)
                 await ValidatePreservedPolicyAndRequestedDestinationAsync(
-                    db, request, currentHead, newBinding, cancellationToken).ConfigureAwait(false);
+                    db, request, currentHead, binding, cancellationToken).ConfigureAwait(false);
+            }
 
             var preparationId = Guid.NewGuid();
             var now = timeProvider.GetUtcNow();
