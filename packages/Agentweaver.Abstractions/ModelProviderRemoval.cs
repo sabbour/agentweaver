@@ -107,7 +107,7 @@ public sealed record DrainModelProviderRemovalCredentialClaimRequest(
     string ProviderId,
     string Issuer,
     string ActorId,
-    string TenantId,
+    string? TenantId,
     Guid CredentialSlotId,
     long ExpectedCredentialRevision,
     long? ExpectedProviderRevision,

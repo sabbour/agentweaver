@@ -1,3 +1,5 @@
+using Agentweaver.Abstractions;
+
 namespace Agentweaver.Identity.Broker;
 
 internal sealed class ModelProviderRemovalWorker(
@@ -12,7 +14,6 @@ internal sealed class ModelProviderRemovalWorker(
             {
                 await using var scope = scopeFactory.CreateAsyncScope();
                 var client = scope.ServiceProvider.GetRequiredService<BrokerModelProviderRemovalClient>();
-                var settlement = scope.ServiceProvider.GetRequiredService<ModelProviderRemovalSettlementService>();
                 Guid? after = null;
                 do
                 {
@@ -21,7 +22,7 @@ internal sealed class ModelProviderRemovalWorker(
                     {
                         try
                         {
-                            await settlement.SettleAsync(intent, stoppingToken).ConfigureAwait(false);
+                            await SettleAsync(intent, stoppingToken).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                         {
@@ -52,5 +53,13 @@ internal sealed class ModelProviderRemovalWorker(
             }
             await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken).ConfigureAwait(false);
         }
+    }
+
+    internal async Task SettleAsync(
+        ModelProviderRemovalIntent intent, CancellationToken cancellationToken)
+    {
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var settlement = scope.ServiceProvider.GetRequiredService<ModelProviderRemovalSettlementService>();
+        await settlement.SettleAsync(intent, cancellationToken).ConfigureAwait(false);
     }
 }

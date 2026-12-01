@@ -195,7 +195,7 @@ internal sealed class ModelProviderRemovalSettlementService(
         if (claim is null)
             return true;
         if (claim.Issuer is null ||
-            string.IsNullOrEmpty(claim.Tenant) ||
+            (string.IsNullOrEmpty(claim.Tenant) && claim.PreflightId is null) ||
             (claim.ExpectedProviderRevision is null && claim.PreflightId is null))
             return false;
         var outcome = await client.DrainCredentialClaimAsync(
@@ -220,8 +220,10 @@ internal sealed class ModelProviderRemovalSettlementService(
         {
             if (claim.Purpose == "credential-disable")
             {
+                if (outcome.ResolvedTenant is not { Length: > 0 } resolvedTenant)
+                    return false;
                 await credentialStore.CancelDisableClaimAsync(
-                    claim.OperationId, outcome.ResolvedTenant ?? claim.Tenant, claim.RequestFingerprint, cancellationToken)
+                    claim.OperationId, resolvedTenant, claim.RequestFingerprint, cancellationToken)
                     .ConfigureAwait(false);
             }
             else

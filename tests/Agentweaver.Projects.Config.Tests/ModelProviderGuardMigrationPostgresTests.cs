@@ -522,6 +522,13 @@ public sealed class ModelProviderGuardMigrationPostgresTests
             return (bool)(await command.ExecuteScalarAsync())!;
         }
 
+        public async Task<string> StringScalarAsync(string sql)
+        {
+            await using var connection = await Admin.OpenConnectionAsync();
+            await using var command = new NpgsqlCommand(sql, connection);
+            return (string)(await command.ExecuteScalarAsync())!;
+        }
+
         public async Task<string> RevisionJsonAsync()
         {
             await using var connection = await Admin.OpenConnectionAsync();
@@ -548,5 +555,35 @@ public sealed class ModelProviderGuardMigrationPostgresTests
             await Admin.DisposeAsync();
             await container.DisposeAsync();
         }
+    }
+
+    [Fact]
+    public async Task ProviderRemovalDowngradeRestoresPreviousPairGuardBody()
+    {
+        await using var fixture = await PreGuardDatabase.StartAsync();
+        await using var db = new ProjectsConfigDbContext(fixture.Options);
+        var migrator = db.GetService<IMigrator>();
+        const string previous = "20261128012056_AddNativeAcsProjectPolicyBaselineConsumeGuard";
+        const string current = "20261129004845_AddModelProviderRemovals";
+
+        await migrator.MigrateAsync(previous);
+        var previousBody = await fixture.StringScalarAsync("""
+            SELECT pg_catalog.pg_get_functiondef(
+                'projects_config.check_model_provider_pair()'::regprocedure)
+            """);
+
+        await migrator.MigrateAsync(current);
+        Assert.Contains("provider removal transition is unavailable",
+            await fixture.StringScalarAsync("""
+                SELECT pg_catalog.pg_get_functiondef(
+                    'projects_config.check_model_provider_pair()'::regprocedure)
+                """),
+            StringComparison.Ordinal);
+
+        await migrator.MigrateAsync(previous);
+        Assert.Equal(previousBody, await fixture.StringScalarAsync("""
+            SELECT pg_catalog.pg_get_functiondef(
+                'projects_config.check_model_provider_pair()'::regprocedure)
+            """));
     }
 }
