@@ -14,6 +14,55 @@ const emptyHistory = {
 };
 
 describe('Platform Policy API reads', () => {
+  it('puts the exact Platform provider approval request and parses its receipt', async () => {
+    const preparationId = '11111111-1111-4111-8111-111111111111';
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({
+        scopeType: 'Platform',
+        preparationId,
+        scopeId: 'default',
+        policyId: 'policy-1',
+        expectedHeadRevision: 7,
+        expectedHeadPolicyId: 'policy-1',
+        expectedHeadContentSha256: null,
+        proposedContentSha256: 'b'.repeat(64),
+        state: 'pending',
+        checkpoint: null,
+        createdAt: '2026-01-01T00:00:00Z',
+        replayed: false,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    );
+    const client = new AgentweaverGatewayClient('/api/v1', fetcher);
+    const request = {
+      expectedRevision: 7,
+      artifact: {
+        manifestBytes: [110, 97, 109, 101],
+        files: [],
+        contentSha256: 'b'.repeat(64),
+      },
+      idempotencyKey: 'prepare-key',
+      reason: 'Approve one exact request.',
+      correlationId: 'correlation-1',
+      providerHostRequest: {
+        requestId: '22222222-2222-4222-8222-222222222222',
+        providerId: 'provider-1',
+        providerRevision: 3,
+        host: 'provider.example',
+        port: 443,
+      },
+    };
+
+    await expect(client.writePlatformPolicy('policy-token', 'tenant-1', request))
+      .resolves.toMatchObject({ kind: 'preparation', preparationId });
+    const [url, init] = fetcher.mock.calls[0];
+    expect(String(url)).toBe('/api/v1/policies/platform');
+    expect(init?.method).toBe('PUT');
+    expect(init?.credentials).toBe('omit');
+    expect(init?.cache).toBe('no-store');
+    expect(new Headers(init?.headers).get('X-Agentweaver-Tenant')).toBe('tenant-1');
+    expect(JSON.parse(String(init?.body))).toEqual(request);
+  });
+
   it('sends an explicit tenant and does not fall back when the selector is missing', async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify(emptyHistory), {

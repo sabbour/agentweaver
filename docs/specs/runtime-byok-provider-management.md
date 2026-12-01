@@ -109,7 +109,16 @@ the requested host and port, the result, and whether the change is effective.
 Keep a pending or failed request visible so the administrator can recover
 without entering the provider key again.
 
-The Web client shows `Pending` only for a delivery that the owner reports as
+The checked-in Web client prepares the exact request on the current Platform
+Policy head, then requires a separate action to continue that saved
+preparation. It keeps the complete request and stable retry keys in tab
+session storage. Page load, refresh, reauthentication, and restoration never
+resume a write. If the tab loses its attempt, the administrator can start a
+new independently keyed preparation without changing the older attempt.
+An uncertain transport result retries the exact saved request. A stale or
+unauthorized result performs no Policy retry.
+
+The Web client shows `Pending` only for a delivery or approval that the owner reports as
 pending. It shows `Received by Environment` for a delivered request,
 `Failed` for a failed host-request delivery, and `Status unavailable` when
 the owner does not return exact status evidence. The delivered receipt and

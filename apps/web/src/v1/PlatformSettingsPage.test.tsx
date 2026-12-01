@@ -175,6 +175,20 @@ describe('Platform-wide provider host requests', () => {
     expect(api.listPlatformEgressDestinations.mock.calls.map((call) => call[2])).toEqual([null, null]);
   });
 
+  it('shows exact owner approval status in the provider request queue', async () => {
+    signIn();
+    const accepted = page(['1']);
+    accepted.destinations[0] = {
+      ...accepted.destinations[0],
+      approvalStatus: 'accepted',
+      policyRevision: 7,
+    };
+    api.listPlatformEgressDestinations.mockResolvedValue(accepted);
+    renderPage();
+    expect(await screen.findByText('Accepted')).toBeTruthy();
+    expect(screen.queryByText('Enforced')).toBeNull();
+  });
+
   it('follows empty pages and keeps earlier rows when an append fails and retries', async () => {
     signIn();
     api.listPlatformEgressDestinations

@@ -1,6 +1,11 @@
 import { gatewayBaseUrl } from './config';
 import { isProjectAuthorizationContextResponse, isRemoteMcpConnectionDirectoryPage } from './contracts';
 import {
+  parsePlatformPolicyWriteResponse,
+  type PlatformPolicyWriteRequest,
+  type PlatformPolicyWriteResponse,
+} from './providerApproval';
+import {
   PLATFORM_POLICY_HISTORY_PAGE_SIZE,
   PLATFORM_POLICY_MAX_CURSOR_LENGTH,
   PROJECT_POLICY_MAX_CURSOR_LENGTH,
@@ -376,7 +381,7 @@ export class AgentweaverGatewayClient {
     tenantSelector: string,
     options: {
       signal?: AbortSignal;
-      method?: 'GET' | 'POST';
+      method?: 'GET' | 'POST' | 'PUT';
       body?: string;
       acceptInvalidArtifact?: boolean;
     } = {},
@@ -3016,6 +3021,24 @@ export class AgentweaverGatewayClient {
     if (!result)
       throw new GatewayError(502, { code: 'platform_policy_response_invalid' },
         'Platform Policy data could not be loaded.');
+    return result;
+  }
+
+  async writePlatformPolicy(
+    token: string,
+    tenantSelector: string,
+    request: PlatformPolicyWriteRequest,
+  ): Promise<PlatformPolicyWriteResponse> {
+    const value = await this.requestPlatformPolicy<unknown>(
+      token,
+      '/policies/platform',
+      tenantSelector,
+      { method: 'PUT', body: JSON.stringify(request) },
+    );
+    const result = parsePlatformPolicyWriteResponse(value);
+    if (!result)
+      throw new GatewayError(502, { code: 'platform_policy_response_invalid' },
+        'The Platform Policy approval result could not be read.');
     return result;
   }
 

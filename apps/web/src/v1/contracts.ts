@@ -209,6 +209,10 @@ export interface ModelProviderEgressStatus {
   destinationState: 'requested' | null;
   canApprove: boolean;
   deliveryStatus: 'pending' | 'delivered' | 'failed' | 'unavailable';
+  requestId?: string | null;
+  approvalStatus?: 'pending' | 'accepted' | 'enforced' | 'failed' | 'unavailable' | null;
+  preparationId?: string | null;
+  policyRevision?: number | null;
 }
 
 /** Provider metadata returned by the project BYOK Draft API. */
@@ -285,6 +289,9 @@ export type PlatformEgressDestination = {
   providerRevision: number;
   requestedBy: string;
   requestedAt: string;
+  approvalStatus?: 'pending' | 'accepted' | 'enforced' | 'failed' | 'unavailable' | null;
+  preparationId?: string | null;
+  policyRevision?: number | null;
 } & ({ scope: 'platform'; projectId: null } | { scope: 'project'; projectId: string });
 
 export interface PlatformEgressDestinationPage {

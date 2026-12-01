@@ -490,6 +490,7 @@ describe('Project BYOK provider drafts', () => {
           destinationState: 'requested',
           canApprove: false,
           deliveryStatus: 'delivered',
+          approvalStatus: 'accepted',
         },
       }));
 
@@ -502,7 +503,7 @@ describe('Project BYOK provider drafts', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
     expect(await screen.findByText('Received by Environment')).toBeTruthy();
-    expect(screen.getByText('Approval status unavailable')).toBeTruthy();
+    expect(screen.getByText('Accepted')).toBeTruthy();
     expect(mocks.read).toHaveBeenCalledTimes(2);
     expect(mocks.read.mock.calls[1]).toEqual([
       'project-access-token',

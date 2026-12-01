@@ -5,6 +5,7 @@ import { PageSection } from '../components/ui/PageSection';
 import { useAuth } from './AuthContext';
 import { GatewayError, gatewayClient } from './api';
 import type { PlatformEgressDestination } from './contracts';
+import { providerApprovalStatusLabel } from './providerApproval';
 import { ErrorNotice, Loading } from './pageParts';
 
 const TITLE = 'Platform-wide provider host requests';
@@ -148,7 +149,9 @@ function HostRequestList({ session, tenantId, onFocusedRemoval }: {
                   <td>{row.port}</td>
                   <td>
                     <div>Received by Environment</div>
-                    <div className="v1-muted">Approval status unavailable</div>
+                    <div className="v1-muted">
+                      {providerApprovalStatusLabel(row.approvalStatus)}
+                    </div>
                   </td>
                   <td>{row.scope === 'project' ? 'Project' : 'Platform'}</td>
                   <td>{row.tenantId}</td>
