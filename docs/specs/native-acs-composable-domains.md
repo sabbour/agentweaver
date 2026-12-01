@@ -394,8 +394,10 @@ Actual outbound send and response scanning requires the v1.4.0
 [transport admission](https://github.com/sabbour/agentweaver/issues/1929) work.
 Scan Skills as content, not as MCP tool definitions.
 
-Use the [exact-input approval-resume contract](#native-model-use-guardrails-and-approvals)
-for a native tool call. Current hard denial still wins.
+After a restart, treat a new native tool call as fresh work under current
+Policy, owner permission, and workspace checks, and ask for a new approval
+where the existing permission path requires one. Do not reuse an interrupted
+request or its approval. Current hard denial still wins.
 
 ### Deliverable
 
@@ -434,20 +436,23 @@ request.
 ### Acceptance and tests
 
 Checked cases cover the tool and catalog controls already in use.
-Before marking this work complete, verify all requirements for resuming tool
-work after approval, roles, paths, and limits.
+Before marking this work complete, verify all requirements for fresh tool
+requests after restart, roles, paths, and limits.
 
 - [x] Configurable tool and sandbox permissions originate only from canonical native documents; forms, raw APIs, and facades cannot create another writer.
 - [x] Known and unknown tools, wrong tool, action, or catalog, call-identity mismatch, concurrent callbacks, secondary permission, read-only turns, cancellation, stale policy, registration or fence, and dependency or evidence failure deny as required.
 - [x] File traversal, outside-root paths, sibling-prefix paths, symlink escape, multi-hunk escape, missing exec working directory, disabled shell, bypass flags, and unsupported callback shapes fail closed. ACS `Allow` cannot bypass each local check.
 - [x] Policy evidence and errors do not leak credentials or raw content. A native effect does not begin after denial or required evidence failure.
-- Restart with a pending native `view` call and saved tool results. Verify
-  that recovery keeps `ContinuePendingWork = false`, restores saved results
-  without reading again, and produces zero reads and zero new results for the
-  interrupted request, including during a later turn. Verify that a new allowed
-  request reads its target under current Policy, owner permission, and workspace
-  checks, and that current denial prevents the read. Keep these source checks
-  separate from live release acceptance.
+- Controlled source check: verify that recovery keeps
+  `ContinuePendingWork = false`, restores saved material, sends no
+  continuation request for old work, rejects a stale callback from an
+  interrupted `view` call, and checks fresh allow and denial under current
+  Policy, owner permission, and workspace checks.
+- Deployed acceptance on [#2714](https://github.com/sabbour/agentweaver/issues/2714):
+  observe in a real runtime that restarting with a pending native `view` call
+  performs zero physical reads and produces no duplicate saved result for the
+  interrupted request, keeps saved results without reading again, and reads the
+  target when an allowed new request runs.
 
 Source checks:
 
