@@ -19,3 +19,7 @@ spec:
       port: 8444
       targetPort: hosted-catalog
       protocol: TCP
+    - name: legacy-removal
+      port: 8446
+      targetPort: legacy-removal
+      protocol: TCP

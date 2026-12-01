@@ -172,7 +172,16 @@ slot from the durable original revision in the receipt while keeping earlier
 `Enabled` history revisions redeemable.
 
 For provider removal (`DELETE` on a platform or project BYOK provider), Projects
-commits a `Pending` removal record, increments `removal_fence`, and blocks new
+first checks caller authority, exact accepted retry, provider scope, and
+expected revision. For new removals, Projects queries Identity Broker's
+dedicated pinned-TLS endpoint `/internal/byok/provider-removals/legacy-disable-check`
+(off Gateway) outside database locks to verify that no legacy `DisablePending`
+claim with neither `tenant` nor `preflight_id` exists for that provider and
+scope. Projects fails closed before fencing (`409` when an unresolved legacy
+claim exists, `503` when Broker is unavailable or invalid) and rechecks exact
+accepted retries before returning an error. Otherwise Projects rechecks
+authority, revision, and replay inside a `Serializable` transaction, commits a
+`Pending` removal record, increments `removal_fence`, and blocks new
 `draft-snapshot` preflights. Identity Broker commits a `Pending` removal claim
 under the provider lock to close the credential-write gate, drains any older
 in-flight write or disable claim outside the lock through Projects

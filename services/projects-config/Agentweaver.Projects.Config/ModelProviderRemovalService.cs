@@ -12,7 +12,10 @@ internal sealed class ModelProviderRemovalException(string code, int statusCode)
     public int StatusCode { get; } = statusCode;
 }
 
-internal sealed class ModelProviderRemovalService(ProjectsConfigDbContext db, TimeProvider timeProvider)
+internal sealed class ModelProviderRemovalService(
+    ProjectsConfigDbContext db,
+    TimeProvider timeProvider,
+    IModelProviderRemovalLegacyCheckClient? legacyCheckClient = null)
 {
     private const int MaximumAttempts = 3;
 
@@ -40,6 +43,54 @@ internal sealed class ModelProviderRemovalService(ProjectsConfigDbContext db, Ti
             request.ExpectedRevision,
         });
 
+        // Pre-check authority replay, provider scope/revision, and Broker legacy disable claims outside DB locks.
+        var earlyReplay = await ReadExactReplayAsync(
+            request.OperationId, publicFingerprint, scope, projectId, providerId, cancellationToken)
+            .ConfigureAwait(false);
+        if (earlyReplay is not null)
+            return new(request.OperationId, earlyReplay.State == ModelProviderRemovalState.Completed ? "complete" : "pending");
+        if (await HasOperationIdCollisionAsync(request.OperationId, cancellationToken).ConfigureAwait(false))
+            throw new ModelProviderRemovalException("model_provider_draft_conflict", 409);
+
+        var precheckHead = await db.ModelProviderDrafts.AsNoTracking()
+            .SingleOrDefaultAsync(item =>
+                item.ProviderId == providerId &&
+                item.Scope == scope &&
+                item.ProjectId == projectId, cancellationToken)
+            .ConfigureAwait(false);
+        if (precheckHead is null || precheckHead.State == ModelProviderDraftState.Disabled)
+            throw new ModelProviderRemovalException("model_provider_draft_not_found", 404);
+        if (precheckHead.CurrentRevision != request.ExpectedRevision || precheckHead.CurrentRevision == long.MaxValue ||
+            await db.ModelProviderRemovals.AsNoTracking()
+                .AnyAsync(item => item.ProviderId == providerId, cancellationToken).ConfigureAwait(false))
+            throw new ModelProviderRemovalException("model_provider_draft_conflict", 409);
+
+        bool hasUnresolvedLegacy;
+        try
+        {
+            var checkClient = legacyCheckClient ?? new UnavailableModelProviderRemovalLegacyCheckClient();
+            hasUnresolvedLegacy = await checkClient.HasUnresolvedLegacyDisableClaimAsync(
+                scope, projectId, providerId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ModelProviderRemovalException)
+        {
+            var concurrentReplay = await ReadExactReplayAsync(
+                request.OperationId, publicFingerprint, scope, projectId, providerId, cancellationToken)
+                .ConfigureAwait(false);
+            if (concurrentReplay is not null)
+                return new(request.OperationId, concurrentReplay.State == ModelProviderRemovalState.Completed ? "complete" : "pending");
+            throw;
+        }
+        if (hasUnresolvedLegacy)
+        {
+            var concurrentReplay = await ReadExactReplayAsync(
+                request.OperationId, publicFingerprint, scope, projectId, providerId, cancellationToken)
+                .ConfigureAwait(false);
+            if (concurrentReplay is not null)
+                return new(request.OperationId, concurrentReplay.State == ModelProviderRemovalState.Completed ? "complete" : "pending");
+            throw new ModelProviderRemovalException("model_provider_draft_conflict", 409);
+        }
+
         for (var attempt = 0; attempt < MaximumAttempts; attempt++)
         {
             await using var transaction = await db.Database
@@ -55,14 +106,7 @@ internal sealed class ModelProviderRemovalService(ProjectsConfigDbContext db, Ti
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                     return new(request.OperationId, replay.State == ModelProviderRemovalState.Completed ? "complete" : "pending");
                 }
-                if (await db.ModelProviderDraftRevisions.AsNoTracking().AnyAsync(item =>
-                        item.OperationId == request.OperationId, cancellationToken).ConfigureAwait(false) ||
-                    await db.ModelProviderCredentialOperations.AsNoTracking().AnyAsync(item =>
-                        item.OperationId == request.OperationId, cancellationToken).ConfigureAwait(false) ||
-                    await db.ModelProviderCredentialPreflights.AsNoTracking().AnyAsync(item =>
-                        item.OperationId == request.OperationId, cancellationToken).ConfigureAwait(false) ||
-                    await db.ModelProviderHostRequests.AsNoTracking().AnyAsync(item =>
-                        item.OperationId == request.OperationId, cancellationToken).ConfigureAwait(false))
+                if (await HasOperationIdCollisionAsync(request.OperationId, cancellationToken).ConfigureAwait(false))
                     throw new ModelProviderRemovalException("model_provider_draft_conflict", 409);
 
                 PlatformRuntimeHeadRecord? platformHead = null;
@@ -634,6 +678,17 @@ internal async Task<ModelProviderCredentialCancelResponse> DrainCredentialClaimA
             item.ResourceId == resourceId &&
             item.Role == role &&
             item.State == ProjectAuthorityRecordState.Active, cancellationToken);
+
+    private async Task<bool> HasOperationIdCollisionAsync(
+        Guid operationId, CancellationToken cancellationToken) =>
+        await db.ModelProviderDraftRevisions.AsNoTracking().AnyAsync(item =>
+                item.OperationId == operationId, cancellationToken).ConfigureAwait(false) ||
+        await db.ModelProviderCredentialOperations.AsNoTracking().AnyAsync(item =>
+                item.OperationId == operationId, cancellationToken).ConfigureAwait(false) ||
+        await db.ModelProviderCredentialPreflights.AsNoTracking().AnyAsync(item =>
+                item.OperationId == operationId, cancellationToken).ConfigureAwait(false) ||
+        await db.ModelProviderHostRequests.AsNoTracking().AnyAsync(item =>
+                item.OperationId == operationId, cancellationToken).ConfigureAwait(false);
 
     private async Task<ModelProviderRemovalRecord?> ReadExactReplayAsync(
         Guid operationId,

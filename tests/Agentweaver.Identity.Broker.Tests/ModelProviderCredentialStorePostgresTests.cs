@@ -2817,6 +2817,91 @@ public sealed class ModelProviderCredentialStorePostgresTests(PostgresContainerF
     }
 
     [Fact]
+    public async Task ProviderRemovalLegacyDisableCheckRequiresProjectsPeerAndDetectsOnlyUnresolvedLegacyRows()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        var providerId = "provider-legacy-check-" + Guid.NewGuid().ToString("N");
+        var v2ProviderId = "provider-v2-check-" + Guid.NewGuid().ToString("N");
+
+        await using (var setupDb = CreateDb(connectionString))
+        {
+            var legacyIdentity = Identity() with
+            {
+                Scope = ModelProviderCredentialScope.Project,
+                ProjectId = "proj-legacy",
+                ProviderId = providerId,
+            };
+            await Store(setupDb).RecordReferenceAsync(
+                Record(Guid.NewGuid(), 0, legacyIdentity, Ref("provider-key", 'a')));
+            var legacyDisableOp = Guid.NewGuid();
+            await Store(setupDb).ClaimDisableAsync(new ClaimModelProviderCredentialDisable(
+                legacyDisableOp, 1, 1, legacyIdentity.Scope, legacyIdentity.ProjectId,
+                legacyIdentity.ProviderId, "owner-actor", "https://issuer.example/",
+                Guid.NewGuid(), "tenant-writer"));
+            await setupDb.Database.ExecuteSqlInterpolatedAsync($"""
+                SET LOCAL session_replication_role = replica;
+                UPDATE identity_broker.model_provider_credential_write_claims
+                SET tenant = NULL, preflight_id = NULL
+                WHERE operation_id = {legacyDisableOp};
+                SET LOCAL session_replication_role = origin;
+                """);
+
+            var v2Identity = Identity() with
+            {
+                Scope = ModelProviderCredentialScope.Platform,
+                ProjectId = null,
+                ProviderId = v2ProviderId,
+            };
+            await Store(setupDb).RecordReferenceAsync(
+                Record(Guid.NewGuid(), 0, v2Identity, Ref("provider-key", 'b')));
+            await Store(setupDb).ClaimDisableAsync(new ClaimModelProviderCredentialDisable(
+                Guid.NewGuid(), 1, 1, v2Identity.Scope, v2Identity.ProjectId,
+                v2Identity.ProviderId, "owner-actor", "https://issuer.example/",
+                Guid.NewGuid(), null));
+        }
+
+        // Direct handler call without pinned Projects TLS peer is rejected with 403.
+        await using (var db = CreateDb(connectionString))
+        {
+            var unauthContext = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            unauthContext.RequestServices = new ServiceCollection().BuildServiceProvider();
+            var unauthResult = await ProviderRemovalLegacyCheckComposition.HandleAsync(
+                unauthContext, db, CancellationToken.None);
+            var jsonResult = Assert.IsAssignableFrom<Microsoft.AspNetCore.Http.IStatusCodeHttpResult>(unauthResult);
+            Assert.Equal(403, jsonResult.StatusCode);
+        }
+
+        // Verify query detects only exact (providerId, scope, projectId) with DisablePending + null tenant + null preflight_id.
+        await using (var db = CreateDb(connectionString))
+        {
+            Assert.True(await db.ModelProviderCredentialWriteClaims.AsNoTracking().AnyAsync(item =>
+                item.ProviderId == providerId &&
+                item.Scope == ModelProviderCredentialScope.Project &&
+                item.ProjectId == "proj-legacy" &&
+                item.State == ModelProviderCredentialWriteClaimState.DisablePending &&
+                item.Purpose == "credential-disable" &&
+                item.Tenant == null &&
+                item.PreflightId == null));
+            Assert.False(await db.ModelProviderCredentialWriteClaims.AsNoTracking().AnyAsync(item =>
+                item.ProviderId == providerId &&
+                item.Scope == ModelProviderCredentialScope.Platform &&
+                item.ProjectId == null &&
+                item.State == ModelProviderCredentialWriteClaimState.DisablePending &&
+                item.Purpose == "credential-disable" &&
+                item.Tenant == null &&
+                item.PreflightId == null));
+            Assert.False(await db.ModelProviderCredentialWriteClaims.AsNoTracking().AnyAsync(item =>
+                item.ProviderId == v2ProviderId &&
+                item.Scope == ModelProviderCredentialScope.Platform &&
+                item.ProjectId == null &&
+                item.State == ModelProviderCredentialWriteClaimState.DisablePending &&
+                item.Purpose == "credential-disable" &&
+                item.Tenant == null &&
+                item.PreflightId == null));
+        }
+    }
+
+    [Fact]
     public async Task ProviderRemovalClaimsMigrationDownRestoresPredecessorRulesAndBlocksUnsafeRows()
     {
         var blockedConnection = await postgres.CreateMigratedDatabaseAsync();

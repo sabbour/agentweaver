@@ -115,6 +115,24 @@ public sealed record DrainModelProviderRemovalCredentialClaimRequest(
     string? PreflightMode,
     string RemovalTenantId);
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record LegacyDisableClaimCheckRequest(
+    ModelProviderBindingScope Scope,
+    string? ProjectId,
+    string ProviderId)
+{
+    [JsonIgnore]
+    public bool IsValid =>
+        Enum.IsDefined(Scope) &&
+        (Scope == ModelProviderBindingScope.Platform
+            ? ProjectId is null
+            : ProjectId is { Length: > 0 and <= 32 }) &&
+        ProviderId is { Length: > 0 and <= 128 };
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record LegacyDisableClaimCheckResponse(bool HasUnresolvedLegacyDisableClaim);
+
 public static class ModelProviderRemovalFingerprint
 {
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web);
