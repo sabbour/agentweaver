@@ -790,10 +790,7 @@ internal sealed class ProjectsRunSelectionClient(
         // A denied read blocks the dispatch. It is never treated as "no budgets".
         if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new CoordinationException("run_selection_permission_denied", StatusCodes.Status403Forbidden);
-        // A Projects owner without the spend budget route has no project budgets to enforce.
-        if (response.StatusCode == HttpStatusCode.NotFound)
-            return new(projectId, 1, 1, []);
-        // Budgets must be current, so a cacheable response is rejected like any other unexpected status.
+        // Budgets must be current, so 404, cacheable responses, and any other unexpected status are rejected.
         if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
             throw InvalidSelectionContract();
         try
