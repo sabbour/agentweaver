@@ -520,6 +520,12 @@ public sealed class CoordinatorRootAgentHostOwnerIntegrationTests(PostgresContai
                 body = selection.Authorization;
             else if (path.EndsWith("/runs/" + selection.Selection.RunId + "/selection", StringComparison.Ordinal))
                 body = selection.Selection.Snapshot;
+            else if (path.EndsWith("/runs/" + selection.Selection.RunId + "/spend-budgets", StringComparison.Ordinal))
+                body = new CurrentProjectSpendBudgets(
+                    selection.Selection.ProjectId,
+                    selection.Selection.ProjectConfigurationRevision,
+                    selection.Selection.PlatformRuntimeRevision,
+                    []);
             else
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
 
