@@ -134,12 +134,14 @@ const REQUIRED_AUTHORIZATION = [
 
 export const DEPLOY_KUSTOMIZE_USAGE = `Usage: npm run deploy:kustomize -- --image-manifest <file.json> [--registry <registry>] [model options] --execute
    or: npm run deploy:kustomize -- --image-tag sha-<git-commit> [--registry <registry>] [model options] --execute
+   or: npm run deploy:kustomize -- --image-tag sha-<git-commit> [model options] --egress-mode canonical
 
 Model options:
   --model-bindings <file.json>         Add the environment BYOK model bindings in this file.
   --remove-model-binding <reference>   Remove this live BYOK model binding. You can repeat it.
   --provider-host-request <file.json>  Enable the private provider host-request channel with these pins.
   --provider-rate-card <file.json>     Enable the private Projects-to-Events rate-card channel.
+  --egress-mode <mode>                 legacy (default) or canonical (plan-only render of rendered choices, no manifest or apply; --execute stops before writes).
 
 Audit option:
   --agenthost-egress-audit <mode>      off, allowed, or denied. Default allowed.
@@ -180,6 +182,8 @@ export function parseDeployKustomizeArgs(argv) {
   let resourceGroup;
   let agentHostEgressAudit = 'allowed';
   let hasAgentHostEgressAudit = false;
+  let egressMode = 'legacy';
+  let hasEgressMode = false;
   const removeModelBindings = [];
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -188,6 +192,14 @@ export function parseDeployKustomizeArgs(argv) {
       if (resourceGroup !== undefined) fail('--resource-group may be specified only once.');
       resourceGroup = argv[++index];
       if (!installTarget(resourceGroup)) fail('--resource-group must name a registered install target.');
+    }
+    else if (arg === '--egress-mode') {
+      if (hasEgressMode) fail('--egress-mode may be specified only once.');
+      hasEgressMode = true;
+      egressMode = argv[++index];
+      if (!['legacy', 'canonical'].includes(egressMode)) {
+        fail('--egress-mode must be legacy or canonical.');
+      }
     }
     else if (arg === '--agenthost-egress-audit') {
       if (hasAgentHostEgressAudit) fail('--agenthost-egress-audit may be specified only once.');
@@ -244,7 +256,12 @@ export function parseDeployKustomizeArgs(argv) {
   if (imageTag !== undefined && !IMAGE_TAG.test(imageTag ?? '')) {
     fail('--image-tag must be a normal sha-<40-character-commit> image tag.');
   }
-  if (!execute) fail('--execute is required to run migrations and apply workloads.');
+  if (!execute && egressMode !== 'canonical') {
+    fail('--execute is required to run migrations and apply workloads.');
+  }
+  if (egressMode === 'canonical' && removeModelBindings.length) {
+    fail('--remove-model-binding cannot be used with --egress-mode canonical.');
+  }
   const options = {
     ...(registry === DEFAULT_REGISTRY ? {} : { registry }),
     ...(modelBindings === undefined ? {} : { modelBindings }),
@@ -253,6 +270,7 @@ export function parseDeployKustomizeArgs(argv) {
     ...(removeModelBindings.length ? { removeModelBindings } : {}),
     ...(resourceGroup === undefined || resourceGroup === 'agentweaver' ? {} : { resourceGroup }),
     ...(hasAgentHostEgressAudit ? { agentHostEgressAudit } : {}),
+    ...(egressMode === 'canonical' ? { egressMode, execute } : {}),
   };
   return imageManifest === undefined
     ? { imageTag, ...options }
@@ -1702,13 +1720,13 @@ const COPILOT_MODEL_HOSTS = [
 ];
 const DNS_NAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
+const DEPLOY_TIME_MODEL_HOST_PREFIX = 'Environment__NetworkPolicy__Cilium__DeployTimeModelHosts__';
+
 /**
- * Allow AgentHost to reach exactly the HTTPS hosts of the BYOK model bindings in the rendered
- * AgentHost runtime map, and the GitHub Copilot hosts when the map has a HostedCopilot binding.
- * The checked-in policy allows only DNS, so this derives the hosts from
- * the same map that AgentHost reads and removes hosts when bindings are removed.
+ * Extracts, validates, deduplicates, and sorts the HTTPS model hosts from the rendered
+ * AgentHost runtime ConfigMap (`HostedCopilot` and `Byok` bindings).
  */
-export function stampAgentHostModelEgress(resources) {
+export function extractAgentHostModelHosts(resources) {
   const runtimeConfig = resources.find(resource =>
     resource.kind === 'ConfigMap' && resource.metadata?.name === AGENTHOST_RUNTIME_CONFIG);
   let bindings;
@@ -1739,6 +1757,17 @@ export function stampAgentHostModelEgress(resources) {
     }
     hosts.add(host);
   }
+  return [...hosts].sort();
+}
+
+/**
+ * Allow AgentHost to reach exactly the HTTPS hosts of the BYOK model bindings in the rendered
+ * AgentHost runtime map, and the GitHub Copilot hosts when the map has a HostedCopilot binding.
+ * The checked-in policy allows only DNS, so this derives the hosts from
+ * the same map that AgentHost reads and removes hosts when bindings are removed.
+ */
+export function stampAgentHostModelEgress(resources) {
+  const sortedHosts = extractAgentHostModelHosts(resources);
   const policies = resources.filter(resource =>
     resource.kind === 'CiliumNetworkPolicy' && resource.metadata?.name === AGENTHOST_MODEL_EGRESS_POLICY);
   const policy = policies[0];
@@ -1750,14 +1779,44 @@ export function stampAgentHostModelEgress(resources) {
     fail(`Kustomize must render the DNS-only CiliumNetworkPolicy/${AGENTHOST_MODEL_EGRESS_POLICY} ` +
       `for AgentHost in namespace ${NAMESPACE}.`);
   }
-  if (!hosts.size) return [];
-  const names = [...hosts].sort().map(matchName => ({ matchName }));
+  if (!sortedHosts.length) return [];
+  const names = sortedHosts.map(matchName => ({ matchName }));
   dnsRule.toPorts[0].rules = { dns: names };
   policy.spec.egress.push({
     toFQDNs: names.map(name => ({ ...name })),
     toPorts: [{ ports: [{ port: '443', protocol: 'TCP' }] }],
   });
-  return names.map(name => name.matchName);
+  return sortedHosts;
+}
+
+/**
+ * Prepares the canonical fresh-dev egress render: validates, deduplicates, and sorts model hosts
+ * from `ConfigMap/agenthost-runtime-v1`, writes them into `ConfigMap/environment-runtime-config`
+ * (or adds no keys when empty), omits `CiliumNetworkPolicy/agenthost-model-egress` from the
+ * returned resource list, and preserves the DNS-only `agenthost-platform-egress` seed.
+ */
+export function applyCanonicalEgressPlan(resources) {
+  const modelHosts = extractAgentHostModelHosts(resources);
+  const environmentConfigs = resources.filter(resource =>
+    resource.kind === 'ConfigMap' && resource.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
+  if (environmentConfigs.length !== 1 || !environmentConfigs[0].data ||
+      typeof environmentConfigs[0].data !== 'object' || Array.isArray(environmentConfigs[0].data)) {
+    fail(`Kustomize must render exactly one ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} with data.`);
+  }
+  const envData = environmentConfigs[0].data;
+  for (const key of Object.keys(envData)) {
+    if (key.startsWith(DEPLOY_TIME_MODEL_HOST_PREFIX)) delete envData[key];
+  }
+  modelHosts.forEach((host, index) => {
+    envData[`${DEPLOY_TIME_MODEL_HOST_PREFIX}${index}`] = host;
+  });
+  const filteredResources = resources.filter(resource =>
+    !(resource.kind === 'CiliumNetworkPolicy' && resource.metadata?.name === AGENTHOST_MODEL_EGRESS_POLICY));
+  return {
+    resources: filteredResources,
+    modelHosts,
+    seedPolicy: structuredClone(AGENTHOST_PLATFORM_EGRESS_SEED),
+  };
 }
 
 const AGENTHOST_PLATFORM_EGRESS_POLICY = 'agenthost-platform-egress';
@@ -2647,6 +2706,14 @@ export async function deployKustomize(options, overrides = {}) {
   if (!['off', 'allowed', 'denied'].includes(auditMode)) {
     fail('AgentHost egress audit must be off, allowed, or denied.');
   }
+  const egressMode = options.egressMode ?? 'legacy';
+  if (!['legacy', 'canonical'].includes(egressMode)) {
+    fail('--egress-mode must be legacy or canonical.');
+  }
+  if (egressMode === 'canonical' && options.execute !== false) {
+    fail('Canonical egress execution (--execute) is disabled until the guarded Projects-to-Environment ' +
+      'proof route and target prerequisites are ready; omit --execute to render the canonical plan only.');
+  }
   const selectedRegistry = options.registry ?? DEFAULT_REGISTRY;
   try {
     parseRegistryTarget(selectedRegistry);
@@ -2654,6 +2721,9 @@ export async function deployKustomize(options, overrides = {}) {
     fail('registry must be ghcr.io/sabbour or an Azure Container Registry login server.');
   }
   const removals = options.removeModelBindings ?? [];
+  if (egressMode === 'canonical' && removals.length) {
+    fail('--remove-model-binding cannot be used with --egress-mode canonical.');
+  }
   const modelBindings = options.modelBindings === undefined ? undefined
     : parseModelBindingsOverlay(readFileSync(path.resolve(root, options.modelBindings), 'utf8'));
   const providerHostRequest = options.providerHostRequest === undefined ? undefined
@@ -2663,6 +2733,41 @@ export async function deployKustomize(options, overrides = {}) {
   const requestedImages = options.imageManifest === undefined
     ? new Map(IMAGE_REPOSITORIES.map(repository => [repository, options.imageTag]))
     : parseImageManifest(readFileSync(path.resolve(root, options.imageManifest), 'utf8'));
+
+  if (egressMode === 'canonical') {
+    const pairs = targetValuePairs(root, options.resourceGroup ?? 'agentweaver');
+    const rendered = applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
+      { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
+    const resources = parseKustomizeResources(rendered).items;
+    if (modelBindings) {
+      const merged = applyModelBindingsOverlay(resources, modelBindings);
+      log(`Added environment model binding(s) ${merged.references.join(', ')} at revision ${merged.revision}.`);
+    }
+    if (providerHostRequest) {
+      applyProviderHostRequestOverlay(resources, providerHostRequest);
+      log('Enabled private provider host-request channel between Projects and Environment.');
+    }
+    if (providerRateCard) {
+      applyProviderRateCardOverlay(resources, providerRateCard);
+      log('Enabled private Projects-to-Events rate-card authentication and network wiring.');
+    }
+    stampEventsRuntimeConfigDigest(resources);
+    const canonical = applyCanonicalEgressPlan(resources);
+    log(canonical.modelHosts.length
+      ? `Prepared ${canonical.modelHosts.length} deploy-time model host(s) for Environment canonical egress ` +
+        `configuration (${canonical.modelHosts.join(', ')}); omitted CiliumNetworkPolicy/${AGENTHOST_MODEL_EGRESS_POLICY} ` +
+        `and kept DNS-only CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} seed.`
+      : `No HostedCopilot or BYOK model bindings; omitted CiliumNetworkPolicy/${AGENTHOST_MODEL_EGRESS_POLICY}, ` +
+        `added no DeployTimeModelHosts keys, and kept DNS-only CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} seed.`);
+    return {
+      egressMode: 'canonical',
+      executed: false,
+      namespace: NAMESPACE,
+      modelHosts: canonical.modelHosts,
+      resources: canonical.resources,
+      seedPolicy: canonical.seedPolicy,
+    };
+  }
   const digests = new Map();
   const registries = new Map();
   for (const [repository, reference] of requestedImages) {
