@@ -1272,6 +1272,13 @@ public sealed class P1PostgresInitializerTests
             Service = "environment",
             Schema = "environment",
             OwnerOnlyTables = [],
+            Tables =
+            [
+                new TablePlan("platform_policy_coordination", ["SELECT"], null, false, null)
+                {
+                    UpdateColumns = ["epoch_high_water_mark", "coordination_generation", "updated_at"],
+                },
+            ],
         };
         return services;
     }
