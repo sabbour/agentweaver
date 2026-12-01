@@ -1186,7 +1186,8 @@ else if (route.OperationId is
         {
             description +=
                 " Requires api.read, active membership, an unbound request, and current PlatformAdmin authority. " +
-                "Returns newest-first redacted governance decision records for one Platform resource stream. " +
+                "Returns newest-first redacted governance decision records for one Platform resource stream, " +
+                "optionally filtered by requestId and preparationId. " +
                 "pageSize defaults to 20 and ranges from 1 to 100; beforeSequence is a positive Int64 sequence " +
                 "cursor. Page reads validate integrity only within the returned page; they do not verify the full " +
                 "cross-page chain or a retained checkpoint. The response is no-store.";
@@ -1632,6 +1633,7 @@ else if (route.OperationId is
                 "resourceId" => new { type = "string", minLength = 1, maxLength = 256 },
                 "pageSize" => new { type = "integer", minimum = 1, maximum = 100, @default = 20 },
                 "beforeSequence" => new { type = "integer", format = "int64", minimum = 1 },
+                "requestId" or "preparationId" => Uuid(),
                 _ => new { type = "string", minLength = 1, maxLength = 256 },
             };
         if (operationId == "readCheckpointRecoveryEvents")

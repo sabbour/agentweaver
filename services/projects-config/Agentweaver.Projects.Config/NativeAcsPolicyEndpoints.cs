@@ -40,6 +40,16 @@ public sealed record NativeAcsPolicyWriteBody
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record NativeAcsProjectPolicyWriteBody
+{
+    public required long? ExpectedRevision { get; init; }
+    public required NativeAcsArtifact Artifact { get; init; }
+    public required string IdempotencyKey { get; init; }
+    public required string Reason { get; init; }
+    public required string CorrelationId { get; init; }
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record NativeAcsProjectPolicyBaselineApprovalBody
 {
     public required NativeAcsArtifact Artifact { get; init; }
@@ -140,8 +150,8 @@ public static class NativeAcsPolicyEndpoints
             context.Response.Headers.CacheControl = "no-store";
             try
             {
-                var (resourceType, resourceId, pageSize, beforeSequence) =
-                    ParseGovernanceDecisionHistoryQuery(context);
+                var (resourceType, resourceId, pageSize, beforeSequence, requestId, preparationId) =
+                    ParsePlatformGovernanceDecisionHistoryQuery(context);
                 var caller = await ResolveCallerAsync(context, authorizationOwner, cancellationToken)
                     .ConfigureAwait(false);
                 await projectsService.EnsurePlatformPolicyReaderAsync(caller, cancellationToken)
@@ -153,7 +163,9 @@ public static class NativeAcsPolicyEndpoints
                     resourceId,
                     pageSize,
                     beforeSequence,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    requestId,
+                    preparationId).ConfigureAwait(false);
                 await projectsService.EnsurePlatformPolicyReaderAsync(caller, cancellationToken)
                     .ConfigureAwait(false);
                 return Results.Ok(page);
@@ -529,7 +541,7 @@ public static class NativeAcsPolicyEndpoints
                     .ConfigureAwait(false);
                 if (requestJson.ValueKind != JsonValueKind.Object || HasAmbiguousProperties(requestJson))
                     return Results.BadRequest();
-                var request = requestJson.Deserialize<NativeAcsPolicyWriteBody>(ProjectValidationJsonOptions);
+                var request = requestJson.Deserialize<NativeAcsProjectPolicyWriteBody>(ProjectValidationJsonOptions);
                 if (request?.Artifact is null)
                     throw ProjectConfigException.Invalid(
                         "native_acs_policy_invalid",
@@ -543,13 +555,7 @@ public static class NativeAcsPolicyEndpoints
                     request.Artifact,
                     request.IdempotencyKey,
                     request.Reason,
-                    request.CorrelationId,
-                    request.ProviderHostRequest,
-                    request.PreparationId);
-                if (writeRequest.ProviderHostRequest is not null || writeRequest.PreparationId is not null)
-                    throw ProjectConfigException.Invalid(
-                        "native_acs_policy_invalid",
-                        "Provider host request binding and preparation selection are only supported for Platform Policy.");
+                    request.CorrelationId);
                 NativeAcsPolicyStore.ValidateFirstProjectWriteMetadata(writeRequest);
                 NativeAcsPolicyStore.ValidateFirstProjectWriteArtifactBoundsAndHash(writeRequest.Artifact);
 
@@ -962,6 +968,34 @@ public static class NativeAcsPolicyEndpoints
             .WithName("RevokeProjectNativeAcsPolicyBaselineApproval");
 
         return app;
+    }
+
+    private static (string ResourceType, string ResourceId, int PageSize, long? BeforeSequence, Guid? RequestId, Guid? PreparationId)
+        ParsePlatformGovernanceDecisionHistoryQuery(HttpContext context)
+    {
+        if (context.Request.Query.Keys.Any(key =>
+                key is not ("resourceType" or "resourceId" or "pageSize" or "beforeSequence" or "requestId" or "preparationId")) ||
+            context.Request.Query["resourceType"].Count != 1 ||
+            context.Request.Query["resourceId"].Count != 1 ||
+            context.Request.Query["pageSize"].Count > 1 ||
+            context.Request.Query["beforeSequence"].Count > 1 ||
+            context.Request.Query["requestId"].Count > 1 ||
+            context.Request.Query["preparationId"].Count > 1)
+            throw ProjectGovernanceDecisionStore.HistoryRequestInvalid();
+        EnsureNoReadBody(context, ProjectGovernanceDecisionStore.HistoryRequestInvalid);
+        var resourceType = ProjectGovernanceDecisionStore.ParseRequiredResourceFilter(
+            context.Request.Query["resourceType"][0], 64);
+        var resourceId = ProjectGovernanceDecisionStore.ParseRequiredResourceFilter(
+            context.Request.Query["resourceId"][0], 256);
+        var pageSize = ProjectGovernanceDecisionStore.ParseHistoryPageSize(
+            context.Request.Query.TryGetValue("pageSize", out var sizes) ? sizes[0] : null);
+        var beforeSequence = ProjectGovernanceDecisionStore.ParseBeforeSequence(
+            context.Request.Query.TryGetValue("beforeSequence", out var cursors) ? cursors[0] : null);
+        var requestId = ProjectGovernanceDecisionStore.ParseOptionalGuidFilter(
+            context.Request.Query.TryGetValue("requestId", out var requestIds) ? requestIds[0] : null);
+        var preparationId = ProjectGovernanceDecisionStore.ParseOptionalGuidFilter(
+            context.Request.Query.TryGetValue("preparationId", out var preparationIds) ? preparationIds[0] : null);
+        return (resourceType, resourceId, pageSize, beforeSequence, requestId, preparationId);
     }
 
     private static (string ResourceType, string ResourceId, int PageSize, long? BeforeSequence)

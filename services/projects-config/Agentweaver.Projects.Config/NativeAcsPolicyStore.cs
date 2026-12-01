@@ -2406,161 +2406,192 @@ internal sealed partial class NativeAcsPolicyStore(
         if (hexByRequestId.Count == 0)
             return results;
 
+        const string savepointName = "provider_approval_status_read";
+        var currentTransaction = db.Database.CurrentTransaction;
+        var connection = (NpgsqlConnection)db.Database.GetDbConnection();
+        var tx = currentTransaction?.GetDbTransaction() as NpgsqlTransaction;
+        var shouldClose = connection.State != ConnectionState.Open;
+        var savepointCreated = false;
+        if (shouldClose)
+            await db.Database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var connection = (NpgsqlConnection)db.Database.GetDbConnection();
-            var tx = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
-            var shouldClose = connection.State != ConnectionState.Open;
-            if (shouldClose)
-                await db.Database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            try
+            if (currentTransaction is not null)
             {
-                var latestByRequestId = new Dictionary<Guid, (string PolicyId, ProjectGovernanceDecisionInput? Decision, bool Corrupt)>();
-                await using (var cmd = new NpgsqlCommand(
-                    """
-                    SELECT resource_id,
-                           pg_catalog.convert_from(canonical_record, 'UTF8')::jsonb->'decision'->>'requestId' AS request_id,
-                           canonical_record
-                    FROM projects_config.project_governance_decisions
-                    WHERE scope_type = 'Platform'
-                      AND scope_id = 'default'
-                      AND resource_type = @resource_type
-                      AND (pg_catalog.convert_from(canonical_record, 'UTF8')::jsonb->'decision'->>'requestId') = ANY(@request_ids)
-                      AND (pg_catalog.convert_from(canonical_record, 'UTF8')::jsonb->'decision'->>'decisionType')
-                          IN (@preparation_type, @commit_type)
-                    ORDER BY sequence DESC
-                    """,
-                    connection,
-                    tx))
+                await currentTransaction.CreateSavepointAsync(savepointName, cancellationToken).ConfigureAwait(false);
+                savepointCreated = true;
+            }
+
+            var commitsByRequestId = new Dictionary<Guid, (string PolicyId, ProjectGovernanceDecisionInput? Decision, bool Corrupt)>();
+            var preparationsByRequestId = new Dictionary<Guid, (string PolicyId, ProjectGovernanceDecisionInput? Decision, bool Corrupt)>();
+            await using (var cmd = new NpgsqlCommand(
+                """
+                SELECT resource_id,
+                       pg_catalog.convert_from(canonical_record, 'UTF8')::jsonb->'decision'->>'requestId' AS request_id,
+                       canonical_record
+                FROM projects_config.project_governance_decisions
+                WHERE scope_type = 'Platform'
+                  AND scope_id = 'default'
+                  AND resource_type = @resource_type
+                  AND (pg_catalog.convert_from(canonical_record, 'UTF8')::jsonb->'decision'->>'requestId') = ANY(@request_ids)
+                  AND (pg_catalog.convert_from(canonical_record, 'UTF8')::jsonb->'decision'->>'decisionType')
+                      IN (@preparation_type, @commit_type)
+                ORDER BY sequence DESC
+                """,
+                connection,
+                tx))
+            {
+                cmd.Parameters.AddWithValue("resource_type", NpgsqlDbType.Text, PlatformPolicyPreparationResourceType);
+                cmd.Parameters.AddWithValue("request_ids", NpgsqlDbType.Array | NpgsqlDbType.Text, hexByRequestId.Keys.ToArray());
+                cmd.Parameters.AddWithValue("preparation_type", NpgsqlDbType.Text, PlatformPolicyPreparationDecisionType);
+                cmd.Parameters.AddWithValue("commit_type", NpgsqlDbType.Text, PlatformPolicyCommitDecisionType);
+
+                await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    cmd.Parameters.AddWithValue("resource_type", NpgsqlDbType.Text, PlatformPolicyPreparationResourceType);
-                    cmd.Parameters.AddWithValue("request_ids", NpgsqlDbType.Array | NpgsqlDbType.Text, hexByRequestId.Keys.ToArray());
-                    cmd.Parameters.AddWithValue("preparation_type", NpgsqlDbType.Text, PlatformPolicyPreparationDecisionType);
-                    cmd.Parameters.AddWithValue("commit_type", NpgsqlDbType.Text, PlatformPolicyCommitDecisionType);
-
-                    await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                    {
-                        var policyId = reader.GetString(0);
-                        var hexRequestId = reader.IsDBNull(1) ? null : reader.GetString(1);
-                        if (hexRequestId is null || !hexByRequestId.TryGetValue(hexRequestId, out var requestId))
-                            continue;
-                        if (latestByRequestId.ContainsKey(requestId))
-                            continue;
-
-                        var canonicalRecord = reader.GetFieldValue<byte[]>(2);
-                        if (!ProjectGovernanceDecisionCanonicalJson.TryDeserializeRecord(canonicalRecord, out var record) ||
-                            record is null ||
-                            !string.Equals(record.Decision.RequestId, hexRequestId, StringComparison.Ordinal))
-                        {
-                            latestByRequestId[requestId] = (policyId, null, true);
-                            continue;
-                        }
-
-                        latestByRequestId[requestId] = (policyId, record.Decision, false);
-                    }
-                }
-
-                if (latestByRequestId.Count == 0)
-                    return results;
-
-                var prepIdsToCheck = new HashSet<Guid>();
-                var revisionNumsToCheck = new HashSet<long>();
-                foreach (var (_, (policyId, decision, corrupt)) in latestByRequestId)
-                {
-                    if (corrupt || decision is null)
+                    var policyId = reader.GetString(0);
+                    var hexRequestId = reader.IsDBNull(1) ? null : reader.GetString(1);
+                    if (hexRequestId is null || !hexByRequestId.TryGetValue(hexRequestId, out var requestId))
                         continue;
-                    if (decision.DecisionType == PlatformPolicyCommitDecisionType)
+
+                    var canonicalRecord = reader.GetFieldValue<byte[]>(2);
+                    if (!ProjectGovernanceDecisionCanonicalJson.TryDeserializeRecord(canonicalRecord, out var record) ||
+                        record is null ||
+                        !string.Equals(record.Decision.RequestId, hexRequestId, StringComparison.Ordinal))
                     {
-                        if (decision.PolicyRevision is { } rev)
-                            revisionNumsToCheck.Add(rev);
+                        commitsByRequestId.TryAdd(requestId, (policyId, null, true));
+                        preparationsByRequestId.TryAdd(requestId, (policyId, null, true));
+                        continue;
                     }
-                    else if (decision.DecisionType == PlatformPolicyPreparationDecisionType &&
-                             Guid.TryParseExact(decision.OwnerReceiptId, "N", out var prepId))
+
+                    if (record.Decision.DecisionType == PlatformPolicyCommitDecisionType)
                     {
-                        prepIdsToCheck.Add(prepId);
+                        commitsByRequestId.TryAdd(requestId, (policyId, record.Decision, false));
+                    }
+                    else if (record.Decision.DecisionType == PlatformPolicyPreparationDecisionType)
+                    {
+                        preparationsByRequestId.TryAdd(requestId, (policyId, record.Decision, false));
                     }
                 }
+            }
 
-                var validPrepIds = prepIdsToCheck.Count == 0
-                    ? new Dictionary<Guid, string>()
-                    : (await db.NativeAcsPolicyPreparations.AsNoTracking()
-                        .Where(p =>
-                            p.ScopeType == NativeAcsPolicyScopeType.Platform &&
-                            p.ScopeId == ProjectAuthorizationOwner.PlatformResourceId &&
-                            prepIdsToCheck.Contains(p.PreparationId))
-                        .Select(p => new { p.PreparationId, p.PolicyId })
-                        .ToArrayAsync(cancellationToken)
-                        .ConfigureAwait(false))
-                        .ToDictionary(p => p.PreparationId, p => p.PolicyId);
+            if (commitsByRequestId.Count == 0 && preparationsByRequestId.Count == 0)
+            {
+                if (savepointCreated)
+                    await currentTransaction!.ReleaseSavepointAsync(savepointName, cancellationToken).ConfigureAwait(false);
+                return results;
+            }
 
-                var revNums = revisionNumsToCheck.ToArray();
-                var validRevisions = revNums.Length == 0
-                    ? new HashSet<(string PolicyId, long Revision, string Sha256)>()
-                    : (await db.NativeAcsPolicyRevisions.AsNoTracking()
-                        .Where(r =>
-                            r.ScopeType == NativeAcsPolicyScopeType.Platform &&
-                            r.ScopeId == ProjectAuthorizationOwner.PlatformResourceId &&
-                            revNums.Contains(r.Revision))
-                        .Select(r => new { r.PolicyId, r.Revision, r.ContentSha256 })
-                        .ToArrayAsync(cancellationToken)
-                        .ConfigureAwait(false))
-                        .Select(r => (r.PolicyId, r.Revision, r.ContentSha256))
-                        .ToHashSet();
-
-                foreach (var (requestId, (policyId, decision, corrupt)) in latestByRequestId)
+            var prepIdsToCheck = new HashSet<Guid>();
+            var revisionNumsToCheck = new HashSet<long>();
+            foreach (var (_, (_, decision, corrupt)) in commitsByRequestId)
+            {
+                if (!corrupt && decision?.PolicyRevision is { } rev)
+                    revisionNumsToCheck.Add(rev);
+            }
+            foreach (var (requestId, (_, decision, corrupt)) in preparationsByRequestId)
+            {
+                if (commitsByRequestId.ContainsKey(requestId))
+                    continue;
+                if (!corrupt &&
+                    decision is not null &&
+                    Guid.TryParseExact(decision.OwnerReceiptId, "N", out var prepId))
                 {
-                    if (corrupt || decision is null)
+                    prepIdsToCheck.Add(prepId);
+                }
+            }
+
+            var validPrepIds = prepIdsToCheck.Count == 0
+                ? new Dictionary<Guid, string>()
+                : (await db.NativeAcsPolicyPreparations.AsNoTracking()
+                    .Where(p =>
+                        p.ScopeType == NativeAcsPolicyScopeType.Platform &&
+                        p.ScopeId == ProjectAuthorizationOwner.PlatformResourceId &&
+                        prepIdsToCheck.Contains(p.PreparationId))
+                    .Select(p => new { p.PreparationId, p.PolicyId })
+                    .ToArrayAsync(cancellationToken)
+                    .ConfigureAwait(false))
+                    .ToDictionary(p => p.PreparationId, p => p.PolicyId);
+
+            var revNums = revisionNumsToCheck.ToArray();
+            var validRevisions = revNums.Length == 0
+                ? new HashSet<(string PolicyId, long Revision, string Sha256)>()
+                : (await db.NativeAcsPolicyRevisions.AsNoTracking()
+                    .Where(r =>
+                        r.ScopeType == NativeAcsPolicyScopeType.Platform &&
+                        r.ScopeId == ProjectAuthorizationOwner.PlatformResourceId &&
+                        revNums.Contains(r.Revision))
+                    .Select(r => new { r.PolicyId, r.Revision, r.ContentSha256 })
+                    .ToArrayAsync(cancellationToken)
+                    .ConfigureAwait(false))
+                    .Select(r => (r.PolicyId, r.Revision, r.ContentSha256))
+                    .ToHashSet();
+
+            foreach (var requestId in hexByRequestId.Values)
+            {
+                if (commitsByRequestId.TryGetValue(requestId, out var commitEntry))
+                {
+                    if (commitEntry.Corrupt || commitEntry.Decision is null)
                     {
                         results[requestId] = new ProviderHostRequestApprovalStatus("unavailable", null, null);
                         continue;
                     }
 
-                    Guid? parsedPrepId = Guid.TryParseExact(decision.OwnerReceiptId, "N", out var pid) ? pid : null;
-                    if (decision.DecisionType == PlatformPolicyCommitDecisionType)
+                    Guid? commitPrepId = Guid.TryParseExact(commitEntry.Decision.OwnerReceiptId, "N", out var pid) ? pid : null;
+                    if (commitEntry.Decision.ApprovalState == ProjectGovernanceApprovalState.Approved &&
+                        commitEntry.Decision.Outcome == ProjectGovernanceOutcome.Approve &&
+                        commitEntry.Decision.PolicyRevision is { } rev &&
+                        !string.IsNullOrWhiteSpace(commitEntry.Decision.PolicyArtifactSha256) &&
+                        validRevisions.Contains((commitEntry.PolicyId, rev, commitEntry.Decision.PolicyArtifactSha256)))
                     {
-                        if (decision.ApprovalState == ProjectGovernanceApprovalState.Approved &&
-                            decision.Outcome == ProjectGovernanceOutcome.Approve &&
-                            decision.PolicyRevision is { } rev &&
-                            !string.IsNullOrWhiteSpace(decision.PolicyArtifactSha256) &&
-                            validRevisions.Contains((policyId, rev, decision.PolicyArtifactSha256)))
-                        {
-                            results[requestId] = new ProviderHostRequestApprovalStatus("accepted", parsedPrepId, rev);
-                        }
-                        else
-                        {
-                            results[requestId] = new ProviderHostRequestApprovalStatus("unavailable", parsedPrepId, null);
-                        }
+                        results[requestId] = new ProviderHostRequestApprovalStatus("accepted", commitPrepId, rev);
                     }
-                    else if (decision.DecisionType == PlatformPolicyPreparationDecisionType)
+                    else
                     {
-                        if (decision.ApprovalState == ProjectGovernanceApprovalState.Pending &&
-                            parsedPrepId is { } prepId &&
-                            validPrepIds.TryGetValue(prepId, out var prepPolicyId) &&
-                            string.Equals(prepPolicyId, policyId, StringComparison.Ordinal))
-                        {
-                            results[requestId] = new ProviderHostRequestApprovalStatus("pending", prepId, null);
-                        }
-                        else
-                        {
-                            results[requestId] = new ProviderHostRequestApprovalStatus("unavailable", null, null);
-                        }
+                        results[requestId] = new ProviderHostRequestApprovalStatus("unavailable", commitPrepId, null);
                     }
+                    continue;
                 }
 
-                return results;
+                if (preparationsByRequestId.TryGetValue(requestId, out var prepEntry))
+                {
+                    if (prepEntry.Corrupt || prepEntry.Decision is null)
+                    {
+                        results[requestId] = new ProviderHostRequestApprovalStatus("unavailable", null, null);
+                        continue;
+                    }
+
+                    Guid? parsedPrepId = Guid.TryParseExact(prepEntry.Decision.OwnerReceiptId, "N", out var pid) ? pid : null;
+                    if (prepEntry.Decision.ApprovalState == ProjectGovernanceApprovalState.Pending &&
+                        parsedPrepId is { } prepId &&
+                        validPrepIds.TryGetValue(prepId, out var prepPolicyId) &&
+                        string.Equals(prepPolicyId, prepEntry.PolicyId, StringComparison.Ordinal))
+                    {
+                        results[requestId] = new ProviderHostRequestApprovalStatus("pending", prepId, null);
+                    }
+                    else
+                    {
+                        results[requestId] = new ProviderHostRequestApprovalStatus("unavailable", null, null);
+                    }
+                }
             }
-            finally
-            {
-                if (shouldClose)
-                    await db.Database.CloseConnectionAsync().ConfigureAwait(false);
-            }
+
+            if (savepointCreated)
+                await currentTransaction!.ReleaseSavepointAsync(savepointName, cancellationToken).ConfigureAwait(false);
+            return results;
         }
         catch (PostgresException)
         {
+            if (savepointCreated && connection.State == ConnectionState.Open)
+                await currentTransaction!.RollbackToSavepointAsync(savepointName, cancellationToken).ConfigureAwait(false);
             foreach (var requestId in hexByRequestId.Values)
                 results[requestId] = new ProviderHostRequestApprovalStatus("unavailable", null, null);
             return results;
+        }
+        finally
+        {
+            if (shouldClose)
+                await db.Database.CloseConnectionAsync().ConfigureAwait(false);
         }
     }
 }

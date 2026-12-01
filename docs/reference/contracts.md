@@ -633,9 +633,11 @@ redacted governance decision pages (`Cache-Control: no-store`) for one
 `(resourceType, resourceId)` stream.
 
 - **Query parameters:** `resourceType` (required, 1–64 chars), `resourceId`
-  (required, 1–256 chars), `pageSize` (optional, 1–100, default `20`), and
-  `beforeSequence` (optional, positive `Int64`). Unknown or repeated query keys
-  and GET request bodies return `400 governance_decision_history_request_invalid`.
+  (required, 1–256 chars), `pageSize` (optional, 1–100, default `20`),
+  `beforeSequence` (optional, positive `Int64`), and on Platform reads only,
+  `requestId` (optional UUID) and `preparationId` (optional UUID). Unknown or
+  repeated query keys and GET request bodies return
+  `400 governance_decision_history_request_invalid`.
 - **Authorization:** Platform reads require `api.read`, an unbound token, and
   current `PlatformAdmin` authority (`403` otherwise). Project reads require
   `api.read`, an unbound or exact `projectId`-bound token, and current

@@ -802,7 +802,99 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.False(approvalMap.ContainsKey(platformReqId));
             Assert.False(approvalMap.ContainsKey(failedReqId));
 
-            // When approval owner tables cannot be read, approval status degrades to "unavailable".
+            // A later Pending preparation B for the same requestId cannot hide earlier Accepted A or supply its evidence.
+            var laterPrepArtifact = ProviderApprovalFiniteNetworkArtifact("Allowlist", "api.openai.com");
+            var laterPrepReq = new NativeAcsPolicyWriteRequest(
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                "canonical",
+                ExpectedRevision: 2,
+                laterPrepArtifact,
+                "pub-prep-later-" + suffix,
+                "Later pending preparation for same request",
+                "pub-prep-later-corr-" + suffix,
+                projectBinding);
+            var laterPrepReceipt = await store.PrepareAsync(platformAdmin, laterPrepReq, CancellationToken.None);
+            Assert.Equal("pending", laterPrepReceipt.State);
+            Assert.NotEqual(prepReceipt.PreparationId, laterPrepReceipt.PreparationId);
+
+            var projReadWithLaterPrep = await draftService.ReadAsync(
+                projectOwner, ModelProviderBindingScope.Project, project.ProjectId,
+                projectDraft.Binding.ProviderId, CancellationToken.None);
+            Assert.Equal("accepted", projReadWithLaterPrep.Egress!.ApprovalStatus);
+            Assert.Null(projReadWithLaterPrep.Egress.PreparationId);
+            Assert.Null(projReadWithLaterPrep.Egress.PolicyRevision);
+
+            var approvalMapWithLaterPrep = await NativeAcsPolicyStore.ReadProviderHostRequestApprovalStatusesAsync(
+                db, [projectReqId], CancellationToken.None);
+            Assert.Equal("accepted", approvalMapWithLaterPrep[projectReqId].ApprovalStatus);
+            Assert.Equal(prepReceipt.PreparationId, approvalMapWithLaterPrep[projectReqId].PreparationId);
+            Assert.Equal(2, approvalMapWithLaterPrep[projectReqId].PolicyRevision);
+
+            // Exact authorized readback by requestId and selected preparationId on /api/policies/platform/decisions
+            // works independently of the summary, and denies non-admin callers.
+            using (var decisionHost = await StartNativeAcsPolicyEndpointHostAsync(isolated.DataSource, opaPath: null))
+            {
+                using var adminClient = CreatePlatformPolicyWriter(decisionHost, "pub-padmin-" + suffix, tenantId);
+                using var byRequestRes = await adminClient.GetAsync(
+                    $"/api/policies/platform/decisions?resourceType=platform_policy&resourceId=canonical&requestId={projectReqId:D}");
+                Assert.Equal(HttpStatusCode.OK, byRequestRes.StatusCode);
+                using var byRequestJson = JsonDocument.Parse(await byRequestRes.Content.ReadAsStringAsync());
+                var requestItems = byRequestJson.RootElement.GetProperty("items").EnumerateArray().ToArray();
+                Assert.Equal(3, requestItems.Length);
+                Assert.Contains(requestItems, i =>
+                    i.GetProperty("decision").GetProperty("decisionType").GetString() == "platform.policy.commit.v1" &&
+                    i.GetProperty("decision").GetProperty("ownerReceiptId").GetString() == prepReceipt.PreparationId.ToString("N") &&
+                    i.GetProperty("decision").GetProperty("policyRevision").GetInt64() == 2);
+                Assert.Contains(requestItems, i =>
+                    i.GetProperty("decision").GetProperty("decisionType").GetString() == "platform.policy.preparation.v1" &&
+                    i.GetProperty("decision").GetProperty("ownerReceiptId").GetString() == laterPrepReceipt.PreparationId.ToString("N"));
+
+                using var byPrepARes = await adminClient.GetAsync(
+                    $"/api/policies/platform/decisions?resourceType=platform_policy&resourceId=canonical&requestId={projectReqId:D}&preparationId={prepReceipt.PreparationId:D}");
+                Assert.Equal(HttpStatusCode.OK, byPrepARes.StatusCode);
+                using var byPrepAJson = JsonDocument.Parse(await byPrepARes.Content.ReadAsStringAsync());
+                var prepAItems = byPrepAJson.RootElement.GetProperty("items").EnumerateArray().ToArray();
+                Assert.Equal(2, prepAItems.Length);
+                Assert.All(prepAItems, i =>
+                    Assert.Equal(prepReceipt.PreparationId.ToString("N"), i.GetProperty("decision").GetProperty("ownerReceiptId").GetString()));
+                Assert.Contains(prepAItems, i =>
+                    i.GetProperty("decision").GetProperty("decisionType").GetString() == "platform.policy.commit.v1" &&
+                    i.GetProperty("decision").GetProperty("policyRevision").GetInt64() == 2);
+
+                using var byPrepBRes = await adminClient.GetAsync(
+                    $"/api/policies/platform/decisions?resourceType=platform_policy&resourceId=canonical&requestId={projectReqId:D}&preparationId={laterPrepReceipt.PreparationId:D}");
+                Assert.Equal(HttpStatusCode.OK, byPrepBRes.StatusCode);
+                using var byPrepBJson = JsonDocument.Parse(await byPrepBRes.Content.ReadAsStringAsync());
+                var prepBItems = byPrepBJson.RootElement.GetProperty("items").EnumerateArray().ToArray();
+                var prepBItem = Assert.Single(prepBItems);
+                Assert.Equal("platform.policy.preparation.v1", prepBItem.GetProperty("decision").GetProperty("decisionType").GetString());
+                Assert.Equal("pending", prepBItem.GetProperty("decision").GetProperty("approvalState").GetString());
+                Assert.Equal("pending", prepBItem.GetProperty("decision").GetProperty("outcome").GetString());
+
+                using var ownerClient = CreatePlatformPolicyWriter(decisionHost, "pub-powner-" + suffix, tenantId);
+                using var ownerDeniedRes = await ownerClient.GetAsync(
+                    $"/api/policies/platform/decisions?resourceType=platform_policy&resourceId=canonical&requestId={projectReqId:D}");
+                Assert.Equal(HttpStatusCode.Forbidden, ownerDeniedRes.StatusCode);
+            }
+
+            // Cross-project isolation: another project's owner cannot read this project's provider draft.
+            var otherProject = await new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System)
+                .CreateProjectAsync(tenantAdmin, "Other Project " + suffix, CancellationToken.None);
+            await SeedCallerAsync(
+                db, authorityStore, "pub-other-owner-" + suffix, tenantId,
+                ["api.read", "projects.admin"], ProjectAuthorityResourceType.Project,
+                otherProject.ProjectId, ProjectAuthorityRole.Owner);
+            var otherOwner = await ResolveCallerAsync(
+                db, "pub-other-owner-" + suffix, tenantId, ["api.read", "projects.admin"],
+                boundProjectId: otherProject.ProjectId);
+            var crossProjectDenied = await Assert.ThrowsAsync<ProjectConfigException>(() => draftService.ReadAsync(
+                otherOwner, ModelProviderBindingScope.Project, project.ProjectId,
+                projectDraft.Binding.ProviderId, CancellationToken.None));
+            Assert.Equal("forbidden", crossProjectDenied.Code);
+
+            // When approval owner tables cannot be read, approval status degrades to "unavailable"
+            // and the platform list transaction (which subsequently reads platform settings) is NOT aborted.
             await db.Database.ExecuteSqlRawAsync(
                 "DROP TABLE projects_config.project_governance_decisions CASCADE;");
             var unavailableRead = await draftService.ReadAsync(
@@ -811,10 +903,121 @@ public sealed partial class ProjectsConfigPostgresTests
             Assert.Equal("unavailable", unavailableRead.Egress!.ApprovalStatus);
             Assert.Null(unavailableRead.Egress.PreparationId);
             Assert.Null(unavailableRead.Egress.PolicyRevision);
+
+            var listPage = await draftService.ListPageAsync(
+                platformAdmin, ModelProviderBindingScope.Platform, null, 50, null, CancellationToken.None);
+            Assert.Equal("untouched", listPage.SwitchMode);
+            Assert.Equal(0, listPage.SettingsRevision);
+            var listedPlatformProvider = Assert.Single(listPage.Providers, p => p.Binding.ProviderId == platformDraft.Binding.ProviderId);
+            Assert.Equal("unavailable", listedPlatformProvider.Egress!.ApprovalStatus);
+            Assert.Null(listedPlatformProvider.Egress.PreparationId);
+            Assert.Null(listedPlatformProvider.Egress.PolicyRevision);
         }
         finally
         {
             await isolated.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ProjectPolicyPutRejectsPlatformOnlyFieldsIncludingExplicitNullAndPreservesProjectBehavior()
+    {
+        await using var db = CreateDbContext();
+        var authorityStore = new ProjectsConfigPrivilegedAuthorityStore(CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var tenantId = "proj-put-strict-tenant-" + suffix;
+        var tenantAdmin = await SeedCallerAsync(
+            db, authorityStore, "proj-put-strict-tadmin-" + suffix, tenantId,
+            ["api.read", "projects.admin"], ProjectAuthorityResourceType.Tenant,
+            tenantId, ProjectAuthorityRole.TenantAdmin);
+        var project = await new ProjectsConfigService(db, CreateProviderCatalog(), TimeProvider.System)
+            .CreateProjectAsync(tenantAdmin, "Strict Project Put " + suffix, CancellationToken.None);
+        var ownerSubject = "proj-put-strict-owner-" + suffix;
+        await SeedCallerAsync(
+            db, authorityStore, ownerSubject, tenantId,
+            ["api.read", "projects.admin"], ProjectAuthorityResourceType.Project,
+            project.ProjectId, ProjectAuthorityRole.Owner);
+
+        var projectArtifact = ProviderApprovalFiniteNetworkArtifact("Allowlist", "api.openai.com");
+        using var host = await StartNativeAcsPolicyEndpointHostAsync(fixture.DataSource, opaPath: null);
+        using var client = CreatePlatformPolicyWriter(host, ownerSubject, tenantId);
+
+        // Explicit null for providerHostRequest is rejected.
+        using (var nullHostReqRes = await client.PutAsJsonAsync($"/api/policies/projects/{project.ProjectId}", new
+        {
+            expectedRevision = (long?)null,
+            artifact = projectArtifact,
+            idempotencyKey = "proj-put-null-hr-" + suffix,
+            reason = "Null providerHostRequest",
+            correlationId = "proj-put-null-hr-corr-" + suffix,
+            providerHostRequest = (object?)null,
+        }))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, nullHostReqRes.StatusCode);
+        }
+
+        // Explicit null for preparationId is rejected.
+        using (var nullPrepRes = await client.PutAsJsonAsync($"/api/policies/projects/{project.ProjectId}", new
+        {
+            expectedRevision = (long?)null,
+            artifact = projectArtifact,
+            idempotencyKey = "proj-put-null-prep-" + suffix,
+            reason = "Null preparationId",
+            correlationId = "proj-put-null-prep-corr-" + suffix,
+            preparationId = (Guid?)null,
+        }))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, nullPrepRes.StatusCode);
+        }
+
+        // Non-null providerHostRequest is rejected.
+        using (var nonNullHostReqRes = await client.PutAsJsonAsync($"/api/policies/projects/{project.ProjectId}", new
+        {
+            expectedRevision = (long?)null,
+            artifact = projectArtifact,
+            idempotencyKey = "proj-put-nonnull-hr-" + suffix,
+            reason = "Non-null providerHostRequest",
+            correlationId = "proj-put-nonnull-hr-corr-" + suffix,
+            providerHostRequest = new
+            {
+                requestId = Guid.NewGuid(),
+                providerId = "byok-1",
+                providerRevision = 1L,
+                host = "api.openai.com",
+                port = 443,
+            },
+        }))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, nonNullHostReqRes.StatusCode);
+        }
+
+        // Non-null preparationId is rejected.
+        using (var nonNullPrepRes = await client.PutAsJsonAsync($"/api/policies/projects/{project.ProjectId}", new
+        {
+            expectedRevision = (long?)null,
+            artifact = projectArtifact,
+            idempotencyKey = "proj-put-nonnull-prep-" + suffix,
+            reason = "Non-null preparationId",
+            correlationId = "proj-put-nonnull-prep-corr-" + suffix,
+            preparationId = Guid.NewGuid(),
+        }))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, nonNullPrepRes.StatusCode);
+        }
+
+        // Valid Project-only payload preserves existing Project PUT behavior (reaches feature-disabled 503 after validation).
+        using (var validRes = await client.PutAsJsonAsync($"/api/policies/projects/{project.ProjectId}", new
+        {
+            expectedRevision = (long?)null,
+            artifact = projectArtifact,
+            idempotencyKey = "proj-put-valid-" + suffix,
+            reason = "Valid Project policy",
+            correlationId = "proj-put-valid-corr-" + suffix,
+        }))
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, validRes.StatusCode);
+            using var body = JsonDocument.Parse(await validRes.Content.ReadAsStringAsync());
+            Assert.Equal("native_acs_policy_writes_unavailable", body.RootElement.GetProperty("code").GetString());
         }
     }
 }

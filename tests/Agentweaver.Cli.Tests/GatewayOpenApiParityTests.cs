@@ -265,6 +265,11 @@ public sealed class GatewayOpenApiParityTests
         Assert.NotNull(destinationProps["preparationId"]);
         Assert.NotNull(destinationProps["policyRevision"]);
 
+        JsonObject listPlatformDecisions = FindOperation(discovered, "listPlatformGovernanceDecisions");
+        JsonArray decisionParams = Assert.IsType<JsonArray>(listPlatformDecisions["parameters"]);
+        Assert.Contains(decisionParams.OfType<JsonObject>(), p => p["name"]?.GetValue<string>() == "requestId");
+        Assert.Contains(decisionParams.OfType<JsonObject>(), p => p["name"]?.GetValue<string>() == "preparationId");
+
         JsonObject updateProjectConfig = FindOperation(discovered, "updateProjectConfiguration");
         Assert.Equal("#/components/schemas/UpdateProjectConfigurationRequest",
             updateProjectConfig["requestBody"]?["content"]?["application/json"]?["schema"]?["$ref"]?
