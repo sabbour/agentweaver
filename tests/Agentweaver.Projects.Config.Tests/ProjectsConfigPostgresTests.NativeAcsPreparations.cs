@@ -176,8 +176,15 @@ public sealed partial class ProjectsConfigPostgresTests
             CancellationToken.None);
 
         var stateBeforeStaleRetry = await CapturePlatformCanonicalStateAsync();
+        var replayed = await CreateNativeAcsStore().PrepareAsync(caller, staleRequest, CancellationToken.None);
+        Assert.Equal(staged.PreparationId, replayed.PreparationId);
+        Assert.True(replayed.Replayed);
+        Assert.Equal(stateBeforeStaleRetry, await CapturePlatformCanonicalStateAsync());
+
+        var staleNewRequest = PlatformPreparationRequest(
+            current, Artifact("stale preparation " + suffix), "acs-preparation-stale-new-" + suffix);
         var stale = await Assert.ThrowsAsync<ProjectConfigException>(() =>
-            CreateNativeAcsStore().PrepareAsync(caller, staleRequest, CancellationToken.None));
+            CreateNativeAcsStore().PrepareAsync(caller, staleNewRequest, CancellationToken.None));
         Assert.Equal("revision_conflict", stale.Code);
         Assert.Equal(stateBeforeStaleRetry, await CapturePlatformCanonicalStateAsync());
 

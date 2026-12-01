@@ -10,7 +10,7 @@ namespace Agentweaver.Projects.Config.Tests;
 
 public sealed partial class ProjectsConfigPostgresTests
 {
-    private static NativeAcsArtifact FiniteNetworkArtifact(
+    private static NativeAcsArtifact ProviderApprovalFiniteNetworkArtifact(
         string mode = "Allowlist",
         params string[] approvedHosts)
     {
@@ -96,7 +96,7 @@ public sealed partial class ProjectsConfigPostgresTests
         var store = CreateNativeAcsStore();
         var existingHead = await store.ReadAsync(
             NativeAcsPolicyScopeType.Platform, ProjectAuthorizationOwner.PlatformResourceId, CancellationToken.None);
-        var baselineArtifact = FiniteNetworkArtifact("Allowlist", "existing.example.com");
+        var baselineArtifact = ProviderApprovalFiniteNetworkArtifact("Allowlist", "existing.example.com");
         var baselineReceipt = await store.WriteAsync(
             admin,
             new NativeAcsPolicyWriteRequest(
@@ -119,7 +119,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Host = hostRequest.Host,
             Port = hostRequest.Port,
         };
-        var proposedArtifact = FiniteNetworkArtifact("Allowlist", "api.openai.com", "existing.example.com");
+        var proposedArtifact = ProviderApprovalFiniteNetworkArtifact("Allowlist", "api.openai.com", "existing.example.com");
         var idempotencyKey = "prep-hr-approve-" + suffix;
         var correlationId = "prep-hr-corr-" + suffix;
         var canonicalBefore = await CapturePlatformCanonicalStateAsync();
@@ -255,7 +255,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 ProjectAuthorizationOwner.PlatformResourceId,
                 existingHead?.PolicyId ?? "canonical",
                 existingHead?.Revision,
-                FiniteNetworkArtifact("Allowlist", "existing.example.com"),
+                ProviderApprovalFiniteNetworkArtifact("Allowlist", "existing.example.com"),
                 "prep-hr-deny-base-" + suffix,
                 "Seed baseline",
                 "prep-hr-deny-base-corr-" + suffix),
@@ -270,7 +270,7 @@ public sealed partial class ProjectsConfigPostgresTests
             Host = hostRequest.Host,
             Port = hostRequest.Port,
         };
-        var validArtifact = FiniteNetworkArtifact("Allowlist", "api.openai.com", "existing.example.com");
+        var validArtifact = ProviderApprovalFiniteNetworkArtifact("Allowlist", "api.openai.com", "existing.example.com");
 
         // 1. Non-admin project owner cannot prepare Platform Policy.
         var owner = await ResolveCallerAsync(
@@ -299,7 +299,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 ProjectAuthorizationOwner.PlatformResourceId,
                 baselineReceipt.PolicyId,
                 baselineReceipt.Revision,
-                FiniteNetworkArtifact("Allowlist", "api.openai.com"),
+                ProviderApprovalFiniteNetworkArtifact("Allowlist", "api.openai.com"),
                 "prep-hr-drop-" + suffix,
                 "Drop existing",
                 "prep-hr-drop-corr-" + suffix,
@@ -315,7 +315,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 ProjectAuthorizationOwner.PlatformResourceId,
                 baselineReceipt.PolicyId,
                 baselineReceipt.Revision,
-                FiniteNetworkArtifact("Allowlist", "api.openai.com", "existing.example.com", "extra.example.com"),
+                ProviderApprovalFiniteNetworkArtifact("Allowlist", "api.openai.com", "existing.example.com", "extra.example.com"),
                 "prep-hr-extra-" + suffix,
                 "Extra host",
                 "prep-hr-extra-corr-" + suffix,
@@ -331,7 +331,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 ProjectAuthorizationOwner.PlatformResourceId,
                 baselineReceipt.PolicyId,
                 baselineReceipt.Revision,
-                FiniteNetworkArtifact("PublicHttps", "api.openai.com", "existing.example.com"),
+                ProviderApprovalFiniteNetworkArtifact("PublicHttps", "api.openai.com", "existing.example.com"),
                 "prep-hr-mode-" + suffix,
                 "Mode change",
                 "prep-hr-mode-corr-" + suffix,
@@ -387,7 +387,8 @@ public sealed partial class ProjectsConfigPostgresTests
             CancellationToken.None));
         Assert.Equal("revision_conflict", staleHead.Code);
 
-        // 8. Valid preparation followed by provider revision advance makes replay stale.
+        // 8. Exact authorized replay returns the saved receipt even after provider revision and Policy head advance,
+        // while a changed digest, a stale new operation, and revoked authority are rejected.
         var preparedRequest = new NativeAcsPolicyWriteRequest(
             NativeAcsPolicyScopeType.Platform,
             ProjectAuthorizationOwner.PlatformResourceId,
@@ -418,18 +419,130 @@ public sealed partial class ProjectsConfigPostgresTests
                 "gpt-5"),
             CancellationToken.None);
 
-        var staleProviderRetry = await Assert.ThrowsAsync<ProjectConfigException>(() =>
-            store.FindPreparationReplayAsync(admin, preparedRequest, CancellationToken.None));
-        Assert.Equal("provider_host_request_stale", staleProviderRetry.Code);
+        var advancedHead = await store.WriteAsync(
+            admin,
+            new NativeAcsPolicyWriteRequest(
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                baselineReceipt.PolicyId,
+                baselineReceipt.Revision,
+                ProviderApprovalFiniteNetworkArtifact("Allowlist", "existing.example.com", "other.example.com"),
+                "prep-hr-advance-head-" + suffix,
+                "Advance Policy head",
+                "prep-hr-advance-head-corr-" + suffix),
+            CancellationToken.None);
 
-        // 9. Revoked admin authority is denied.
+        var exactReplayLookup = await store.FindPreparationReplayAsync(admin, preparedRequest, CancellationToken.None);
+        Assert.NotNull(exactReplayLookup);
+        Assert.Equal(prepared.PreparationId, exactReplayLookup!.PreparationId);
+        Assert.True(exactReplayLookup.Replayed);
+        Assert.Equal("pending", exactReplayLookup.State);
+
+        var exactReplayPrepare = await store.PrepareAsync(admin, preparedRequest, CancellationToken.None);
+        Assert.Equal(prepared.PreparationId, exactReplayPrepare.PreparationId);
+        Assert.True(exactReplayPrepare.Replayed);
+        Assert.Equal("pending", exactReplayPrepare.State);
+
+        var digestMismatch = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            store.FindPreparationReplayAsync(
+                admin,
+                preparedRequest with { Reason = "Changed reason" },
+                CancellationToken.None));
+        Assert.Equal("idempotency_conflict", digestMismatch.Code);
+
+        var staleHeadNewOp = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            store.PrepareAsync(
+                admin,
+                preparedRequest with { IdempotencyKey = "prep-hr-stale-new-head-" + suffix },
+                CancellationToken.None));
+        Assert.Equal("revision_conflict", staleHeadNewOp.Code);
+
+        var staleProviderNewOp = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            store.PrepareAsync(
+                admin,
+                new NativeAcsPolicyWriteRequest(
+                    NativeAcsPolicyScopeType.Platform,
+                    ProjectAuthorizationOwner.PlatformResourceId,
+                    advancedHead.PolicyId,
+                    advancedHead.Revision,
+                    ProviderApprovalFiniteNetworkArtifact("Allowlist", "api.openai.com", "existing.example.com", "other.example.com"),
+                    "prep-hr-stale-new-provider-" + suffix,
+                    "Stale provider on new op",
+                    "prep-hr-stale-new-provider-corr-" + suffix,
+                    validBinding),
+                CancellationToken.None));
+        Assert.Equal("provider_host_request_stale", staleProviderNewOp.Code);
+
+        // 9. Revoked admin authority is denied for both replay lookup and preparation.
         var grant = admin.Grants.Single(item =>
             item.ResourceType == ProjectAuthorityResourceType.Platform &&
             item.Role == ProjectAuthorityRole.PlatformAdmin);
         await authorityStore.RevokeRoleAssignmentAsync(
             grant.AssignmentId, grant.Revision, "fixture", CancellationToken.None);
+        var revokedReplay = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+            store.FindPreparationReplayAsync(admin, preparedRequest, CancellationToken.None));
+        Assert.Equal("forbidden", revokedReplay.Code);
         var revoked = await Assert.ThrowsAsync<ProjectConfigException>(() =>
             store.PrepareAsync(admin, preparedRequest, CancellationToken.None));
         Assert.Equal("forbidden", revoked.Code);
+    }
+
+    [Fact]
+    public async Task RequestBoundProviderApprovalRequiresExistingBaselineAndRejectsWithoutMutation()
+    {
+        var isolated = new ProjectsConfigPostgresFixture();
+        await isolated.InitializeAsync();
+        try
+        {
+            var test = new ProjectsConfigPostgresTests(isolated);
+            await using var db = test.CreateDbContext();
+            var authorityStore = new ProjectsConfigPrivilegedAuthorityStore(
+                test.CreateDbContextOptions(), TimeProvider.System);
+            var suffix = Guid.NewGuid().ToString("N");
+            var admin = await SeedCallerAsync(
+                db, authorityStore, "prep-hr-nohead-admin-" + suffix, "prep-hr-nohead-tenant-" + suffix,
+                ["api.read", "projects.admin"], ProjectAuthorityResourceType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId, ProjectAuthorityRole.PlatformAdmin);
+
+            var store = test.CreateNativeAcsStore();
+            Assert.Null(await store.ReadAsync(
+                NativeAcsPolicyScopeType.Platform, ProjectAuthorizationOwner.PlatformResourceId, CancellationToken.None));
+
+            var hostRequest = await SeedDeliveredProviderHostRequestAsync(db, authorityStore, suffix);
+            var binding = new NativeAcsPolicyProviderHostRequestBinding
+            {
+                RequestId = hostRequest.RequestId,
+                ProviderId = hostRequest.ProviderId,
+                ProviderRevision = hostRequest.ProviderRevision,
+                Host = hostRequest.Host,
+                Port = hostRequest.Port,
+            };
+            var request = new NativeAcsPolicyWriteRequest(
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                "canonical",
+                ExpectedRevision: null,
+                ProviderApprovalFiniteNetworkArtifact("PublicHttps", "api.openai.com"),
+                "prep-hr-nohead-" + suffix,
+                "Attempt PublicHttps without baseline",
+                "prep-hr-nohead-corr-" + suffix,
+                binding);
+
+            var rejected = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+                store.PrepareAsync(admin, request, CancellationToken.None));
+            Assert.Equal("provider_host_request_baseline_required", rejected.Code);
+
+            Assert.Null(await store.ReadAsync(
+                NativeAcsPolicyScopeType.Platform, ProjectAuthorizationOwner.PlatformResourceId, CancellationToken.None));
+            Assert.Null(await store.FindPreparationReplayAsync(admin, request, CancellationToken.None));
+
+            await using var verify = test.CreateDbContext();
+            Assert.Equal(0, await verify.NativeAcsPolicyPreparations.AsNoTracking().CountAsync());
+            Assert.Equal(0, await verify.GovernanceDecisions.AsNoTracking().CountAsync());
+        }
+        finally
+        {
+            await isolated.DisposeAsync();
+        }
     }
 }
