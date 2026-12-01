@@ -1661,6 +1661,14 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
                                 childDispatch.AssociationId);
                         response = response with { ChildCompletion = completion };
                     }
+                    if (pending.Request.Message.Metadata.RequireRootCompletionLedger)
+                    {
+                        var completion = response.RootCompletion
+                            ?? throw new RuntimeAuthorizationException(
+                                "runtime_root_turn_completion_unavailable");
+                        await _usageSource!.RecordRootTurnCompletionAsync(
+                            session, completion, turn.Token).ConfigureAwait(false);
+                    }
                     pending.Completion.TrySetResult(response);
                 }
                 catch (OperationCanceledException) when (turn.IsCancellationRequested)

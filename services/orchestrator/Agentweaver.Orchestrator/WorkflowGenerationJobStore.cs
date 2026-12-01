@@ -350,6 +350,7 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         // Only queued jobs transition here; an admitted request keeps its state for recovery.
+        bool transitioned;
         await using (var update = new NpgsqlCommand($"""
             UPDATE {_table}
             SET status = 'running', execution_phase = 'pre-send', updated_at = clock_timestamp()
@@ -358,7 +359,7 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         {
             update.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, projectId);
             update.Parameters.AddWithValue("job", NpgsqlDbType.Uuid, jobId);
-            await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            transitioned = await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
         }
         await using var command = new NpgsqlCommand($"""
             SELECT status, execution_phase, failure_code
@@ -373,7 +374,8 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         var status = reader.GetString(0);
         var phase = reader.GetString(1);
         var failureCode = reader.IsDBNull(2) ? null : reader.GetString(2);
-        return status == "running" && phase is "pre-send" or "send-admitted" ||
+        return status == "running" && (transitioned && phase == "pre-send" ||
+                phase == "send-admitted" && !transitioned) ||
             status == "failed" && phase == "send-admitted" &&
             failureCode is "workflow_generation_outcome_indeterminate"
                 or "work_plan_generation_outcome_indeterminate";

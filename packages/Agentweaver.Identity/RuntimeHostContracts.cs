@@ -753,7 +753,9 @@ public sealed record RuntimeA2AMetadata(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     bool ReadOnlyToolsOnly = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    bool DenyAllTools = false)
+    bool DenyAllTools = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    bool RequireRootCompletionLedger = false)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public RuntimeA2AChildDispatchBinding? ChildDispatch { get; init; }
@@ -783,6 +785,12 @@ public sealed record RuntimeA2AMessage(
 /// <summary>Envelope for submitting one A2A message to a runtime host.</summary>
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record RuntimeA2ASendRequest(RuntimeA2AMessage Message);
+
+/// <summary>Registers the exact completed root turn before AgentHost returns its success response.</summary>
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record RuntimeRootTurnCompletionRecordRequest(
+    RuntimeCredentialHttpRequest Authorization,
+    RuntimeRootTurnCompletionReceipt Completion);
 
 /// <summary>Runtime response containing the resulting A2A message content.</summary>
 public sealed record RuntimeA2AResponse(

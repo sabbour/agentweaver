@@ -20,25 +20,10 @@ internal sealed partial class WorkflowGenerationExecutor
     };
 
     private async Task ExecutePlanOwnedAsync(
-        WorkflowGenerationWork work, CancellationToken cancellationToken)
+        WorkflowGenerationWork work,
+        WorkPlanGenerationJob job,
+        CancellationToken cancellationToken)
     {
-        WorkPlanGenerationJob? job;
-        try
-        {
-            job = await jobs.TryBeginPlanExecutionAsync(
-                work.ProjectId, work.JobId, cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            InvalidateWorkCredentials(work);
-            throw;
-        }
-        if (job is null)
-        {
-            InvalidateWorkCredentials(work);
-            return;
-        }
-
         var completionVerified = false;
         var sendAdmitted = job.ExecutionPhase == "send-admitted";
         try
@@ -296,7 +281,8 @@ internal sealed partial class WorkflowGenerationExecutor
             RuntimeContractValidation.NativeSessionId(registration.Binding), "user",
             [new("text", job.Prompt)],
             new(proof, AddressedMessageDeliveryMode.Immediate,
-                ContinueAfterCallerDisconnect: true, ReadOnlyToolsOnly: true, DenyAllTools: true)));
+                ContinueAfterCallerDisconnect: true, ReadOnlyToolsOnly: true, DenyAllTools: true,
+                RequireRootCompletionLedger: true)));
     }
 
     internal static WorkPlan ParseAndValidatePlan(

@@ -375,7 +375,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
     }
 
     [Fact]
-    public async Task CompletionWriteFailureReconcilesTheSameNativeRequest()
+    public async Task CompletionWriteFailureStaysIndeterminateWithoutASecondSend()
     {
         await SetFailureTriggerAsync(
             "maf_runtime_evidence_receipts", "INSERT",
@@ -390,11 +390,88 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
 
         await ClearFailureTriggerAsync("maf_runtime_evidence_receipts");
         Assert.Equal(jobId, await SubmitAndExecuteAsync("completion-write"));
+        var stillUncertain = await _jobs.ReadAsync(Project, jobId, CancellationToken.None);
+        Assert.Equal("failed", stillUncertain!.Status);
+        Assert.Equal("workflow_generation_outcome_indeterminate", stillUncertain.FailureCode);
+        Assert.Single(_host.Requests);
+        Assert.Equal(uncertain.NativeRequestId, Assert.Single(_host.Requests));
+        Assert.Equal(1, _host.NativeTurns);
+    }
+
+    [Fact]
+    public async Task HandoffAfterCommitRecoversLostHostResponseWithoutASecondSend()
+    {
+        _host.OnCompletionHandoffAsync = async (completion, token) =>
+        {
+            var source = new RuntimeSdkSourceReceipt(
+                completion.Registration.RuntimeInstanceId,
+                completion.Registration.Revision,
+                completion.ObserveGrant.GrantId,
+                completion.Source,
+                RuntimeUsageSourceReceiptContract.HashSource(
+                    completion.Registration, completion.Source),
+                DateTimeOffset.UtcNow);
+            await using var connection = await fixture.DataSource.OpenConnectionAsync(token);
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await new RuntimeUsageSourceStore(
+                fixture.DataSource, _options, TimeProvider.System)
+                .RecordGenerationRootTurnCompletionWithinTransactionAsync(
+                    connection, transaction, completion.Registration, source, completion,
+                    DateTimeOffset.UtcNow, token);
+            await transaction.CommitAsync(token);
+        };
+        _host.LoseResponse = true;
+        _host.ReleaseTurn.TrySetResult();
+
+        var jobId = await SubmitAndExecuteAsync("handoff-lost-response");
+        var uncertain = await _jobs.ReadAsync(Project, jobId, CancellationToken.None);
+        Assert.Equal("send-admitted", uncertain!.ExecutionPhase);
+        Assert.Equal("workflow_generation_outcome_indeterminate", uncertain.FailureCode);
+        _host.LoseResponse = false;
+
+        Assert.Equal(jobId, await SubmitAndExecuteAsync("handoff-lost-response"));
         var completed = await _jobs.ReadAsync(Project, jobId, CancellationToken.None);
         Assert.Equal("completed", completed!.Status);
         Assert.Null(completed.FailureCode);
-        Assert.Equal(2, _host.Requests.Count);
-        Assert.All(_host.Requests, requestId => Assert.Equal(uncertain.NativeRequestId, requestId));
+        Assert.Single(_host.Requests);
+        Assert.Equal(1, _host.NativeTurns);
+    }
+
+    [Fact]
+    public async Task HandoffRejectsWrongJobBindingAndDoesNotPublishOrResend()
+    {
+        _host.OnCompletionHandoffAsync = async (completion, token) =>
+        {
+            var source = new RuntimeSdkSourceReceipt(
+                completion.Registration.RuntimeInstanceId,
+                completion.Registration.Revision,
+                completion.ObserveGrant.GrantId,
+                completion.Source,
+                RuntimeUsageSourceReceiptContract.HashSource(
+                    completion.Registration, completion.Source),
+                DateTimeOffset.UtcNow);
+            await using var connection = await fixture.DataSource.OpenConnectionAsync(token);
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await new RuntimeUsageSourceStore(
+                fixture.DataSource, _options, TimeProvider.System)
+                .RecordGenerationRootTurnCompletionWithinTransactionAsync(
+                    connection,
+                    transaction,
+                    completion.Registration,
+                    source,
+                    completion with { PromptHash = new string('f', 64) },
+                    DateTimeOffset.UtcNow,
+                    token);
+            await transaction.CommitAsync(token);
+        };
+
+        var jobId = await SubmitAndExecuteAsync("handoff-wrong-binding");
+        var failed = await _jobs.ReadAsync(Project, jobId, CancellationToken.None);
+        Assert.Equal("failed", failed!.Status);
+        Assert.Equal("send-admitted", failed.ExecutionPhase);
+        Assert.Equal("workflow_generation_outcome_indeterminate", failed.FailureCode);
+        Assert.Null(failed.Result);
+        Assert.Single(_host.Requests);
         Assert.Equal(1, _host.NativeTurns);
     }
 
@@ -508,7 +585,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
     }
 
     [Fact]
-    public async Task CancelledJobDefersCleanupUntilItsStoredCompletionIsVerified()
+    public async Task CancelledJobReconcilesStoredCompletionWithoutWaitingForTheWorker()
     {
         await SetFailureTriggerAsync("workflow_generation_jobs", "UPDATE", "NEW.status = 'completed'");
         var jobId = await SubmitAndExecuteAsync("cancel-with-proof");
@@ -577,13 +654,14 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
                         actor, _actor, Project, Run, token);
                 },
                 deadline.Token);
-            await cleanup.ContinueAsync(cleanupWork, deadline.Token);
-            Assert.Equal(0, environmentCalls);
+            await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+                () => cleanup.ContinueAsync(cleanupWork, deadline.Token));
+            Assert.Equal(1, environmentCalls);
             Assert.Equal("cleanup_pending",
                 (await startStore.FindCleanupIntentAsync(Tenant, Project, Run, deadline.Token))!.State);
             var pendingJob = await _jobs.ReadAsync(Project, jobId, deadline.Token);
             Assert.Equal("cancelled", pendingJob!.Status);
-            Assert.Equal("send-admitted", pendingJob.ExecutionPhase);
+            Assert.Equal("quiesced", pendingJob.ExecutionPhase);
             _materials.Release.TrySetResult();
             await execution.WaitAsync(deadline.Token);
             var quiesced = await _jobs.ReadAsync(Project, jobId, deadline.Token);
@@ -592,7 +670,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
             // No placement link ties the intent to this fixture registration, so revoke it before retrying cleanup.
             await _registrationOwner.RevokeAfterPlacementReleaseAsync(_registration, deadline.Token);
             await cleanup.ContinueAsync(cleanupWork, deadline.Token);
-            Assert.Equal(1, environmentCalls);
+            Assert.Equal(2, environmentCalls);
             Assert.Equal("cleanup_complete",
                 (await startStore.FindCleanupIntentAsync(Tenant, Project, Run, deadline.Token))!.State);
             Assert.Single(_host.Requests);
@@ -736,7 +814,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
             await hostEntered.Task.WaitAsync(deadline.Token);
             await callbackRecorded.Task.WaitAsync(deadline.Token);
 
-            // Cancel and attempt cleanup concurrently while the worker still holds the job lock.
+            // Cancel and attempt cleanup while the Host wait is in progress.
             var cancellation = CancellationSelection();
             var cancelProjects = new ProjectsRunSelectionClient(
                 Client(new ProjectsHandler(cancellation)), _options,
@@ -775,22 +853,24 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
                     new HostClientFactory(pendingHandler));
                 var cleanupWork = new RuntimeRunStartCleanupWork(Project, Run, Tenant, _actor, actor);
 
-                // Concurrent cleanup while the worker holds the job lock returns without deadlocking or releasing Environment.
-                await pendingCleanup.ContinueAsync(cleanupWork, deadline.Token);
-                Assert.Equal(0, environmentCalls);
+                // Durable no-send proof lets cleanup reconcile without waiting for the worker lock.
+                await Assert.ThrowsAnyAsync<Exception>(
+                    () => pendingCleanup.ContinueAsync(cleanupWork, deadline.Token));
+                Assert.Equal(1, environmentCalls);
                 Assert.Equal("cleanup_pending",
                     (await startStore.FindCleanupIntentAsync(Tenant, Project, Run, deadline.Token))!.State);
                 var lockedJob = await _jobs.ReadAsync(Project, jobId, deadline.Token);
                 Assert.Equal("cancelled", lockedJob!.Status);
-                Assert.Equal("send-admitted", lockedJob.ExecutionPhase);
+                Assert.Equal("quiesced", lockedJob.ExecutionPhase);
 
-                // Unblock the worker so it releases the job lock, then verify cleanup settles the job and waits on Environment.
+                // Unblock the worker, then verify cleanup remains retryable after the Environment error.
                 releaseHost.TrySetResult();
                 await execution.WaitAsync(deadline.Token);
                 await _registrationOwner.RevokeAfterPlacementReleaseAsync(zeroRegistration, deadline.Token);
                 await _registrationOwner.RevokeAfterPlacementReleaseAsync(_registration, deadline.Token);
-                await Assert.ThrowsAnyAsync<Exception>(() => pendingCleanup.ContinueAsync(cleanupWork, deadline.Token));
-                Assert.Equal(1, environmentCalls);
+                await Assert.ThrowsAnyAsync<Exception>(
+                    () => pendingCleanup.ContinueAsync(cleanupWork, deadline.Token));
+                Assert.Equal(2, environmentCalls);
                 Assert.Equal("cleanup_pending",
                     (await startStore.FindCleanupIntentAsync(Tenant, Project, Run, deadline.Token))!.State);
                 var quiesced = await _jobs.ReadAsync(Project, jobId, deadline.Token);
@@ -956,7 +1036,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
     }
 
     [Fact]
-    public async Task CancelEndpointAndDispatcherReplayAfterJobLockReleaseCompletesCleanupOnce()
+    public async Task CancelEndpointAndDispatcherReplayCompleteCleanupOnceWithoutAWorkerHostLock()
     {
         var environmentId = RuntimeRunStartKeys.EnvironmentId(
             Tenant, Project, Run, Root, _registration.Binding.AcceptedSelectionHash);
@@ -1106,6 +1186,9 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
             builder.Services.AddSingleton(runReadStore);
             builder.Services.AddSingleton(actionGrants);
             builder.Services.AddSingleton(_registrationOwner);
+            builder.Services.AddSingleton(_jobs);
+            builder.Services.AddSingleton(new BacklogOwnerStore(
+                fixture.DataSource, _schema));
             builder.Services.AddSingleton(sourceControlStore);
             builder.Services.AddSingleton(usageSourceStore);
             builder.Services.AddSingleton(TimeProvider.System);
@@ -1140,7 +1223,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
                 return (await response.Content.ReadFromJsonAsync<OwnerRunStatus>(JsonOptions))!;
             }
 
-            // Run-bound reader cannot cancel; unbound admin cancels and enqueues cleanup while the worker holds the job lock.
+            // Run-bound reader cannot cancel; unbound admin cancels while the worker waits on Host.
             using var deniedCancel = await PostCancelAsync("reader-token");
             Assert.Equal(HttpStatusCode.Forbidden, deniedCancel.StatusCode);
 
@@ -1155,27 +1238,27 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
             Assert.True(await workReader.MoveNextAsync());
             var firstWork = Assert.IsType<RuntimeRunStartCleanupWork>(workReader.Current);
             await cleanupContinuation.ContinueAsync(firstWork, deadline.Token);
-            Assert.Equal(0, environmentCalls);
+            Assert.Equal(1, environmentCalls);
             Assert.Equal(0, workQueue.PendingCount);
 
-            // Status read while locked reports pending cleanup (1 owned intent + 1 unresolved job) and enqueues nothing.
+            // Durable no-send proof allows cleanup to finish without the old worker lock.
             var lockedStatus = await GetRunStatusAsync();
             Assert.Equal("cancelled", lockedStatus.ExecutionState);
-            Assert.Equal("pending", lockedStatus.RuntimeCleanup?.State);
-            Assert.Equal(2, lockedStatus.RuntimeCleanup?.Total);
-            Assert.Equal(2, lockedStatus.RuntimeCleanup?.Pending);
-            Assert.Equal(0, lockedStatus.RuntimeCleanup?.Complete);
+            Assert.Equal("complete", lockedStatus.RuntimeCleanup?.State);
+            Assert.Equal(1, lockedStatus.RuntimeCleanup?.Total);
+            Assert.Equal(0, lockedStatus.RuntimeCleanup?.Pending);
+            Assert.Equal(1, lockedStatus.RuntimeCleanup?.Complete);
             Assert.Equal(0, workQueue.PendingCount);
 
-            // Release the worker job lock; status read still enqueues nothing and cleanup stays pending.
+            // Releasing the worker does not repeat the completed cleanup.
             releaseHost.TrySetResult();
             await execution.WaitAsync(deadline.Token);
 
             var unlockedStatus = await GetRunStatusAsync();
-            Assert.Equal("pending", unlockedStatus.RuntimeCleanup?.State);
-            Assert.Equal(2, unlockedStatus.RuntimeCleanup?.Total);
-            Assert.Equal(2, unlockedStatus.RuntimeCleanup?.Pending);
-            Assert.Equal(0, unlockedStatus.RuntimeCleanup?.Complete);
+            Assert.Equal("complete", unlockedStatus.RuntimeCleanup?.State);
+            Assert.Equal(1, unlockedStatus.RuntimeCleanup?.Total);
+            Assert.Equal(0, unlockedStatus.RuntimeCleanup?.Pending);
+            Assert.Equal(1, unlockedStatus.RuntimeCleanup?.Complete);
             Assert.Equal(lockedStatus.ExecutionFence, unlockedStatus.ExecutionFence);
             Assert.Equal(lockedStatus.StateVersion, unlockedStatus.StateVersion);
             Assert.Equal(0, workQueue.PendingCount);
@@ -1400,6 +1483,8 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         builder.Services.AddSingleton(_sessions);
         builder.Services.AddSingleton(_decisions);
         builder.Services.AddSingleton(_registrationOwner);
+        builder.Services.AddSingleton(new BacklogOwnerStore(
+            fixture.DataSource, _schema));
         builder.Services.AddSingleton(jobs);
         builder.Services.AddSingleton(queue);
         builder.Services.AddSingleton(timeProvider ?? TimeProvider.System);
@@ -1630,6 +1715,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         public TaskCompletionSource TurnAdmitted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseTurn { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Func<RuntimeA2ASendRequest, RuntimeGrantReceipt, CancellationToken, Task<HttpResponseMessage?>>? OnSendAsync { get; set; }
+        public Func<RuntimeRootTurnCompletionReceipt, CancellationToken, Task>? OnCompletionHandoffAsync { get; set; }
         public RuntimeRegistration? ZeroCreditRegistration { get; set; }
         public string Output { get; set; } = JsonSerializer.Serialize(
             WorkflowTestData.Definition(
@@ -1682,6 +1768,8 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
                     "message", Guid.NewGuid(), RuntimeContractValidation.NativeSessionId(registration.Binding),
                     "agent", [new("text", Output)]) { RootCompletion = completion };
                 _responses.Add(requestId, result);
+                if (OnCompletionHandoffAsync is not null)
+                    await OnCompletionHandoffAsync(result.RootCompletion!, token);
             }
             if (LoseResponse)
             {

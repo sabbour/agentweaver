@@ -347,7 +347,10 @@ The case requires one unbound `projects.admin` sign-in and one
 the disposable project's owner identity, generates and confirms casting and
 the workflow, captures one task, and derives the WorkPlan ID from the exact
 saved model reply. It polls the exact persisted result. A pending read returns
-HTTP 404. The runner reads the saved assistant reply before parsing the plan.
+HTTP 404. AgentHost writes the root completion to the authenticated Orchestrator
+ledger before it returns success. Recovery reads the original receipt and
+Events material without sending the model request again. The runner reads the
+saved assistant reply before parsing the plan.
 It rejects unknown, fixed, platform, build-test, command, tool, or write steps.
 
 The runner proposes the exact generated plan and confirms that same plan. It

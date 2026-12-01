@@ -149,6 +149,22 @@ public sealed class WorkflowGenerationJobStorePostgresTests(CoordinationPostgres
         Assert.Equal(winner, Assert.Single(await ReadPersistedJobIdsAsync("same-key")));
     }
 
+    [Fact]
+    public async Task OnlyThePreSendTransitionWinnerCanExecuteTheHostSend()
+    {
+        var job = (await _store.CreateOrGetAsync(
+            Create("single-pre-send-winner"), CancellationToken.None)).Job;
+
+        Assert.NotNull(await _store.TryBeginExecutionAsync(
+            ProjectId, job.JobId, CancellationToken.None));
+        Assert.Null(await _store.TryBeginExecutionAsync(
+            ProjectId, job.JobId, CancellationToken.None));
+        Assert.True(await _store.MarkSendAdmittedAsync(
+            ProjectId, job.JobId, CancellationToken.None));
+        Assert.NotNull(await _store.TryBeginExecutionAsync(
+            ProjectId, job.JobId, CancellationToken.None));
+    }
+
     private static WorkflowGenerationJobCreate WithFreshCandidateIds(WorkflowGenerationJobCreate create) =>
         create with { JobId = Guid.NewGuid(), NativeRequestId = Guid.NewGuid() };
 

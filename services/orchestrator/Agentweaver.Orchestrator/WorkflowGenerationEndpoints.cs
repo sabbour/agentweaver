@@ -542,40 +542,52 @@ internal sealed partial class WorkflowGenerationExecutor(
         MaxDepth = 32
     };
 
-    internal Task ExecuteAsync(WorkflowGenerationWork work, CancellationToken cancellationToken) =>
-        jobs.WithExecutionLockAsync(
+    internal async Task ExecuteAsync(
+        WorkflowGenerationWork work, CancellationToken cancellationToken)
+    {
+        string? kind = null;
+        WorkflowGenerationJob? workflowJob = null;
+        WorkPlanGenerationJob? planJob = null;
+        await jobs.WithExecutionLockAsync(
             work.ProjectId,
             work.JobId,
             async token =>
             {
-                var kind = await jobs.ReadJobKindAsync(work.ProjectId, work.JobId, token)
+                kind = await jobs.ReadJobKindAsync(work.ProjectId, work.JobId, token)
                     .ConfigureAwait(false);
                 if (kind == "work-plan")
-                    await ExecutePlanOwnedAsync(work, token).ConfigureAwait(false);
+                    planJob = await jobs.TryBeginPlanExecutionAsync(
+                        work.ProjectId, work.JobId, token).ConfigureAwait(false);
                 else
-                    await ExecuteOwnedAsync(work, token).ConfigureAwait(false);
+                    workflowJob = await jobs.TryBeginExecutionAsync(
+                        work.ProjectId, work.JobId, token).ConfigureAwait(false);
             },
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        if (kind == "work-plan")
+        {
+            if (planJob is null)
+            {
+                InvalidateWorkCredentials(work);
+                return;
+            }
+            await ExecutePlanOwnedAsync(work, planJob, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            if (workflowJob is null)
+            {
+                InvalidateWorkCredentials(work);
+                return;
+            }
+            await ExecuteOwnedAsync(work, workflowJob, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
-    private async Task ExecuteOwnedAsync(WorkflowGenerationWork work, CancellationToken cancellationToken)
+    private async Task ExecuteOwnedAsync(
+        WorkflowGenerationWork work,
+        WorkflowGenerationJob job,
+        CancellationToken cancellationToken)
     {
-        WorkflowGenerationJob? job;
-        try
-        {
-            job = await jobs.TryBeginExecutionAsync(
-                work.ProjectId, work.JobId, cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            InvalidateWorkCredentials(work);
-            throw;
-        }
-        if (job is null)
-        {
-            InvalidateWorkCredentials(work);
-            return;
-        }
-
         var completionVerified = false;
         var sendAdmitted = job.ExecutionPhase == "send-admitted";
         try
@@ -615,10 +627,7 @@ internal sealed partial class WorkflowGenerationExecutor(
             }
             else
             {
-                // Retry a possible send only from its recorded indeterminate state, with the same native request ID.
-                if (job.ExecutionPhase == "send-admitted" &&
-                    (job.Status != "failed" ||
-                     job.FailureCode != "workflow_generation_outcome_indeterminate"))
+                if (job.ExecutionPhase == "send-admitted")
                     throw new CoordinationException(
                         "workflow_generation_outcome_indeterminate",
                         StatusCodes.Status503ServiceUnavailable);
@@ -902,7 +911,8 @@ internal sealed partial class WorkflowGenerationExecutor(
                 proof,
                 AddressedMessageDeliveryMode.Immediate,
                 ContinueAfterCallerDisconnect: true,
-                ReadOnlyToolsOnly: true)));
+                ReadOnlyToolsOnly: true,
+                RequireRootCompletionLedger: true)));
     }
 
     private static WorkflowDefinition ParseAndValidateDefinition(

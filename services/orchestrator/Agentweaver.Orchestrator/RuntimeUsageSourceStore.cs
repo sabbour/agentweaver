@@ -82,6 +82,63 @@ internal sealed class RuntimeUsageSourceStore(
         CancellationToken cancellationToken) =>
         _runtimeObservationV2.AppendAsync(connection, transaction, projectId, runId, fact, cancellationToken);
 
+    internal async Task RecordGenerationRootTurnCompletionWithinTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        RuntimeRegistration registration,
+        RuntimeSdkSourceReceipt source,
+        RuntimeRootTurnCompletionReceipt completion,
+        DateTimeOffset recordedAt,
+        CancellationToken cancellationToken)
+    {
+        completion.Validate();
+        var binding = registration.Binding;
+        if (completion.Source != source.Source ||
+            completion.Source.RegistrationRevision != source.RegistrationRevision ||
+            completion.ObserveGrant.GrantId != source.SourceGrantId ||
+            completion.Registration.Revision != registration.Revision)
+            throw new RuntimeAuthorizationException("runtime_root_turn_completion_source_invalid");
+
+        await using (var command = new NpgsqlCommand($"""
+            SELECT COUNT(*)
+            FROM {_schema}.workflow_generation_jobs
+            WHERE project_id = @project AND run_id = @run AND session_id = @session
+              AND tenant_id = @tenant AND actor_issuer = @issuer AND actor_id = @actor
+              AND native_request_id = @request AND prompt_sha256 = @prompt
+              AND accepted_selection_hash = @selection AND execution_fence = @fence
+              AND runtime_instance_id = @runtime AND registration_revision = @revision
+              AND model_selection_reference = @model
+              AND status IN ('running', 'cancelled') AND execution_phase = 'send-admitted'
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, binding.ProjectId);
+            command.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, binding.RunId);
+            command.Parameters.AddWithValue("session", NpgsqlDbType.Varchar, binding.SessionId);
+            command.Parameters.AddWithValue("tenant", NpgsqlDbType.Varchar, binding.TenantId);
+            command.Parameters.AddWithValue("issuer", NpgsqlDbType.Varchar, binding.ActorIssuer);
+            command.Parameters.AddWithValue("actor", NpgsqlDbType.Varchar, binding.ActorId);
+            command.Parameters.AddWithValue("request", NpgsqlDbType.Uuid, completion.RequestId);
+            command.Parameters.AddWithValue("prompt", NpgsqlDbType.Char, completion.PromptHash);
+            command.Parameters.AddWithValue(
+                "selection", NpgsqlDbType.Char, binding.AcceptedSelectionHash);
+            command.Parameters.AddWithValue("fence", NpgsqlDbType.Bigint, binding.ExecutionFence);
+            command.Parameters.AddWithValue(
+                "runtime", NpgsqlDbType.Uuid, registration.RuntimeInstanceId);
+            command.Parameters.AddWithValue("revision", NpgsqlDbType.Bigint, registration.Revision);
+            command.Parameters.AddWithValue(
+                "model", NpgsqlDbType.Varchar, binding.ModelSelectionReference!);
+            var matches = (long)(await command.ExecuteScalarAsync(cancellationToken)
+                .ConfigureAwait(false))!;
+            if (matches != 1)
+                throw new RuntimeAuthorizationException(
+                    "runtime_root_turn_generation_job_missing");
+        }
+
+        var receipt = RuntimeRootTurnCompletionLedgerReceipt.Create(completion, recordedAt);
+        await _executionEvidence.AppendRootTurnCompletionAsync(
+            connection, transaction, receipt, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Reads credit-guard, dispatch, and tool-reservation evidence from one repeatable-read snapshot.
     /// </summary>

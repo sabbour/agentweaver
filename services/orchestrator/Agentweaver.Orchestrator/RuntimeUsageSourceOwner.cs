@@ -122,6 +122,32 @@ internal sealed class RuntimeUsageSourceOwner(
             cancellationToken, observationFacts);
     }
 
+    /// <summary>Persists the exact admitted generation completion before AgentHost returns success.</summary>
+    internal Task<RuntimeRootTurnCompletionReceipt> RecordRootTurnCompletionAsync(
+        HttpContext context,
+        RuntimeRootTurnCompletionRecordRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request.Authorization);
+        ArgumentNullException.ThrowIfNull(request.Completion);
+        request.Completion.Validate();
+        return ExecuteWriteAsync(context, request.Authorization,
+            async (connection, transaction, registration, grant, actor, token) =>
+            {
+                if (!RuntimeContractValidation.SameRegistration(
+                        registration, request.Completion.Registration) ||
+                    request.Completion.ObserveGrant != grant)
+                    throw new RuntimeAuthorizationException(
+                        "runtime_root_turn_completion_conflict");
+                var source = await store.ReadCurrentSourceForGrantAsync(
+                    connection, transaction, registration, grant, token).ConfigureAwait(false);
+                await store.RecordGenerationRootTurnCompletionWithinTransactionAsync(
+                    connection, transaction, registration, source, request.Completion,
+                    timeProvider.GetUtcNow(), token).ConfigureAwait(false);
+                return request.Completion;
+            }, cancellationToken);
+    }
+
     /// <summary>
     /// Reads the current native credit-denial receipt and any associated no-send evidence.
     /// </summary>

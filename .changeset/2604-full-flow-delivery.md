@@ -11,3 +11,5 @@ full workflow delivery acceptance journey. The Gateway now verifies and
 forwards the separate project-writer authority for plan generation, terminal
 reconciliation covers plan jobs, and the runner executes and checks the full
 casting-to-task-completion path with exact disposable-project cleanup.
+AgentHost writes the exact root completion to the authenticated owner ledger
+before it returns success, so a lost response recovers without a second send.

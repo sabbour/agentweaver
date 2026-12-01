@@ -63,8 +63,10 @@ state change, claim, or dispatch.
 - Resolve an uncertain write by reading back the original case-owned write.
   Reuse its idempotency key where the owner accepts replay. A send with an
   ambiguous response stays indeterminate until its original durable
-  completion receipt is read. Never send a replacement model turn or create a
-  replacement task to conceal a missing result.
+  completion receipt is read. AgentHost stores that receipt through the
+  authenticated runtime owner before it returns success. Never send a
+  replacement model turn or create a replacement task to conceal a missing
+  result.
 - Exercise the full path and match every saved revision and owner receipt.
   A wrong cast, plan, claim, child, or digest fails. Inject a
   prohibited plan step and observe zero dispatches.

@@ -788,7 +788,9 @@ public static class CoordinationOwnerMigrator
                             AND to_regclass(@workflowGenerationJobs) IS NOT NULL
                             AND (SELECT count(*) FROM pg_catalog.pg_attribute
                                  WHERE attrelid = to_regclass(@workflowGenerationJobs)
-                                   AND attnum > 0 AND NOT attisdropped) = 26
+                                   AND attnum > 0 AND NOT attisdropped) =
+                                CASE WHEN (SELECT count(*) FROM {quotedSchema}.coordination_schema_migrations
+                                           WHERE version = 54) = 1 THEN 30 ELSE 26 END
                             AND (SELECT count(*) FROM pg_constraint
                                  WHERE conrelid = to_regclass(@workflowGenerationJobs) AND contype = 'p') = 1
                             AND (SELECT count(*) FROM pg_constraint
@@ -798,7 +800,9 @@ public static class CoordinationOwnerMigrator
                                    AND confrelid = to_regclass(@runs) AND convalidated) = 1
                             AND (SELECT count(*) FROM pg_constraint
                                  WHERE conrelid = to_regclass(@workflowGenerationJobs) AND contype = 'c'
-                                   AND convalidated) = 9
+                                   AND convalidated) =
+                                CASE WHEN (SELECT count(*) FROM {quotedSchema}.coordination_schema_migrations
+                                           WHERE version = 54) = 1 THEN 11 ELSE 9 END
                             AND to_regclass(@workflowGenerationIndex) IS NOT NULL
                             AND EXISTS (SELECT 1 FROM pg_trigger
                                  WHERE tgrelid = to_regclass(@workflowGenerationJobs)
