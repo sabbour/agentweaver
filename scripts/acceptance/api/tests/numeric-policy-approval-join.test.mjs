@@ -80,6 +80,13 @@ function fixture() {
   const denial = {
     kind: 'denied',
     factId: result.denialFactId,
+    projectId: numericInput.target.projectId,
+    runId: numericInput.target.runId,
+    sessionId: numericInput.target.sessionId,
+    executionFence: 3,
+    acceptedSelectionHash,
+    runtimeInstanceId: '00000000-0000-4000-8000-000000000305',
+    registrationRevision: 9,
     limitKind: 'copilotHardCredits',
     attemptId,
     dispatchId,
@@ -91,6 +98,13 @@ function fixture() {
   const noSend = {
     kind: 'nativeNoSend',
     factId: result.factId,
+    projectId: numericInput.target.projectId,
+    runId: numericInput.target.runId,
+    sessionId: numericInput.target.sessionId,
+    executionFence: 3,
+    acceptedSelectionHash,
+    runtimeInstanceId: '00000000-0000-4000-8000-000000000305',
+    registrationRevision: 9,
     limitKind: 'copilotHardCredits',
     attemptId,
     dispatchId,
@@ -110,7 +124,11 @@ function fixture() {
     response: {
       body: {
         history: {
+          exactAttempt: true,
+          complete: true,
           items: [denial, noSend],
+          nextCursor: null,
+          exactUnavailableReason: null,
         },
         binding: {
           projectId: numericInput.target.projectId,
@@ -119,6 +137,9 @@ function fixture() {
           sessionId: numericInput.target.sessionId,
           isRoot: true,
           currentExecutionFence: 3,
+          sessionExecutionFence: 3,
+          runtimeInstanceId: '00000000-0000-4000-8000-000000000305',
+          registrationRevision: 9,
           acceptedSelectionHash,
         },
       },
@@ -134,6 +155,7 @@ test('joins one exact Policy receipt to a passed hard-credit no-send observation
   assert.equal(joined.attemptId, attemptId);
   assert.equal(joined.dispatchId, dispatchId);
   assert.equal(joined.approvalSubjectId, subjectId());
+  assert.equal(joined.approvalOperationId, approvalOperationId);
   assert.equal(joined.noSendFactId, result.factId);
 });
 
@@ -148,6 +170,14 @@ test('the checked-in Policy example uses the join contract', () => {
     approval: { ...policyExample.approval, ...policy.approval },
   };
   assert.equal(joinPolicyApproval(numericInput, result, fromExample, commands).status, 'passed');
+});
+
+test('reads the exact API envelope saved in numeric command stdout', () => {
+  const { policy, result, commands } = fixture();
+  const body = commands[0].response.body;
+  commands[0].stdout = JSON.stringify({ status: 200, body });
+  delete commands[0].response;
+  assert.equal(joinPolicyApproval(numericInput, result, policy, commands).status, 'passed');
 });
 
 test('blocks a Policy receipt for another attempt, dispatch, selection, or fence', () => {
@@ -207,6 +237,37 @@ test('blocks an exact lookup with a different or incomplete no-send witness', ()
     value => { value.commands[0].response.body.history.items[1].nativeNoSend.eventCount = 1; },
     value => { value.commands[0].response.body.history.items[1].dispatchId =
       '00000000-0000-4000-8000-000000000399'; },
+  ]) {
+    const value = fixture();
+    mutate(value);
+    assert.equal(
+      joinPolicyApproval(numericInput, value.result, value.policy, value.commands).status,
+      'blocked',
+    );
+  }
+});
+
+test('blocks incomplete exact histories and facts outside the exact binding', () => {
+  for (const mutate of [
+    value => { value.commands[0].response.body.history.complete = false; },
+    value => { value.commands[0].response.body.history.nextCursor = 'cursor'; },
+  ]) {
+    const value = fixture();
+    mutate(value);
+    assert.throws(
+      () => joinPolicyApproval(numericInput, value.result, value.policy, value.commands),
+      /exact-attempt/,
+    );
+  }
+  for (const mutate of [
+    value => { value.commands[0].response.body.history.items[1].executionFence = 2; },
+    value => { value.commands[0].response.body.history.items[0].acceptedSelectionHash = 'f'.repeat(64); },
+    value => { value.commands[0].response.body.history.items[0].runtimeInstanceId =
+      '00000000-0000-4000-8000-000000000399'; },
+    value => { value.commands[0].response.body.history.items[1].registrationRevision = 8; },
+    value => { value.commands[0].response.body.binding.runtimeInstanceId = null; },
+    value => { value.commands[0].response.body.binding.registrationRevision = null; },
+    value => { value.commands[0].response.body.binding.isRoot = false; },
   ]) {
     const value = fixture();
     mutate(value);
