@@ -13,3 +13,5 @@ reconciliation covers plan jobs, and the runner executes and checks the full
 casting-to-task-completion path with exact disposable-project cleanup.
 AgentHost writes the exact root completion to the authenticated owner ledger
 before it returns success, so a lost response recovers without a second send.
+Work-plan generation reads stay outside the product MCP surface, and the native
+full-flow acceptance case covers the generation status and result operations.
