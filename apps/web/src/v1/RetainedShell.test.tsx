@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useEffect } from 'react';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import packageInfo from '../../package.json';
 import { BrokerIdentity, RetainedShell } from './RetainedShell';
@@ -81,7 +81,13 @@ function renderShell(path: string, children = <p>Page</p>) {
 
 function LocationReader() {
   const location = useLocation();
-  return <output data-testid="current-location">{location.pathname}{location.search}</output>;
+  const navigate = useNavigate();
+  return (
+    <>
+      <button type="button" onClick={() => navigate(-1)}>Back</button>
+      <output data-testid="current-location">{location.pathname}{location.search}</output>
+    </>
+  );
 }
 
 describe('BrokerIdentity', () => {
@@ -276,6 +282,67 @@ describe('RetainedShell', () => {
     } finally {
       setItem.mockRestore();
     }
+  });
+
+  it('navigates and updates mounted recents when saving recent projects fails', async () => {
+    const recentKey = 'agentweaver:recent-project-ids';
+    const storedRecents = ['p3', 'p1', 'p4'];
+    localStorage.setItem(recentKey, JSON.stringify(storedRecents));
+    mocks.listProjects.mockResolvedValue([
+      { projectId: 'p1', name: 'Alpha', state: 'active', revision: 1, configurationRevision: 1, createdAt: '', updatedAt: '' },
+      { projectId: 'p2', name: 'Beta', state: 'active', revision: 1, configurationRevision: 1, createdAt: '', updatedAt: '' },
+      { projectId: 'p3', name: 'Gamma', state: 'active', revision: 1, configurationRevision: 1, createdAt: '', updatedAt: '' },
+      { projectId: 'p4', name: 'Delta', state: 'active', revision: 1, configurationRevision: 1, createdAt: '', updatedAt: '' },
+    ]);
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(window.localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === recentKey) throw new Error('Storage is unavailable');
+      originalSetItem(key, value);
+    });
+
+    try {
+      renderShell('/projects/p1/settings?section=connections', <LocationReader />);
+
+      const combo = await screen.findByRole('combobox', { name: 'Project switcher' });
+      await waitFor(() => expect((combo as HTMLInputElement).value).toBe('Alpha'));
+      fireEvent.click(combo);
+      fireEvent.click(await screen.findByRole('option', { name: 'Beta' }));
+
+      expect(setItem).toHaveBeenCalledWith(recentKey, JSON.stringify(['p2', 'p3', 'p1', 'p4']));
+      expect(localStorage.getItem(recentKey)).toBe(JSON.stringify(storedRecents));
+      expect(screen.getByTestId('current-location').textContent).toBe('/projects/p2');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+      await waitFor(() => expect(screen.getByTestId('current-location').textContent)
+        .toBe('/projects/p1/settings?section=connections'));
+      await waitFor(() => expect((combo as HTMLInputElement).value).toBe('Alpha'));
+      fireEvent.click(combo);
+
+      const recent = await screen.findByRole('group', { name: 'Recent' });
+      expect(within(recent).getAllByRole('option').map((option) => option.textContent))
+        .toEqual(['Beta', 'Gamma', 'Delta']);
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  it('saves recent projects in selection order', async () => {
+    const recentKey = 'agentweaver:recent-project-ids';
+    localStorage.setItem(recentKey, JSON.stringify(['p3', 'p1']));
+    mocks.listProjects.mockResolvedValue([
+      { projectId: 'p1', name: 'Alpha', state: 'active', revision: 1, configurationRevision: 1, createdAt: '', updatedAt: '' },
+      { projectId: 'p2', name: 'Beta', state: 'active', revision: 1, configurationRevision: 1, createdAt: '', updatedAt: '' },
+      { projectId: 'p3', name: 'Gamma', state: 'active', revision: 1, configurationRevision: 1, createdAt: '', updatedAt: '' },
+    ]);
+    renderShell('/projects/p1', <LocationReader />);
+
+    const combo = await screen.findByRole('combobox', { name: 'Project switcher' });
+    await waitFor(() => expect((combo as HTMLInputElement).value).toBe('Alpha'));
+    fireEvent.click(combo);
+    fireEvent.click(await screen.findByRole('option', { name: 'Beta' }));
+
+    expect(localStorage.getItem(recentKey)).toBe(JSON.stringify(['p2', 'p3', 'p1']));
+    expect(screen.getByTestId('current-location').textContent).toBe('/projects/p2');
   });
 
   it('keeps tour completion separate for actor IDs that differ by case', async () => {

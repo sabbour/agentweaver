@@ -21,7 +21,11 @@ function getRecentIds(): string[] {
 
 function pushRecentId(id: string): string[] {
   const next = [id, ...getRecentIds().filter((x) => x !== id)].slice(0, MAX_RECENT);
-  localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    // Keep project selection and mounted Recent state usable when storage is unavailable.
+  }
   return next;
 }
 
