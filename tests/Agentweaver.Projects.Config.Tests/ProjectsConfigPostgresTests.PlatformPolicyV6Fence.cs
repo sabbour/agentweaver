@@ -8,6 +8,7 @@ using Agentweaver.Abstractions;
 using Agentweaver.Persistence.Postgres;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 using Env = EnvironmentService::Agentweaver.Environment;
@@ -1214,7 +1215,14 @@ public sealed partial class ProjectsConfigPostgresTests
 
         NativeAcsPolicyWriteReceipt? firstReceipt;
         using (var enabledHost = await StartNativeAcsPolicyEndpointHostAsync(
-            runtimeDataSource, opaPath: null, headWritesEnabled: true, guardedPlatformCommitEnabled: true))
+            runtimeDataSource,
+            opaPath: null,
+            headWritesEnabled: true,
+            guardedPlatformCommitEnabled: true,
+            configureServices: services => services.AddSingleton<IPlatformPolicyProofClient>(
+                new StubPlatformPolicyProofClient((_, _) => Task.FromResult(
+                    new PlatformPolicyProofTriggerClientResult(
+                        enrolled.RegistryRevision, freezeId, targetId, holdId, freeze.SourceEpoch, false))))))
         using (var enabledClient = CreatePlatformPolicyWriter(enabledHost, subject, tenantId))
         {
             using var commitResp = await enabledClient.PutAsJsonAsync("/api/policies/platform/", commitBody);

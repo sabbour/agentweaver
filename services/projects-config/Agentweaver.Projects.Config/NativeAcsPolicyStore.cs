@@ -1036,6 +1036,144 @@ internal sealed partial class NativeAcsPolicyStore(
             expectedHead);
     }
 
+    internal async Task<NativeAcsPlatformPolicyPreparationReadResult> ValidatePreparedCommitPreflightAsync(
+        ProjectAuthorizationContext caller,
+        NativeAcsPolicyWriteRequest request,
+        Guid preparationId,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        ArgumentNullException.ThrowIfNull(request);
+        if (preparationId == Guid.Empty)
+            throw ProjectConfigException.Invalid("native_acs_policy_invalid", "A valid preparationId is required.");
+
+        var prep = await ReadPlatformPolicyPreparationAsync(preparationId, cancellationToken)
+            .ConfigureAwait(false);
+        if (prep is null)
+            throw ProjectConfigException.Conflict("The saved Platform Policy preparation was not found.");
+
+        await using var db = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await db.Database
+            .BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken)
+            .ConfigureAwait(false);
+        await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY", cancellationToken)
+            .ConfigureAwait(false);
+
+        var row = await db.Database
+            .SqlQuery<PlatformPolicyPreparationPreflightRow>($"""
+                SELECT p.actor_issuer AS "ActorIssuer",
+                       p.actor_id AS "ActorId",
+                       p.reason AS "Reason",
+                       p.correlation_id AS "CorrelationId",
+                       p.governance_decision_id AS "GovernanceDecisionId",
+                       p.governance_decision_hash AS "GovernanceDecisionHash",
+                       d.record_hash AS "DecisionRecordHash",
+                       pg_catalog.convert_from(d.canonical_record, 'UTF8')::jsonb->'decision'->>'requestId' AS "DecisionRequestId",
+                       pg_catalog.convert_from(d.canonical_record, 'UTF8')::jsonb->'decision'->>'selectedRule' AS "DecisionSelectedRule",
+                       h.policy_id AS "CurrentPolicyId",
+                       h.current_revision AS "CurrentRevision",
+                       rev.content_sha256 AS "CurrentContentSha256"
+                FROM projects_config.native_acs_policy_preparations p
+                LEFT JOIN projects_config.project_governance_decisions d
+                  ON d.decision_id = p.governance_decision_id
+                LEFT JOIN projects_config.native_acs_policy_heads h
+                  ON h.scope_type = 'Platform' AND h.scope_id = 'default'
+                LEFT JOIN projects_config.native_acs_policy_revisions rev
+                  ON rev.scope_type = h.scope_type
+                 AND rev.scope_id = h.scope_id
+                 AND rev.policy_id = h.policy_id
+                 AND rev.revision = h.current_revision
+                WHERE p.preparation_id = {preparationId}
+                  AND p.scope_type = 'Platform'
+                  AND p.scope_id = 'default'
+                """)
+            .SingleOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        if (row is null)
+            throw ProjectConfigException.Conflict("The saved Platform Policy preparation was not found.");
+
+        if (!string.Equals(row.ActorIssuer, caller.Issuer, StringComparison.Ordinal) ||
+            !string.Equals(row.ActorId, caller.ActorId, StringComparison.Ordinal))
+            throw ProjectConfigException.Forbidden();
+
+        if (!string.Equals(prep.PolicyId, request.PolicyId, StringComparison.Ordinal) ||
+            !string.Equals(prep.ProposedContentSha256, request.Artifact.ContentSha256, StringComparison.Ordinal) ||
+            !string.Equals(row.Reason, request.Reason, StringComparison.Ordinal) ||
+            !string.Equals(row.CorrelationId, request.CorrelationId, StringComparison.Ordinal) ||
+            !ArtifactsEqual(prep.Artifact, request.Artifact))
+        {
+            throw ProjectConfigException.Conflict("The preparation request does not match the commit request.");
+        }
+
+        if (row.GovernanceDecisionId is null ||
+            string.IsNullOrWhiteSpace(row.GovernanceDecisionHash) ||
+            !string.Equals(row.DecisionRecordHash, row.GovernanceDecisionHash, StringComparison.Ordinal))
+        {
+            throw ProjectConfigException.Conflict("The saved preparation governance decision binding is invalid.");
+        }
+
+        if (row.DecisionRequestId is null)
+        {
+            if (request.ProviderHostRequest is not null)
+            {
+                throw ProjectConfigException.Invalid(
+                    "provider_host_request_mismatch",
+                    "The provider host request does not match the saved request.");
+            }
+        }
+        else
+        {
+            var expectedRule = request.ProviderHostRequest is { } hr
+                ? $"{hr.Host}:{hr.Port.ToString(CultureInfo.InvariantCulture)}"
+                : null;
+            if (request.ProviderHostRequest is null ||
+                !string.Equals(request.ProviderHostRequest.RequestId.ToString("N"), row.DecisionRequestId, StringComparison.Ordinal) ||
+                !string.Equals(expectedRule, row.DecisionSelectedRule, StringComparison.Ordinal))
+            {
+                throw ProjectConfigException.Invalid(
+                    "provider_host_request_mismatch",
+                    "The provider host request does not match the saved request.");
+            }
+        }
+
+        if (row.CurrentRevision is null)
+        {
+            if (request.ExpectedRevision is not null || prep.ExpectedHead is not null)
+                throw ProjectConfigException.Conflict("The native ACS policy head has changed.");
+        }
+        else
+        {
+            if (request.ExpectedRevision != row.CurrentRevision ||
+                !string.Equals(row.CurrentPolicyId, request.PolicyId, StringComparison.Ordinal) ||
+                prep.ExpectedHead is null ||
+                !string.Equals(prep.ExpectedHead.PolicyId, row.CurrentPolicyId, StringComparison.Ordinal) ||
+                prep.ExpectedHead.Revision != row.CurrentRevision ||
+                !string.Equals(prep.ExpectedHead.ContentSha256, row.CurrentContentSha256, StringComparison.Ordinal))
+            {
+                throw ProjectConfigException.Conflict("The native ACS policy head has changed.");
+            }
+        }
+
+        return prep;
+    }
+
+    private static bool ArtifactsEqual(NativeAcsArtifact left, NativeAcsArtifact right)
+    {
+        if (!left.ManifestBytes.AsSpan().SequenceEqual(right.ManifestBytes.AsSpan()) ||
+            left.Files.Length != right.Files.Length)
+            return false;
+        for (var i = 0; i < left.Files.Length; i++)
+        {
+            if (!string.Equals(left.Files[i].RelativePath, right.Files[i].RelativePath, StringComparison.Ordinal) ||
+                !left.Files[i].Bytes.AsSpan().SequenceEqual(right.Files[i].Bytes.AsSpan()))
+                return false;
+        }
+        return true;
+    }
+
     internal Task<NativeAcsPolicyRevisionPage> ReadHistoryAsync(
         int pageSize,
         string? cursor,
@@ -1601,6 +1739,20 @@ internal sealed partial class NativeAcsPolicyStore(
         string? ExpectedHeadContentSha256,
         string ProposedContentSha256,
         long ArtifactJsonBytes);
+
+    private sealed record PlatformPolicyPreparationPreflightRow(
+        string ActorIssuer,
+        string ActorId,
+        string Reason,
+        string CorrelationId,
+        Guid? GovernanceDecisionId,
+        string? GovernanceDecisionHash,
+        string? DecisionRecordHash,
+        string? DecisionRequestId,
+        string? DecisionSelectedRule,
+        string? CurrentPolicyId,
+        long? CurrentRevision,
+        string? CurrentContentSha256);
 
     internal sealed record HistoryCursor(
         int Version,

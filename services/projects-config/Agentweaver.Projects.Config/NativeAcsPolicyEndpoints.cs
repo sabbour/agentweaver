@@ -375,27 +375,43 @@ public static class NativeAcsPolicyEndpoints
                         if (commitValidationError is not null)
                             return commitValidationError;
                     }
-                    long? registryRevision = null;
-                    if (proofClient is not null)
+                    if (proofClient is null)
                     {
-                        var preparation = await policyStore.ReadPlatformPolicyPreparationAsync(
-                            preparationId, cancellationToken).ConfigureAwait(false);
-                        if (preparation is null)
-                            throw ProjectConfigException.Conflict("The Platform Policy preparation was not found.");
+                        return Results.Problem(
+                            title: "policy_fence_unavailable",
+                            detail: "Environment Platform Policy proof client is not configured.",
+                            statusCode: StatusCodes.Status503ServiceUnavailable,
+                            extensions: new Dictionary<string, object?>
+                            {
+                                ["code"] = "policy_fence_unavailable",
+                            });
+                    }
 
-                        var proofResult = await proofClient.ProvePreparationAsync(
-                            new PlatformPolicyProofTriggerRequest(
-                                preparationId,
-                                preparation.PolicyId,
-                                preparation.NextRevision,
-                                writeRequest.Artifact,
-                                writeRequest.IdempotencyKey),
-                            cancellationToken).ConfigureAwait(false);
-                        registryRevision = proofResult.RegistryRevision;
+                    var preparation = await policyStore.ValidatePreparedCommitPreflightAsync(
+                        caller, writeRequest, preparationId, cancellationToken).ConfigureAwait(false);
+
+                    var proofResult = await proofClient.ProvePreparationAsync(
+                        new PlatformPolicyProofTriggerRequest(
+                            preparationId,
+                            preparation.PolicyId,
+                            preparation.NextRevision,
+                            writeRequest.Artifact,
+                            writeRequest.IdempotencyKey),
+                        cancellationToken).ConfigureAwait(false);
+                    if (proofResult.RegistryRevision <= 0)
+                    {
+                        return Results.Problem(
+                            title: "policy_fence_unavailable",
+                            detail: "Environment Platform Policy proof returned an invalid registry revision.",
+                            statusCode: StatusCodes.Status503ServiceUnavailable,
+                            extensions: new Dictionary<string, object?>
+                            {
+                                ["code"] = "policy_fence_unavailable",
+                            });
                     }
 
                     var commitReceipt = await policyStore.WriteGuardedPlatformAsync(
-                        caller, writeRequest, preparationId, registryRevision, cancellationToken)
+                        caller, writeRequest, preparationId, proofResult.RegistryRevision, cancellationToken)
                         .ConfigureAwait(false);
 
                     await TryReconcileIfCurrentHeadAsync(

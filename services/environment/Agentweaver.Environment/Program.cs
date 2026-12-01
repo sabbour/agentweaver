@@ -189,11 +189,11 @@ if (providerHostRequestEnabled)
     builder.Services.AddScoped<IPlatformPolicyProofOrchestrator>(services =>
         new PlatformPolicyProofOrchestrator(
             services.GetRequiredService<CiliumPlatformEgressOptions>(),
-            services.GetRequiredService<TimeProvider>(),
             services.GetRequiredService<IConfiguration>(),
             services.GetService<PlatformPolicyProofStore>(),
             services.GetService<PlatformPolicyProofCoordinator>(),
             services.GetService<IPlatformPolicyReaderPeer>(),
+            services.GetService<IPlatformPolicyWriterPeer>(),
             services.GetService<CiliumPlatformEgressProvider>(),
             services.GetService<PlatformPolicySourceHttpClient>()));
 }
