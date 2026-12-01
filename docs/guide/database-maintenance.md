@@ -217,8 +217,13 @@ Projects & Config runtime-grant reconciliation before it applies the
 namespaced workload overlay:
 
 ```powershell
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --execute
 ```
+
+Use the `monitorWorkspaceId` customer ID from the existing foundation receipt
+when the manifest selects Environment. Omit the option for a partial manifest
+that does not select Environment; that deploy preserves the live audit
+configuration.
 
 The command excludes Namespace objects and checks all nine Deployment
 rollouts. A migration failure stops before the root workload apply. The

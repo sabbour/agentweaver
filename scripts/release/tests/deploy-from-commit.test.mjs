@@ -314,6 +314,9 @@ test('validates and forwards AgentHost egress audit mode to the exact-source hel
   assert.throws(() => parseDeployFromCommitArgs([
     sourceSha, '--log-analytics-workspace-id', 'not-a-guid', '--execute',
   ]), /workspace customer ID|Usage:/);
+  await assert.rejects(
+    deployFromCommit({ sourceSha }),
+    /log-analytics-workspace-id is required/);
   for (const args of [
     [sourceSha, '--agenthost-egress-audit', 'all', '--execute'],
     [sourceSha, '--agenthost-egress-audit', '--execute'],
@@ -621,7 +624,11 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
   let deleteCalled = false;
   try {
     await assert.rejects(
-      deployFromCommit({ sourceSha, registry: 'ghcr.io/sabbour' }, {
+      deployFromCommit({
+        sourceSha,
+        registry: 'ghcr.io/sabbour',
+        logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      }, {
         root,
         worktreePath: retainInner.worktreePath,
         exec: retainInner.exec,
@@ -634,6 +641,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
         },
         deployModule: {
           DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
+          DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
@@ -757,7 +765,11 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
   };
   try {
     await assert.rejects(
-      deployFromCommit({ sourceSha, registry: 'ghcr.io/sabbour' }, {
+      deployFromCommit({
+        sourceSha,
+        registry: 'ghcr.io/sabbour',
+        logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      }, {
         root,
         worktreePath: pairADelFail.worktreePath,
         exec: pairADelExec,
@@ -782,7 +794,11 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
   };
   try {
     await assert.rejects(
-      deployFromCommit({ sourceSha, registry: 'ghcr.io/sabbour' }, {
+      deployFromCommit({
+        sourceSha,
+        registry: 'ghcr.io/sabbour',
+        logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      }, {
         root,
         worktreePath: wrongCtx.worktreePath,
         exec: wrongCtxExec,

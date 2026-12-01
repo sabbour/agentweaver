@@ -376,6 +376,9 @@ export async function deployFromCommit({
   if (!['off', 'allowed', 'denied'].includes(auditMode)) {
     fail('AgentHost egress audit must be off, allowed, or denied.');
   }
+  if (auditMode !== 'off' && !GUID_PATTERN.test(logAnalyticsWorkspaceId ?? '')) {
+    fail('--log-analytics-workspace-id is required when AgentHost egress audit is enabled.');
+  }
 
   const root = path.resolve(overrides.root ?? process.cwd());
   const modelOptions = {
@@ -517,11 +520,6 @@ export async function deployFromCommit({
         deployModule?.DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION !== true) {
       fail(`source ${sourceSha} predates Log Analytics workspace customer ID deployment support; ` +
         'select a newer source commit.');
-    }
-    if (deployModule?.DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION === true &&
-        auditMode !== 'off' &&
-        !GUID_PATTERN.test(logAnalyticsWorkspaceId ?? '')) {
-      fail('--log-analytics-workspace-id is required when AgentHost egress audit is enabled.');
     }
     if (Object.keys(modelOptions).length && deployModule?.DEPLOY_KUSTOMIZE_MODEL_BINDINGS_OPTION !== true) {
       fail(`source ${sourceSha} predates the Kustomize model binding options; select a newer source commit.`);

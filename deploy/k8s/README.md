@@ -86,8 +86,16 @@ overlay.
 ## Deploy
 
 ```powershell
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --execute
 ```
+
+When that manifest selects `agentweaver.environment` and uses the default
+`allowed` audit mode, add
+`--log-analytics-workspace-id <monitorWorkspaceId>`. The value is the customer
+ID returned by the reviewed foundation deployment receipt. A partial manifest
+that omits Environment preserves the live audit configuration and does not
+need the option. Use `--agenthost-egress-audit off` only to disable audit when
+Environment is selected.
 
 Optional overlays such as `--provider-host-request <file.json>` and
 `--provider-rate-card <file.json>` can be passed to `npm run deploy:kustomize`
@@ -318,8 +326,8 @@ in a model bindings file outside the repository, and give the file to each
 deploy:
 
 ```powershell
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --model-bindings <model-bindings.json> --execute
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --remove-model-binding <reference> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --model-bindings <model-bindings.json> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --remove-model-binding <reference> --execute
 ```
 
 `agentweaver models byok plan --overlay-output` writes the file. The helper
@@ -350,8 +358,8 @@ Run the deployment helper with that file. It uses GHCR unless you select an
 ACR login server:
 
 ```powershell
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --execute
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --registry <acr-login-server> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --registry <acr-login-server> --log-analytics-workspace-id <monitorWorkspaceId> --execute
 ```
 
 The v1 image workflow pushes tags and lists digests in its run summary; it does

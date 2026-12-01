@@ -714,13 +714,26 @@ function agentHostEgressCollector(auditMode) {
   };
 }
 
-function stampEnvironmentEgressAudit(resources, auditMode, workspaceId) {
+function stampEnvironmentEgressAudit(
+  resources, auditMode, workspaceId, updateEnvironment, liveEnvironmentConfig) {
   const runtime = resources.find(resource =>
     resource.kind === 'ConfigMap' && resource.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
   const enabled = 'Environment__EgressAudit__ContainerNetworkLogs__Enabled';
   const resourceId = 'Environment__EgressAudit__ContainerNetworkLogs__ClusterResourceId';
   const workspace = 'Environment__EgressAudit__ContainerNetworkLogs__WorkspaceId';
-  if (!runtime?.data?.[resourceId]) {
+  const auditKeys = [enabled, resourceId, workspace];
+  if (!runtime?.data) fail(`ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} is missing runtime data.`);
+  if (!updateEnvironment) {
+    for (const key of auditKeys) {
+      if (typeof liveEnvironmentConfig?.data?.[key] === 'string') {
+        runtime.data[key] = liveEnvironmentConfig.data[key];
+      } else {
+        delete runtime.data[key];
+      }
+    }
+    return;
+  }
+  if (!runtime.data[resourceId]) {
     fail(`ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} must name the AgentHost egress audit cluster.`);
   }
   runtime.data[enabled] = auditMode === 'off' ? 'false' : 'true';
@@ -2698,6 +2711,11 @@ export async function deployKustomize(options, overrides = {}) {
   const requestedImages = options.imageManifest === undefined
     ? new Map(IMAGE_REPOSITORIES.map(repository => [repository, options.imageTag]))
     : parseImageManifest(readFileSync(path.resolve(root, options.imageManifest), 'utf8'));
+  if (requestedImages.has('agentweaver.environment') &&
+      auditMode !== 'off' &&
+      !GUID.test(options.logAnalyticsWorkspaceId ?? '')) {
+    fail('--log-analytics-workspace-id is required when the Environment image egress audit is enabled.');
+  }
   const digests = new Map();
   const registries = new Map();
   for (const [repository, reference] of requestedImages) {
@@ -2772,7 +2790,6 @@ export async function deployKustomize(options, overrides = {}) {
       fail('Kustomize must render exactly the nine named v1 Deployments.');
     }
     if (!agentHostTuple) fail('No validated AgentHost image tuple is available for the runtime ConfigMaps.');
-    stampEnvironmentEgressAudit(resources, auditMode, options.logAnalyticsWorkspaceId);
     if (modelBindings) {
       const merged = applyModelBindingsOverlay(resources, modelBindings);
       log(`Added environment model binding(s) ${merged.references.join(', ')} at revision ${merged.revision}.`);
@@ -2821,6 +2838,12 @@ export async function deployKustomize(options, overrides = {}) {
     const liveProjectsConfig = readExistingNamedRuntimeConfigMap(
       exec, context, root, PROJECTS_CONFIG_RUNTIME_CONFIG);
     const liveEnvironmentConfig = existingRuntimeMaps.get(ENVIRONMENT_RUNTIME_CONFIG);
+    stampEnvironmentEgressAudit(
+      resources,
+      auditMode,
+      options.logAnalyticsWorkspaceId,
+      requestedImages.has('agentweaver.environment'),
+      liveEnvironmentConfig);
     requireLiveProviderHostRequestPreserved(
       liveProjectsConfig,
       liveEnvironmentConfig,

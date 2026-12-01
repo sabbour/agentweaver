@@ -4655,14 +4655,20 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
       labels: { 'agentweaver.dev/managed-by': 'agentweaver' },
     },
   };
-  const run = async (mode, options = {}) => {
+  const run = async (mode, options = {}, deploymentOptions = {}) => {
     const calls = [];
     const exec = fakeExec(calls, {
       networkLogApiAvailable: true,
       ...(mode === 'off' ? {} : auditReadiness),
       ...options,
     });
-    await deployKustomize({ imageTag: selectedTag, agentHostEgressAudit: mode }, {
+    await deployKustomize({
+      ...(deploymentOptions.imageManifest
+        ? { imageManifest: deploymentOptions.imageManifest }
+        : { imageTag: selectedTag }),
+      agentHostEgressAudit: mode,
+      ...deploymentOptions,
+    }, {
       root: directory, exec, log() {},
       deleteCollector: async ({ context, root, uid, resourceVersion }) => {
         const result = exec('kubectl', ['delete', 'containernetworklogs.acn.azure.com',
@@ -4690,10 +4696,11 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     });
     assert.ok(defaultCalls.some(call =>
       call.args[0] === 'create' && parse(call.options.input).kind === 'ContainerNetworkLog'));
+    const missingWorkspaceCalls = [];
     await assert.rejects(
       realDeployKustomize({ imageTag: selectedTag }, {
         root: directory,
-        exec: fakeExec([], {
+        exec: fakeExec(missingWorkspaceCalls, {
           networkLogApiAvailable: true,
           ...auditReadiness,
         }),
@@ -4702,6 +4709,7 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
         deleteMaintenanceLease: async () => {},
       }),
       /log-analytics-workspace-id is required/);
+    assert.equal(missingWorkspaceCalls.length, 0);
 
     const allowedCalls = await run('allowed');
     const enabledEnvironment = allowedCalls
@@ -4751,6 +4759,33 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     ]);
     assert.deepEqual(patch.find(operation => operation.path === '/spec').value.includefilters[0].verdict,
       ['dropped']);
+
+    const partialManifestPath = path.join(directory, 'audit-gateway-only.json');
+    writeFileSync(partialManifestPath, JSON.stringify({
+      images: { 'agentweaver.gateway': selectedTag },
+    }));
+    const liveEnvironment = structuredClone(environmentRuntimeConfig);
+    liveEnvironment.metadata.uid = 'uid-environment-runtime-config';
+    liveEnvironment.metadata.resourceVersion = '1';
+    liveEnvironment.data.Environment__EgressAudit__ContainerNetworkLogs__Enabled = 'true';
+    liveEnvironment.data.Environment__EgressAudit__ContainerNetworkLogs__WorkspaceId =
+      'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const partialState = {
+      runtimeConfig: structuredClone(runtimeConfig),
+      deployments: {},
+      configMaps: { 'environment-runtime-config': liveEnvironment },
+    };
+    const partialCalls = await run(
+      'allowed',
+      { ...auditReadiness, state: partialState },
+      { imageManifest: partialManifestPath, logAnalyticsWorkspaceId: undefined });
+    assert.equal(
+      partialCalls.some(call =>
+        call.command === 'kubectl' &&
+        ['create', 'delete'].includes(call.args[0]) &&
+        call.options?.input &&
+        parse(call.options.input).metadata?.name === 'environment-runtime-config'),
+      false);
 
     const absentCalls = await run('off');
     assert.equal(absentCalls.some(call => call.args[0] === 'delete' &&
