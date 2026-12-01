@@ -332,7 +332,7 @@ public static class NativeAcsPolicyEndpoints
                     .ConfigureAwait(false);
                 if (replay is not null)
                     return Results.Ok(replay);
-                if (writeRequest.PreparationId is not null)
+                if (writeRequest.PreparationId is { } preparationId)
                 {
                     if (!configuration.GetValue<bool>(HeadWritesEnabledSetting) ||
                         !configuration.GetValue<bool>(GuardedPlatformCommitEnabledSetting))
@@ -344,14 +344,20 @@ public static class NativeAcsPolicyEndpoints
                             {
                                 ["code"] = "native_acs_policy_writes_unavailable",
                             });
-                    return Results.Problem(
-                        title: "native_acs_policy_writes_unavailable",
-                        detail: "Guarded Platform Policy commit continuation requires the Environment target registry and bounded owner retirement action.",
-                        statusCode: StatusCodes.Status503ServiceUnavailable,
-                        extensions: new Dictionary<string, object?>
-                        {
-                            ["code"] = "native_acs_policy_writes_unavailable",
-                        });
+                    if (!requestGate.TryAcquireCallerRequest(caller.Issuer, caller.ActorId))
+                        return RateLimited(context);
+
+                    if (validator is not null)
+                    {
+                        var commitValidationError = ValidateArtifact(
+                            validator, requestGate, request.Artifact, context, out _);
+                        if (commitValidationError is not null)
+                            return commitValidationError;
+                    }
+                    var commitReceipt = await policyStore.WriteGuardedPlatformAsync(
+                        caller, writeRequest, preparationId, registryRevision: null, cancellationToken)
+                        .ConfigureAwait(false);
+                    return Results.Ok(commitReceipt);
                 }
                 var preparationReplay = await policyStore.FindPreparationReplayAsync(
                     caller, writeRequest, cancellationToken).ConfigureAwait(false);

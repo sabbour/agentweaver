@@ -619,7 +619,7 @@ public sealed class P1PostgresInitializerTests
                     ["agentweaver-id-projects-config", "agentweaver-id-projects-config-migration"]),
                 new("retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)",
                     "agentweaver-id-p1-postgres-migration", true, "pg_catalog, pg_temp",
-                    ["agentweaver-id-projects-config-migration"]),
+                    []),
             ],
         };
 
@@ -651,7 +651,7 @@ public sealed class P1PostgresInitializerTests
                 [new(Owner, Owner, "EXECUTE", false), new(Owner, projectsRt, "EXECUTE", false), new(Owner, projectsMig, "EXECUTE", false)],
                 false, true, ["search_path=pg_catalog, pg_temp"]),
             new(102, "retire_platform_policy_claims_on_commit(uuid, uuid, bigint, bigint, bigint, text, bigint, text, uuid)", Owner,
-                [new(Owner, Owner, "EXECUTE", false), new(Owner, projectsMig, "EXECUTE", false)],
+                [new(Owner, Owner, "EXECUTE", false)],
                 false, true, ["search_path=pg_catalog, pg_temp"]),
         ];
         InitializerChecks.AssertFunctions(envService, fnStates, Owner, Runtime, crossSchemaRoleOids: roleOids);

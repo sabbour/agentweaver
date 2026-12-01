@@ -1385,7 +1385,8 @@ internal static class InitializerChecks
                 planned.Signature is not
                     ("lock_casting_authority(uuid, text, text, text, bigint, text, boolean)" or
                      "issue_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)" or
-                     "read_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)")))
+                     "read_p1_project(uuid, text, text, text, uuid, bigint, uuid, bigint)" or
+                     "commit_guarded_platform_policy(uuid, text, text, text, bigint, uuid[], text[], text[], text[], bigint[], uuid, bigint, text, text, text, text, bigint, text, bytea, text[], bytea[], text, text, text, uuid, text, bigint, text, integer, uuid, uuid, timestamp with time zone)")))
                 throw new InvalidOperationException("Only approved Projects owner functions may receive runtime EXECUTE.");
             var matches = functions.Where(item => item.Signature == planned.Signature).ToArray();
             if (matches.Length != 1)
