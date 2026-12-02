@@ -151,10 +151,7 @@ var projectsBaseAddress = EnvironmentHttpTransport.RequireTrustedHttpsBaseUri(
     "ProjectsConfig:BaseAddress");
 var azureFilesOptions = ReadAzureFilesOptions(builder.Configuration);
 var sandboxOptions = ReadSandboxOptions(builder.Configuration);
-var configuredEgressAuditOptions = EnvironmentEgressIngestionOptions.Read(builder.Configuration);
-var egressAuditOptions = platformPolicyTopology is null
-    ? configuredEgressAuditOptions
-    : configuredEgressAuditOptions with { Enabled = false };
+var egressAuditOptions = EnvironmentEgressIngestionOptions.Read(builder.Configuration);
 
 builder.Services.AddSingleton<TokenCredential>(_ =>
     EnvironmentPostgresDataSource.CreateCredential(runtime));
