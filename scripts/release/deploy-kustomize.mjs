@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID, X509Certificate } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -17,6 +18,7 @@ import { IMAGE_REPOSITORIES } from './image-repositories.mjs';
 import { DEFAULT_REGISTRY, measureAgentHostRegistryImage, parseRegistryTarget, verifyServiceRegistryImage } from './registry.mjs';
 import { run, redact } from '../azure/lib/exec.mjs';
 import { preserveIdentityBrokerProviderSetup } from '../azure/lib/identity-broker-provider-setup.mjs';
+import { p1PostgresTarget } from '../azure/lib/p1-postgres-plan.mjs';
 import { INSTALL_TARGETS, installTarget } from '../azure/lib/targets.mjs';
 import { applyTargetValues, targetValuePairs } from './target-values.mjs';
 import {
@@ -142,6 +144,7 @@ Model options:
   --provider-host-request <file.json>  Enable the private provider host-request channel with these pins.
   --provider-rate-card <file.json>     Enable the private Projects-to-Events rate-card channel.
   --egress-mode <mode>                 legacy (default) or canonical (plan-only render of rendered choices, no manifest or apply; --execute stops before writes).
+  --canonical-preflight <file.json>    Run read-only canonical preflight checks after final render using this approved input file.
 
 Audit option:
   --agenthost-egress-audit <mode>      off, allowed, or denied. Default allowed.
@@ -189,6 +192,7 @@ export function parseDeployKustomizeArgs(argv) {
   let logAnalyticsWorkspaceId;
   let egressMode = 'legacy';
   let hasEgressMode = false;
+  let canonicalPreflight;
   const removeModelBindings = [];
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -251,6 +255,12 @@ export function parseDeployKustomizeArgs(argv) {
       if (imageManifest !== undefined) fail('--image-manifest may be specified only once.');
       imageManifest = argv[++index];
       if (!imageManifest || imageManifest.startsWith('--')) fail('--image-manifest requires a file path.');
+    } else if (arg === '--canonical-preflight') {
+      if (canonicalPreflight !== undefined) fail('--canonical-preflight may be specified only once.');
+      canonicalPreflight = argv[++index];
+      if (!canonicalPreflight || canonicalPreflight.startsWith('--')) {
+        fail('--canonical-preflight requires a file path.');
+      }
     } else if (arg === '--registry') {
       if (hasRegistry || argv[index + 1] === undefined || argv[index + 1].startsWith('--')) {
         fail('--registry requires a registry login server.');
@@ -276,6 +286,9 @@ export function parseDeployKustomizeArgs(argv) {
   if (egressMode === 'canonical' && removeModelBindings.length) {
     fail('--remove-model-binding cannot be used with --egress-mode canonical.');
   }
+  if (canonicalPreflight !== undefined && egressMode !== 'canonical') {
+    fail('--canonical-preflight requires --egress-mode canonical.');
+  }
   const options = {
     ...(registry === DEFAULT_REGISTRY ? {} : { registry }),
     ...(modelBindings === undefined ? {} : { modelBindings }),
@@ -286,6 +299,7 @@ export function parseDeployKustomizeArgs(argv) {
     ...(hasAgentHostEgressAudit ? { agentHostEgressAudit } : {}),
     ...(logAnalyticsWorkspaceId === undefined ? {} : { logAnalyticsWorkspaceId }),
     ...(egressMode === 'canonical' ? { egressMode, execute } : {}),
+    ...(canonicalPreflight === undefined ? {} : { canonicalPreflight }),
   };
   return imageManifest === undefined
     ? { imageTag, ...options }
@@ -1867,6 +1881,560 @@ export function applyCanonicalEgressPlan(resources) {
   };
 }
 
+const HEX_40 = /^[0-9a-f]{40}$/;
+const HEX_64 = /^[0-9a-f]{64}$/;
+const CLUSTER_IDENTITY_PREFIX = 'agentweaver-p1-cluster-ca-v1\n';
+const POSTGRES_FRESH_MARKER = 'P1_POSTGRES_TARGET_FRESH writes=false';
+const KUBECTL_PROXY_ENV_VARS = [
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+];
+const CLI_TARGET_ENV_VARS = [
+  'AGENTWEAVER_GATEWAY_URL',
+  'AGENTWEAVER_BROKER_ISSUER',
+  'AGENTWEAVER_CLIENT_ID',
+  'AGENTWEAVER_API_AUDIENCE',
+  'AGENTWEAVER_TENANT_ID',
+  'AGENTWEAVER_PROJECT_ID',
+  'AGENTWEAVER_RUN_ID',
+  'AGENTWEAVER_P1_SETUP_TOKEN',
+  'AGENTWEAVER_CLI_PATH',
+];
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function assertExactKeys(value, expectedKeys, label) {
+  if (!isPlainObject(value) ||
+      Object.keys(value).length !== expectedKeys.length ||
+      expectedKeys.some(key => !Object.hasOwn(value, key))) {
+    fail(`${label} must be a JSON object with exact keys: ${expectedKeys.join(', ')}.`);
+  }
+}
+
+export function parseStrictJson(source, label) {
+  if (typeof source !== 'string' || !source.trim()) {
+    fail(`${label} must be non-empty JSON.`);
+  }
+  try {
+    parse(source, { uniqueKeys: true });
+    return JSON.parse(source, (_key, value) => {
+      if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+        throw new Error('unsafe integer or non-integer number');
+      }
+      return value;
+    });
+  } catch (error) {
+    fail(`${label} must be valid JSON with unique keys and safe integers: ${redact(error.message)}`);
+  }
+}
+
+function validateHttpsUrl(value, label, originOnly) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 512) {
+    fail(`${label} must be a non-empty HTTPS URL.`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    fail(`${label} must be a valid HTTPS URL.`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    fail(`${label} must be an HTTPS URL without userinfo, query, or fragment.`);
+  }
+  if (originOnly && parsed.pathname !== '/') {
+    fail(`${label} must be an HTTPS origin without a path.`);
+  }
+  return originOnly ? parsed.origin : value.replace(/\/+$/, '');
+}
+
+export function parseApprovedCanonicalPreflightInput(source, expectedResourceGroup = 'agentweaver') {
+  const input = parseStrictJson(source, 'approved canonical preflight input');
+  assertExactKeys(input, ['schemaVersion', 'target', 'kubernetes', 'gateway', 'policyPin', 'freshness'],
+    'approved canonical preflight input');
+  if (input.schemaVersion !== 1) {
+    fail('approved canonical preflight input schemaVersion must be 1.');
+  }
+  const registered = installTarget(input.target);
+  if (typeof input.target !== 'string' || !registered) {
+    fail('approved canonical preflight input target must name a registered install target.');
+  }
+  if (input.target !== expectedResourceGroup) {
+    fail(`approved canonical preflight input target "${input.target}" does not match --resource-group "${expectedResourceGroup}".`);
+  }
+
+  assertExactKeys(input.kubernetes, ['apiServer', 'caSha256'],
+    'approved canonical preflight kubernetes config');
+  const apiServer = validateHttpsUrl(input.kubernetes.apiServer, 'kubernetes.apiServer', true);
+  const parsedApiServer = new URL(input.kubernetes.apiServer);
+  if (parsedApiServer.port && parsedApiServer.port !== '443') {
+    fail('kubernetes.apiServer must use port 443.');
+  }
+  if (!registered.aksApiServer) {
+    fail(`Target "${input.target}" has no registered aksApiServer for canonical preflight.`);
+  }
+  if (new URL(registered.aksApiServer).origin !== apiServer) {
+    fail(`kubernetes.apiServer does not match registered target ${input.target}.`);
+  }
+  if (typeof input.kubernetes.caSha256 !== 'string' || !HEX_64.test(input.kubernetes.caSha256)) {
+    fail('kubernetes.caSha256 must be a 64-character lowercase SHA-256 hex digest.');
+  }
+
+  assertExactKeys(input.gateway, ['gatewayUrl', 'brokerIssuer', 'clientId', 'apiAudience', 'tenantId'],
+    'approved canonical preflight gateway config');
+  const gatewayUrl = validateHttpsUrl(input.gateway.gatewayUrl, 'gateway.gatewayUrl', true);
+  const brokerIssuer = validateHttpsUrl(input.gateway.brokerIssuer, 'gateway.brokerIssuer', false);
+  const clientId = input.gateway.clientId;
+  if (typeof clientId !== 'string' || !clientId || clientId.length > 128 || /\s/.test(clientId)) {
+    fail('gateway.clientId must be a non-empty identifier without whitespace.');
+  }
+  const apiAudience = input.gateway.apiAudience;
+  if (typeof apiAudience !== 'string' || !apiAudience || apiAudience.length > 512 || /\s/.test(apiAudience)) {
+    fail('gateway.apiAudience must be a non-empty audience without whitespace.');
+  }
+  if (typeof input.gateway.tenantId !== 'string' || !GUID.test(input.gateway.tenantId)) {
+    fail('gateway.tenantId must be a valid tenant GUID.');
+  }
+
+  assertExactKeys(input.policyPin, ['policyId', 'revision', 'contentSha256', 'sourceEpoch'],
+    'approved canonical preflight policyPin');
+  if (typeof input.policyPin.policyId !== 'string' || !input.policyPin.policyId.trim() ||
+      input.policyPin.policyId.length > 128) {
+    fail('policyPin.policyId must be a non-empty policy identifier.');
+  }
+  if (!Number.isSafeInteger(input.policyPin.revision) || input.policyPin.revision <= 0) {
+    fail('policyPin.revision must be a safe positive integer.');
+  }
+  if (typeof input.policyPin.contentSha256 !== 'string' || !HEX_64.test(input.policyPin.contentSha256)) {
+    fail('policyPin.contentSha256 must be a 64-character lowercase SHA-256 hex string.');
+  }
+  if (!Number.isSafeInteger(input.policyPin.sourceEpoch) || input.policyPin.sourceEpoch < 0) {
+    fail('policyPin.sourceEpoch must be a safe non-negative integer.');
+  }
+
+  assertExactKeys(input.freshness, ['sourceSha', 'planSha256'],
+    'approved canonical preflight freshness');
+  if (typeof input.freshness.sourceSha !== 'string' || !HEX_40.test(input.freshness.sourceSha)) {
+    fail('freshness.sourceSha must be a 40-character lowercase Git SHA.');
+  }
+  if (typeof input.freshness.planSha256 !== 'string' || !HEX_64.test(input.freshness.planSha256)) {
+    fail('freshness.planSha256 must be a 64-character lowercase SHA-256 hex string.');
+  }
+
+  return {
+    schemaVersion: 1,
+    target: input.target,
+    kubernetes: {
+      apiServer,
+      caSha256: input.kubernetes.caSha256,
+    },
+    gateway: {
+      gatewayUrl,
+      brokerIssuer,
+      clientId,
+      apiAudience,
+      tenantId: input.gateway.tenantId.toLowerCase(),
+    },
+    policyPin: {
+      policyId: input.policyPin.policyId,
+      revision: input.policyPin.revision,
+      contentSha256: input.policyPin.contentSha256,
+      sourceEpoch: input.policyPin.sourceEpoch,
+    },
+    freshness: {
+      sourceSha: input.freshness.sourceSha,
+      planSha256: input.freshness.planSha256,
+    },
+  };
+}
+
+function parseClusterCaPem(pem) {
+  if (typeof pem !== 'string' || pem.trim().length === 0) {
+    fail('The Kubernetes cluster CA certificate is unavailable.');
+  }
+  const blockPattern = /-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----/g;
+  const blocks = [...pem.matchAll(blockPattern)];
+  const remainder = pem.replace(blockPattern, '');
+  if (blocks.length === 0 ||
+      remainder.split(/\r?\n/).some(line => line.trim() && !line.trim().startsWith('#'))) {
+    fail('The Kubernetes cluster CA bundle is invalid.');
+  }
+  const certificates = [...new Map(blocks.map(([, body]) => {
+    const encoded = body.replace(/\s/g, '');
+    const der = Buffer.from(encoded, 'base64');
+    if (der.length === 0 || der.toString('base64') !== encoded) {
+      fail('The Kubernetes cluster CA bundle is invalid.');
+    }
+    try {
+      new X509Certificate(der);
+    } catch {
+      fail('The Kubernetes cluster CA bundle contains an invalid X.509 certificate.');
+    }
+    return [der.toString('hex'), der];
+  })).values()].sort(Buffer.compare);
+
+  const hash = createHash('sha256').update(CLUSTER_IDENTITY_PREFIX, 'utf8');
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(certificates.length);
+  hash.update(length);
+  for (const certificate of certificates) {
+    const certLen = Buffer.alloc(4);
+    certLen.writeUInt32BE(certificate.length);
+    hash.update(certLen);
+    hash.update(certificate);
+  }
+  return { caPem: pem, caSha256: hash.digest('hex') };
+}
+
+function readClusterPublicCaPem(cluster, exec, context, root, env) {
+  let encodedCa = cluster['certificate-authority-data'];
+  if (encodedCa === 'DATA+OMITTED') {
+    const rawCaRes = exec('kubectl', [
+      'config', 'view', '--minify', '--raw',
+      '--context', context, '-o=jsonpath={.clusters[0].cluster.certificate-authority-data}',
+    ], { check: false, cwd: root, env });
+    if (rawCaRes.status !== 0) {
+      fail(`Could not read Kubernetes cluster CA data: ${redact((rawCaRes.stderr || rawCaRes.stdout || '').trim())}`);
+    }
+    encodedCa = rawCaRes.stdout.trim();
+    if (!encodedCa || encodedCa === 'DATA+OMITTED') {
+      fail('The selected Kubernetes context did not return inline cluster CA certificate data.');
+    }
+  }
+  if (typeof encodedCa === 'string' && encodedCa.length > 0) {
+    const caData = Buffer.from(encodedCa, 'base64');
+    if (caData.length === 0 || caData.toString('base64') !== encodedCa) {
+      fail('The selected Kubernetes context has an invalid base64 cluster CA certificate.');
+    }
+    return parseClusterCaPem(caData.toString('utf8'));
+  }
+  if (typeof cluster['certificate-authority'] === 'string' && cluster['certificate-authority'].trim().length > 0) {
+    let pem;
+    try {
+      pem = readFileSync(cluster['certificate-authority'], 'utf8');
+    } catch {
+      fail('Could not read the Kubernetes cluster CA file.');
+    }
+    return parseClusterCaPem(pem);
+  }
+  fail('The selected Kubernetes context has no cluster CA certificate.');
+}
+
+function verifyKubernetesClusterTrust(cluster, resourceGroup, approvedKube, exec, context, root, env) {
+  if (!isPlainObject(cluster) || typeof cluster.server !== 'string') {
+    fail('The selected Kubernetes context has no valid cluster entry.');
+  }
+  if (cluster['insecure-skip-tls-verify'] === true) {
+    fail('The selected Kubernetes context disables TLS certificate verification.');
+  }
+  if (cluster['proxy-url'] !== undefined) {
+    fail('The selected Kubernetes context configures a proxy override.');
+  }
+  let parsed;
+  try {
+    parsed = new URL(cluster.server);
+  } catch {
+    fail('The selected Kubernetes context has no valid API server URL.');
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password ||
+      parsed.search || parsed.hash || parsed.pathname !== '/' ||
+      (parsed.port && parsed.port !== '443')) {
+    fail('The selected Kubernetes context must use an HTTPS API server URL on port 443.');
+  }
+  if (cluster['tls-server-name'] !== undefined && cluster['tls-server-name'] !== parsed.hostname) {
+    fail('The selected Kubernetes context has a conflicting tls-server-name override.');
+  }
+  if (parsed.origin !== approvedKube.apiServer) {
+    fail(`The selected Kubernetes context server ${parsed.origin} does not match approved apiServer ${approvedKube.apiServer}.`);
+  }
+  const expected = installTarget(resourceGroup)?.aksApiServer;
+  if (!expected || parsed.origin !== new URL(expected).origin) {
+    fail(`The selected Kubernetes context server ${cluster.server} does not match registered target ${resourceGroup}.`);
+  }
+  const { caPem, caSha256 } = readClusterPublicCaPem(cluster, exec, context, root, env);
+  if (caSha256 !== approvedKube.caSha256) {
+    fail('The selected Kubernetes cluster CA digest does not match the approved caSha256.');
+  }
+  return { server: parsed.origin, hostname: parsed.hostname, caPem, caSha256 };
+}
+
+function kubectlChildEnv() {
+  const env = { ...process.env };
+  const excluded = new Set(KUBECTL_PROXY_ENV_VARS);
+  for (const key of Object.keys(env)) {
+    if (excluded.has(key.toUpperCase())) delete env[key];
+  }
+  return env;
+}
+
+function readVerifiedKubernetesClusterTrust(exec, context, root, resourceGroup, approvedKube, env) {
+  const clusterRes = exec('kubectl', [
+    'config', 'view', '--minify',
+    '--context', context, '-o=jsonpath-as-json={.clusters[0].cluster}',
+  ], { check: false, cwd: root, env });
+  if (clusterRes.status !== 0) {
+    fail(`Could not read Kubernetes cluster trust: ${redact((clusterRes.stderr || clusterRes.stdout || '').trim())}`);
+  }
+  const clusters = parseStrictJson(clusterRes.stdout, 'Kubernetes cluster trust');
+  if (!Array.isArray(clusters) || clusters.length !== 1) {
+    fail('The selected Kubernetes context is ambiguous.');
+  }
+  return verifyKubernetesClusterTrust(clusters[0], resourceGroup, approvedKube, exec, context, root, env);
+}
+
+function verifyCanonicalNamespaceAbsent(exec, context, root, resourceGroup, approvedKube) {
+  const env = kubectlChildEnv();
+  const { server, hostname, caPem, caSha256 } = readVerifiedKubernetesClusterTrust(
+    exec, context, root, resourceGroup, approvedKube, env);
+
+  const caDir = mkdtempSync(path.join(tmpdir(), 'agentweaver-kube-ca-'));
+  const caFile = path.join(caDir, 'ca.pem');
+  let listRes;
+  try {
+    writeFileSync(caFile, caPem, 'utf8');
+    listRes = exec('kubectl', [
+      'get', '--raw', `/api/v1/namespaces?fieldSelector=${encodeURIComponent(`metadata.name=${NAMESPACE}`)}`,
+      '--context', context,
+      '--server', server,
+      '--certificate-authority', caFile,
+      '--tls-server-name', hostname,
+      '--insecure-skip-tls-verify=false',
+      '--request-timeout=15s',
+    ], { check: false, cwd: root, env });
+  } finally {
+    rmSync(caDir, { recursive: true, force: true });
+  }
+
+  const postReadTrust = readVerifiedKubernetesClusterTrust(
+    exec, context, root, resourceGroup, approvedKube, env);
+  if (postReadTrust.server !== server || postReadTrust.caSha256 !== caSha256) {
+    fail('Kubernetes cluster trust drifted during the namespace preflight read.');
+  }
+
+  if (listRes.status !== 0) {
+    fail(`Kubernetes namespace preflight failed: ${redact((listRes.stderr || listRes.stdout || `exit ${listRes.status}`).trim())}`);
+  }
+  const list = parseStrictJson(listRes.stdout, 'Kubernetes NamespaceList');
+  if (!isPlainObject(list) ||
+      list.apiVersion !== 'v1' ||
+      list.kind !== 'NamespaceList' ||
+      !Array.isArray(list.items) ||
+      !isPlainObject(list.metadata)) {
+    fail('Kubernetes returned an invalid or unexpected NamespaceList response.');
+  }
+  if ((typeof list.metadata.continue === 'string' && list.metadata.continue.length > 0) ||
+      list.metadata.continue !== undefined && typeof list.metadata.continue !== 'string' ||
+      (list.metadata.remainingItemCount !== undefined && list.metadata.remainingItemCount !== 0)) {
+    fail('Kubernetes returned an incomplete NamespaceList page.');
+  }
+  if (list.items.length > 0) {
+    fail(`Namespace/${NAMESPACE} already exists or is terminating; fresh install requires it to be absent.`);
+  }
+
+  return {
+    context,
+    server,
+    caSha256,
+    apiVersion: 'v1',
+    kind: 'NamespaceList',
+    itemsCount: 0,
+  };
+}
+
+function resolveAgentweaverCliPath(overrides) {
+  if (typeof overrides.cliPath === 'string' && overrides.cliPath.length > 0) {
+    return overrides.cliPath;
+  }
+  const configured = process.env.AGENTWEAVER_CLI_PATH;
+  if (configured !== undefined) {
+    if (typeof configured !== 'string' || !path.isAbsolute(configured)) {
+      fail('AGENTWEAVER_CLI_PATH must be an absolute path to the agentweaver executable.');
+    }
+    const expectedName = process.platform === 'win32' ? 'agentweaver.exe' : 'agentweaver';
+    if (path.basename(configured).toLowerCase() !== expectedName) {
+      fail(`AGENTWEAVER_CLI_PATH must name ${expectedName}.`);
+    }
+    return path.resolve(configured);
+  }
+  return 'agentweaver';
+}
+
+function cliChildEnv() {
+  const env = { ...process.env };
+  const excluded = new Set(CLI_TARGET_ENV_VARS);
+  for (const key of Object.keys(env)) {
+    if (excluded.has(key.toUpperCase())) delete env[key];
+  }
+  return env;
+}
+
+function verifyCanonicalPolicyPreflight(exec, root, gateway, policyPin, modelHosts, overrides) {
+  const cliPath = resolveAgentweaverCliPath(overrides);
+  const env = cliChildEnv();
+  const targetArgs = [
+    '--gateway-url', gateway.gatewayUrl,
+    '--broker-issuer', gateway.brokerIssuer,
+    '--client-id', gateway.clientId,
+    '--api-audience', gateway.apiAudience,
+    '--tenant-id', gateway.tenantId,
+  ];
+
+  const authRes = exec(cliPath, ['auth', 'status', '--scope', 'api.read', ...targetArgs],
+    { check: false, cwd: root, env });
+  if (authRes.status !== 0) {
+    fail(`CLI auth status check failed: ${redact((authRes.stderr || authRes.stdout || `exit ${authRes.status}`).trim())}`);
+  }
+  const authStatus = parseStrictJson(authRes.stdout, 'CLI auth status');
+  const expectedIssuerOrigin = new URL(gateway.brokerIssuer).origin;
+  if (!isPlainObject(authStatus) ||
+      authStatus.isSignedIn !== true ||
+      typeof authStatus.actorId !== 'string' || !authStatus.actorId.trim() ||
+      authStatus.issuer !== expectedIssuerOrigin ||
+      authStatus.clientId !== gateway.clientId ||
+      authStatus.audience !== gateway.apiAudience ||
+      authStatus.gateway !== gateway.gatewayUrl ||
+      typeof authStatus.tenantId !== 'string' ||
+      authStatus.tenantId.toLowerCase() !== gateway.tenantId.toLowerCase() ||
+      authStatus.projectId !== null ||
+      authStatus.runId !== null) {
+    fail('CLI auth status is not signed in or does not match the trusted Gateway/Broker configuration.');
+  }
+
+  const preflightArgs = [
+    'policy', 'preflight',
+    '--scope', 'platform',
+    '--policy-id', policyPin.policyId,
+    '--revision', String(policyPin.revision),
+    '--content-sha256', policyPin.contentSha256,
+    '--source-epoch', String(policyPin.sourceEpoch),
+    ...modelHosts.flatMap(host => ['--model-host', host]),
+    ...targetArgs,
+  ];
+  const policyRes = exec(cliPath, preflightArgs, { check: false, cwd: root, env });
+  if (policyRes.status !== 0) {
+    fail(`Platform Policy preflight failed: ${redact((policyRes.stderr || policyRes.stdout || `exit ${policyRes.status}`).trim())}`);
+  }
+  const policy = parseStrictJson(policyRes.stdout, 'Platform Policy preflight');
+  if (!isPlainObject(policy) ||
+      policy.policyId !== policyPin.policyId ||
+      policy.revision !== policyPin.revision ||
+      policy.contentSha256 !== policyPin.contentSha256 ||
+      policy.sourceEpoch !== policyPin.sourceEpoch ||
+      typeof policy.governanceDecisionId !== 'string' ||
+      !GUID.test(policy.governanceDecisionId) ||
+      policy.governanceDecisionId === '00000000-0000-0000-0000-000000000000' ||
+      !Number.isSafeInteger(policy.governanceDecisionSequence) ||
+      policy.governanceDecisionSequence <= 0 ||
+      typeof policy.governanceDecisionHash !== 'string' ||
+      !HEX_64.test(policy.governanceDecisionHash) ||
+      policy.policyMode !== 'Allowlist' ||
+      !Array.isArray(policy.verifiedModelHosts) ||
+      policy.verifiedModelHosts.some(host => typeof host !== 'string' || !host.trim())) {
+    fail('Platform Policy preflight returned a mismatched, non-Allowlist, or invalid result.');
+  }
+  const uniqueVerifiedHosts = new Set(policy.verifiedModelHosts);
+  if (uniqueVerifiedHosts.size !== policy.verifiedModelHosts.length) {
+    fail('Platform Policy preflight returned duplicate verifiedModelHosts.');
+  }
+  const sortedVerifiedHosts = [...policy.verifiedModelHosts].sort();
+  const sortedRenderedHosts = [...modelHosts].sort();
+  if (!isDeepStrictEqual(sortedVerifiedHosts, sortedRenderedHosts)) {
+    fail('Platform Policy preflight verifiedModelHosts does not match the rendered model host set.');
+  }
+
+  return {
+    actorId: authStatus.actorId,
+    policyId: policy.policyId,
+    revision: policy.revision,
+    contentSha256: policy.contentSha256,
+    sourceEpoch: policy.sourceEpoch,
+    governanceDecisionId: policy.governanceDecisionId,
+    governanceDecisionSequence: policy.governanceDecisionSequence,
+    governanceDecisionHash: policy.governanceDecisionHash,
+    policyMode: policy.policyMode,
+    verifiedModelHosts: sortedVerifiedHosts,
+  };
+}
+
+function verifyCanonicalPostgresFreshness(exec, root, resourceGroup, freshness) {
+  const expectedTarget = p1PostgresTarget(resourceGroup);
+  const projectPath = path.join(root, 'tools', 'P1PostgresInitializer', 'P1PostgresInitializer.csproj');
+  const result = exec('dotnet', [
+    'run', '--project', projectPath, '--no-launch-profile', '--',
+    '--check-fresh',
+    '--source-sha', freshness.sourceSha,
+    '--plan-sha256', freshness.planSha256,
+  ], {
+    check: false,
+    cwd: root,
+    env: { ...process.env, AGENTWEAVER_INSTALL_TARGET: resourceGroup },
+    timeout: 600_000,
+  });
+  if (result.status !== 0) {
+    fail(`PostgreSQL freshness check failed: ${redact((result.stderr || result.stdout || `exit ${result.status}`).trim())}`);
+  }
+  const lines = (result.stdout ?? '').replace(/\r\n/g, '\n').trimEnd().split('\n');
+  const marker = lines.pop()?.trim();
+  if (marker !== POSTGRES_FRESH_MARKER) {
+    fail(`PostgreSQL freshness check did not emit the exact ${POSTGRES_FRESH_MARKER} marker.`);
+  }
+  const report = parseStrictJson(lines.join('\n'), 'PostgreSQL freshness report');
+  const expectedGroupId = `/subscriptions/${expectedTarget.subscriptionId}/resourceGroups/${resourceGroup}`;
+  const expectedServerId =
+    `${expectedGroupId}/providers/Microsoft.DBforPostgreSQL/flexibleServers/${resourceGroup}-pg`;
+  if (!isPlainObject(report) ||
+      report.mode !== 'check-fresh' ||
+      report.fresh !== true ||
+      report.writes !== false ||
+      report.readOnlyInputOnly !== true ||
+      report.sourceSha !== freshness.sourceSha ||
+      report.planSha256 !== freshness.planSha256 ||
+      report.resourceGroup !== resourceGroup ||
+      typeof report.subscriptionId !== 'string' ||
+      report.subscriptionId.toLowerCase() !== expectedTarget.subscriptionId.toLowerCase() ||
+      typeof report.resourceGroupId !== 'string' ||
+      report.resourceGroupId.toLowerCase() !== expectedGroupId.toLowerCase() ||
+      typeof report.postgresServerId !== 'string' ||
+      report.postgresServerId.toLowerCase() !== expectedServerId.toLowerCase() ||
+      report.postgresHost !== expectedTarget.postgresHost ||
+      report.connectionHost !== expectedTarget.postgresHost ||
+      report.connectionPort !== 5432 ||
+      report.sslMode !== 'VerifyFull' ||
+      report.gssEncryptionMode !== 'Disable' ||
+      report.database !== expectedTarget.database ||
+      report.operator !== expectedTarget.operatorName) {
+    fail('PostgreSQL freshness report did not match the expected fresh, read-only target identity.');
+  }
+  return report;
+}
+
+async function runCanonicalPreflight(exec, context, root, resourceGroup, approvedInput, modelHosts, overrides) {
+  const runOnce = () => {
+    const namespace = verifyCanonicalNamespaceAbsent(
+      exec, context, root, resourceGroup, approvedInput.kubernetes);
+    const policy = verifyCanonicalPolicyPreflight(
+      exec, root, approvedInput.gateway, approvedInput.policyPin, modelHosts, overrides);
+    const postgres = verifyCanonicalPostgresFreshness(
+      exec, root, resourceGroup, approvedInput.freshness);
+    return { namespace, policy, postgres };
+  };
+
+  const first = runOnce();
+  const second = runOnce();
+  if (!isDeepStrictEqual(first, second)) {
+    fail('Canonical preflight detected drift between repeated read-only checks.');
+  }
+  return {
+    passed: true,
+    passes: 2,
+    reservation: false,
+    ...first,
+  };
+}
+
 const AGENTHOST_PLATFORM_EGRESS_POLICY = 'agenthost-platform-egress';
 const AGENTHOST_PLATFORM_EGRESS_SEED = {
   apiVersion: 'cilium.io/v2',
@@ -2772,6 +3340,15 @@ export async function deployKustomize(options, overrides = {}) {
   if (egressMode === 'canonical' && removals.length) {
     fail('--remove-model-binding cannot be used with --egress-mode canonical.');
   }
+  if (options.canonicalPreflight !== undefined && egressMode !== 'canonical') {
+    fail('--canonical-preflight requires --egress-mode canonical.');
+  }
+  const resourceGroup = options.resourceGroup ?? 'agentweaver';
+  const approvedPreflight = options.canonicalPreflight === undefined ? undefined
+    : parseApprovedCanonicalPreflightInput(
+      readFileSync(path.resolve(root, options.canonicalPreflight), 'utf8'),
+      resourceGroup,
+    );
   const modelBindings = options.modelBindings === undefined ? undefined
     : parseModelBindingsOverlay(readFileSync(path.resolve(root, options.modelBindings), 'utf8'));
   const providerHostRequest = options.providerHostRequest === undefined ? undefined
@@ -2783,7 +3360,7 @@ export async function deployKustomize(options, overrides = {}) {
     : parseImageManifest(readFileSync(path.resolve(root, options.imageManifest), 'utf8'));
 
   if (egressMode === 'canonical') {
-    const pairs = targetValuePairs(root, options.resourceGroup ?? 'agentweaver');
+    const pairs = targetValuePairs(root, resourceGroup);
     const rendered = applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
       { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
     const resources = parseKustomizeResources(rendered).items;
@@ -2807,6 +3384,17 @@ export async function deployKustomize(options, overrides = {}) {
         `and kept DNS-only CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} seed.`
       : `No HostedCopilot or BYOK model bindings; omitted CiliumNetworkPolicy/${AGENTHOST_MODEL_EGRESS_POLICY}, ` +
         `added no DeployTimeModelHosts keys, and kept DNS-only CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} seed.`);
+    let preflight;
+    if (approvedPreflight) {
+      const context = overrides.context ?? must(exec, 'kubectl', ['config', 'current-context'], { cwd: root },
+        'Could not read the selected kubectl context').stdout.trim();
+      if (!context) fail('No kubectl context is selected.');
+      preflight = await runCanonicalPreflight(
+        exec, context, root, resourceGroup, approvedPreflight, canonical.modelHosts, overrides);
+      log(`Canonical preflight passed (2 read-only passes, no reservation): namespace/${NAMESPACE} absent (empty NamespaceList), ` +
+        `policy ${preflight.policy.policyId} rev ${preflight.policy.revision} Allowlist matched ` +
+        `${preflight.policy.verifiedModelHosts.length} host(s), PostgreSQL target ${resourceGroup} fresh.`);
+    }
     return {
       egressMode: 'canonical',
       executed: false,
@@ -2814,6 +3402,7 @@ export async function deployKustomize(options, overrides = {}) {
       modelHosts: canonical.modelHosts,
       resources: canonical.resources,
       seedPolicy: canonical.seedPolicy,
+      ...(preflight === undefined ? {} : { preflight }),
     };
   }
   if (requestedImages.has('agentweaver.environment') &&
@@ -2831,7 +3420,6 @@ export async function deployKustomize(options, overrides = {}) {
   const context = overrides.context ?? must(exec, 'kubectl', ['config', 'current-context'], { cwd: root },
     'Could not read the selected kubectl context').stdout.trim();
   if (!context) fail('No kubectl context is selected.');
-  const resourceGroup = options.resourceGroup ?? 'agentweaver';
   const pairs = targetValuePairs(root, resourceGroup);
   assertTargetContext(exec, context, root, resourceGroup);
   if (providerRateCard) {

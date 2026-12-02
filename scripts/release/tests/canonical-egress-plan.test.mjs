@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, X509Certificate } from 'node:crypto';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { parse } from 'yaml';
+import { run as realRun } from '../../azure/lib/exec.mjs';
+import { OTHER_TEST_CLUSTER_CA_PEM, TEST_CLUSTER_CA_PEM } from '../../azure/p1-native-probes/test-fixtures.mjs';
 import {
   applyCanonicalEgressPlan,
   deployKustomize,
   extractAgentHostModelHosts,
+  parseApprovedCanonicalPreflightInput,
   parseDeployKustomizeArgs,
   stampAgentHostModelEgress,
 } from '../deploy-kustomize.mjs';
@@ -287,6 +291,675 @@ test('canonical plan-only deployKustomize renders Kustomize with model-bindings 
       logs.some(line => /Allowed AgentHost model egress/i.test(line)),
       false,
     );
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+const SOURCE_SHA = 'a'.repeat(40);
+const PLAN_SHA = 'b'.repeat(64);
+const POLICY_SHA = 'c'.repeat(64);
+const DECISION_SHA = 'd'.repeat(64);
+const TEST_CA_SHA = (() => {
+  const blocks = [...TEST_CLUSTER_CA_PEM.matchAll(/-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----/g)];
+  const certs = blocks.map(([, body]) => {
+    const der = Buffer.from(body.replace(/\s/g, ''), 'base64');
+    new X509Certificate(der);
+    return der;
+  }).sort(Buffer.compare);
+  const hash = createHash('sha256').update('agentweaver-p1-cluster-ca-v1\n', 'utf8');
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(certs.length);
+  hash.update(len);
+  for (const cert of certs) {
+    const certLen = Buffer.alloc(4);
+    certLen.writeUInt32BE(cert.length);
+    hash.update(certLen);
+    hash.update(cert);
+  }
+  return hash.digest('hex');
+})();
+const KUBE_SERVER = 'https://awwus2np01-aks-88n4s6n7.hcp.westus2.azmk8s.io';
+const TARGET_RG = 'awwus2np01';
+const TENANT_ID = '72f988bf-86f1-41af-91ab-2d7cd011db47';
+const SUBSCRIPTION_ID = '90ab3701-83f0-4ba1-a90a-f2e68683adab';
+const DECISION_ID = '00000000-0000-0000-0000-000000000011';
+
+function approvedInputFixture(overrides = {}) {
+  return {
+    schemaVersion: 1,
+    target: TARGET_RG,
+    kubernetes: {
+      apiServer: KUBE_SERVER,
+      caSha256: TEST_CA_SHA,
+      ...overrides.kubernetes,
+    },
+    gateway: {
+      gatewayUrl: 'https://gateway.example',
+      brokerIssuer: 'https://identity.example',
+      clientId: 'agentweaver-cli',
+      apiAudience: 'https://gateway.example',
+      tenantId: TENANT_ID,
+      ...overrides.gateway,
+    },
+    policyPin: {
+      policyId: 'canonical',
+      revision: 4,
+      contentSha256: POLICY_SHA,
+      sourceEpoch: 2,
+      ...overrides.policyPin,
+    },
+    freshness: {
+      sourceSha: SOURCE_SHA,
+      planSha256: PLAN_SHA,
+      ...overrides.freshness,
+    },
+    ...overrides.top,
+  };
+}
+
+function emptyNamespaceListBody() {
+  return JSON.stringify({
+    kind: 'NamespaceList',
+    apiVersion: 'v1',
+    metadata: { resourceVersion: '100' },
+    items: [],
+  });
+}
+
+function freshnessStdout(overrides = {}) {
+  const report = {
+    mode: 'check-fresh',
+    fresh: true,
+    writes: false,
+    readOnlyInputOnly: true,
+    sourceSha: SOURCE_SHA,
+    planSha256: PLAN_SHA,
+    subscriptionId: SUBSCRIPTION_ID,
+    resourceGroup: TARGET_RG,
+    resourceGroupId: `/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${TARGET_RG}`,
+    postgresServerId:
+      `/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${TARGET_RG}/providers/Microsoft.DBforPostgreSQL/flexibleServers/${TARGET_RG}-pg`,
+    postgresHost: `${TARGET_RG}-pg.postgres.database.azure.com`,
+    connectionHost: `${TARGET_RG}-pg.postgres.database.azure.com`,
+    connectionPort: 5432,
+    sslMode: 'VerifyFull',
+    gssEncryptionMode: 'Disable',
+    database: 'agentweaver',
+    operator: 'asabbour@microsoft.com',
+    allowedExtensions: ['plpgsql'],
+    allowedFoundationRoles: [
+      `${TARGET_RG}-id-identity-broker`,
+      `${TARGET_RG}-id-identity-broker-migration`,
+      'foundation_probe_runtime',
+    ],
+    allowedFoundationSchemas: ['identity_broker', 'foundation_probe'],
+    observedFoundationRoles: [],
+    observedFoundationSchemas: [],
+    ...overrides,
+  };
+  return `${JSON.stringify(report, null, 2)}\nP1_POSTGRES_TARGET_FRESH writes=false\n`;
+}
+
+test('parseDeployKustomizeArgs validates --canonical-preflight and stops --execute before exec', async () => {
+  assert.deepEqual(
+    parseDeployKustomizeArgs([
+      '--image-tag', selectedTag,
+      '--egress-mode', 'canonical',
+      '--canonical-preflight', 'approved.json',
+    ]),
+    {
+      imageTag: selectedTag,
+      egressMode: 'canonical',
+      execute: false,
+      canonicalPreflight: 'approved.json',
+    },
+  );
+  assert.throws(
+    () => parseDeployKustomizeArgs(['--image-tag', selectedTag, '--execute', '--canonical-preflight', 'approved.json']),
+    /--canonical-preflight requires --egress-mode canonical/,
+  );
+  assert.throws(
+    () => parseDeployKustomizeArgs([
+      '--image-tag', selectedTag, '--egress-mode', 'canonical', '--canonical-preflight', '--other',
+    ]),
+    /--canonical-preflight requires a file path/,
+  );
+
+  const calls = [];
+  await assert.rejects(
+    deployKustomize(
+      {
+        imageTag: selectedTag,
+        egressMode: 'canonical',
+        execute: true,
+        canonicalPreflight: 'nonexistent.json',
+      },
+      { root, exec: (cmd, args) => { calls.push([cmd, args]); return { status: 0, stdout: '', stderr: '' }; } },
+    ),
+    /Canonical egress execution \(--execute\) is disabled/,
+  );
+  assert.deepEqual(calls, []);
+});
+
+test('parseApprovedCanonicalPreflightInput rejects duplicate keys, unsafe integers, mismatched target, and unmapped default target', async () => {
+  const valid = JSON.stringify(approvedInputFixture());
+  assert.equal(parseApprovedCanonicalPreflightInput(valid, TARGET_RG).policyPin.revision, 4);
+
+  assert.throws(
+    () => parseApprovedCanonicalPreflightInput(
+      '{"schemaVersion":1,"schemaVersion":1}',
+      TARGET_RG,
+    ),
+    /unique keys/,
+  );
+  assert.throws(
+    () => parseApprovedCanonicalPreflightInput(
+      valid.replace('"revision":4', '"revision":9007199254740993'),
+      TARGET_RG,
+    ),
+    /safe integers/,
+  );
+  assert.throws(
+    () => parseApprovedCanonicalPreflightInput(valid, 'agentweaver'),
+    /does not match --resource-group "agentweaver"/,
+  );
+  assert.throws(
+    () => parseApprovedCanonicalPreflightInput(
+      JSON.stringify(approvedInputFixture({
+        top: { target: 'agentweaver' },
+        kubernetes: { apiServer: 'https://unrelated-cluster.example', caSha256: TEST_CA_SHA },
+      })),
+      'agentweaver',
+    ),
+    /Target "agentweaver" has no registered aksApiServer for canonical preflight/,
+  );
+
+  const fixtureDir = mkdtempSync(path.join(tmpdir(), 'agentweaver-unmapped-default-'));
+  const unmappedPath = path.join(fixtureDir, 'unmapped-default.json');
+  writeFileSync(unmappedPath, JSON.stringify(approvedInputFixture({
+    top: { target: 'agentweaver' },
+    kubernetes: { apiServer: 'https://unrelated-cluster.example', caSha256: TEST_CA_SHA },
+  })), 'utf8');
+  const calls = [];
+  try {
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, canonicalPreflight: unmappedPath },
+        { root, exec: (cmd, args) => { calls.push([cmd, args]); return { status: 0, stdout: '', stderr: '' }; } },
+      ),
+      /Target "agentweaver" has no registered aksApiServer for canonical preflight/,
+    );
+    assert.deepEqual(calls, []);
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+test('canonical preflight runs twice after final render, pins K8s server/CA via kubectl, verifies CLI/Postgres, and rejects drift/failures', async () => {
+  const fixtureDir = mkdtempSync(path.join(tmpdir(), 'agentweaver-canonical-preflight-'));
+  const overlayPath = path.join(fixtureDir, 'model-bindings.json');
+  const approvedPath = path.join(fixtureDir, 'approved.json');
+  const baseSettings = JSON.parse(agentHostRuntimeConfig.data['appsettings.json']);
+  writeFileSync(overlayPath, JSON.stringify({
+    kind: 'agentweaver.model-bindings-overlay',
+    schemaVersion: 1,
+    baseRevision: baseSettings.AgentHost.ModelBindingsRevision,
+    baseModelBindings: baseSettings.AgentHost.ModelBindings,
+    revision: 'p1-v1.0.2-test',
+    modelBindings: {
+      'byok-west': {
+        ModelId: 'gpt-4.1',
+        SourceMode: 'Byok',
+        Provider: {
+          Type: 'openai',
+          BaseUrl: 'https://west.openai.azure.com/openai/v1',
+          WireApi: 'responses',
+        },
+        SupportedReasoningEfforts: ['medium'],
+      },
+    },
+    rateCard: { id: 'byok-test', version: '2026-12-01' },
+    modelRates: { 'gpt-4.1': { input: '2', output: '8' } },
+  }, null, 2));
+  writeFileSync(approvedPath, JSON.stringify(approvedInputFixture(), null, 2));
+
+  const encodedCa = Buffer.from(TEST_CLUSTER_CA_PEM, 'utf8').toString('base64');
+  const makeHarness = ({
+    cluster = { server: `${KUBE_SERVER}/`, 'certificate-authority-data': encodedCa },
+    k8sRawResult = () => ({ status: 0, stdout: emptyNamespaceListBody(), stderr: '' }),
+    authStatusStdout = () => JSON.stringify({
+      isSignedIn: true,
+      actorId: 'operator-1',
+      issuer: 'https://identity.example',
+      clientId: 'agentweaver-cli',
+      audience: 'https://gateway.example',
+      gateway: 'https://gateway.example',
+      tenantId: TENANT_ID,
+      scopes: ['openid', 'api.read', 'offline_access'],
+      projectId: null,
+      runId: null,
+    }),
+    policyPreflightStdout = (args, pass) => {
+      const hosts = [];
+      for (let i = 0; i < args.length; i += 1) {
+        if (args[i] === '--model-host') hosts.push(args[i + 1]);
+      }
+      return JSON.stringify({
+        policyId: 'canonical',
+        revision: 4,
+        contentSha256: POLICY_SHA,
+        sourceEpoch: 2,
+        governanceDecisionId: DECISION_ID,
+        governanceDecisionSequence: 7,
+        governanceDecisionHash: DECISION_SHA,
+        policyMode: 'Allowlist',
+        verifiedModelHosts: hosts,
+      });
+    },
+    postgresStdout = () => freshnessStdout(),
+  } = {}) => {
+    const execCalls = [];
+    let policyPass = 0;
+    const exec = (command, args, opts = {}) => {
+      if (command === 'kubectl' && args[0] === 'kustomize') {
+        return realRun(command, args, opts);
+      }
+      let capturedCa;
+      const caIdx = args.indexOf('--certificate-authority');
+      if (caIdx >= 0 && args[caIdx + 1]) {
+        capturedCa = readFileSync(args[caIdx + 1], 'utf8');
+      }
+      execCalls.push({ command, args, opts, capturedCa });
+      if (command === 'kubectl' && args[0] === 'config' && args[1] === 'current-context') {
+        return { status: 0, stdout: `${TARGET_RG}-aks\n`, stderr: '' };
+      }
+      if (command === 'kubectl' && args[0] === 'config' && args[1] === 'view') {
+        assert.equal(args.includes('--flatten'), false);
+        if (args.includes('--raw')) {
+          assert.equal(args.includes('-o=jsonpath={.clusters[0].cluster.certificate-authority-data}'), true);
+          return { status: 0, stdout: `${encodedCa}\n`, stderr: '' };
+        }
+        return { status: 0, stdout: JSON.stringify([cluster]), stderr: '' };
+      }
+      if (command === 'kubectl' && args[0] === 'get' && args[1] === '--raw') {
+        return k8sRawResult(args, opts);
+      }
+      if (command === 'agentweaver' && args[0] === 'auth' && args[1] === 'status') {
+        return { status: 0, stdout: authStatusStdout(args), stderr: '' };
+      }
+      if (command === 'agentweaver' && args[0] === 'policy' && args[1] === 'preflight') {
+        policyPass += 1;
+        return { status: 0, stdout: policyPreflightStdout(args, policyPass), stderr: '' };
+      }
+      if (command === 'dotnet' && args.includes('--check-fresh')) {
+        return { status: 0, stdout: postgresStdout(args, opts), stderr: '' };
+      }
+      throw new Error(`Unexpected command: ${command} ${args.join(' ')}`);
+    };
+    return { execCalls, exec };
+  };
+
+  const savedGatewayEnv = process.env.AGENTWEAVER_GATEWAY_URL;
+  const savedProxyEnv = process.env.HTTPS_PROXY;
+  process.env.AGENTWEAVER_GATEWAY_URL = 'https://ambient-evil.example';
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:8888';
+  try {
+    // 1. Happy path (including DATA+OMITTED inline CA flow): 2 read-only passes, sanitized env, exact rendered host set.
+    const ok = makeHarness({
+      cluster: { server: `${KUBE_SERVER}/`, 'certificate-authority-data': 'DATA+OMITTED' },
+    });
+    const result = await deployKustomize(
+      {
+        imageTag: selectedTag,
+        egressMode: 'canonical',
+        execute: false,
+        resourceGroup: TARGET_RG,
+        modelBindings: overlayPath,
+        canonicalPreflight: approvedPath,
+      },
+      {
+        root,
+        exec: ok.exec,
+        log: () => {},
+      },
+    );
+    assert.equal(result.executed, false);
+    assert.equal(result.preflight.passed, true);
+    assert.equal(result.preflight.passes, 2);
+    assert.equal(result.preflight.reservation, false);
+
+    const kubeGetCalls = ok.execCalls.filter(c => c.command === 'kubectl' && c.args[0] === 'get');
+    assert.equal(kubeGetCalls.length, 2);
+    assert.equal(kubeGetCalls[0].args[2], '/api/v1/namespaces?fieldSelector=metadata.name%3Dagentweaver');
+    assert.equal(kubeGetCalls[0].args[kubeGetCalls[0].args.indexOf('--server') + 1], KUBE_SERVER);
+    assert.equal(kubeGetCalls[0].args[kubeGetCalls[0].args.indexOf('--tls-server-name') + 1], new URL(KUBE_SERVER).hostname);
+    assert.equal(kubeGetCalls[0].args.includes('--insecure-skip-tls-verify=false'), true);
+    assert.equal(kubeGetCalls[0].capturedCa, TEST_CLUSTER_CA_PEM);
+    assert.equal(kubeGetCalls[0].opts.env.HTTPS_PROXY, undefined);
+
+    const cliCalls = ok.execCalls.filter(c => c.command === 'agentweaver' && c.args[0] === 'policy');
+    assert.equal(cliCalls.length, 2);
+    assert.equal(cliCalls[0].opts.env.AGENTWEAVER_GATEWAY_URL, undefined);
+    assert.ok(cliCalls[0].args.includes('west.openai.azure.com'));
+
+    const pgCalls = ok.execCalls.filter(c => c.command === 'dotnet');
+    assert.equal(pgCalls.length, 2);
+    assert.equal(pgCalls[0].opts.cwd, root);
+    assert.equal(pgCalls[0].opts.env.AGENTWEAVER_INSTALL_TARGET, TARGET_RG);
+
+    // 2. Rejects existing namespace, continued page, permission failure, wrong CA, proxy-url, tls-server-name, insecure TLS.
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        {
+          root,
+          ...makeHarness({
+            k8sRawResult: () => ({
+              status: 0,
+              stdout: JSON.stringify({
+                kind: 'NamespaceList',
+                apiVersion: 'v1',
+                metadata: { resourceVersion: '100' },
+                items: [{ metadata: { name: 'agentweaver' } }],
+              }),
+              stderr: '',
+            }),
+          }),
+          log: () => {},
+        },
+      ),
+      /Namespace\/agentweaver already exists or is terminating/,
+    );
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        {
+          root,
+          ...makeHarness({
+            k8sRawResult: () => ({
+              status: 0,
+              stdout: JSON.stringify({
+                kind: 'NamespaceList',
+                apiVersion: 'v1',
+                metadata: { resourceVersion: '100', continue: 'next-page' },
+                items: [],
+              }),
+              stderr: '',
+            }),
+          }),
+          log: () => {},
+        },
+      ),
+      /incomplete NamespaceList page/,
+    );
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        { root, ...makeHarness({ k8sRawResult: () => ({ status: 1, stdout: '', stderr: 'Error from server (Forbidden)' }) }), log: () => {} },
+      ),
+      /Kubernetes namespace preflight failed/,
+    );
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        { root, ...makeHarness({ cluster: { server: `${KUBE_SERVER}/`, 'certificate-authority-data': Buffer.from(OTHER_TEST_CLUSTER_CA_PEM, 'utf8').toString('base64') } }), log: () => {} },
+      ),
+      /does not match the approved caSha256/,
+    );
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        { root, ...makeHarness({ cluster: { server: `${KUBE_SERVER}/`, 'proxy-url': 'http://127.0.0.1:8080', 'certificate-authority-data': encodedCa } }), log: () => {} },
+      ),
+      /configures a proxy override/,
+    );
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        { root, ...makeHarness({ cluster: { server: `${KUBE_SERVER}/`, 'tls-server-name': 'other.example', 'certificate-authority-data': encodedCa } }), log: () => {} },
+      ),
+      /conflicting tls-server-name override/,
+    );
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        { root, ...makeHarness({ cluster: { server: `${KUBE_SERVER}/`, 'insecure-skip-tls-verify': true, 'certificate-authority-data': encodedCa } }), log: () => {} },
+      ),
+      /disables TLS certificate verification/,
+    );
+
+    // 3. Rejects non-Allowlist policy, missing freshness marker, and pass-to-pass drift.
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        {
+          root,
+          ...makeHarness({
+            policyPreflightStdout: () => JSON.stringify({
+              policyId: 'canonical',
+              revision: 4,
+              contentSha256: POLICY_SHA,
+              sourceEpoch: 2,
+              governanceDecisionId: DECISION_ID,
+              governanceDecisionSequence: 7,
+              governanceDecisionHash: DECISION_SHA,
+              policyMode: 'DenyAll',
+              verifiedModelHosts: [],
+            }),
+          }),
+          log: () => {},
+        },
+      ),
+      /non-Allowlist/,
+    );
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        { root, ...makeHarness({ postgresStdout: () => '{"fresh":true}\n' }), log: () => {} },
+      ),
+      /P1_POSTGRES_TARGET_FRESH writes=false/,
+    );
+    await assert.rejects(
+      deployKustomize(
+        { imageTag: selectedTag, egressMode: 'canonical', execute: false, resourceGroup: TARGET_RG, canonicalPreflight: approvedPath },
+        {
+          root,
+          ...makeHarness({
+            policyPreflightStdout: (args, pass) => {
+              const hosts = [];
+              for (let i = 0; i < args.length; i += 1) {
+                if (args[i] === '--model-host') hosts.push(args[i + 1]);
+              }
+              return JSON.stringify({
+                policyId: 'canonical',
+                revision: 4,
+                contentSha256: POLICY_SHA,
+                sourceEpoch: 2,
+                governanceDecisionId: DECISION_ID,
+                governanceDecisionSequence: pass === 1 ? 7 : 8,
+                governanceDecisionHash: DECISION_SHA,
+                policyMode: 'Allowlist',
+                verifiedModelHosts: hosts,
+              });
+            },
+          }),
+          log: () => {},
+        },
+      ),
+      /detected drift between repeated read-only checks/,
+    );
+  } finally {
+    if (savedGatewayEnv === undefined) delete process.env.AGENTWEAVER_GATEWAY_URL;
+    else process.env.AGENTWEAVER_GATEWAY_URL = savedGatewayEnv;
+    if (savedProxyEnv === undefined) delete process.env.HTTPS_PROXY;
+    else process.env.HTTPS_PROXY = savedProxyEnv;
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+test('canonical preflight exercises production exec.mjs subprocess seam without JWT redaction corruption', async () => {
+  const fixtureDir = mkdtempSync(path.join(tmpdir(), 'agentweaver-canonical-subprocess-'));
+  const binDir = path.join(fixtureDir, 'bin');
+  const approvedPath = path.join(fixtureDir, 'approved.json');
+  writeFileSync(approvedPath, JSON.stringify(approvedInputFixture(), null, 2));
+
+  const realKubectl = realRun('where.exe', ['kubectl'], { check: false }).stdout.trim().split(/\r?\n/)[0];
+  const encodedCa = Buffer.from(TEST_CLUSTER_CA_PEM, 'utf8').toString('base64');
+  const responderPath = path.join(fixtureDir, 'responder.mjs');
+  writeFileSync(responderPath, `
+import { execFileSync } from 'node:child_process';
+const [tool, ...args] = process.argv.slice(2);
+if (tool === 'kubectl') {
+  if (args[0] === 'kustomize') {
+    process.stdout.write(execFileSync(${JSON.stringify(realKubectl)}, args, { encoding: 'utf8' }));
+    process.exit(0);
+  }
+  if (args[0] === 'config' && args[1] === 'current-context') {
+    process.stdout.write(${JSON.stringify(`${TARGET_RG}-aks\n`)});
+    process.exit(0);
+  }
+  if (args[0] === 'config' && args[1] === 'view') {
+    process.stdout.write(JSON.stringify([{
+      server: ${JSON.stringify(KUBE_SERVER)},
+      'certificate-authority-data': ${JSON.stringify(encodedCa)},
+    }]));
+    process.exit(0);
+  }
+  if (args[0] === 'get' && args[1] === '--raw') {
+    process.stdout.write(${JSON.stringify(emptyNamespaceListBody())});
+    process.exit(0);
+  }
+}
+if (tool === 'agentweaver') {
+  if (args[0] === 'auth' && args[1] === 'status') {
+    process.stdout.write(JSON.stringify({
+      isSignedIn: true,
+      actorId: 'operator-1',
+      issuer: 'https://identity.example',
+      clientId: 'agentweaver-cli',
+      audience: 'https://gateway.example',
+      gateway: ${JSON.stringify('https://gateway.example')},
+      tenantId: ${JSON.stringify(TENANT_ID)},
+      scopes: ['openid', 'api.read', 'offline_access'],
+      projectId: null,
+      runId: null,
+    }));
+    process.exit(0);
+  }
+  if (args[0] === 'policy' && args[1] === 'preflight') {
+    const hosts = [];
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === '--model-host') hosts.push(args[i + 1]);
+    }
+    process.stdout.write(JSON.stringify({
+      policyId: 'canonical',
+      revision: 4,
+      contentSha256: ${JSON.stringify(POLICY_SHA)},
+      sourceEpoch: 2,
+      governanceDecisionId: ${JSON.stringify(DECISION_ID)},
+      governanceDecisionSequence: 7,
+      governanceDecisionHash: ${JSON.stringify(DECISION_SHA)},
+      policyMode: 'Allowlist',
+      verifiedModelHosts: hosts,
+    }));
+    process.exit(0);
+  }
+}
+if (tool === 'dotnet' && args.includes('--check-fresh')) {
+  process.stdout.write(${JSON.stringify(freshnessStdout())});
+  process.exit(0);
+}
+process.stderr.write('unexpected invocation: ' + tool + ' ' + args.join(' '));
+process.exit(1);
+`, 'utf8');
+
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(binDir, { recursive: true });
+  for (const tool of ['kubectl', 'agentweaver', 'dotnet']) {
+    if (process.platform === 'win32') {
+      writeFileSync(
+        path.join(binDir, `${tool}.cmd`),
+        `@echo off\r\n"${process.execPath}" "${responderPath}" ${tool} %*\r\n`,
+        'utf8',
+      );
+    } else {
+      const shPath = path.join(binDir, tool);
+      writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${responderPath}" ${tool} "$@"\n`, 'utf8');
+      chmodSync(shPath, 0o755);
+    }
+  }
+
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${savedPath}`;
+  try {
+    const result = await deployKustomize(
+      {
+        imageTag: selectedTag,
+        egressMode: 'canonical',
+        execute: false,
+        resourceGroup: TARGET_RG,
+        canonicalPreflight: approvedPath,
+      },
+      {
+        root,
+        exec: realRun,
+        log: () => {},
+      },
+    );
+    assert.equal(result.executed, false);
+    assert.equal(result.preflight.passed, true);
+    assert.equal(result.preflight.passes, 2);
+    assert.equal(result.preflight.namespace.kind, 'NamespaceList');
+    assert.equal(result.preflight.policy.policyMode, 'Allowlist');
+    assert.equal(result.preflight.postgres.fresh, true);
+  } finally {
+    process.env.PATH = savedPath;
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+test('real kubectl config view omits user sentinel and returns DATA+OMITTED non-raw then exact CA with targeted raw jsonpath', () => {
+  const fixtureDir = mkdtempSync(path.join(tmpdir(), 'agentweaver-real-kubectl-'));
+  const kubeconfigPath = path.join(fixtureDir, 'config');
+  const encodedCa = Buffer.from(TEST_CLUSTER_CA_PEM, 'utf8').toString('base64');
+  const userSentinel = 'DUMMY_USER_SECRET_SENTINEL_98765';
+  writeFileSync(kubeconfigPath, `apiVersion: v1
+kind: Config
+clusters:
+- name: test-cluster
+  cluster:
+    server: ${KUBE_SERVER}
+    certificate-authority-data: ${encodedCa}
+contexts:
+- name: test-ctx
+  context:
+    cluster: test-cluster
+    user: test-user
+current-context: test-ctx
+users:
+- name: test-user
+  user:
+    token: ${userSentinel}
+`, 'utf8');
+
+  try {
+    const nonRaw = realRun('kubectl', [
+      'config', 'view', '--kubeconfig', kubeconfigPath, '--minify',
+      '--context', 'test-ctx', '-o=jsonpath-as-json={.clusters[0].cluster}',
+    ], { cwd: root });
+    assert.equal(nonRaw.status, 0);
+    assert.equal(nonRaw.stdout.includes(userSentinel), false);
+    const parsed = JSON.parse(nonRaw.stdout);
+    assert.equal(parsed[0]['certificate-authority-data'], 'DATA+OMITTED');
+
+    const rawCa = realRun('kubectl', [
+      'config', 'view', '--kubeconfig', kubeconfigPath, '--minify', '--raw',
+      '--context', 'test-ctx', '-o=jsonpath={.clusters[0].cluster.certificate-authority-data}',
+    ], { cwd: root });
+    assert.equal(rawCa.status, 0);
+    assert.equal(rawCa.stdout.includes(userSentinel), false);
+    assert.equal(rawCa.stdout.trim(), encodedCa);
   } finally {
     rmSync(fixtureDir, { recursive: true, force: true });
   }
