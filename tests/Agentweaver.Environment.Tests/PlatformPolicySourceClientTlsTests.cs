@@ -310,7 +310,7 @@ public sealed class PlatformPolicySourceClientTlsTests
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
     }
 
-    private sealed class ControlledProjectsServer : IAsyncDisposable
+    internal sealed class ControlledProjectsServer : IAsyncDisposable
     {
         private readonly WebApplication _app;
         private readonly RequestState _state;

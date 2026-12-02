@@ -127,6 +127,7 @@ var serviceAccountCa = builder.Configuration["Kubernetes:CertificateAuthorityFil
     "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
 var ciliumOptions = ReadCiliumOptions(builder.Configuration);
 var ciliumPlatformOptions = ReadCiliumPlatformEgressOptions(builder.Configuration, ciliumOptions);
+var canonicalCeilingOptions = CanonicalPlatformEgressCeilingOptions.Read(builder.Configuration);
 if (await TryBuildPlatformPolicyPeerHostAsync(
         builder,
         kubernetesBaseAddress,
@@ -284,8 +285,16 @@ builder.Services.AddScoped<ICiliumPolicyResourceStore>(services =>
     services.GetRequiredService<KubernetesCiliumPolicyResourceStore>());
 builder.Services.AddSingleton(ciliumOptions);
 builder.Services.AddSingleton(ciliumPlatformOptions);
+builder.Services.AddSingleton(canonicalCeilingOptions);
 builder.Services.AddScoped<CiliumEgressPolicyAdapter>();
-builder.Services.AddScoped<EnvironmentEgressManager>();
+builder.Services.AddScoped(services => new EnvironmentEgressManager(
+    services.GetRequiredService<IProjectsConfigClient>(),
+    services.GetRequiredService<CiliumEgressPolicyAdapter>(),
+    services.GetRequiredService<CiliumEgressProviderOptions>(),
+    services.GetRequiredService<IEnvironmentLifecycleStore>(),
+    services.GetRequiredService<CiliumPlatformEgressOptions>(),
+    services.GetRequiredService<CanonicalPlatformEgressCeilingOptions>(),
+    services.GetService<ICanonicalPlatformPolicySourceReader>()));
 builder.Services.AddSingleton(sandboxOptions);
 builder.Services.AddHttpClient<KubernetesAgentSandboxClient>(client =>
 {

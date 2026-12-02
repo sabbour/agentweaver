@@ -423,7 +423,7 @@ internal sealed class PlatformPolicySourceHttpClient : IPlatformPolicySourceRead
         return false;
     }
 
-    private static bool IsPolicyId(string value) =>
+    internal static bool IsPolicyId(string value) =>
         value.Length is >= 1 and <= 128 &&
         value.All(character =>
             char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.');
