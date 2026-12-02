@@ -25,6 +25,25 @@ operator and database identity, and catalog freshness in explicit read-only
 transactions without proxy creation or catalog writes, while keeping workload
 starts closed.
 
+With `--egress-mode canonical --canonical-preflight <approved-input.json>` and
+no `--execute`, the installer runs read-only preflight checks after the final
+render and repeats them against the same pins to detect drift:
+
+1. It verifies the selected Kubernetes context against the approved HTTPS API
+   server and SHA-256 CA digest without reading user credentials, then runs
+   `kubectl get --raw /api/v1/namespaces?fieldSelector=metadata.name%3Dagentweaver`
+   and requires an empty `NamespaceList` with no continuation token.
+2. It uses explicit Gateway/Broker target configuration with `agentweaver auth
+   status` and `agentweaver policy preflight` to verify the exact Platform
+   Policy ID, revision, content SHA-256, source epoch, governance decision,
+   `Allowlist` mode, and rendered model host set.
+3. It runs `tools/P1PostgresInitializer --check-fresh` from the clean verifier
+   root with explicit `AGENTWEAVER_INSTALL_TARGET` and validates the structured
+   report and `P1_POSTGRES_TARGET_FRESH writes=false` marker.
+
+A passing preflight records the observed match without creating a reservation
+or writing cluster, database, or approval state.
+
 The [live Policy compiler](../../services/environment/Agentweaver.Environment/PlatformEgressAcsCompiler.cs)
 adds deploy-time hosts to Allowlist policies. That behavior is unchanged and
 does not check the fresh-install ceiling.

@@ -707,6 +707,84 @@ The legacy `agenthost-model-egress` policy and its rendered model hosts stay
 unchanged. A failed read or create stops the deployment. If another creator
 wins the create race, the helper leaves that object unchanged.
 
+### Run canonical egress preflight (read-only)
+
+Use `--egress-mode canonical --canonical-preflight <approved-input.json>` without
+`--execute` to verify fresh-install prerequisites after final Kustomize render.
+Canonical `--execute` is disabled and stops before any command or write.
+
+Prerequisites:
+
+- Run from a clean checkout at the exact reviewed `v1` commit (`sourceSha`) that
+  matches `origin/v1`.
+- Target a registered environment that defines an explicit `aksApiServer` in
+  `scripts/azure/lib/targets.mjs`. Currently only `awwus2np01` is supported;
+  `agentweaver` has no registered `aksApiServer` and is rejected before any
+  command runs.
+- Sign in with `agentweaver auth login` for the target Gateway and Broker, and
+  keep your `kubectl` context and Azure CLI session ready for read-only checks.
+
+Create `<approved-input.json>` with no secret values and no duplicate keys:
+
+```json
+{
+  "schemaVersion": 1,
+  "target": "awwus2np01",
+  "kubernetes": {
+    "apiServer": "https://awwus2np01-aks-88n4s6n7.hcp.westus2.azmk8s.io",
+    "caSha256": "<64-char-lowercase-hex-ca-digest>"
+  },
+  "gateway": {
+    "gatewayUrl": "https://gateway.example",
+    "brokerIssuer": "https://identity.example",
+    "clientId": "agentweaver-cli",
+    "apiAudience": "https://gateway.example",
+    "tenantId": "<tenant-guid>"
+  },
+  "policyPin": {
+    "policyId": "canonical",
+    "revision": 4,
+    "contentSha256": "<64-char-lowercase-hex-policy-sha256>",
+    "sourceEpoch": 2
+  },
+  "freshness": {
+    "sourceSha": "<40-char-lowercase-git-sha>",
+    "planSha256": "<64-char-lowercase-hex-plan-sha256>"
+  }
+}
+```
+
+Field sources:
+
+- `kubernetes.apiServer` and `kubernetes.caSha256`: obtain these from an
+  operator-approved source independent of your local kubeconfig context. Compute
+  `caSha256` as the lowercase hex SHA-256 of the UTF-8 prefix
+  `agentweaver-p1-cluster-ca-v1\n`, followed by a 4-byte big-endian certificate
+  count, followed by each unique X.509 DER certificate sorted lexicographically by
+  DER bytes and prefixed by its 4-byte big-endian byte length.
+- `gateway`: supply the trusted Gateway origin, Broker issuer URL, CLI client
+  ID, API audience, and tenant GUID.
+- `policyPin`: supply the approved Platform Policy ID, positive integer
+  revision, 64-character content SHA-256, and non-negative source epoch.
+- `freshness`: supply the exact 40-character `v1` commit SHA (`sourceSha`) and
+  the SHA-256 of the `awwus2np01` PostgreSQL plan (`planSha256`) computed in the
+  same process with `AGENTWEAVER_INSTALL_TARGET=awwus2np01` over exact UTF-8
+  bytes without a trailing newline:
+
+```powershell
+$env:AGENTWEAVER_INSTALL_TARGET = 'awwus2np01'
+node -e "const { execFileSync } = require('node:child_process'); const { createHash } = require('node:crypto'); console.log(createHash('sha256').update(execFileSync('node', ['scripts/azure/lib/p1-postgres-plan.mjs', '--json'])).digest('hex'));"
+```
+
+Save the approved input file outside the repository checkout so the working tree
+stays clean, then run the read-only preflight from the repository root:
+
+```powershell
+$approvedInputPath = "$env:USERPROFILE\agentweaver-preflight\awwus2np01-approved.json"
+$commitSha = (git rev-parse HEAD).Trim()
+npm run deploy:kustomize -- --image-tag "sha-$commitSha" --resource-group awwus2np01 --egress-mode canonical --canonical-preflight "$approvedInputPath"
+```
+
 ### Apply Environment RBAC before an upgrade
 
 The deployment preflight checks the Environment ServiceAccount's effective
