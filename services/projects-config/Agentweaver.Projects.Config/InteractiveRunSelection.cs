@@ -71,4 +71,53 @@ public sealed partial class ProjectsConfigService
             ProviderRequirements = requirements.ToImmutable()
         };
     }
+
+    /// <summary>Extracts exact TCP/443 model destinations from revision-bound direct BYOK selections only.</summary>
+    private static ImmutableArray<NetworkEgressRule> ResolveInteractiveModelRequiredEgress(
+        ResolvedModelSelections modelSelections,
+        bool includeChildSelections)
+    {
+        IEnumerable<ModelSelectionSettings> selections = includeChildSelections
+            ? new[] { modelSelections.PrimarySelection }
+                .Concat(modelSelections.EffectiveSelections.Select(item => item.Selection))
+            : [modelSelections.PrimarySelection];
+        var rules = new HashSet<NetworkEgressRule>();
+        foreach (var selection in selections)
+        {
+            if (selection.SourceMode != ModelSourceMode.Byok ||
+                selection.ProviderBindingRevision is not { } binding)
+                continue;
+
+            if (!Uri.TryCreate(binding.BaseUrl, UriKind.Absolute, out var baseUri) ||
+                !string.Equals(baseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                baseUri.Port != PlatformEgressHostValidator.HttpsPort ||
+                !string.IsNullOrEmpty(baseUri.UserInfo))
+            {
+                throw new ProjectConfigException(
+                    "model_provider_binding_unavailable",
+                    "The selected BYOK provider endpoint must use HTTPS on port 443.",
+                    StatusCodes.Status422UnprocessableEntity);
+            }
+
+            var host = baseUri.IdnHost.ToLowerInvariant();
+            if (PlatformEgressHostValidator.Validate(host, PlatformEgressHostValidator.HttpsPort) is not null)
+            {
+                throw new ProjectConfigException(
+                    "model_provider_binding_unavailable",
+                    "The selected BYOK provider endpoint host is invalid.",
+                    StatusCodes.Status422UnprocessableEntity);
+            }
+
+            rules.Add(new NetworkEgressRule(
+                NetworkEgressPurpose.ModelEndpoint,
+                NetworkEgressDestinationKind.Fqdn,
+                host,
+                PlatformEgressHostValidator.HttpsPort,
+                EgressProtocol.Tcp));
+        }
+
+        return rules.Count == 0
+            ? []
+            : NetworkEgressRuleSemantics.NormalizeSet(rules, "interactive model egress");
+    }
 }

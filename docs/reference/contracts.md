@@ -1995,7 +1995,16 @@ Projects & Config and internal Orchestrator reads retain the full snapshot.
 Both `PUT /api/projects/{projectId}/runs/{runId}/selection` and
 `PUT /api/projects/{projectId}/runs/{runId}/interactive-selection` lock the
 distinct slot-backed BYOK provider heads used by the primary and task selections
-in `provider_id` order (`FOR SHARE`) through commit. On a confirmed
+in `provider_id` order (`FOR SHARE`) through commit. When
+`ProjectsConfig:AdmittedRunModelEgressEnabled` is `true`, interactive admission
+records each owner-authorized, revision-bound direct BYOK model host
+(`NetworkEgressPurpose.ModelEndpoint`, `Fqdn`, TCP port `443`) in
+`EffectiveRunSelection.RequiredEgress` and validates it against the platform
+baseline and project narrowing: when resolved `RunLimits.MaxChildren` is `0`,
+only the root selection (`ModelSelection`) is included; when `MaxChildren > 0`,
+eligible task, role, and agent selections (`ModelSelections`) are also included
+in the shared run snapshot. Runs that use `HostedCopilot` or lack a
+revision-bound direct BYOK binding keep `RequiredEgress` empty. On a confirmed
 serialization failure (`40001`) or run-selection primary-key collision
 (`PK_project_run_selections`), Projects retries up to three attempts in a fresh
 transaction and rechecks current project, tenant, role, and binding authority

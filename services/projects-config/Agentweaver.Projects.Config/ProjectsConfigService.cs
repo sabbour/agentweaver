@@ -172,6 +172,7 @@ public sealed partial class ProjectsConfigService
     private readonly ModelBindingCapabilities modelBindings;
     private readonly SkillContentObjectStore? skillContentObjects;
     private readonly Agentweaver.Policy.Acs.NativeAcsPolicyEvaluator? skillPolicyEvaluator;
+    private readonly bool admittedRunModelEgressEnabled;
 
     /// <summary>
     /// Creates the service over the request context, provider catalog, clock, optional transaction factory, and
@@ -184,7 +185,8 @@ public sealed partial class ProjectsConfigService
         IDbContextFactory<ProjectsConfigDbContext>? dbContextFactory = null,
         ModelBindingCapabilities? modelBindings = null,
         SkillContentObjectStore? skillContentObjects = null,
-        Agentweaver.Policy.Acs.NativeAcsPolicyEvaluator? skillPolicyEvaluator = null)
+        Agentweaver.Policy.Acs.NativeAcsPolicyEvaluator? skillPolicyEvaluator = null,
+        bool admittedRunModelEgressEnabled = false)
     {
         this.db = db;
         this.providerCatalog = providerCatalog;
@@ -193,6 +195,7 @@ public sealed partial class ProjectsConfigService
         this.modelBindings = modelBindings ?? ModelBindingCapabilities.Unavailable;
         this.skillContentObjects = skillContentObjects;
         this.skillPolicyEvaluator = skillPolicyEvaluator;
+        this.admittedRunModelEgressEnabled = admittedRunModelEgressEnabled;
     }
 
     /// <summary>
@@ -1260,11 +1263,14 @@ public sealed partial class ProjectsConfigService
         modelSelections = await BindProviderBindingRevisionsAsync(
             context, project.ProjectId, modelSelections, cancellationToken).ConfigureAwait(false);
         var providers = ResolveProviders(effectiveRequest.Context);
+        var limits = ProjectConfigurationValidator.ResolveLimits(defaults, projectConfiguration.RunLimits);
+        var requiredEgress = interactive && admittedRunModelEgressEnabled
+            ? ResolveInteractiveModelRequiredEgress(modelSelections, limits.MaxChildren > 0)
+            : effectiveRequest.Context.RequiredEgress;
         var egress = ProjectConfigurationValidator.ResolveEgress(
             defaults.EgressBaseline,
             projectConfiguration.EgressNarrowing,
-            effectiveRequest.Context.RequiredEgress);
-        var limits = ProjectConfigurationValidator.ResolveLimits(defaults, projectConfiguration.RunLimits);
+            requiredEgress);
         var effective = new EffectiveRunSelection(
             project.ProjectId,
             runId,
@@ -1279,7 +1285,7 @@ public sealed partial class ProjectsConfigService
             projectConfiguration,
             defaults.EgressBaseline,
             projectConfiguration.EgressNarrowing,
-            ProjectConfigurationValidator.ValidateEgressRules(effectiveRequest.Context.RequiredEgress))
+            ProjectConfigurationValidator.ValidateEgressRules(requiredEgress))
         {
             ModelSelections = modelSelections.EffectiveSelections,
             ModelTaskSelections = modelSelections.TaskSelections
