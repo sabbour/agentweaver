@@ -11,7 +11,10 @@ import {
   KATA_V2_RUNTIME_CLASS,
   SANDBOX_CRDS,
   installAgentSandboxExtension,
+  projectDeploymentList,
+  projectPodList,
 } from '../lib/agent-sandbox-extension.mjs';
+import { run } from '../lib/exec.mjs';
 import { ids } from './fixtures/target.mjs';
 
 const ok = value => ({ status: 0, stdout: JSON.stringify(value), stderr: '' });
@@ -397,4 +400,105 @@ test('fails closed on unhealthy extension, unready controller, or missing Sandbo
       execKubectl: kube.execKubectl,
     }), pattern, label);
   }
+});
+
+test('projects Deployment and Pod inventories through exec.mjs without JSON corruption from key= substrings', () => {
+    const rawDeployments = {
+      items: [
+        {
+          metadata: {
+            name: 'ama-logs',
+            labels: { 'app.kubernetes.io/name': 'ama-logs', 'unrelated': 'x' },
+            annotations: {
+              'kubectl.kubernetes.io/last-applied-configuration': '{"data":"key=abc"}',
+            },
+          },
+          spec: {
+            replicas: 1,
+            template: {
+              spec: {
+                containers: [{ name: 'ama-logs', args: ['--config=key=secretvalue'], env: [{ name: 'TOKEN', value: 'secret=1' }] }],
+                imagePullSecrets: [{ name: 'regcred' }],
+              },
+            },
+          },
+          status: { readyReplicas: 1, availableReplicas: 1 },
+        },
+        {
+          metadata: {
+            name: 'agent-sandbox-controller',
+            labels: { 'app.kubernetes.io/name': 'agent-sandbox', 'app.kubernetes.io/managed-by': 'Helm' },
+            annotations: { 'meta.helm.sh/release-name': 'agent-sandbox', 'unrelated': 'key=foo' },
+          },
+          spec: {
+            replicas: 1,
+            selector: { matchLabels: { 'app.kubernetes.io/name': 'agent-sandbox' } },
+            template: { spec: { containers: [{ env: [{ name: 'SECRET', value: 'key=bar' }] }] } },
+          },
+          status: { readyReplicas: 1, availableReplicas: 1 },
+        },
+      ],
+    };
+    const projectedDeps = projectDeploymentList(rawDeployments);
+    assert.deepEqual(projectedDeps.items[0], {
+      metadata: { name: 'ama-logs', labels: { 'app.kubernetes.io/name': 'ama-logs' }, annotations: {} },
+    });
+    assert.equal(projectedDeps.items[1].spec.template, undefined);
+    assert.equal(projectedDeps.items[1].metadata.annotations.unrelated, undefined);
+
+    const rawPods = {
+      items: [{
+        metadata: {
+          name: 'agent-sandbox-controller-0',
+          labels: { 'app.kubernetes.io/name': 'agent-sandbox' },
+          annotations: { 'secret-note': 'key=baz' },
+        },
+        spec: {
+          containers: [{ env: [{ name: 'API_KEY', value: 'secret=xyz' }] }],
+          imagePullSecrets: [{ name: 'regcred' }],
+        },
+        status: {
+          phase: 'Running',
+          conditions: [{ type: 'Ready', status: 'True', message: 'key=ignored' }],
+        },
+      }],
+    };
+    const projectedPods = projectPodList(rawPods);
+    assert.deepEqual(projectedPods, {
+      items: [{
+        metadata: { name: 'agent-sandbox-controller-0', labels: { 'app.kubernetes.io/name': 'agent-sandbox' } },
+        status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] },
+      }],
+    });
+
+    const kube = makeKube();
+    kube.markInstalled();
+    const receipt = installAgentSandboxExtension({
+      resourceGroup: 'agentweaver',
+      subscriptionId: ids.subscriptionId,
+      execAz(args) {
+        if (args[0] === 'aks' && args[1] === 'show') return ok(makeCluster());
+        if (args[0] === 'aks' && args[1] === 'get-credentials') return ok({});
+        if (args[0] === 'k8s-extension' && args[1] === 'list') return ok([makeExtension({ version: '1.0.7' })]);
+        if (args[0] === 'k8s-extension' && args[1] === 'show') return ok(makeExtension({ version: '1.0.7' }));
+        throw new Error(`Unexpected az call: ${args.join(' ')}`);
+      },
+      execKubelogin: kube.execKubelogin,
+      execKubectl(args, options) {
+        if (args.includes('get') && args.includes('deployments')) {
+          const ns = args[args.indexOf('--namespace') + 1];
+          const payload = ns === 'kube-system' ? rawDeployments : { items: [] };
+          return run(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', JSON.stringify(payload)], options);
+        }
+        if (args.includes('get') && args.includes('pods')) {
+          const ns = args[args.indexOf('--namespace') + 1];
+          const payload = ns === 'kube-system' ? rawPods : { items: [] };
+          return run(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', JSON.stringify(payload)], options);
+        }
+        return kube.execKubectl(args, options);
+      },
+    });
+
+    assert.equal(receipt.action, 'reused');
+    assert.equal(receipt.controllerDeployment, 'kube-system/agent-sandbox-controller');
 });
