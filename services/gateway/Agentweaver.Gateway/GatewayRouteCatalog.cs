@@ -653,6 +653,12 @@ public static class GatewayRouteCatalog
             body: true, maximumRequestBodyBytes: NativeAcsPolicyMaximumHttpBytes,
             forwardTenantSelector: true, exposedResponseHeaders: ["Cache-Control"],
             maximumResponseBytes: NativeAcsPolicyMaximumHttpBytes, excludeFromMcp: true);
+        Add("POST", GatewayOwner.Projects, "/policies/platform/preflight", "/api/policies/platform/preflight",
+            "preflightPlatformNativeAcsPolicy",
+            "Verify an approved Platform Policy pin and model host subset for canonical install preflight",
+            body: true, maximumRequestBodyBytes: 64 * 1024,
+            forwardTenantSelector: true, exposedResponseHeaders: ["Cache-Control"],
+            maximumResponseBytes: 64 * 1024, excludeFromMcp: true);
         Add("PUT", GatewayOwner.Projects, "/policies/platform", "/api/policies/platform/",
             "writePlatformNativeAcsPolicy", "Prepare a Platform Policy at an expected revision",
             body: true, maximumRequestBodyBytes: NativeAcsPolicyMaximumHttpBytes,

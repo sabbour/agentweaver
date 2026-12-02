@@ -18,6 +18,16 @@ public sealed record NativeAcsPolicyValidationRequest
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record NativeAcsPlatformPolicyInstallPreflightRequest
+{
+    public required string PolicyId { get; init; }
+    public required long Revision { get; init; }
+    public required string ContentSha256 { get; init; }
+    public required long SourceEpoch { get; init; }
+    public required ImmutableArray<string> ModelHosts { get; init; }
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record NativeAcsPolicyProviderHostRequestBinding
 {
     public required Guid RequestId { get; init; }
@@ -301,6 +311,46 @@ public static class NativeAcsPolicyEndpoints
         })
             .WithMetadata(new RequestSizeLimitAttribute(MaximumRequestBodyBytes))
             .WithName("ValidatePlatformNativeAcsPolicy");
+
+        platform.MapPost("/preflight", async (
+            NativeAcsPlatformPolicyInstallPreflightRequest request,
+            HttpContext context,
+            [FromServices] ProjectsConfigService projectsService,
+            [FromServices] NativeAcsPolicyStore policyStore,
+            [FromServices] ProjectAuthorizationOwner authorizationOwner,
+            CancellationToken cancellationToken) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            try
+            {
+                EnsureNoQuery(context);
+                if (request is null)
+                    throw ProjectConfigException.Invalid(
+                        "native_acs_policy_invalid",
+                        "A Platform Policy install preflight request is required.");
+                var caller = await ResolveCallerAsync(context, authorizationOwner, cancellationToken)
+                    .ConfigureAwait(false);
+                await projectsService.EnsurePlatformPolicyReaderAsync(caller, cancellationToken)
+                    .ConfigureAwait(false);
+                var result = await policyStore.VerifyPlatformInstallPreflightAsync(request, cancellationToken)
+                    .ConfigureAwait(false);
+                await projectsService.EnsurePlatformPolicyReaderAsync(caller, cancellationToken)
+                    .ConfigureAwait(false);
+                return Results.Ok(result);
+            }
+            catch (ProjectConfigException exception)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return ToProblem(exception);
+            }
+            catch (Exception exception) when (IsPlatformHeadSourceFailure(exception))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return SourceUnavailable();
+            }
+        })
+            .WithMetadata(new RequestSizeLimitAttribute(64 * 1024))
+            .WithName("PreflightPlatformNativeAcsPolicy");
 
         platform.MapPut("/", async (
             NativeAcsPolicyWriteBody request,

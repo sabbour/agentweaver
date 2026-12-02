@@ -277,6 +277,24 @@ when the artifact is valid and code 1 when it is invalid or the request fails.
 Invalid artifacts include the server's bounded diagnostics. The command does
 not print the artifact bytes.
 
+`preflight` checks that the current Platform Policy head matches an approved
+commit decision for the exact policy ID, revision, content SHA-256, and source
+epoch, and that all requested TCP/443 model hosts fall inside that approved
+`Allowlist` policy:
+
+```powershell
+agentweaver policy preflight --scope platform --policy-id canonical --revision 4 --content-sha256 POLICY_SHA256 --source-epoch 2 --model-host alpha.openai.azure.com --gateway-url "https://gateway.example" --broker-issuer "https://identity.example" --client-id "agentweaver-cli" --api-audience "https://gateway.example" --tenant-id "TENANT_ID"
+```
+
+Repeat `--model-host` for each rendered model hostname. The server checks
+current PlatformAdmin read authority before and after reading the policy head
+and governance decision stream; it does not require `projects.admin` and does
+not write policy state. A matching approved pin prints JSON with `policyId`,
+`revision`, `contentSha256`, `sourceEpoch`, `governanceDecisionId`,
+`governanceDecisionSequence`, `governanceDecisionHash`, `policyMode`, and
+`verifiedModelHosts`. Any missing approval, pin mismatch, or denied model host
+fails with HTTP 409 and exits with code 1.
+
 `apply` sends a complete Platform export file to the existing policy write
 route. It requires the expected current revision and a reason:
 
