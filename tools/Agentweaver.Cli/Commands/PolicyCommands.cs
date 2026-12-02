@@ -25,8 +25,8 @@ internal static class PolicyCommands
     internal static async Task<int> RunAsync(
         string[] args, CliRuntimeOptions runtime, HttpClient httpClient, TextWriter output, TextWriter error, CancellationToken ct)
     {
-        if (args.Length == 0 || args[0] is not ("list" or "show" or "export" or "history" or "decisions" or "validate" or "apply"))
-            throw new CliUsageException("Choose `list`, `show`, `export`, `history`, `decisions`, `validate`, or `apply`.");
+        if (args.Length == 0 || args[0] is not ("list" or "show" or "export" or "history" or "decisions" or "validate" or "preflight" or "apply"))
+            throw new CliUsageException("Choose `list`, `show`, `export`, `history`, `decisions`, `validate`, `preflight`, or `apply`.");
         var command = args[0];
         var options = CliOptions.Parse(args[1..], new HashSet<string>(StringComparer.Ordinal));
         if (options.Many("run-id").Count > 0)
@@ -44,6 +44,7 @@ internal static class PolicyCommands
                 ? new[] { "scope", "resource-type", "resource-id", "page-size", "before-sequence", "output" }
                 : new[] { "scope", "policy-id", "page-size", "before-sequence", "output" },
             "validate" => new[] { "scope", "input" },
+            "preflight" => new[] { "scope", "policy-id", "revision", "content-sha256", "source-epoch", "model-host" },
             _ => new[] { "scope", "input", "expected-revision", "reason" },
         };
         options.RequireOnly(commandOptions.Concat(
@@ -77,6 +78,37 @@ internal static class PolicyCommands
             : null;
         var reason = command == "apply" ? ApplyReason(options.Single("reason")) : null;
 
+        string? preflightPolicyId = null;
+        string? preflightContentSha256 = null;
+        long? preflightSourceEpoch = null;
+        IReadOnlyList<string>? preflightModelHosts = null;
+        if (command == "preflight")
+        {
+            preflightPolicyId = options.Single("policy-id");
+            if (string.IsNullOrWhiteSpace(preflightPolicyId) || preflightPolicyId.Length > 128)
+                throw new CliUsageException("Policy preflight requires --policy-id <id>.");
+            preflightContentSha256 = options.Single("content-sha256");
+            if (string.IsNullOrWhiteSpace(preflightContentSha256) || !IsHexSha256(preflightContentSha256))
+                throw new CliUsageException("Policy preflight requires --content-sha256 <64-char-hex>.");
+            var sourceEpochText = options.Single("source-epoch");
+            if (sourceEpochText is null ||
+                sourceEpochText.Length == 0 ||
+                (sourceEpochText.Length > 1 && sourceEpochText[0] == '0') ||
+                sourceEpochText.Any(c => c is < '0' or > '9') ||
+                !long.TryParse(sourceEpochText, NumberStyles.None, CultureInfo.InvariantCulture, out var epochValue) ||
+                epochValue < 0)
+            {
+                throw new CliUsageException("Policy preflight requires --source-epoch as a canonical non-negative decimal Int64.");
+            }
+            preflightSourceEpoch = epochValue;
+            preflightModelHosts = options.Many("model-host");
+            if (preflightModelHosts.Count > 256 ||
+                preflightModelHosts.Any(host => string.IsNullOrWhiteSpace(host) || host.Length > 255))
+            {
+                throw new CliUsageException("Policy preflight --model-host values must be non-empty hostnames.");
+            }
+        }
+
         var revisionText = options.Single("revision");
         long? revision = null;
         if (revisionText is not null)
@@ -86,6 +118,10 @@ internal static class PolicyCommands
                 !long.TryParse(revisionText, NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value <= 0)
                 throw new CliUsageException("--revision must be a canonical positive decimal Int64.");
             revision = value;
+        }
+        else if (command == "preflight")
+        {
+            throw new CliUsageException("Policy preflight requires --revision <revision>.");
         }
         var pageSizeText = options.Single("page-size");
         var pageSize = 20;
@@ -139,6 +175,7 @@ internal static class PolicyCommands
             "history" => "listPlatformNativeAcsPolicyRevisions",
             "decisions" => "listPlatformGovernanceDecisions",
             "validate" => "validatePlatformNativeAcsPolicy",
+            "preflight" => "preflightPlatformNativeAcsPolicy",
             "apply" => "writePlatformNativeAcsPolicy",
             _ => revision is null ? "readPlatformNativeAcsPolicy" : "readPlatformNativeAcsPolicyRevision",
         };
@@ -158,6 +195,7 @@ internal static class PolicyCommands
             "history" => "/api/v1/policies/platform/revisions",
             "decisions" => "/api/v1/policies/platform/decisions",
             "validate" => "/api/v1/policies/platform/validate",
+            "preflight" => "/api/v1/policies/platform/preflight",
             "apply" => "/api/v1/policies/platform",
             _ => revision is null ? "/api/v1/policies/platform" : "/api/v1/policies/platform/revisions/{revision}",
         };
@@ -207,6 +245,20 @@ internal static class PolicyCommands
                     pathParameters.Count == 0 ? null : pathParameters,
                     Body: validationBody);
             }
+            else if (command == "preflight")
+            {
+                var hostsArray = new JsonArray();
+                foreach (var host in preflightModelHosts!)
+                    hostsArray.Add(host);
+                invocation = new GatewayInvocation(Body: new JsonObject
+                {
+                    ["policyId"] = preflightPolicyId,
+                    ["revision"] = revision!.Value,
+                    ["contentSha256"] = preflightContentSha256,
+                    ["sourceEpoch"] = preflightSourceEpoch!.Value,
+                    ["modelHosts"] = hostsArray,
+                });
+            }
             else if (command == "apply")
             {
                 applyJournal = await PolicyApplyJournal.PrepareAsync(
@@ -239,6 +291,17 @@ internal static class PolicyCommands
                     422 => ProjectValidationFailure(response.Body, projectScope),
                     _ => throw new PolicyFailureException(ValidationErrorMessage(response.Status, response.Body)),
                 };
+            }
+            else if (command == "preflight")
+            {
+                if (response.Status != 200)
+                    throw new PolicyFailureException(ErrorMessage(response.Status, response.Body));
+                result = ProjectPreflight(
+                    response.Body,
+                    preflightPolicyId!,
+                    revision!.Value,
+                    preflightContentSha256!,
+                    preflightSourceEpoch!.Value);
             }
             else if (command == "apply")
             {
@@ -330,7 +393,7 @@ internal static class PolicyCommands
     private static bool ValidOperation(string command, GatewayOperation operation) =>
         command switch
         {
-            "validate" => operation.Method == "POST" && operation.HasRequestBody && operation.BodyRequired &&
+            "validate" or "preflight" => operation.Method == "POST" && operation.HasRequestBody && operation.BodyRequired &&
                           operation.MaximumRequestBytes <= MaximumResponseBytes &&
                           operation.MaximumResponseBytes <= MaximumResponseBytes,
             "apply" => operation.Method == "PUT" && operation.HasRequestBody && operation.BodyRequired &&
@@ -556,6 +619,79 @@ internal static class PolicyCommands
             return true;
 
         return false;
+    }
+
+    private static string RequiredText(JsonObject obj, string name, int maximumLength)
+    {
+        if (obj[name] is not JsonValue value ||
+            !value.TryGetValue<string>(out var text) ||
+            string.IsNullOrWhiteSpace(text) ||
+            text.Length > maximumLength)
+            throw UnexpectedResponse();
+        return text;
+    }
+
+    private static bool IsHexSha256(string value) =>
+        value.Length == 64 && value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+
+    private static JsonObject ProjectPreflight(
+        JsonNode? body,
+        string expectedPolicyId,
+        long expectedRevision,
+        string expectedContentSha256,
+        long expectedSourceEpoch)
+    {
+        if (body is not JsonObject obj)
+            throw UnexpectedResponse();
+        var policyId = RequiredText(obj, "policyId", 128);
+        var revision = PositiveNumber(obj, "revision");
+        var contentSha256 = RequiredText(obj, "contentSha256", 64);
+        if (!IsHexSha256(contentSha256) ||
+            obj["sourceEpoch"] is not JsonValue epochValue ||
+            !epochValue.TryGetValue<long>(out var sourceEpoch) ||
+            sourceEpoch < 0 ||
+            !string.Equals(policyId, expectedPolicyId, StringComparison.Ordinal) ||
+            revision != expectedRevision ||
+            !string.Equals(contentSha256, expectedContentSha256, StringComparison.Ordinal) ||
+            sourceEpoch != expectedSourceEpoch)
+        {
+            throw UnexpectedResponse();
+        }
+        var decisionIdText = RequiredText(obj, "governanceDecisionId", 64);
+        if (!Guid.TryParseExact(decisionIdText, "D", out var decisionId) || decisionId == Guid.Empty)
+            throw UnexpectedResponse();
+        var decisionSequence = PositiveNumber(obj, "governanceDecisionSequence");
+        var decisionHash = RequiredText(obj, "governanceDecisionHash", 64);
+        if (!IsHexSha256(decisionHash))
+            throw UnexpectedResponse();
+        var policyMode = RequiredText(obj, "policyMode", 32);
+        var verifiedModelHosts = StringArray(obj, "verifiedModelHosts");
+        return new JsonObject
+        {
+            ["policyId"] = policyId,
+            ["revision"] = revision,
+            ["contentSha256"] = contentSha256,
+            ["sourceEpoch"] = sourceEpoch,
+            ["governanceDecisionId"] = decisionId.ToString("D"),
+            ["governanceDecisionSequence"] = decisionSequence,
+            ["governanceDecisionHash"] = decisionHash,
+            ["policyMode"] = policyMode,
+            ["verifiedModelHosts"] = verifiedModelHosts,
+        };
+    }
+
+    private static JsonArray StringArray(JsonObject obj, string name)
+    {
+        if (obj[name] is not JsonArray arr || arr.Count > 256)
+            throw UnexpectedResponse();
+        var copy = new JsonArray();
+        foreach (var item in arr)
+        {
+            if (item is not JsonValue value || !value.TryGetValue<string>(out var text) || string.IsNullOrWhiteSpace(text))
+                throw UnexpectedResponse();
+            copy.Add(text);
+        }
+        return copy;
     }
 
     private static JsonObject ProjectShow(

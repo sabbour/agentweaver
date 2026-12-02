@@ -1257,6 +1257,326 @@ public sealed partial class ProjectsConfigPostgresTests
         }
     }
 
+    [Fact]
+    public async Task PlatformPolicyInstallPreflightVerifiesApprovedPinDecisionAndModelHostSubset()
+    {
+        await using var db = CreateDbDbContextOrDefault();
+        var options = CreateDbContextOptions();
+        var connectionString = fixture.ConnectionString;
+
+        await using var adminDataSource = NpgsqlDataSource.Create(connectionString);
+        await using var envDataSource = await MigrateEnvironmentAndApplyCanonicalGrantsAsync(
+            adminDataSource, connectionString);
+
+        var suffix = Guid.NewGuid().ToString("N");
+        var runtimeLogin = "v6_preflight_rt_" + suffix[..12];
+        await using (var roleSetup = adminDataSource.CreateCommand(
+            $"""
+            CREATE ROLE "{runtimeLogin}" LOGIN PASSWORD 'test-password-123' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+            GRANT "agentweaver-id-projects-config" TO "{runtimeLogin}";
+            ALTER ROLE "{runtimeLogin}" SET ROLE "agentweaver-id-projects-config";
+            DELETE FROM environment.platform_policy_active_claims;
+            DELETE FROM environment.platform_policy_abort_handoffs;
+            DELETE FROM environment.platform_policy_freezes;
+            DELETE FROM environment.platform_policy_enrolled_targets;
+            UPDATE environment.platform_policy_coordination SET registry_revision = 0;
+            """))
+        {
+            await roleSetup.ExecuteNonQueryAsync();
+        }
+
+        var authorityStore = new ProjectsConfigPrivilegedAuthorityStore(options, TimeProvider.System);
+        var tenantId = "v6-pf-tenant-" + suffix;
+        var writerSubject = "v6-pf-writer-" + suffix;
+        var readerSubject = "v6-pf-reader-" + suffix;
+        var writer = await SeedCallerAsync(db, authorityStore, writerSubject, tenantId,
+            ["api.read", "projects.admin"], ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId, ProjectAuthorityRole.PlatformAdmin);
+        await SeedCallerAsync(db, authorityStore, readerSubject, tenantId,
+            ["api.read"], ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId, ProjectAuthorityRole.PlatformAdmin);
+
+        var runtimeConnectionString = new NpgsqlConnectionStringBuilder(connectionString)
+        {
+            Username = runtimeLogin,
+            Password = "test-password-123",
+        }.ConnectionString;
+        await using var runtimeDataSource = NpgsqlDataSource.Create(runtimeConnectionString);
+
+        var policyStore = new NativeAcsPolicyStore(
+            new SimpleDbContextFactory(options), TimeProvider.System, DataProtectionProvider.Create("test"));
+        var existingHead = await policyStore.ReadPlatformHeadAsync(CancellationToken.None);
+        var extraHosts = Enumerable.Range(0, 260).Select(i => $"ceiling-{i}.openai.azure.com").ToArray();
+        var baselineArtifact = ProviderApprovalFiniteNetworkArtifact("Allowlist", ["baseline.example.com", .. extraHosts]);
+        var baselineReceipt = await policyStore.WriteAsync(
+            writer,
+            new NativeAcsPolicyWriteRequest(
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                existingHead?.PolicyId ?? "canonical",
+                existingHead?.Revision,
+                baselineArtifact,
+                "v6-pf-base-" + suffix,
+                "Seed baseline",
+                "v6-pf-base-corr-" + suffix),
+            CancellationToken.None);
+
+        // Saved head without a guarded commit decision must fail closed.
+        using (var unapprovedHost = await StartNativeAcsPolicyEndpointHostAsync(runtimeDataSource, opaPath: null))
+        using (var readerClient = CreatePlatformPolicyReader(unapprovedHost, readerSubject, tenantId))
+        {
+            using var unapprovedResp = await readerClient.PostAsJsonAsync(
+                "/api/policies/platform/preflight",
+                new NativeAcsPlatformPolicyInstallPreflightRequest
+                {
+                    PolicyId = baselineReceipt.PolicyId,
+                    Revision = baselineReceipt.Revision,
+                    ContentSha256 = baselineReceipt.ContentSha256,
+                    SourceEpoch = 0,
+                    ModelHosts = ["baseline.example.com"],
+                });
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, unapprovedResp.StatusCode);
+        }
+
+        // Perform a guarded commit with an approved decision bound to SourceEpoch.
+        var hostRequest = await SeedDeliveredProviderHostRequestAsync(db, authorityStore, suffix);
+        var binding = new NativeAcsPolicyProviderHostRequestBinding
+        {
+            RequestId = hostRequest.RequestId,
+            ProviderId = hostRequest.ProviderId,
+            ProviderRevision = hostRequest.ProviderRevision,
+            Host = hostRequest.Host,
+            Port = hostRequest.Port,
+        };
+        var proposedArtifact = ProviderApprovalFiniteNetworkArtifact(
+            "Allowlist", ["baseline.example.com", hostRequest.Host, .. extraHosts]);
+        var nextRevision = baselineReceipt.Revision + 1;
+        var prepReceipt = await policyStore.PrepareAsync(
+            writer,
+            new NativeAcsPolicyWriteRequest(
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                baselineReceipt.PolicyId,
+                baselineReceipt.Revision,
+                proposedArtifact,
+                "v6-pf-prep-" + suffix,
+                "Prepare preflight commit",
+                "v6-pf-prep-corr-" + suffix,
+                binding),
+            CancellationToken.None);
+
+        var proofStore = new Env.PlatformPolicyProofStore(envDataSource, TimeProvider.System);
+        var targetId = "v6-pf-target-" + suffix;
+        var physicalTarget = "v6-pf-cluster-" + suffix;
+        var nsUid = "v6-pf-ns-" + suffix;
+        using var guardKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var attestation = new Env.PlatformPolicyClusterAttestation(
+            $"aks-{physicalTarget}", physicalTarget, "agentweaver", nsUid, V6Hash("guard"), 1, V6Hash("profile"),
+            Convert.ToBase64String(guardKey.SignData(
+                Encoding.UTF8.GetBytes($"aks-{physicalTarget}\n{physicalTarget}\nagentweaver\n{nsUid}\n{V6Hash("guard")}\n1\n{V6Hash("profile")}"),
+                HashAlgorithmName.SHA256)));
+        var enrolled = await proofStore.EnrollTargetAsync(new Env.PlatformPolicyTargetEnrollmentRequest(
+            targetId, physicalTarget, "agentweaver", nsUid, $"aks-{physicalTarget}", 0, 1,
+            V6Hash("guard"), V6Hash("profile"), attestation, guardKey.ExportSubjectPublicKeyInfoPem(),
+            "platform-maintainer", "test-maintainer"), CancellationToken.None);
+
+        var freezeId = Guid.NewGuid();
+        var freeze = await proofStore.FreezeEnrolledTargetAsync(new Env.PlatformPolicyEnrolledFreezeRequest(
+            freezeId, prepReceipt.PreparationId, enrolled.RegistryRevision, baselineReceipt.PolicyId,
+            nextRevision, proposedArtifact.ContentSha256, "uid-1", "10", 1, 0, "res-" + suffix,
+            PlatformEgressPolicy.Create(1, PlatformEgressMode.Allowlist,
+                [new PlatformEgressDestination("api.openai.com", 443)], proposedArtifact.ContentSha256),
+            attestation), CancellationToken.None);
+        var claim = Assert.Single(freeze.Claims);
+        var holdId = Guid.NewGuid();
+        await proofStore.AcquireHoldAsync(new Env.PlatformPolicyProofHoldRequest(
+            holdId, targetId, physicalTarget, "agentweaver", nsUid, 1, V6Hash("guard"), V6Hash("profile"),
+            enrolled.RegistryRevision, prepReceipt.PreparationId.ToString("D"), claim.Reservation.ReservationId),
+            CancellationToken.None);
+        await proofStore.PinReservedPayloadAsync(
+            freezeId, targetId, holdId, V6Hash("pre"), V6Hash("req"), V6Hash("old"), CancellationToken.None);
+        var validSnapshotJson = $$"""
+            {
+              "schemaVersion": 1,
+              "SnapshotId": "{{V6Hash("snap")}}",
+              "NamespaceUid": "{{nsUid}}",
+              "listResourceVersions": { "networkPolicies": "1", "ciliumNetworkPolicies": "1", "ciliumClusterwideNetworkPolicies": "1" },
+              "policies": [{ "apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy", "namespace": "agentweaver", "name": "agenthost-platform-egress", "uid": "uid-1", "resourceVersion": "11", "canonicalContent": "{}" }]
+            }
+            """;
+        await proofStore.PersistReceiptAsync(new Env.PlatformPolicyProofReceiptRequest(
+            Guid.NewGuid(), holdId, targetId, claim.Reservation.ReservationId,
+            freeze.SourceEpoch, nextRevision, baselineReceipt.PolicyId, proposedArtifact.ContentSha256,
+            claim.Reservation.Policy.IntentHash, Env.PlatformEgressAcsCompiler.CompilerVersion,
+            Env.SystemOnlyPolicySetEvaluation.Version, Env.SystemOnlyPolicyCeiling.Version,
+            V6Hash("profile"), V6Hash("guard"), V6Hash("snap"), V6Hash("spec"),
+            "11", "uid-1", claim.Reservation.Generation, validSnapshotJson,
+            DateTimeOffset.UtcNow), CancellationToken.None);
+
+        var committed = await policyStore.WriteGuardedPlatformAsync(
+            writer,
+            new NativeAcsPolicyWriteRequest(
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                baselineReceipt.PolicyId,
+                baselineReceipt.Revision,
+                proposedArtifact,
+                "v6-pf-commit-" + suffix,
+                "Prepare preflight commit",
+                "v6-pf-prep-corr-" + suffix,
+                binding,
+                prepReceipt.PreparationId),
+            prepReceipt.PreparationId,
+            enrolled.RegistryRevision,
+            CancellationToken.None);
+
+        using var host = await StartNativeAcsPolicyEndpointHostAsync(runtimeDataSource, opaPath: null);
+        using var client = CreatePlatformPolicyReader(host, readerSubject, tenantId);
+
+        // Exact pin, source epoch, and model host subset succeed for PlatformAdmin reader (no projects.admin needed).
+        using (var okResp = await client.PostAsJsonAsync(
+            "/api/policies/platform/preflight",
+            new NativeAcsPlatformPolicyInstallPreflightRequest
+            {
+                PolicyId = committed.PolicyId,
+                Revision = committed.Revision,
+                ContentSha256 = committed.ContentSha256,
+                SourceEpoch = freeze!.SourceEpoch,
+                ModelHosts = [hostRequest.Host],
+            }))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.OK, okResp.StatusCode);
+            var payload = await okResp.Content.ReadFromJsonAsync<NativeAcsPlatformPolicyInstallPreflightResponse>();
+            Assert.NotNull(payload);
+            Assert.Equal(committed.PolicyId, payload!.PolicyId);
+            Assert.Equal(committed.Revision, payload.Revision);
+            Assert.Equal(committed.ContentSha256, payload.ContentSha256);
+            Assert.Equal(freeze.SourceEpoch, payload.SourceEpoch);
+            Assert.Equal("Allowlist", payload.PolicyMode);
+            Assert.Equal<string>([hostRequest.Host], payload.VerifiedModelHosts);
+        }
+
+        // Wrong source epoch fails closed.
+        using (var wrongEpochResp = await client.PostAsJsonAsync(
+            "/api/policies/platform/preflight",
+            new NativeAcsPlatformPolicyInstallPreflightRequest
+            {
+                PolicyId = committed.PolicyId,
+                Revision = committed.Revision,
+                ContentSha256 = committed.ContentSha256,
+                SourceEpoch = freeze.SourceEpoch + 99,
+                ModelHosts = [hostRequest.Host],
+            }))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, wrongEpochResp.StatusCode);
+        }
+
+        // Model host outside the pure approved policy candidate fails closed.
+        using (var deniedHostResp = await client.PostAsJsonAsync(
+            "/api/policies/platform/preflight",
+            new NativeAcsPlatformPolicyInstallPreflightRequest
+            {
+                PolicyId = committed.PolicyId,
+                Revision = committed.Revision,
+                ContentSha256 = committed.ContentSha256,
+                SourceEpoch = freeze.SourceEpoch,
+                ModelHosts = ["unapproved.openai.azure.com"],
+            }))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, deniedHostResp.StatusCode);
+        }
+
+        // Non-PlatformAdmin caller is denied.
+        using var unauthClient = CreatePlatformPolicyReader(host, "not-an-admin-" + suffix, tenantId);
+        using var forbiddenResp = await unauthClient.PostAsJsonAsync(
+            "/api/policies/platform/preflight",
+            new NativeAcsPlatformPolicyInstallPreflightRequest
+            {
+                PolicyId = committed.PolicyId,
+                Revision = committed.Revision,
+                ContentSha256 = committed.ContentSha256,
+                SourceEpoch = freeze.SourceEpoch,
+                ModelHosts = [hostRequest.Host],
+            });
+        Assert.Equal(System.Net.HttpStatusCode.Forbidden, forbiddenResp.StatusCode);
+
+        // Disconnected governance decision record (individually hash-valid, but broken from stream head/linkage) fails closed.
+        var disconnectedPrevHash = new string('a', 64);
+        var disconnectedDecisionId = Guid.NewGuid();
+        var disconnectedTime = DateTimeOffset.UtcNow;
+        var disconnectedRecord = new ProjectGovernanceDecisionV1(
+            SchemaVersion: 1,
+            DecisionId: disconnectedDecisionId,
+            ScopeType: nameof(NativeAcsPolicyScopeType.Platform),
+            ScopeId: ProjectAuthorizationOwner.PlatformResourceId,
+            ResourceType: "platform_policy",
+            ResourceId: committed.PolicyId,
+            Sequence: 999,
+            PreviousHash: disconnectedPrevHash,
+            RecordedAt: disconnectedTime,
+            Decision: ProjectGovernanceDecisionCanonicalJson.NormalizeAndValidate(
+                new ProjectGovernanceDecisionInput(
+                    "platform.policy.commit.v1",
+                    ProjectGovernanceOutcome.Approve,
+                    ProjectGovernanceApprovalState.Approved,
+                    committed.Revision,
+                    committed.ContentSha256,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    writer.Issuer,
+                    writer.ActorId,
+                    [new ProjectGovernanceRoleRevision(writer.Grants.Single().AssignmentId, writer.Grants.Single().Revision)],
+                    prepReceipt.PreparationId.ToString("N"),
+                    freeze.SourceEpoch,
+                    null,
+                    null,
+                    "disconnected-corr-" + suffix,
+                    disconnectedTime)));
+        var disconnectedBytes = ProjectGovernanceDecisionCanonicalJson.Serialize(disconnectedRecord);
+        var disconnectedHash = ProjectGovernanceDecisionCanonicalJson.ChainHash(disconnectedPrevHash, disconnectedBytes);
+        await using (var insertDisconnected = adminDataSource.CreateCommand(
+            """
+            INSERT INTO projects_config.project_governance_decisions
+                (scope_type, scope_id, resource_type, resource_id, sequence, decision_id,
+                 idempotency_key, request_digest, previous_hash, record_hash, canonical_record, recorded_at)
+            VALUES
+                ('Platform', 'default', 'platform_policy', @resource_id, 999, @decision_id,
+                 @idempotency_key, @request_digest, @previous_hash, @record_hash, @canonical_record, @recorded_at)
+            """))
+        {
+            insertDisconnected.Parameters.AddWithValue("resource_id", committed.PolicyId);
+            insertDisconnected.Parameters.AddWithValue("decision_id", disconnectedDecisionId);
+            insertDisconnected.Parameters.AddWithValue("idempotency_key", "disconnected-" + suffix);
+            insertDisconnected.Parameters.AddWithValue("request_digest", new string('b', 64));
+            insertDisconnected.Parameters.AddWithValue("previous_hash", disconnectedPrevHash);
+            insertDisconnected.Parameters.AddWithValue("record_hash", disconnectedHash);
+            insertDisconnected.Parameters.AddWithValue("canonical_record", NpgsqlTypes.NpgsqlDbType.Bytea, disconnectedBytes);
+            insertDisconnected.Parameters.AddWithValue("recorded_at", disconnectedTime);
+            await insertDisconnected.ExecuteNonQueryAsync();
+        }
+
+        using var disconnectedResp = await client.PostAsJsonAsync(
+            "/api/policies/platform/preflight",
+            new NativeAcsPlatformPolicyInstallPreflightRequest
+            {
+                PolicyId = committed.PolicyId,
+                Revision = committed.Revision,
+                ContentSha256 = committed.ContentSha256,
+                SourceEpoch = freeze.SourceEpoch,
+                ModelHosts = [hostRequest.Host],
+            });
+        Assert.Equal(System.Net.HttpStatusCode.InternalServerError, disconnectedResp.StatusCode);
+    }
+
+    private ProjectsConfigDbContext CreateDbDbContextOrDefault() => CreateDbContext();
+
     private static NativeAcsArtifact CreateValidNativeAcsArtifact(string seed)
     {
         var manifest = ImmutableArray.Create(Encoding.UTF8.GetBytes($"{{\"version\":\"1.0\",\"seed\":\"{seed}\"}}"));

@@ -586,6 +586,7 @@ public static class CliApplication
           agentweaver policy export --scope platform --output <new-file> [--revision <revision>] [target options]
           agentweaver policy validate --scope platform --input <export-file> [target options]
           agentweaver policy validate --scope project --project-id <id> --input <export-file> [target options]
+          agentweaver policy preflight --scope platform --policy-id <id> --revision <rev> --content-sha256 <sha256> --source-epoch <epoch> [--model-host <host> ...] [target options]
           agentweaver policy apply --scope platform --input <export-file> --expected-revision <revision|none> --reason <text> [target options]
           agentweaver policy history --scope platform [--page-size <1-100>] [--cursor <token>] [target options]
           agentweaver policy decisions --scope platform [--policy-id <id>] [--page-size <1-100>] [--before-sequence <sequence>] [--output <new-file>] [target options]

@@ -891,6 +891,162 @@ internal sealed partial class NativeAcsPolicyStore(
             head.UpdatedAt);
     }
 
+    internal async Task<NativeAcsPlatformPolicyInstallPreflightResponse> VerifyPlatformInstallPreflightAsync(
+        NativeAcsPlatformPolicyInstallPreflightRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (!IsIdentifier(request.PolicyId, 128) ||
+            request.Revision <= 0 ||
+            !ProjectGovernanceDecisionCanonicalJson.IsSha256(request.ContentSha256) ||
+            request.SourceEpoch < 0 ||
+            request.ModelHosts.IsDefault ||
+            request.ModelHosts.Length > 256)
+        {
+            throw ProjectConfigException.Invalid(
+                "native_acs_policy_invalid",
+                "The Platform Policy install preflight request is invalid.");
+        }
+
+        var normalizedHostsBuilder = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rawHost in request.ModelHosts)
+        {
+            if (string.IsNullOrWhiteSpace(rawHost) ||
+                PlatformEgressHostValidator.Validate(rawHost, 443) is not null)
+            {
+                throw ProjectConfigException.Invalid(
+                    "native_acs_policy_invalid",
+                    "The requested model host is invalid for TCP/443.");
+            }
+            normalizedHostsBuilder.Add(rawHost);
+        }
+        var requestedModelHosts = normalizedHostsBuilder
+            .OrderBy(host => host, StringComparer.Ordinal)
+            .ToImmutableArray();
+
+        await using var db = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await db.Database
+            .BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken)
+            .ConfigureAwait(false);
+        await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY", cancellationToken)
+            .ConfigureAwait(false);
+
+        NativeAcsPolicyReadResult? headResult;
+        try
+        {
+            headResult = await ReadHeadAsync(
+                db,
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (ArgumentException)
+        {
+            throw Corrupt("The current native ACS policy artifact failed its integrity check.");
+        }
+
+        if (headResult is null)
+            throw ProjectConfigException.NotFound("native_acs_policy_not_found");
+
+        if (!string.Equals(headResult.PolicyId, request.PolicyId, StringComparison.Ordinal) ||
+            headResult.Revision != request.Revision ||
+            !string.Equals(headResult.ContentSha256, request.ContentSha256, StringComparison.Ordinal))
+        {
+            throw ProjectConfigException.Conflict(
+                "native_acs_policy_pin_mismatch",
+                "The current Platform Policy head does not match the requested policy pin.");
+        }
+
+        var connection = (NpgsqlConnection)db.Database.GetDbConnection();
+        var npgsqlTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
+        var approvedDecision = await ProjectGovernanceDecisionStore.FindVerifiedStreamMatchInTransactionAsync(
+            connection,
+            npgsqlTransaction,
+            NativeAcsPolicyScopeType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            PlatformPolicyPreparationResourceType,
+            headResult.PolicyId,
+            item =>
+                string.Equals(item.Decision.DecisionType, PlatformPolicyCommitDecisionType, StringComparison.Ordinal) &&
+                item.Decision.Outcome == ProjectGovernanceOutcome.Approve &&
+                item.Decision.ApprovalState == ProjectGovernanceApprovalState.Approved &&
+                item.Decision.PolicyRevision == headResult.Revision &&
+                string.Equals(item.Decision.PolicyArtifactSha256, headResult.ContentSha256, StringComparison.Ordinal) &&
+                item.Decision.OwnerReceiptPosition == request.SourceEpoch,
+            cancellationToken).ConfigureAwait(false);
+
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        if (approvedDecision is null)
+        {
+            throw ProjectConfigException.Conflict(
+                "native_acs_policy_not_approved",
+                "The current Platform Policy revision has no matching approved commit decision for the requested source epoch.");
+        }
+
+        NativeAcsFiniteNetworkPolicy networkPolicy;
+        if (NativeAcsComposableDomainsProfile.IsCandidate(headResult.Artifact))
+        {
+            var inspection = NativeAcsComposableDomainsProfile.Inspect(headResult.Artifact);
+            if (!inspection.IsValid || inspection.NetworkPolicy is not { } composedPolicy)
+            {
+                throw ProjectConfigException.Invalid(
+                    "native_acs_policy_invalid",
+                    "The current Platform Policy artifact is not a valid network policy.");
+            }
+            networkPolicy = composedPolicy;
+        }
+        else if (NativeAcsFiniteNetworkProfile.IsCandidate(headResult.Artifact))
+        {
+            var validation = NativeAcsFiniteNetworkProfile.Validate(headResult.Artifact);
+            if (!validation.IsValid || validation.Policy is not { } finitePolicy)
+            {
+                throw ProjectConfigException.Invalid(
+                    "native_acs_policy_invalid",
+                    "The current Platform Policy artifact is not a valid network policy.");
+            }
+            networkPolicy = finitePolicy;
+        }
+        else
+        {
+            throw ProjectConfigException.Invalid(
+                "native_acs_policy_invalid",
+                "The current Platform Policy artifact does not declare a supported network profile.");
+        }
+
+        if (networkPolicy.Mode != PlatformEgressMode.Allowlist)
+        {
+            throw ProjectConfigException.Conflict(
+                "native_acs_policy_mode_unsupported",
+                "Canonical install preflight requires an Allowlist Platform Policy.");
+        }
+
+        var approvedSet = networkPolicy.ApprovedDestinations
+            .Where(destination => destination.Port == 443)
+            .Select(destination => destination.Host)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var host in requestedModelHosts)
+        {
+            if (!approvedSet.Contains(host))
+            {
+                throw ProjectConfigException.Conflict(
+                    "native_acs_policy_model_host_denied",
+                    $"The rendered model host '{host}' on TCP/443 is not approved by the pinned Platform Policy.");
+            }
+        }
+
+        return new NativeAcsPlatformPolicyInstallPreflightResponse(
+            headResult.PolicyId,
+            headResult.Revision,
+            headResult.ContentSha256,
+            request.SourceEpoch,
+            approvedDecision.DecisionId,
+            approvedDecision.Sequence,
+            approvedDecision.RecordHash,
+            networkPolicy.Mode.ToString(),
+            requestedModelHosts);
+    }
+
     internal async Task<NativeAcsPlatformPolicyPreparationReadResult?> ReadPlatformPolicyPreparationAsync(
         Guid preparationId,
         CancellationToken cancellationToken)

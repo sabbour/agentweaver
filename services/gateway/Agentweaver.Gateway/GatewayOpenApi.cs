@@ -110,6 +110,10 @@ internal static partial class GatewayOpenApi
             ["readProjectNativeAcsPolicyRevision"] = C(null, "NativeAcsPolicyRevisionReadResult", "200"),
             ["validatePlatformNativeAcsPolicy"] = C(
                 "NativeAcsPolicyValidationRequest", "NativeAcsPolicyValidationResponse", "200"),
+            ["preflightPlatformNativeAcsPolicy"] = C(
+                "PlatformNativeAcsPolicyInstallPreflightRequest",
+                "PlatformNativeAcsPolicyInstallPreflightResponse",
+                "200"),
             ["validateProjectNativeAcsPolicy"] = C(
                 "NativeAcsPolicyValidationRequest", "NativeAcsPolicyValidationResponse", "200"),
             ["writeProjectNativeAcsPolicy"] = C(
@@ -563,7 +567,8 @@ internal static partial class GatewayOpenApi
                         "listProjectNativeAcsPolicies" or "readProjectNativeAcsPolicy" or
                         "listProjectNativeAcsPolicyRevisions" or "readProjectNativeAcsPolicyRevision" or
                         "listProjectGovernanceDecisions" or
-                        "validatePlatformNativeAcsPolicy" or "validateProjectNativeAcsPolicy" or
+                        "validatePlatformNativeAcsPolicy" or "preflightPlatformNativeAcsPolicy" or
+                        "validateProjectNativeAcsPolicy" or
                         "writeProjectNativeAcsPolicy" or
                         "createProjectNativeAcsPolicyBaselineApproval" or "revokeProjectNativeAcsPolicyBaselineApproval" or
                         "writePlatformNativeAcsPolicy" or
@@ -611,6 +616,7 @@ internal static partial class GatewayOpenApi
                                             "savePlatformAzureRetailRuntimeRateCard" =>
                                                 "Azure Retail runtime price-card responses are not cacheable.",
                                             "readPlatformNativeAcsPolicy" or "validatePlatformNativeAcsPolicy" or
+                                            "preflightPlatformNativeAcsPolicy" or
                                             "writePlatformNativeAcsPolicy" or "listPlatformNativeAcsPolicyRevisions" or
                                             "readPlatformNativeAcsPolicyRevision" or "listPlatformGovernanceDecisions" =>
                                                 "Platform Policy responses are not cacheable.",
@@ -935,7 +941,7 @@ else if (route.OperationId is
         }
         else if (route.OperationId is "readPlatformNativeAcsPolicy" or "listPlatformNativeAcsPolicyRevisions" or
             "readPlatformNativeAcsPolicyRevision" or "listPlatformGovernanceDecisions" or
-            "validatePlatformNativeAcsPolicy" or
+            "validatePlatformNativeAcsPolicy" or "preflightPlatformNativeAcsPolicy" or
             "writePlatformNativeAcsPolicy" or "validateProjectNativeAcsPolicy" or
             "writeProjectNativeAcsPolicy" or
             "createProjectNativeAcsPolicyBaselineApproval" or "revokeProjectNativeAcsPolicyBaselineApproval" or
@@ -959,6 +965,7 @@ else if (route.OperationId is
                     ? "The caller lacks current Project Policy read authority."
                     : "The caller lacks current Platform administrator authority.");
             if (route.OperationId is "readPlatformNativeAcsPolicy" or "readPlatformNativeAcsPolicyRevision" or
+                "preflightPlatformNativeAcsPolicy" or
                 "readProjectNativeAcsPolicy" or "readProjectNativeAcsPolicyRevision" or "validateProjectNativeAcsPolicy" or
                 "writeProjectNativeAcsPolicy" or
                 "createProjectNativeAcsPolicyBaselineApproval" or "revokeProjectNativeAcsPolicyBaselineApproval" or
@@ -971,6 +978,7 @@ else if (route.OperationId is
                     : "No current or requested Policy revision exists.");
             if (route.OperationId is "readPlatformNativeAcsPolicy" or "listPlatformNativeAcsPolicyRevisions" or
                 "readPlatformNativeAcsPolicyRevision" or "listPlatformGovernanceDecisions" or
+                "preflightPlatformNativeAcsPolicy" or
                 "listProjectNativeAcsPolicies" or
                 "readProjectNativeAcsPolicy" or "listProjectNativeAcsPolicyRevisions" or
                 "readProjectNativeAcsPolicyRevision" or "listProjectGovernanceDecisions")
@@ -989,20 +997,26 @@ else if (route.OperationId is
                 responses["413"] = ProblemResponse(
                     $"The request body exceeds the {route.MaximumRequestBodyBytes}-byte route limit.");
                 responses["415"] = ProblemResponse("The request Content-Type must be application/json.");
-                if (route.OperationId != "revokeProjectNativeAcsPolicyBaselineApproval")
+                if (route.OperationId is not ("revokeProjectNativeAcsPolicyBaselineApproval" or "preflightPlatformNativeAcsPolicy"))
                     responses["422"] = ProblemResponse("The native ACS policy artifact is invalid.");
-                responses["429"] = ProblemResponse("The caller reached the policy validation limit.");
+                if (route.OperationId != "preflightPlatformNativeAcsPolicy")
+                    responses["429"] = ProblemResponse("The caller reached the policy validation limit.");
                 responses["503"] = ProblemResponse(
                     route.OperationId is "writePlatformNativeAcsPolicy" or "writeProjectNativeAcsPolicy"
                         ? "Policy head changes are disabled, validation is busy, or a validation dependency is unavailable."
-                        : "Validation is busy or a validation dependency is unavailable.");
+                        : route.OperationId == "preflightPlatformNativeAcsPolicy"
+                            ? "The Policy source is unavailable."
+                            : "Validation is busy or a validation dependency is unavailable.");
             }
             if (route.OperationId is "writePlatformNativeAcsPolicy" or
+                "preflightPlatformNativeAcsPolicy" or
                 "writeProjectNativeAcsPolicy" or
                 "createProjectNativeAcsPolicyBaselineApproval" or
                 "revokeProjectNativeAcsPolicyBaselineApproval")
                 responses["409"] = ProblemResponse(
-                    "The expected revision is stale, a concurrent write conflicted, or the idempotency key conflicts.");
+                    route.OperationId == "preflightPlatformNativeAcsPolicy"
+                        ? "The Platform Policy head, approved commit decision, or model host ceiling does not match."
+                        : "The expected revision is stale, a concurrent write conflicted, or the idempotency key conflicts.");
         }
         else if (route.OperationId is "readAcceptedRunSkillRefreshInputs" or "refreshAcceptedRunSkill")
         {
@@ -2738,6 +2752,26 @@ else if (route.OperationId is
             ("manifestBytes", Arr(ByteValue())), ("files", Arr(Ref("NativeAcsArtifactFile"))),
             ("contentSha256", Str())),
         ["NativeAcsPolicyValidationRequest"] = StrictObj(["artifact"], ("artifact", Ref("NativeAcsArtifact"))),
+        ["PlatformNativeAcsPolicyInstallPreflightRequest"] = StrictObj(
+            ["policyId", "revision", "contentSha256", "sourceEpoch", "modelHosts"],
+            ("policyId", Str()),
+            ("revision", new { type = "integer", format = "int64", minimum = 1L }),
+            ("contentSha256", Str()),
+            ("sourceEpoch", new { type = "integer", format = "int64", minimum = 0L }),
+            ("modelHosts", Arr(Str()))),
+        ["PlatformNativeAcsPolicyInstallPreflightResponse"] = StrictObj(
+            ["policyId", "revision", "contentSha256", "sourceEpoch", "governanceDecisionId",
+             "governanceDecisionSequence", "governanceDecisionHash", "policyMode",
+             "verifiedModelHosts"],
+            ("policyId", Str()),
+            ("revision", Int()),
+            ("contentSha256", Str()),
+            ("sourceEpoch", new { type = "integer", format = "int64", minimum = 0L }),
+            ("governanceDecisionId", Uuid()),
+            ("governanceDecisionSequence", Int()),
+            ("governanceDecisionHash", Str()),
+            ("policyMode", Str()),
+            ("verifiedModelHosts", Arr(Str()))),
         ["NativeAcsProjectPolicyBaselineApprovalRequest"] = StrictObj(
             ["artifact", "idempotencyKey", "reason", "correlationId"],
             ("artifact", Ref("NativeAcsArtifact")),

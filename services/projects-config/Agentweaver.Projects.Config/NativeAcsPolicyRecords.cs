@@ -69,6 +69,17 @@ public sealed record NativeAcsPlatformPolicyPreparationReadResult(
     string ProposedContentSha256,
     NativeAcsPlatformPolicyExpectedHead? ExpectedHead);
 
+public sealed record NativeAcsPlatformPolicyInstallPreflightResponse(
+    string PolicyId,
+    long Revision,
+    string ContentSha256,
+    long SourceEpoch,
+    Guid GovernanceDecisionId,
+    long GovernanceDecisionSequence,
+    string GovernanceDecisionHash,
+    string PolicyMode,
+    ImmutableArray<string> VerifiedModelHosts);
+
 public sealed record NativeAcsPolicyRevisionSummary(
     long Revision,
     string ContentSha256,

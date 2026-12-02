@@ -3322,6 +3322,65 @@ public sealed class PolicyCommandTests
         return $$$"""{"decisionId":"00000000-0000-0000-0000-00000000000{{{sequence % 10}}}","sequence":{{{sequence}}},"previousHash":"{{{ArtifactHash(1)}}}","recordHash":"{{{ArtifactHash(2)}}}","recordedAt":"{{{Time}}}","decision":{"decisionType":"{{{decisionType}}}","outcome":"{{{outcome}}}","approvalState":"{{{approvalState}}}","policyRevision":{{{rev}}},"policyArtifactSha256":{{{artifactShaJson}}},"selectedRule":{{{selectedRuleJson}}},"interventionPoint":null,"requestId":"req-1","actionId":null,"runId":null,"agentId":null,"roleId":null,"ownerReceiptId":"prep-1","ownerReceiptPosition":{{{receiptPosJson}}},"compilerGeneration":null,"applicationGeneration":null,"correlationId":"corr-1","decidedAt":"{{{Time}}}"{{{sensitive}}}}}""";
     }
 
+    [Fact]
+    public async Task PreflightDispatchesApprovedPinWithoutAdminScopeAndFailsClosedOnBadInputsOrMismatch()
+    {
+        var sha = ArtifactHash(1);
+        var decisionHash = ArtifactHash(2);
+        var decisionId = "00000000-0000-0000-0000-000000000011";
+        using var fixture = new Fixture
+        {
+            UseGatewayContract = true,
+            Body = $$"""{"policyId":"canonical","revision":4,"contentSha256":"{{sha}}","sourceEpoch":2,"governanceDecisionId":"{{decisionId}}","governanceDecisionSequence":7,"governanceDecisionHash":"{{decisionHash}}","policyMode":"Allowlist","verifiedModelHosts":["alpha.openai.azure.com"]}""",
+        };
+
+        var exit = await fixture.Run(
+            "preflight", "--scope", "platform",
+            "--policy-id", "canonical",
+            "--revision", "4",
+            "--content-sha256", sha,
+            "--source-epoch", "2",
+            "--model-host", "alpha.openai.azure.com");
+
+        Assert.Equal(0, exit);
+        Assert.Equal("POST", fixture.PolicyMethod);
+        Assert.Equal("/api/v1/policies/platform/preflight", fixture.PolicyPath);
+        Assert.Null(fixture.PolicyProjectAuthorizationHeader);
+        Assert.Equal(["openid", "api.read", "offline_access"], fixture.Client!.Identity.Scopes);
+        var sentBody = JsonNode.Parse(fixture.PolicyBody!)!.AsObject();
+        Assert.Equal("canonical", sentBody["policyId"]?.GetValue<string>());
+        Assert.Equal(4, sentBody["revision"]?.GetValue<long>());
+        Assert.Equal(sha, sentBody["contentSha256"]?.GetValue<string>());
+        Assert.Equal(2, sentBody["sourceEpoch"]?.GetValue<long>());
+        Assert.Equal(["alpha.openai.azure.com"], sentBody["modelHosts"]!.AsArray().Select(v => v!.GetValue<string>()).ToArray());
+
+        var output = JsonNode.Parse(fixture.Output.ToString())!.AsObject();
+        Assert.Equal("canonical", output["policyId"]?.GetValue<string>());
+        Assert.Equal(4, output["revision"]?.GetValue<long>());
+        Assert.Equal(decisionId, output["governanceDecisionId"]?.GetValue<string>());
+
+        // Invalid inputs fail before any network request.
+        using var invalidFixture = new Fixture { UseGatewayContract = true };
+        Assert.Equal(1, await invalidFixture.Run(
+            "preflight", "--scope", "project", "--project-id", "p1",
+            "--policy-id", "canonical", "--revision", "4", "--content-sha256", sha, "--source-epoch", "2"));
+        Assert.Equal(1, await invalidFixture.Run(
+            "preflight", "--scope", "platform",
+            "--policy-id", "canonical", "--revision", "4", "--content-sha256", "not-a-sha", "--source-epoch", "2"));
+        Assert.Equal(0, invalidFixture.RequestCount);
+
+        // Mismatched pin in response fails closed.
+        using var mismatchFixture = new Fixture
+        {
+            UseGatewayContract = true,
+            Body = $$"""{"policyId":"canonical","revision":5,"contentSha256":"{{sha}}","sourceEpoch":2,"governanceDecisionId":"{{decisionId}}","governanceDecisionSequence":7,"governanceDecisionHash":"{{decisionHash}}","policyMode":"Allowlist","verifiedModelHosts":["alpha.openai.azure.com"]}""",
+        };
+        Assert.Equal(1, await mismatchFixture.Run(
+            "preflight", "--scope", "platform",
+            "--policy-id", "canonical", "--revision", "4", "--content-sha256", sha, "--source-epoch", "2",
+            "--model-host", "alpha.openai.azure.com"));
+    }
+
     private sealed class FailingTextWriter : TextWriter
     {
         public override Encoding Encoding => Encoding.UTF8;

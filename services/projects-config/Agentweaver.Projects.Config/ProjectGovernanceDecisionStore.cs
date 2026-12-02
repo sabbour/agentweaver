@@ -514,26 +514,9 @@ internal sealed class ProjectGovernanceDecisionStore(
                 var recordedAt = reader.GetFieldValue<DateTimeOffset>(4).ToUniversalTime();
                 var canonicalRecord = reader.GetFieldValue<byte[]>(5);
 
-                if (sequence <= 0 ||
-                    !ProjectGovernanceDecisionCanonicalJson.IsSha256(previousHash) ||
-                    !ProjectGovernanceDecisionCanonicalJson.IsSha256(recordHash) ||
-                    (sequence == 1 && !string.Equals(previousHash, GenesisHash, StringComparison.Ordinal)) ||
-                    !ProjectGovernanceDecisionCanonicalJson.TryDeserializeRecord(canonicalRecord, out var record) ||
-                    record is null ||
-                    record.SchemaVersion != 1 ||
-                    !string.Equals(record.ScopeType, scopeType.ToString(), StringComparison.Ordinal) ||
-                    !string.Equals(record.ScopeId, scopeId, StringComparison.Ordinal) ||
-                    !string.Equals(record.ResourceType, resourceType, StringComparison.Ordinal) ||
-                    !string.Equals(record.ResourceId, resourceId, StringComparison.Ordinal) ||
-                    record.Sequence != sequence ||
-                    record.DecisionId != decisionId ||
-                    !string.Equals(record.PreviousHash, previousHash, StringComparison.Ordinal) ||
-                    Math.Abs((record.RecordedAt.ToUniversalTime() - recordedAt).Ticks) > TimeSpan.TicksPerMicrosecond ||
-                    !string.Equals(
-                        ProjectGovernanceDecisionCanonicalJson.ChainHash(previousHash, canonicalRecord),
-                        recordHash,
-                        StringComparison.Ordinal))
-                    throw CorruptRecord();
+                var record = VerifyAndReadRecord(
+                    scopeType, scopeId, resourceType, resourceId,
+                    sequence, decisionId, previousHash, recordHash, recordedAt, canonicalRecord);
 
                 if (requestId.HasValue &&
                     !string.Equals(record.Decision.RequestId, requestId.Value.ToString("N"), StringComparison.Ordinal))
@@ -549,36 +532,7 @@ internal sealed class ProjectGovernanceDecisionStore(
                            !string.Equals(previousInPage.PreviousHash, recordHash, StringComparison.Ordinal))))
                     throw CorruptRecord();
 
-                var item = new ProjectGovernanceDecisionHistoryItem(
-                    decisionId,
-                    sequence,
-                    previousHash,
-                    recordHash,
-                    recordedAt,
-                    new ProjectGovernanceDecisionDetailView(
-                        record.Decision.DecisionType,
-                        record.Decision.Outcome,
-                        record.Decision.ApprovalState,
-                        record.Decision.PolicyRevision,
-                        record.Decision.PolicyArtifactSha256,
-                        record.Decision.SelectedRule,
-                        record.Decision.InterventionPoint,
-                        record.Decision.RequestId,
-                        record.Decision.ActionId,
-                        record.Decision.RunId,
-                        record.Decision.AgentId,
-                        record.Decision.RoleId,
-                        record.Decision.HumanEntraOid,
-                        record.Decision.TenantId,
-                        record.Decision.BrokerIssuer,
-                        record.Decision.BrokerSubject,
-                        record.Decision.EffectiveRoleRevisions,
-                        record.Decision.OwnerReceiptId,
-                        record.Decision.OwnerReceiptPosition,
-                        record.Decision.CompilerGeneration,
-                        record.Decision.ApplicationGeneration,
-                        record.Decision.CorrelationId,
-                        record.Decision.DecidedAt));
+                var item = ToHistoryItem(decisionId, sequence, previousHash, recordHash, recordedAt, record);
                 items.Add(item);
                 previousInPage = item;
             }
@@ -596,6 +550,184 @@ internal sealed class ProjectGovernanceDecisionStore(
             await db.Database.CloseConnectionAsync().ConfigureAwait(false);
         }
     }
+
+    internal static async Task<ProjectGovernanceDecisionHistoryItem?> FindVerifiedStreamMatchInTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        NativeAcsPolicyScopeType scopeType,
+        string scopeId,
+        string resourceType,
+        string resourceId,
+        Func<ProjectGovernanceDecisionHistoryItem, bool> predicate,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(predicate);
+
+        long? headSequence = null;
+        string? headHash = null;
+        await using (var headCommand = new NpgsqlCommand(
+            """
+            SELECT sequence, head_hash
+            FROM projects_config.project_governance_decision_stream_heads
+            WHERE scope_type = @scope_type
+              AND scope_id = @scope_id
+              AND resource_type = @resource_type
+              AND resource_id = @resource_id
+            """,
+            connection,
+            transaction))
+        {
+            AddStreamParameters(headCommand, scopeType, scopeId, resourceType, resourceId);
+            await using var headReader = await headCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (await headReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                headSequence = headReader.GetInt64(0);
+                headHash = headReader.GetString(1);
+            }
+        }
+
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT sequence, decision_id, previous_hash, record_hash, recorded_at, canonical_record
+            FROM projects_config.project_governance_decisions
+            WHERE scope_type = @scope_type
+              AND scope_id = @scope_id
+              AND resource_type = @resource_type
+              AND resource_id = @resource_id
+            ORDER BY sequence DESC
+            """,
+            connection,
+            transaction);
+        AddStreamParameters(command, scopeType, scopeId, resourceType, resourceId);
+
+        ProjectGovernanceDecisionHistoryItem? match = null;
+        ProjectGovernanceDecisionHistoryItem? previousInStream = null;
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var sequence = reader.GetInt64(0);
+            var decisionId = reader.GetGuid(1);
+            var previousHash = reader.GetString(2);
+            var recordHash = reader.GetString(3);
+            var recordedAt = reader.GetFieldValue<DateTimeOffset>(4).ToUniversalTime();
+            var canonicalRecord = reader.GetFieldValue<byte[]>(5);
+
+            var record = VerifyAndReadRecord(
+                scopeType, scopeId, resourceType, resourceId,
+                sequence, decisionId, previousHash, recordHash, recordedAt, canonicalRecord);
+
+            if (previousInStream is null)
+            {
+                if (headSequence is null || headHash is null ||
+                    sequence != headSequence.Value ||
+                    !string.Equals(recordHash, headHash, StringComparison.Ordinal))
+                {
+                    throw CorruptRecord();
+                }
+            }
+            else if (previousInStream.Sequence != sequence + 1 ||
+                     !string.Equals(previousInStream.PreviousHash, recordHash, StringComparison.Ordinal))
+            {
+                throw CorruptRecord();
+            }
+
+            var item = ToHistoryItem(decisionId, sequence, previousHash, recordHash, recordedAt, record);
+            if (match is null && predicate(item))
+                match = item;
+            previousInStream = item;
+        }
+
+        if (previousInStream is null)
+        {
+            if (headSequence is > 0)
+                throw CorruptRecord();
+            return null;
+        }
+
+        if (previousInStream.Sequence != 1)
+            throw CorruptRecord();
+
+        return match;
+    }
+
+    private static ProjectGovernanceDecisionV1 VerifyAndReadRecord(
+        NativeAcsPolicyScopeType scopeType,
+        string scopeId,
+        string resourceType,
+        string resourceId,
+        long sequence,
+        Guid decisionId,
+        string previousHash,
+        string recordHash,
+        DateTimeOffset recordedAt,
+        byte[] canonicalRecord)
+    {
+        if (sequence <= 0 ||
+            !ProjectGovernanceDecisionCanonicalJson.IsSha256(previousHash) ||
+            !ProjectGovernanceDecisionCanonicalJson.IsSha256(recordHash) ||
+            (sequence == 1 && !string.Equals(previousHash, GenesisHash, StringComparison.Ordinal)) ||
+            !ProjectGovernanceDecisionCanonicalJson.TryDeserializeRecord(canonicalRecord, out var record) ||
+            record is null ||
+            record.SchemaVersion != 1 ||
+            !string.Equals(record.ScopeType, scopeType.ToString(), StringComparison.Ordinal) ||
+            !string.Equals(record.ScopeId, scopeId, StringComparison.Ordinal) ||
+            !string.Equals(record.ResourceType, resourceType, StringComparison.Ordinal) ||
+            !string.Equals(record.ResourceId, resourceId, StringComparison.Ordinal) ||
+            record.Sequence != sequence ||
+            record.DecisionId != decisionId ||
+            !string.Equals(record.PreviousHash, previousHash, StringComparison.Ordinal) ||
+            Math.Abs((record.RecordedAt.ToUniversalTime() - recordedAt).Ticks) > TimeSpan.TicksPerMicrosecond ||
+            !string.Equals(
+                ProjectGovernanceDecisionCanonicalJson.ChainHash(previousHash, canonicalRecord),
+                recordHash,
+                StringComparison.Ordinal))
+        {
+            throw CorruptRecord();
+        }
+
+        return record;
+    }
+
+    private static ProjectGovernanceDecisionHistoryItem ToHistoryItem(
+        Guid decisionId,
+        long sequence,
+        string previousHash,
+        string recordHash,
+        DateTimeOffset recordedAt,
+        ProjectGovernanceDecisionV1 record) =>
+        new(
+            decisionId,
+            sequence,
+            previousHash,
+            recordHash,
+            recordedAt,
+            new ProjectGovernanceDecisionDetailView(
+                record.Decision.DecisionType,
+                record.Decision.Outcome,
+                record.Decision.ApprovalState,
+                record.Decision.PolicyRevision,
+                record.Decision.PolicyArtifactSha256,
+                record.Decision.SelectedRule,
+                record.Decision.InterventionPoint,
+                record.Decision.RequestId,
+                record.Decision.ActionId,
+                record.Decision.RunId,
+                record.Decision.AgentId,
+                record.Decision.RoleId,
+                record.Decision.HumanEntraOid,
+                record.Decision.TenantId,
+                record.Decision.BrokerIssuer,
+                record.Decision.BrokerSubject,
+                record.Decision.EffectiveRoleRevisions,
+                record.Decision.OwnerReceiptId,
+                record.Decision.OwnerReceiptPosition,
+                record.Decision.CompilerGeneration,
+                record.Decision.ApplicationGeneration,
+                record.Decision.CorrelationId,
+                record.Decision.DecidedAt));
 
     private static ProjectConfigException CorruptRecord() =>
         new(
