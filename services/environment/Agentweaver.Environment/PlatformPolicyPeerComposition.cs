@@ -41,6 +41,7 @@ internal static class PlatformPolicyPeerComposition
             ExactHostVerifiedForKata =
                 builder.Configuration.GetValue<bool?>($"{Section}:ExactHostVerifiedForKata") ?? false,
         };
+        var backendCaFile = builder.Configuration["Environment:PlatformPolicyProof:BackendCaFile"];
         if (role == "Reader" || role == "Writer")
         {
             if (hasProjectsTls || hasProjectsEndpoint)
@@ -52,7 +53,7 @@ internal static class PlatformPolicyPeerComposition
                 builder, $"{Section}:WorkerPeerTls", expectedService, "PlatformPolicyWorker");
             builder.Services.AddKeyedSingleton(key, profile);
             builder.Services.AddKeyedSingleton<RuntimeServiceTlsIdentity>(key, (services, _) =>
-                new(profile, expectedService, "PlatformPolicyWorker", services.GetRequiredService<TimeProvider>()));
+                new(profile, expectedService, "PlatformPolicyWorker", services.GetRequiredService<TimeProvider>(), backendCaFile));
             ConfigureListener(builder, key, profile.ListenerPort);
 
             var tokenPath = builder.Configuration[$"{Section}:ServiceAccountTokenFile"] ?? defaultTokenPath;
@@ -123,12 +124,13 @@ internal static class PlatformPolicyPeerComposition
             ProjectsTlsSection,
             "PlatformPolicyWorker",
             "Projects",
-            listener: true);
+            listener: true,
+            backendCaFile: backendCaFile);
 
         AddWorkerClient(
-            builder, ReaderClient, $"{Section}:ReaderTls", "PlatformPolicyReader");
+            builder, ReaderClient, $"{Section}:ReaderTls", "PlatformPolicyReader", backendCaFile);
         AddWorkerClient(
-            builder, WriterClient, $"{Section}:WriterTls", "PlatformPolicyWriter");
+            builder, WriterClient, $"{Section}:WriterTls", "PlatformPolicyWriter", backendCaFile);
         builder.Services.AddSingleton<IPlatformPolicyReaderPeer>(services =>
             new HttpPlatformPolicyReaderPeer(
                 services.GetRequiredService<IHttpClientFactory>().CreateClient(ReaderClient)));
@@ -223,13 +225,13 @@ internal static class PlatformPolicyPeerComposition
     }
 
     private static void AddWorkerClient(
-        WebApplicationBuilder builder, string key, string sectionName, string peerName)
+        WebApplicationBuilder builder, string key, string sectionName, string peerName, string? backendCaFile)
     {
         var profile = ReadProfile(
             builder, sectionName, "PlatformPolicyWorker", peerName);
         builder.Services.AddKeyedSingleton(key, profile);
         builder.Services.AddKeyedSingleton<RuntimeServiceTlsIdentity>(key, (services, _) =>
-            new(profile, "PlatformPolicyWorker", peerName, services.GetRequiredService<TimeProvider>()));
+            new(profile, "PlatformPolicyWorker", peerName, services.GetRequiredService<TimeProvider>(), backendCaFile));
         builder.Services.AddHttpClient(key, client =>
         {
             client.BaseAddress = new Uri(profile.PeerOwnerAddress!);
@@ -251,9 +253,19 @@ internal static class PlatformPolicyPeerComposition
     private static void ConfigureListener(
         WebApplicationBuilder builder, string key, int port)
     {
-        builder.WebHost.ConfigureKestrel(server =>
+        var endpoints = builder.Configuration.GetSection("Kestrel:Endpoints");
+        if (!Uri.TryCreate(endpoints[key + ":Url"], UriKind.Absolute, out var address) ||
+            address.Scheme != Uri.UriSchemeHttps ||
+            address.Port != port ||
+            endpoints.GetChildren().Any(endpoint => endpoint.Key != key &&
+                Uri.TryCreate(endpoint["Url"], UriKind.Absolute, out var other) && other.Port == port))
         {
-            var loader = server.ConfigurationLoader ?? server.Configure(builder.Configuration.GetSection("Kestrel"));
+            throw new InvalidOperationException(
+                $"Environment Platform Policy peer '{key}' requires a dedicated configured HTTPS listener on port {port}.");
+        }
+
+        // Keep every private listener on the host's single Kestrel endpoint loader.
+        KestrelEndpointComposition.AddEndpoint(builder, (loader, server) =>
             loader.Endpoint(key, endpoint =>
             {
                 var identity = server.ApplicationServices
@@ -263,8 +275,7 @@ internal static class PlatformPolicyPeerComposition
                 endpoint.HttpsOptions.ClientCertificateMode = ClientCertificateMode.RequireCertificate;
                 endpoint.HttpsOptions.CheckCertificateRevocation = true;
                 endpoint.HttpsOptions.ClientCertificateValidation = identity.AcceptClientCertificate;
-            });
-        });
+            }));
     }
 
     private sealed class RenderOnlyPolicyResourceStore : ICiliumPolicyResourceStore

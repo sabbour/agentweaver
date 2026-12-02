@@ -10,7 +10,7 @@ namespace Agentweaver.Persistence.Postgres.Tests;
 // Pure tests of plan validation; no database is needed.
 public sealed class PlannedRuntimeGrantsTests
 {
-    private const string ReviewedPlanSha256 = "618af4d4515b6fbd807f88aeeaa581a9ecdfc70f35c7d93955f1385ffdb96636";
+    private const string ReviewedPlanSha256 = "ac1f6f403db47277c136eb8826b775e87f914ef99adbbce39934df6f3af68194";
     private static readonly int[] CoreVersions = [.. Enumerable.Range(1, 16), .. Enumerable.Range(18, 16), 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54];
     private static readonly int[] EventsVersions = [.. Enumerable.Range(1, 13)];
     private static readonly int[] EnvironmentVersions = [.. Enumerable.Range(1, 22)];
@@ -136,6 +136,20 @@ public sealed class PlannedRuntimeGrantsTests
             environment.Functions,
             function => function.Signature == "reject_platform_policy_apply_reservation_mutation()");
         Assert.False(reservationGuard.Execute);
+
+        var policyWorker = PlannedRuntimeGrants.Load(
+            "platform-policy-worker", "environment", "agentweaver-id-environment-platform-policy-worker", ReviewedPlanSha256, EnvironmentVersions);
+        Assert.Equal(EnvironmentVersions, policyWorker.Versions);
+        var workerCoord = Assert.Single(policyWorker.Tables, table => table.Table == "platform_policy_coordination");
+        Assert.Equal(["SELECT"], workerCoord.Privileges);
+        Assert.Equal(["epoch_high_water_mark", "coordination_generation", "updated_at"], workerCoord.UpdateColumns!);
+        Assert.DoesNotContain(policyWorker.Tables, table => table.Table == "owners");
+
+        var policyWriter = PlannedRuntimeGrants.Load(
+            "platform-policy-writer", "environment", "agentweaver-id-environment-platform-policy-writer", ReviewedPlanSha256, EnvironmentVersions);
+        Assert.Equal(EnvironmentVersions, policyWriter.Versions);
+        Assert.All(policyWriter.Tables, table => Assert.Equal(["SELECT"], table.Privileges));
+        Assert.DoesNotContain(policyWriter.Tables, table => table.Table == "owners");
     }
 
     [Fact]

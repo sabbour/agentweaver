@@ -291,6 +291,143 @@ public static class EnvironmentMigrator
                 "The Environment runtime principal must have required owner-scoped lifecycle, connection, and policy coordination DML, append-only history/catalog/idempotency/egress/ledger access, no schema CREATE, and no unexpected DELETE/TRUNCATE authority.");
     }
 
+    /// <summary>
+    /// Confirms the Platform Policy Worker database principal has only the policy coordination, freeze,
+    /// reservation, hold, and receipt privileges required by its store calls, and is not the schema owner.
+    /// </summary>
+    public static async Task VerifyPlatformPolicyWorkerAuthorityAsync(
+        NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dataSource);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT has_schema_privilege(current_user, 'environment', 'USAGE')
+               AND NOT has_schema_privilege(current_user, 'environment', 'CREATE')
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_namespace n
+                   WHERE n.nspname = 'environment' AND pg_catalog.pg_get_userbyid(n.nspowner) = current_user
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_roles r
+                   WHERE r.rolname = current_user AND r.rolsuper
+               )
+               AND has_table_privilege(current_user, 'environment.__ef_migrations_history', 'SELECT')
+               AND NOT has_table_privilege(current_user, 'environment.__ef_migrations_history', 'INSERT')
+               AND NOT has_table_privilege(current_user, 'environment.__ef_migrations_history', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.__ef_migrations_history', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.__ef_migrations_history', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_enrolled_targets', 'SELECT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_enrolled_targets', 'INSERT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_enrolled_targets', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_enrolled_targets', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_enrolled_targets', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_coordination', 'SELECT')
+               AND has_column_privilege(current_user, 'environment.platform_policy_coordination', 'epoch_high_water_mark', 'UPDATE')
+               AND has_column_privilege(current_user, 'environment.platform_policy_coordination', 'coordination_generation', 'UPDATE')
+               AND has_column_privilege(current_user, 'environment.platform_policy_coordination', 'updated_at', 'UPDATE')
+               AND NOT has_column_privilege(current_user, 'environment.platform_policy_coordination', 'registry_revision', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_coordination', 'INSERT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_coordination', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_coordination', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_freezes', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_freezes', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_freezes', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_freezes', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_freezes', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'UPDATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'INSERT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'INSERT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'INSERT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.owners', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.sandbox_leases', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.remote_mcp_connections', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.provider_host_request_receipts', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.sandbox_egress_flows_attributed', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+            """,
+            connection);
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
+            throw new InvalidOperationException(
+                "The Platform Policy Worker principal must have only policy proof coordination and ledger DML, no schema CREATE or ownership, and no ordinary Environment table privileges.");
+    }
+
+    /// <summary>
+    /// Confirms the Platform Policy Writer database principal has only SELECT on the policy tables
+    /// required to verify pinned claims, reservations, enrolled targets, and abort handoffs, with no writes
+    /// and no schema ownership.
+    /// </summary>
+    public static async Task VerifyPlatformPolicyWriterAuthorityAsync(
+        NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dataSource);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT has_schema_privilege(current_user, 'environment', 'USAGE')
+               AND NOT has_schema_privilege(current_user, 'environment', 'CREATE')
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_namespace n
+                   WHERE n.nspname = 'environment' AND pg_catalog.pg_get_userbyid(n.nspowner) = current_user
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_roles r
+                   WHERE r.rolname = current_user AND r.rolsuper
+               )
+               AND has_table_privilege(current_user, 'environment.__ef_migrations_history', 'SELECT')
+               AND NOT has_table_privilege(current_user, 'environment.__ef_migrations_history', 'INSERT, UPDATE, DELETE, TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_enrolled_targets', 'SELECT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_enrolled_targets', 'INSERT, UPDATE, DELETE, TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_freezes', 'SELECT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_freezes', 'INSERT, UPDATE, DELETE, TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'SELECT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_active_claims', 'INSERT, UPDATE, DELETE, TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'SELECT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_abort_handoffs', 'INSERT, UPDATE, DELETE, TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'SELECT')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_apply_reservations', 'INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_coordination', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_target_generations', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_holds', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.platform_policy_proof_receipts', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.owners', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.sandbox_leases', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.remote_mcp_connections', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               AND NOT has_table_privilege(current_user, 'environment.provider_host_request_receipts', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+            """,
+            connection);
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
+            throw new InvalidOperationException(
+                "The Platform Policy Writer principal must have only read-only SELECT on required policy verification tables, no writes, no schema CREATE or ownership, and no ordinary Environment table privileges.");
+    }
+
     /// <summary>Applies pending migrations while holding a database advisory lock shared by migration instances.</summary>
     /// <remarks>The lock is released in a finally block, including when migration execution fails.</remarks>
     public static async Task MigrateAsync(

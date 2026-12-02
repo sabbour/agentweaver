@@ -52,7 +52,7 @@ spec:
             - name: Environment__Migration__RuntimeRole
               value: "agentweaver-id-environment"
             - name: Environment__Migration__PlanSha256
-              value: "618af4d4515b6fbd807f88aeeaa581a9ecdfc70f35c7d93955f1385ffdb96636"
+              value: "ac1f6f403db47277c136eb8826b775e87f914ef99adbbce39934df6f3af68194"
           volumeMounts:
             - name: tmp
               mountPath: /tmp

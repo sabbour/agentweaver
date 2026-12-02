@@ -6,3 +6,7 @@ resources:
   - environment-platform-egress-writer.yaml
   - platform-policy-fence.yaml
   - platform-policy-peers.yaml
+images:
+  - name: ghcr.io/sabbour/agentweaver.environment
+    newName: ghcr.io/sabbour/agentweaver.environment
+    digest: sha256:f7222b77c78df83e9eecd203d4e4e48d6ae89596dd8e527cff2afb31b000685e

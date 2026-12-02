@@ -109,8 +109,11 @@ public static class PlannedRuntimeGrants
                 $"The embedded P1 PostgreSQL plan hash {actual} differs from the expected reviewed plan hash.");
 
         var root = document.RootElement;
-        var entry = root.GetProperty("services").EnumerateArray()
-            .SingleOrDefault(item => item.GetProperty("service").GetString() == service);
+        var isPeerRole = service is "platform-policy-worker" or "platform-policy-writer";
+        var collectionName = isPeerRole ? "platformPolicyPeerRoles" : "services";
+        var entry = root.TryGetProperty(collectionName, out var collection)
+            ? collection.EnumerateArray().SingleOrDefault(item => item.GetProperty("service").GetString() == service)
+            : default;
         if (entry.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException($"The reviewed P1 PostgreSQL plan has no {service} service.");
 
@@ -122,13 +125,13 @@ public static class PlannedRuntimeGrants
             throw new InvalidOperationException($"The configured {service} runtime role differs from the reviewed plan.");
 
         // The plan maps orchestrator to coreVersions, events-and-sessions to eventsVersions, and environment
-        // to environmentVersions. Each full ordered list must match the compiled catalog, so an image with
-        // extra or missing migrations stops here, before migration starts.
+        // (and its policy peer roles) to environmentVersions. Each full ordered list must match the compiled
+        // catalog, so an image with extra or missing migrations stops here, before migration starts.
         var versionsProperty = service switch
         {
             "orchestrator" => "coreVersions",
             "events-and-sessions" => "eventsVersions",
-            "environment" => "environmentVersions",
+            "environment" or "platform-policy-worker" or "platform-policy-writer" => "environmentVersions",
             _ => throw new InvalidOperationException($"The {service} service has no planned integer migrations."),
         };
         var versions = root.GetProperty(versionsProperty).EnumerateArray().Select(item => item.GetInt32()).ToArray();
@@ -138,10 +141,9 @@ public static class PlannedRuntimeGrants
 
         var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
         var tables = entry.GetProperty("tables").Deserialize<PlannedTableGrant[]>(options) ?? [];
-        // Step 4: column-scoped UPDATE grants belong only to the Projects role-assignment tables, which the
-        // P1 initializer applies. These migration Jobs never grant them, so a plan that adds them to one of
-        // these services stops here rather than silently granting less than it reviewed.
-        if (service != "environment" && tables.Any(table => table.UpdateColumns is { Length: > 0 }))
+        // Step 4: column-scoped UPDATE grants belong only to the Projects role-assignment tables (which the
+        // P1 initializer applies) and Environment's reviewed coordination table.
+        if (service is not ("environment" or "platform-policy-worker") && tables.Any(table => table.UpdateColumns is { Length: > 0 }))
             throw new InvalidOperationException(
                 $"The reviewed {service} plan has column-scoped UPDATE grants, which migration Jobs do not apply.");
         var crossSchemaFunctions = entry.TryGetProperty("crossSchemaFunctions", out var crossSchemaElement)
@@ -191,7 +193,7 @@ public static class PlannedRuntimeGrants
             foreach (var privilege in table.Privileges)
                 if (!TablePrivileges.Contains(privilege, StringComparer.Ordinal))
                     throw new InvalidOperationException($"The plan names an unsupported privilege on {relation}.");
-            if (plan.Service == "environment" &&
+            if (plan.Service is "environment" or "platform-policy-writer" &&
                 EnvironmentReadOnlyPolicyLedgerTables.Contains(table.Table, StringComparer.Ordinal) &&
                 !table.Privileges.Contains("INSERT", StringComparer.Ordinal))
             {
@@ -444,6 +446,24 @@ public static class PlannedRuntimeGrants
                 ("signature", $"{plan.Schema}.{function.Signature}"));
             if (state is not true)
                 throw new InvalidOperationException($"Unexpected EXECUTE authority on {plan.Schema}.{function.Signature}.");
+        }
+        if (plan.Service is "platform-policy-worker" or "platform-policy-writer")
+        {
+            var plannedTables = plan.Tables.Select(t => t.Table).ToArray();
+            var hasUnplannedTablePriv = await ScalarAsync(connection, transaction, """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = @schema
+                      AND c.relkind IN ('r', 'p', 'v', 'm')
+                      AND NOT (c.relname = ANY(@planned_tables))
+                      AND pg_catalog.has_table_privilege(@role, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                )
+                """, cancellationToken, ("schema", plan.Schema), ("planned_tables", plannedTables), ("role", plan.RuntimeRole));
+            if (hasUnplannedTablePriv is true)
+                throw new InvalidOperationException(
+                    $"The {plan.Service} role '{plan.RuntimeRole}' has unexpected privileges on unplanned tables in {plan.Schema}.");
         }
         if (plan.Service == "environment" &&
             !plan.Tables.Any(table =>

@@ -1464,6 +1464,49 @@ const CROSS_SCHEMA_FUNCTIONS = {
   ],
 };
 
+const PLATFORM_POLICY_PEER_ROLES = [
+  {
+    service: 'platform-policy-worker',
+    schema: 'environment',
+    role: 'agentweaver-id-environment-platform-policy-worker',
+    ownerOnlyTables: [],
+    ownerOnlySequences: [],
+    tables: [
+      { table: '__ef_migrations_history', privileges: ['SELECT'] },
+      { table: 'platform_policy_enrolled_targets', privileges: ['SELECT'] },
+      {
+        table: 'platform_policy_coordination',
+        privileges: ['SELECT'],
+        updateColumns: ['epoch_high_water_mark', 'coordination_generation', 'updated_at'],
+      },
+      { table: 'platform_policy_freezes', privileges: ['SELECT', 'INSERT', 'UPDATE'] },
+      { table: 'platform_policy_target_generations', privileges: ['SELECT', 'INSERT', 'UPDATE'] },
+      { table: 'platform_policy_active_claims', privileges: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] },
+      { table: 'platform_policy_abort_handoffs', privileges: ['SELECT', 'INSERT', 'UPDATE'] },
+      { table: 'platform_policy_apply_reservations', privileges: ['SELECT', 'INSERT'] },
+      { table: 'platform_policy_proof_holds', privileges: ['SELECT', 'INSERT'] },
+      { table: 'platform_policy_proof_receipts', privileges: ['SELECT', 'INSERT'] },
+    ],
+    functions: [],
+  },
+  {
+    service: 'platform-policy-writer',
+    schema: 'environment',
+    role: 'agentweaver-id-environment-platform-policy-writer',
+    ownerOnlyTables: [],
+    ownerOnlySequences: [],
+    tables: [
+      { table: '__ef_migrations_history', privileges: ['SELECT'] },
+      { table: 'platform_policy_enrolled_targets', privileges: ['SELECT'] },
+      { table: 'platform_policy_freezes', privileges: ['SELECT'] },
+      { table: 'platform_policy_active_claims', privileges: ['SELECT'] },
+      { table: 'platform_policy_abort_handoffs', privileges: ['SELECT'] },
+      { table: 'platform_policy_apply_reservations', privileges: ['SELECT'] },
+    ],
+    functions: [],
+  },
+];
+
 /** Builds the complete ordered role, schema, table, and sequence grant description. */
 export function buildP1PostgresPlan(targetName = 'agentweaver') {
   const target = p1PostgresTarget(targetName);
@@ -1516,6 +1559,17 @@ export function buildP1PostgresPlan(targetName = 'agentweaver') {
     formatVersion: 1,
     target: { ...target },
     services,
+    platformPolicyPeerRoles: PLATFORM_POLICY_PEER_ROLES.map(entry => ({
+      ...entry,
+      ownerOnlyTables: [...entry.ownerOnlyTables],
+      ownerOnlySequences: [...entry.ownerOnlySequences],
+      tables: entry.tables.map(table => ({
+        ...table,
+        privileges: [...table.privileges],
+        ...(table.updateColumns ? { updateColumns: [...table.updateColumns] } : {}),
+      })),
+      functions: [...entry.functions],
+    })),
     // 022 adds completed_at; 023 adds interactive requests and cancellation with the exact grants above.
     // 024 adds private Chief of Staff conversations and Priorities; 025 adds caller dismissal receipts;
     // 026 adds backlog task content columns and needs no new grants; 027 adds periodic issue sync settings and receipts.
