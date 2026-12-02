@@ -232,7 +232,15 @@ builder.Services.AddDbContextFactory<ProjectsConfigDbContext>((provider, options
 // Read-only eligibility copy of the AgentHost model bindings; malformed input stops startup, absent input means
 // model choices are reported as unavailable.
 builder.Services.AddSingleton(ModelBindingCapabilities.FromConfiguration(builder.Configuration));
-builder.Services.AddScoped<ProjectsConfigService>();
+builder.Services.AddScoped<ProjectsConfigService>(services => new(
+    services.GetRequiredService<ProjectsConfigDbContext>(),
+    services.GetRequiredService<ProviderCatalog>(),
+    services.GetRequiredService<TimeProvider>(),
+    services.GetService<IDbContextFactory<ProjectsConfigDbContext>>(),
+    services.GetService<ModelBindingCapabilities>(),
+    services.GetService<SkillContentObjectStore>(),
+    services.GetService<NativeAcsPolicyEvaluator>(),
+    builder.Configuration.GetValue<bool>("ProjectsConfig:AdmittedRunModelEgressEnabled")));
 builder.Services.AddScoped<ModelProviderDraftService>(services => new(
     services.GetRequiredService<ProjectsConfigDbContext>(),
     services.GetRequiredService<TimeProvider>(),
