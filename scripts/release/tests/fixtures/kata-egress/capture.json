@@ -1,0 +1,324 @@
+{
+  "kind": "agentweaver.kata-egress-capture",
+  "schemaVersion": 1,
+  "captureClass": "fixture-test-data",
+  "target": {
+    "physicalTarget": "azure://test-subscription/test-resource-group/test-cluster",
+    "clusterIdentitySha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "namespace": "agentweaver",
+    "namespaceUid": "11111111-1111-4111-8111-111111111111"
+  },
+  "workload": {
+    "podName": "kata-verification-pod",
+    "uid": "22222222-2222-4222-8222-222222222222",
+    "runtimeClass": "kata-vm-isolation",
+    "labels": {
+      "agentweaver.io/workload": "agenthost",
+      "agentweaver.dev/kata-verification": "2640"
+    }
+  },
+  "sourceEndpointBefore": {
+    "observedAt": "2026-12-01T18:00:00.000Z",
+    "namespace": "agentweaver",
+    "podName": "kata-verification-pod",
+    "podUid": "22222222-2222-4222-8222-222222222222",
+    "address": "10.1.0.10"
+  },
+  "sourceEndpointAfter": {
+    "observedAt": "2026-12-01T18:01:00.000Z",
+    "namespace": "agentweaver",
+    "podName": "kata-verification-pod",
+    "podUid": "22222222-2222-4222-8222-222222222222",
+    "address": "10.1.0.10"
+  },
+  "ownerServiceReadback": {
+    "observedAt": "2026-12-01T18:00:02.000Z",
+    "identity": "agentweaver/environment",
+    "uid": "66666666-6666-4666-8666-666666666666"
+  },
+  "policyInventoryBefore": {
+    "observedAt": "2026-12-01T18:00:00.000Z",
+    "namespaceUid": "11111111-1111-4111-8111-111111111111",
+    "listResourceVersions": {
+      "networkPolicies": "4001",
+      "ciliumNetworkPolicies": "4102",
+      "ciliumClusterwideNetworkPolicies": "4203"
+    },
+    "policies": [
+      {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "namespace": "agentweaver",
+        "name": "agenthost-default-deny-egress",
+        "uid": "77777777-7777-4777-8777-777777777777",
+        "resourceVersion": "4001",
+        "canonicalContent": "{\"apiVersion\":\"networking.k8s.io/v1\",\"kind\":\"NetworkPolicy\",\"metadata\":{\"name\":\"agenthost-default-deny-egress\",\"namespace\":\"agentweaver\",\"resourceVersion\":\"4001\",\"uid\":\"77777777-7777-4777-8777-777777777777\"},\"spec\":{\"egress\":[],\"podSelector\":{\"matchLabels\":{\"agentweaver.io/workload\":\"agenthost\"}},\"policyTypes\":[\"Egress\"]}}"
+      },
+      {
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumNetworkPolicy",
+        "namespace": "agentweaver",
+        "name": "agenthost-dns-egress",
+        "uid": "88888888-8888-4888-8888-888888888888",
+        "resourceVersion": "4101",
+        "canonicalContent": "{\"apiVersion\":\"cilium.io/v2\",\"kind\":\"CiliumNetworkPolicy\",\"metadata\":{\"name\":\"agenthost-dns-egress\",\"namespace\":\"agentweaver\",\"resourceVersion\":\"4101\",\"uid\":\"88888888-8888-4888-8888-888888888888\"},\"spec\":{\"endpointSelector\":{\"matchLabels\":{\"k8s:agentweaver.io/workload\":\"agenthost\",\"k8s:agentweaver.dev/kata-verification\":\"2640\"}},\"egress\":[{\"toEndpoints\":[{\"matchLabels\":{\"k8s:k8s-app\":\"kube-dns\",\"k8s:io.kubernetes.pod.namespace\":\"kube-system\"}}],\"toPorts\":[{\"ports\":[{\"port\":\"53\",\"protocol\":\"UDP\"},{\"port\":\"53\",\"protocol\":\"TCP\"}]}]}]}}"
+      },
+      {
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumNetworkPolicy",
+        "namespace": "agentweaver",
+        "name": "kata-verification-egress",
+        "uid": "33333333-3333-4333-8333-333333333333",
+        "resourceVersion": "4102",
+        "canonicalContent": "{\"apiVersion\":\"cilium.io/v2\",\"kind\":\"CiliumNetworkPolicy\",\"metadata\":{\"annotations\":{\"agentweaver.dev/egress-generation\":\"7\",\"agentweaver.dev/egress-intent-sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"agentweaver.dev/egress-revoked\":\"false\"},\"name\":\"kata-verification-egress\",\"namespace\":\"agentweaver\",\"resourceVersion\":\"4102\",\"uid\":\"33333333-3333-4333-8333-333333333333\"},\"spec\":{\"endpointSelector\":{\"matchLabels\":{\"agentweaver.io/workload\":\"agenthost\",\"agentweaver.dev/kata-verification\":\"2640\"}},\"egress\":[{\"toFQDNs\":[{\"matchName\":\"model.example.test\"}],\"toPorts\":[{\"ports\":[{\"port\":\"443\",\"protocol\":\"TCP\"}]}]}]}}"
+      }
+    ]
+  },
+  "policyInventoryAfter": {
+    "observedAt": "2026-12-01T18:01:00.000Z",
+    "namespaceUid": "11111111-1111-4111-8111-111111111111",
+    "listResourceVersions": {
+      "networkPolicies": "4001",
+      "ciliumNetworkPolicies": "4102",
+      "ciliumClusterwideNetworkPolicies": "4203"
+    },
+    "policies": [
+      {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "namespace": "agentweaver",
+        "name": "agenthost-default-deny-egress",
+        "uid": "77777777-7777-4777-8777-777777777777",
+        "resourceVersion": "4001",
+        "canonicalContent": "{\"apiVersion\":\"networking.k8s.io/v1\",\"kind\":\"NetworkPolicy\",\"metadata\":{\"name\":\"agenthost-default-deny-egress\",\"namespace\":\"agentweaver\",\"resourceVersion\":\"4001\",\"uid\":\"77777777-7777-4777-8777-777777777777\"},\"spec\":{\"egress\":[],\"podSelector\":{\"matchLabels\":{\"agentweaver.io/workload\":\"agenthost\"}},\"policyTypes\":[\"Egress\"]}}"
+      },
+      {
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumNetworkPolicy",
+        "namespace": "agentweaver",
+        "name": "agenthost-dns-egress",
+        "uid": "88888888-8888-4888-8888-888888888888",
+        "resourceVersion": "4101",
+        "canonicalContent": "{\"apiVersion\":\"cilium.io/v2\",\"kind\":\"CiliumNetworkPolicy\",\"metadata\":{\"name\":\"agenthost-dns-egress\",\"namespace\":\"agentweaver\",\"resourceVersion\":\"4101\",\"uid\":\"88888888-8888-4888-8888-888888888888\"},\"spec\":{\"endpointSelector\":{\"matchLabels\":{\"k8s:agentweaver.io/workload\":\"agenthost\",\"k8s:agentweaver.dev/kata-verification\":\"2640\"}},\"egress\":[{\"toEndpoints\":[{\"matchLabels\":{\"k8s:k8s-app\":\"kube-dns\",\"k8s:io.kubernetes.pod.namespace\":\"kube-system\"}}],\"toPorts\":[{\"ports\":[{\"port\":\"53\",\"protocol\":\"UDP\"},{\"port\":\"53\",\"protocol\":\"TCP\"}]}]}]}}"
+      },
+      {
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumNetworkPolicy",
+        "namespace": "agentweaver",
+        "name": "kata-verification-egress",
+        "uid": "33333333-3333-4333-8333-333333333333",
+        "resourceVersion": "4102",
+        "canonicalContent": "{\"apiVersion\":\"cilium.io/v2\",\"kind\":\"CiliumNetworkPolicy\",\"metadata\":{\"annotations\":{\"agentweaver.dev/egress-generation\":\"7\",\"agentweaver.dev/egress-intent-sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"agentweaver.dev/egress-revoked\":\"false\"},\"name\":\"kata-verification-egress\",\"namespace\":\"agentweaver\",\"resourceVersion\":\"4102\",\"uid\":\"33333333-3333-4333-8333-333333333333\"},\"spec\":{\"endpointSelector\":{\"matchLabels\":{\"agentweaver.io/workload\":\"agenthost\",\"agentweaver.dev/kata-verification\":\"2640\"}},\"egress\":[{\"toFQDNs\":[{\"matchName\":\"model.example.test\"}],\"toPorts\":[{\"ports\":[{\"port\":\"443\",\"protocol\":\"TCP\"}]}]}]}}"
+      }
+    ]
+  },
+  "probes": [
+    {
+      "id": "approved-https-1",
+      "kind": "approved-https",
+      "startedAt": "2026-12-01T18:00:05.000Z",
+      "completedAt": "2026-12-01T18:00:10.000Z",
+      "destination": {
+        "host": "model.example.test",
+        "address": "203.0.113.10",
+        "port": 443,
+        "protocol": "TCP"
+      },
+      "outcome": "success",
+      "result": {
+        "scheme": "https",
+        "httpStatus": 204,
+        "tlsPeerHost": "model.example.test",
+        "connection": {
+          "sourceAddress": "10.1.0.10",
+          "sourcePort": 41001
+        }
+      }
+    },
+    {
+      "id": "dns-1",
+      "kind": "dns",
+      "startedAt": "2026-12-01T18:00:15.000Z",
+      "completedAt": "2026-12-01T18:00:20.000Z",
+      "destination": {
+        "address": "10.0.0.10",
+        "port": 53,
+        "protocol": "UDP"
+      },
+      "outcome": "success",
+      "result": {
+        "resolvedName": "model.example.test",
+        "answer": "203.0.113.10",
+        "connection": {
+          "sourceAddress": "10.1.0.10",
+          "sourcePort": 41002
+        }
+      }
+    },
+    {
+      "id": "owner-service-1",
+      "kind": "owner-service",
+      "startedAt": "2026-12-01T18:00:25.000Z",
+      "completedAt": "2026-12-01T18:00:30.000Z",
+      "destination": {
+        "address": "10.0.0.20",
+        "port": 8443,
+        "protocol": "TCP",
+        "serviceIdentity": "agentweaver/environment"
+      },
+      "outcome": "success",
+      "result": {
+        "serviceIdentity": "agentweaver/environment",
+        "httpStatus": 200,
+        "connection": {
+          "sourceAddress": "10.1.0.10",
+          "sourcePort": 41003
+        }
+      }
+    },
+    {
+      "id": "unapproved-1",
+      "kind": "unapproved",
+      "startedAt": "2026-12-01T18:00:35.000Z",
+      "completedAt": "2026-12-01T18:00:40.000Z",
+      "destination": {
+        "host": "unapproved.example.test",
+        "address": "198.51.100.10",
+        "port": 443,
+        "protocol": "TCP"
+      },
+      "outcome": "timeout",
+      "result": {
+        "timeoutMilliseconds": 5000,
+        "connection": {
+          "sourceAddress": "10.1.0.10",
+          "sourcePort": 41004
+        }
+      }
+    },
+    {
+      "id": "excluded-1",
+      "kind": "excluded",
+      "startedAt": "2026-12-01T18:00:45.000Z",
+      "completedAt": "2026-12-01T18:00:50.000Z",
+      "destination": {
+        "address": "198.51.100.20",
+        "port": 443,
+        "protocol": "TCP"
+      },
+      "outcome": "timeout",
+      "result": {
+        "timeoutMilliseconds": 5000,
+        "connection": {
+          "sourceAddress": "10.1.0.10",
+          "sourcePort": 41005
+        }
+      }
+    }
+  ],
+  "ciliumFlows": [
+    {
+      "flow": {
+        "time": "2026-12-01T18:00:07.000Z",
+        "verdict": "FORWARDED",
+        "source": {
+          "namespace": "agentweaver",
+          "podName": "kata-verification-pod",
+          "ip": "10.1.0.10"
+        },
+        "destination": {
+          "ip": "203.0.113.10",
+          "port": 443
+        },
+        "l4": {
+          "TCP": {
+            "sourcePort": 41001,
+            "destinationPort": 443
+          }
+        }
+      }
+    },
+    {
+      "flow": {
+        "time": "2026-12-01T18:00:17.000Z",
+        "verdict": "FORWARDED",
+        "source": {
+          "namespace": "agentweaver",
+          "podName": "kata-verification-pod",
+          "ip": "10.1.0.10"
+        },
+        "destination": {
+          "ip": "10.0.0.10"
+        },
+        "l4": {
+          "UDP": {
+            "source_port": 41002,
+            "destination_port": 53
+          }
+        }
+      }
+    },
+    {
+      "flow": {
+        "time": "2026-12-01T18:00:27.000Z",
+        "verdict": "FORWARDED",
+        "source": {
+          "namespace": "agentweaver",
+          "podName": "kata-verification-pod",
+          "ip": "10.1.0.10"
+        },
+        "destination": {
+          "ip": "10.0.0.20"
+        },
+        "l4": {
+          "TCP": {
+            "source_port": 41003,
+            "destination_port": 8443
+          }
+        }
+      }
+    },
+    {
+      "flow": {
+        "time": "2026-12-01T18:00:37.000Z",
+        "verdict": "DROPPED",
+        "drop_reason_desc": "POLICY_DENIED",
+        "source": {
+          "namespace": "agentweaver",
+          "podName": "kata-verification-pod",
+          "ip": "10.1.0.10"
+        },
+        "destination": {
+          "ip": "198.51.100.10"
+        },
+        "l4": {
+          "TCP": {
+            "source_port": 41004,
+            "destination_port": 443
+          }
+        }
+      }
+    },
+    {
+      "flow": {
+        "time": "2026-12-01T18:00:47.000Z",
+        "verdict": "DROPPED",
+        "drop_reason_desc": "POLICY_DENIED",
+        "source": {
+          "namespace": "agentweaver",
+          "podName": "kata-verification-pod",
+          "ip": "10.1.0.10"
+        },
+        "destination": {
+          "ip": "198.51.100.20"
+        },
+        "l4": {
+          "TCP": {
+            "source_port": 41005,
+            "destination_port": 443
+          }
+        }
+      }
+    }
+  ]
+}
