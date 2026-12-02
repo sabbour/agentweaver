@@ -2,7 +2,7 @@
   "$schema": "../sequence-spec.schema.json",
   "kind": "sequence",
   "title": "Root and child AgentHost startup, readiness, and terminal cleanup",
-  "alt": "In the implemented non-canonical first-start path, Orchestrator records the root start or committed child spawn and stable operation IDs before Environment provisions placement. Environment checks current authority, selection, and fences, then creates a retained workspace and Sandbox. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Readiness requires current registration, placement, and Host evidence before child dispatch. Canonical mode stops before placement. Terminal cleanup processes children before the root, releases only the exact owned resource, and retains workspace data. Unknown or unresolved calls remain pending.",
+  "alt": "Orchestrator records the root start or committed child spawn and stable operation IDs before Environment provisions placement. Environment checks current authority, selection, and fences, then creates a retained workspace and Sandbox. Canonical first-start reads the approved pinned Platform Policy and verifies the owner-scoped intent, exact Cilium policy generation, and applicable policy inventory before placement; these policy-object checks do not observe pre-start packets. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Readiness requires current registration, placement, and Host evidence before child dispatch. Terminal cleanup processes children before the root, releases only the exact owned resource, and retains workspace data. Unknown or unresolved calls remain pending.",
   "autonumber": true,
   "participants": [
     {
@@ -42,7 +42,7 @@
     {
       "type": "note",
       "over": ["orchestrator", "environment"],
-      "label": "Non-canonical first-start path. Root/child startup is durable; pending is not ready. Canonical egress mode stops before Sandbox placement."
+      "label": "Canonical startup: approved pin, owner intent, Cilium and inventory readback; no packet observation."
     },
     {
       "type": "message",
@@ -64,7 +64,7 @@
       "type": "message",
       "from": "environment",
       "to": "environment",
-      "label": "Create and verify a private 1 GiB RWX workspace at /workspace; Strict, empty consumer allowlist, and both Retain policies; verify network policy",
+      "label": "Create and verify private 1 GiB RWX /workspace; Strict, empty consumer list, both Retain policies; verify network policy",
       "line": "solid",
       "arrow": "filled"
     },

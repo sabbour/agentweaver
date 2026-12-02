@@ -14,9 +14,11 @@ selection-to-execution path. For configuration steps, see the
 
 A saved model-provider draft remains a configuration record. Activation of an
 egress destination and provider traffic are separate operations. Canonical
-egress evaluates an exact pinned Platform Policy before per-run grants, and
-canonical workload starts remain closed. In non-canonical mode, the source
-uses the selected runtime bindings.
+egress evaluates the approved, exactly pinned Platform Policy before per-run
+grants. Canonical workload starts continue only after the owner-scoped intent,
+Cilium policy readback, and applicable policy inventory pass verification.
+Legacy mode uses the selected runtime bindings without this canonical policy
+ceiling.
 
 The [platform design](https://github.com/sabbour/agentweaver/blob/v1/docs/architecture/decisions/0001-platform-architecture.md#provider-seams)
 describes 16 seams. Canvas is planned work, not a current enum member or implemented
@@ -120,7 +122,8 @@ matching settings revision.
 
 The model switch and provider draft persistence configure data owned by their
 services. Provider-host delivery uses a separate operator-enabled relay and
-records an egress request. The guarded canonical execution path remains closed.
+records an egress request. The relay does not activate canonical workload
+egress.
 
 Explicit-event forks require the pinned provider's `sessions.events.fork` capability
 and a committed source event matched to its session-bound cursor. Events rechecks the
