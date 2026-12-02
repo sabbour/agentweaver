@@ -1,16 +1,15 @@
 # Agentweaver CLI
 
-The Agentweaver CLI is a native .NET 10 executable named `agentweaver`.
-Its source project is version `1.0.0`. Downloadable archives are not yet
-available: archive preparation is separate from release publication, so do not
-treat a CI candidate as a published download.
+The Agentweaver CLI is a native .NET 10 executable named `agentweaver`. Use it
+to sign in, discover Gateway API operations, manage Copilot connections, read
+run egress, manage BYOK providers, and work with Policies.
 
-The intended archives bundle the .NET runtime. Running an extracted archive
-will not require Node.js, a .NET runtime or SDK, or an Agentweaver source
-checkout. Supported candidate targets are Windows `win-x64`, glibc Linux
-`linux-x64` (not Alpine/musl), and Apple Silicon macOS `osx-arm64`. The
-archive format is ZIP on Windows and tar.gz on Unix-like systems. Linux sign-in
-also requires `libsecret` and an available, unlocked Secret Service session.
+At this source revision, build the CLI from source. Release archives are a
+separate delivery artifact and are not published. The archive layout bundles
+the .NET runtime for Windows `win-x64`, glibc Linux `linux-x64`, and Apple
+Silicon macOS `osx-arm64`. ZIP is the Windows format; tar.gz is the Unix
+format. Linux sign-in requires `libsecret` and an available, unlocked Secret
+Service session.
 
 ## Build and run from source
 
@@ -34,9 +33,8 @@ these checks require an explicit attended Windows trust action. This is a
 verifier option, not a product TLS option, API acceptance, or release
 publication evidence.
 
-When release archives are available, choose the archive matching the host,
-extract it, and place the executable directory on `PATH` or invoke the
-executable by path. No download URL is listed until a release is published.
+When a release archive is available, choose the archive for the host, extract
+it, and place its executable directory on `PATH` or run the executable by path.
 
 ## Configure a target
 
@@ -70,9 +68,7 @@ $env:AGENTWEAVER_PROJECT_ID = "PROJECT_ID"
 $env:AGENTWEAVER_RUN_ID = "RUN_ID"
 ```
 
-These environment selectors configure individual CLI commands. The read-only
-API case passes the target selectors from its input and does not create a
-project or run.
+These environment selectors configure individual CLI commands.
 
 For one-off discovery, only the Gateway URL is needed:
 
@@ -119,14 +115,10 @@ The default requested scopes are `openid api.read offline_access`.
 needed for the selected operation or journey. A scope does not grant a project
 role; the Gateway checks current actor, tenant, project, run, and role
 authority. For the consent meanings, see [Identity Broker permissions](./identity-scopes.md).
-The read-only API case uses the `api.read` scope. It does not request
-project/run authority or run selection operations.
-
 `logout` confirms removal of only the selected local credential entry. It does
 not revoke the Broker's server-side refresh-token family or clear access tokens
-already held by another running process. If a refresh outcome is uncertain,
-the CLI requires sign-in again rather than retrying a possibly consumed refresh
-token.
+already held by another running process. If the CLI cannot determine the
+refresh result, it requires sign-in again before another refresh-token request.
 
 ## Manage a Copilot connection
 
@@ -527,15 +519,17 @@ pending gate, a `ready` response means the Host restored the saved boundary.
 The gate remains pending, and the run remains incomplete. Read
 `checkpointRecovery.operationId` from normal run or root-session status to
 identify the selected durable recovery operation. The owner selects it; the
-caller cannot select a different operation through a status request. For a child join,
-the owner keeps `dispatchHeld` set while it restores saved, unsent children.
+caller cannot select a different operation through a status request. For a
+child join, the owner keeps `dispatchHeld` set while it restores saved, unsent
+children.
 It registers the root and all required children before it starts any bootstrap.
 The final owner transaction imports a completed-but-unjoined result only when
 the saved material, child session and fence, and native accounting match the
 frozen manifest. It does not send another task message for that child. A
 missing or mismatched result keeps the hold active. After recovery is `ready`,
 ordinary dispatch can send saved messages for children that were pending and
-unsent. `ready` does not mean that all child tasks or the run are complete.
+unsent. `ready` means the selected recovery boundary is restored; child tasks
+and the run retain their own status.
 Use `api describe readCheckpointRecoveryEvents` to inspect the read contract
 for one operation's retained progress. Follow its cursor to read each page.
 Start a new read for later events. The read does not restart recovery.
@@ -620,31 +614,24 @@ agentweaver api invoke readRuntimeObservationV2 --path projectId=PROJECT_ID --pa
 
 The response marks legacy or uninstrumented history as incomplete. Missing
 native-send, tool-execution, or consumption proof stays unavailable; a
-reservation does not prove that native work ran. For a tool-call limit denial,
-`toolPermission` can show that the runtime recorded a rejection decision.
-It does not prove that the SDK received the decision or that the tool did not
-run. If the owner retains more than 100 facts for one attempt, the exact
-response includes an unavailable reason and a history cursor. Continue with
-the cursor and omit `attemptId`. An empty exact result means the owner did not
-retain matching evidence; it does not prove that the attempt did not occur.
+reservation records an allocation. For a tool-call limit denial,
+`toolPermission` records the runtime's rejection decision. Delivery of that
+decision to the SDK and any later tool activity require their own evidence.
+If the owner retains more than 100 facts for one attempt, the exact response
+includes an unavailable reason and a history cursor. Continue with the
+cursor and omit `attemptId`. An empty exact result means the owner retained no
+matching evidence for the selected attempt.
 The route is a read, not a live acceptance test.
 See [runtime observation contracts](../reference/contracts.md#runtime-observation-v2)
 for the response fields and limits.
-The [spending, credit, and tool-use limit case](./numeric-runtime-observation-acceptance.md)
-checks retained child-session tool and hard-credit denials through both
-`api invoke` and `rest`. The child hard-credit case preserves exact decimal
-number tokens and does not claim a native no-send witness. Its root model-turn
-and hard-credit cases check a retained root-session denial and its native
-no-send witness in the same way.
-The [admitted root-completion case](./numeric-runtime-observation-acceptance.md#check-an-admitted-root-completion)
-sends one model request and rejects the generated proposal. It requires
-separate non-production, model-spend, and cleanup approval.
 
 ## Make a direct Gateway request
 
 `rest` sends explicit HTTP methods to root-relative URLs or URLs on the
-configured Gateway origin, including paths not listed in OpenAPI. It does not
-fetch OpenAPI and is not proof of operation-catalog, browser, or BFF parity.
+configured Gateway origin, including paths not listed in OpenAPI. Use
+`api operations` and `api describe` to read the served operation catalog.
+`rest` supports direct HTTP calls and has a separate contract from the browser
+backend-for-frontend (BFF) routes.
 
 ```text
 agentweaver rest --method GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS --url <root-relative-or-same-Gateway-URL> [target options] [--scope <scope>] [--body <JSON|@file>] [--header name=value]... [--output <new-file>]
@@ -773,8 +760,8 @@ contains `requestId`, `host`, `port`, `scope`, `tenantId`, `projectId`,
 `providerId`, `providerRevision`, `requestedAt`, and `approvalStatus`.
 Platform requests can also contain `preparationId` and `policyRevision`.
 `approvalStatus` reports the owner state as `pending`, `accepted`, `enforced`,
-`failed`, or `unavailable`. Delivery and Policy preparation do not mean that
-the host is enforced.
+`failed`, or `unavailable`. `enforced` is the status that represents owner
+enforcement evidence.
 
 Approve one request as a platform administrator:
 
@@ -995,37 +982,12 @@ The `prices` command reads Azure Retail directly. The separate project-scoped
 Gateway route serves authenticated API clients; see
 [Search Azure Retail model prices](./gateway.md#search-azure-retail-model-prices).
 
-## Run workflow generation through the Gateway
+## Next steps
 
-The `workflow-generation` case uses `api invoke` to submit a workflow draft,
-check job status and result, and verify the stored assistant reply against the
-workflow completion receipt. It uses a run-bound `projects.orchestrator`
-identity and a separate unbound
-`projects.admin` identity for the same actor and tenant. The case also cancels
-and verifies the named disposable run.
-
-Use an approved non-production Gateway and a disposable run with a bounded
-model budget. The case creates a durable generation job and draft. For the
-input, sign-in, dry run, and evidence steps, follow
-[Run workflow generation](./api-acceptance-migration.md#run-workflow-generation).
-This route-specific case does not replace full P1 API acceptance.
-
-## Run task dispatch through the Gateway
-
-The `task-model-completion` case uses normal CLI `api invoke` commands to
-dispatch a claimed task through the public Gateway. It checks the accepted
-BYOK model and hard run budget, the stored assistant reply against the child
-receipt, priced usage, and cleanup of the disposable run.
-
-The case sends a model request and cancels the named run. Use an approved
-non-production Gateway and a disposable run. Follow
-[Run task model completion](./api-acceptance-migration.md#run-task-model-completion)
-for the input, identities, dry run, and evidence steps.
-
-## Run the read-only Gateway API case
-
-The checked-in case script checks Gateway discovery and the signed-in actor’s authorization context through normal CLI commands. It runs auth status, api operations, api describe, and rest; it does not mutate resources, send model requests, or launch a browser.
-
-For the input fields, exact apphost requirements, dry run, and evidence results, follow [Run a read-only CLI API case](./api-acceptance-migration.md). Use only an explicitly approved non-production target. The read-only case does not prove full API or P1 acceptance.
-
-To check the `workspace` commands, follow [Run the Workspace repository-read case](./api-acceptance-migration.md#run-the-workspace-repository-read-case).
+- [Use the Gateway](./gateway.md) for authenticated API tasks.
+- [Manage platform BYOK providers](./manage-model-providers.md) for provider
+  metadata, pricing, credentials, and run defaults.
+- [Manage project BYOK provider metadata](./manage-project-byok-provider-metadata.md)
+  for project-scoped providers.
+- [Read and validate Policies](./read-platform-policies.md) for the browser
+  workflow.

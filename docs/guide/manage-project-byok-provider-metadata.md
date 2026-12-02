@@ -1,8 +1,10 @@
-# Manage project BYOK provider metadata
+# Manage project BYOK providers
 
-Use the native CLI to create, read, and update BYOK provider metadata for one
-Project. Your account needs current Owner or PlatformAdmin authority for that
-Project. The API checks your authority on each request.
+Bring your own key (BYOK) lets Agentweaver call a model provider with a key
+that you manage. Use the native CLI to create, read, update, price, and secure
+a BYOK provider for one Project. Your account needs current Owner or
+PlatformAdmin authority for that Project. The API checks your authority on
+each request.
 
 ## Select the Project and sign in
 

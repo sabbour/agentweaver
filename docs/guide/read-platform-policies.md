@@ -1,9 +1,9 @@
-# Read and validate Policies
+# Read and validate Policy source
 
-Use the Policies page to read saved Platform or Project Policy source. You can
-also compare, download, reopen, and validate a local draft when you have the
-required author access. The page does not save, apply, preview, or report
-runtime enforcement.
+Use the **Policies** page to read saved Platform or Project Policy source.
+With author access, you can compare, download, reopen, and validate a local
+draft. This browser workflow validates source. It leaves saved Policy and
+runtime enforcement unchanged.
 
 ## Before you begin
 
@@ -117,9 +117,9 @@ comparison results but keeps the selected viewed Platform revision.
 ## Validate a Project Policy draft
 
 1. Open a Project with author access in **Project** scope.
-3. Select a local JSON file under **Validation request**, then edit the
+2. Select a local JSON file under **Validation request**, then edit the
    manifest, file paths, and file content in the draft editor.
-4. Select **Validate draft**. Review the result and any diagnostics.
+3. Select **Validate draft**. Review the result and any diagnostics.
 
 ## Raise the Project Skill minimum trust score
 
@@ -192,6 +192,8 @@ clears old diagnostics and never retries the old draft.
 
 ## Next step
 
+For the CLI workflow, see
+[Read, validate, and apply Platform Policy](./cli.md#read-validate-and-apply-platform-policy).
 For browser routes and source boundaries, see the
 [Web client reference](../reference/web.md) and
 [Web UI parity reference](../reference/web-ui-parity.md).
