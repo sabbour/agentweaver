@@ -1541,38 +1541,52 @@ public sealed partial class ProjectsConfigPostgresTests
                     disconnectedTime)));
         var disconnectedBytes = ProjectGovernanceDecisionCanonicalJson.Serialize(disconnectedRecord);
         var disconnectedHash = ProjectGovernanceDecisionCanonicalJson.ChainHash(disconnectedPrevHash, disconnectedBytes);
-        await using (var insertDisconnected = adminDataSource.CreateCommand(
-            """
-            INSERT INTO projects_config.project_governance_decisions
-                (scope_type, scope_id, resource_type, resource_id, sequence, decision_id,
-                 idempotency_key, request_digest, previous_hash, record_hash, canonical_record, recorded_at)
-            VALUES
-                ('Platform', 'default', 'platform_policy', @resource_id, 999, @decision_id,
-                 @idempotency_key, @request_digest, @previous_hash, @record_hash, @canonical_record, @recorded_at)
-            """))
+        try
         {
-            insertDisconnected.Parameters.AddWithValue("resource_id", committed.PolicyId);
-            insertDisconnected.Parameters.AddWithValue("decision_id", disconnectedDecisionId);
-            insertDisconnected.Parameters.AddWithValue("idempotency_key", "disconnected-" + suffix);
-            insertDisconnected.Parameters.AddWithValue("request_digest", new string('b', 64));
-            insertDisconnected.Parameters.AddWithValue("previous_hash", disconnectedPrevHash);
-            insertDisconnected.Parameters.AddWithValue("record_hash", disconnectedHash);
-            insertDisconnected.Parameters.AddWithValue("canonical_record", NpgsqlTypes.NpgsqlDbType.Bytea, disconnectedBytes);
-            insertDisconnected.Parameters.AddWithValue("recorded_at", disconnectedTime);
-            await insertDisconnected.ExecuteNonQueryAsync();
-        }
-
-        using var disconnectedResp = await client.PostAsJsonAsync(
-            "/api/policies/platform/preflight",
-            new NativeAcsPlatformPolicyInstallPreflightRequest
+            await using (var insertDisconnected = adminDataSource.CreateCommand(
+                """
+                INSERT INTO projects_config.project_governance_decisions
+                    (scope_type, scope_id, resource_type, resource_id, sequence, decision_id,
+                     idempotency_key, request_digest, previous_hash, record_hash, canonical_record, recorded_at)
+                VALUES
+                    ('Platform', 'default', 'platform_policy', @resource_id, 999, @decision_id,
+                     @idempotency_key, @request_digest, @previous_hash, @record_hash, @canonical_record, @recorded_at)
+                """))
             {
-                PolicyId = committed.PolicyId,
-                Revision = committed.Revision,
-                ContentSha256 = committed.ContentSha256,
-                SourceEpoch = freeze.SourceEpoch,
-                ModelHosts = [hostRequest.Host],
-            });
-        Assert.Equal(System.Net.HttpStatusCode.InternalServerError, disconnectedResp.StatusCode);
+                insertDisconnected.Parameters.AddWithValue("resource_id", committed.PolicyId);
+                insertDisconnected.Parameters.AddWithValue("decision_id", disconnectedDecisionId);
+                insertDisconnected.Parameters.AddWithValue("idempotency_key", "disconnected-" + suffix);
+                insertDisconnected.Parameters.AddWithValue("request_digest", new string('b', 64));
+                insertDisconnected.Parameters.AddWithValue("previous_hash", disconnectedPrevHash);
+                insertDisconnected.Parameters.AddWithValue("record_hash", disconnectedHash);
+                insertDisconnected.Parameters.AddWithValue("canonical_record", NpgsqlTypes.NpgsqlDbType.Bytea, disconnectedBytes);
+                insertDisconnected.Parameters.AddWithValue("recorded_at", disconnectedTime);
+                await insertDisconnected.ExecuteNonQueryAsync();
+            }
+
+            using var disconnectedResp = await client.PostAsJsonAsync(
+                "/api/policies/platform/preflight",
+                new NativeAcsPlatformPolicyInstallPreflightRequest
+                {
+                    PolicyId = committed.PolicyId,
+                    Revision = committed.Revision,
+                    ContentSha256 = committed.ContentSha256,
+                    SourceEpoch = freeze.SourceEpoch,
+                    ModelHosts = [hostRequest.Host],
+                });
+            Assert.Equal(System.Net.HttpStatusCode.InternalServerError, disconnectedResp.StatusCode);
+        }
+        finally
+        {
+            await using var cleanup = adminDataSource.CreateCommand(
+                """
+                ALTER TABLE projects_config.project_governance_decisions DISABLE TRIGGER project_governance_decisions_immutable;
+                DELETE FROM projects_config.project_governance_decisions WHERE decision_id = @decision_id;
+                ALTER TABLE projects_config.project_governance_decisions ENABLE TRIGGER project_governance_decisions_immutable;
+                """);
+            cleanup.Parameters.AddWithValue("decision_id", disconnectedDecisionId);
+            await cleanup.ExecuteNonQueryAsync();
+        }
     }
 
     private ProjectsConfigDbContext CreateDbDbContextOrDefault() => CreateDbContext();
