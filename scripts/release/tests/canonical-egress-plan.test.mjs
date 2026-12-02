@@ -804,7 +804,12 @@ test('canonical preflight exercises production exec.mjs subprocess seam without 
   const approvedPath = path.join(fixtureDir, 'approved.json');
   writeFileSync(approvedPath, JSON.stringify(approvedInputFixture(), null, 2));
 
-  const realKubectl = realRun('where.exe', ['kubectl'], { check: false }).stdout.trim().split(/\r?\n/)[0];
+  const lookup = process.platform === 'win32'
+    ? realRun('where.exe', ['kubectl'], { check: false })
+    : realRun('sh', ['-c', 'command -v kubectl'], { check: false });
+  assert.equal(lookup.status, 0, `kubectl must be available on PATH: ${lookup.stderr}`);
+  const realKubectl = lookup.stdout.trim().split(/\r?\n/)[0];
+  assert.ok(realKubectl && path.isAbsolute(realKubectl), `Expected absolute kubectl path, got: ${realKubectl}`);
   const encodedCa = Buffer.from(TEST_CLUSTER_CA_PEM, 'utf8').toString('base64');
   const responderPath = path.join(fixtureDir, 'responder.mjs');
   writeFileSync(responderPath, `
