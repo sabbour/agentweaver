@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { runAz } from './lib/exec.mjs';
 import { resolveSource } from './lib/git.mjs';
 import { guardAzureTarget } from './lib/guardrails.mjs';
+import {
+  buildAgentSandboxExtensionCreateArgs,
+  resolveAgentSandboxExtensionPolicy,
+} from './lib/agent-sandbox-extension.mjs';
 import { buildContainerNetworkLogsUpdateArgs, buildDeployArgs, cliConfig, cliOptions } from './deploy.mjs';
 
 // Keep these declarations aligned with the AKS redeploy federation module's default services.
@@ -47,34 +51,57 @@ export function buildWhatIfArgs(options) {
  * Adds nested AKS federation declarations to a successful what-if result.
  * This reports Bicep create-or-update operations without querying existing FIC state.
  */
-function addNestedDeploymentChanges(result, source, resourceGroup, auditMode) {
-  if (source.scope !== 'aks-only' || result.status !== 0) return result;
+function addNestedDeploymentChanges(result, source, resourceGroup, auditMode, installAgentSandbox = false) {
+  if (result.status !== 0 || (source.scope !== 'aks-only' && !installAgentSandbox)) return result;
 
   let whatIf;
   try {
     whatIf = JSON.parse(result.stdout);
-  } catch (error) {
-    throw new Error('AKS-only what-if returned malformed JSON.', { cause: error });
+  } catch {
+    throw new Error('Azure what-if returned malformed JSON.');
   }
   if (!whatIf || typeof whatIf !== 'object' || Array.isArray(whatIf)) {
-    throw new Error('AKS-only what-if returned malformed JSON.');
+    throw new Error('Azure what-if returned malformed JSON.');
+  }
+  const postDeploymentChanges = [];
+  if (source.scope === 'aks-only') {
+    postDeploymentChanges.push({
+      operation: 'ACNS ContainerNetworkLogs forwarding update',
+      agentHostEgressAudit: auditMode,
+      command: ['az', ...buildContainerNetworkLogsUpdateArgs(resourceGroup, auditMode)],
+    });
+  }
+  if (installAgentSandbox) {
+    const policy = resolveAgentSandboxExtensionPolicy(resourceGroup);
+    postDeploymentChanges.push({
+      operation: 'Azure-managed Agent Sandbox extension install',
+      extensionName: policy.extensionName,
+      extensionType: policy.extensionType,
+      kataProfile: policy.kataProfile,
+      runtimeClassName: policy.runtimeClassName,
+      version: policy.version ?? '>=1.0.7 (service default)',
+      autoUpgradeMode: policy.autoUpgradeMode,
+      command: ['az', ...buildAgentSandboxExtensionCreateArgs({
+        resourceGroup,
+        clusterName: `${resourceGroup}-aks`,
+        policy,
+      })],
+    });
   }
   return {
     ...result,
     stdout: JSON.stringify({
       ...whatIf,
-      nestedDeploymentChanges: {
-        note: 'The top-level what-if omits resources in the nested workload-identity federation ' +
-          'and Kata node pool deployments. These declarations are create-or-update operations; ' +
-          'existing FIC and node pool state was not queried.',
-        federatedIdentityCredentials: aksOnlyFederatedCredentials(resourceGroup),
-        agentPools: aksOnlyAgentPools(source.kataVmSize),
-      },
-      postDeploymentChanges: [{
-        operation: 'ACNS ContainerNetworkLogs forwarding update',
-        agentHostEgressAudit: auditMode,
-        command: ['az', ...buildContainerNetworkLogsUpdateArgs(resourceGroup, auditMode)],
-      }],
+      ...(source.scope === 'aks-only' ? {
+        nestedDeploymentChanges: {
+          note: 'The top-level what-if omits resources in the nested workload-identity federation ' +
+            'and Kata node pool deployments. These declarations are create-or-update operations; ' +
+            'existing FIC and node pool state was not queried.',
+          federatedIdentityCredentials: aksOnlyFederatedCredentials(resourceGroup),
+          agentPools: aksOnlyAgentPools(source.kataVmSize),
+        },
+      } : {}),
+      postDeploymentChanges,
     }, null, 2),
   };
 }
@@ -97,7 +124,9 @@ export function plan(config, { execAz = runAz, sourceResolver = resolveSource } 
   const result = execAz(buildWhatIfArgs({ resourceGroup: config.resourceGroup, ...source,
     sourceSha: source.sha, subscription: config.subscriptionId,
     agentHostEgressAudit: auditMode }), { check: false });
-  return addNestedDeploymentChanges(result, source, config.resourceGroup, auditMode);
+  return addNestedDeploymentChanges(
+    result, source, config.resourceGroup, auditMode, Boolean(config.installAgentSandbox),
+  );
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

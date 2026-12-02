@@ -189,6 +189,34 @@ existing canonical grants without a new Broker image, but it reconciles all
 listed table grants and uses temporary cluster resources. Neither path is
 authorized by a successful source test or by merging a pull request.
 
+## Azure-managed Agent Sandbox extension
+
+`scripts/azure/deploy.mjs` and `scripts/azure/plan.mjs` support
+`--install-agent-sandbox` as an explicit opt-in after the checked
+infrastructure receipt. Default deployments do not install or modify any
+Sandbox controller.
+
+- **Offline plan (`plan.mjs` or `deploy.mjs` without `--execute`):** Reports
+  the `Microsoft.AgentSandbox` (`agent-sandbox`) step separately in
+  `postDeploymentChanges` without calling `az k8s-extension` or `kubectl`.
+- **Execution (`deploy.mjs --execute --install-agent-sandbox`):** Uses the same
+  approved subscription, cluster, and Kubernetes API to verify managed identity,
+  Kubernetes `>= 1.35`, the Kata `RuntimeClass` and Ready capable nodes, and
+  installs or reuses `Microsoft.AgentSandbox` (`agent-sandbox`). It stops
+  without auto-uninstalling if an upstream controller owns the cluster (during
+  handover, pause Sandbox writers and remove only the conflicting controller
+  objects while keeping the four Sandbox API definitions, workspace storage
+  share, and `agentweaver` namespace; compatible retained CRDs are permitted),
+  and verifies extension `Succeeded` state, controller readiness, and
+  all four Sandbox CRDs before completing.
+- **Microsoft requirement vs. test exception:** Generic targets require Kata v2
+  (`kata-vm-isolation-v2`, handler `kata-v2`, node label
+  `kubernetes.azure.com/kata-vm-isolation-v2=true`) and service default version
+  `>= 1.0.7`. The registered non-production target `awwus2np01` opts in on
+  existing Kata v1 (`kata-vm-isolation`, handler `kata`, node label
+  `kubernetes.azure.com/kata-vm-isolation=true`) with `--version 1.0.7` and
+  `--auto-upgrade-mode none`.
+
 <span id="limited-p1-runtime-identities"></span>
 
 ## Limited service runtime identities

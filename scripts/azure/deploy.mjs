@@ -27,6 +27,7 @@ import {
   writeIdentityBrokerProviderPlan,
 } from './lib/identity-broker-provider-setup.mjs';
 import { bootstrapFoundationProbeInputs } from './lib/foundation-probe-inputs.mjs';
+import { installAgentSandboxExtension } from './lib/agent-sandbox-extension.mjs';
 import {
   assertDedicatedTarget,
   assertSubscription,
@@ -269,6 +270,7 @@ export async function deploy(config, {
   initializeIdentityBrokerConfigOnly = bootstrapIdentityBrokerConfigOnly,
   preflightIdentityBrokerRegistration = preflightPublicBrokerRegistration,
   initializeFoundationProbeInputs = bootstrapFoundationProbeInputs,
+  installAgentSandbox = installAgentSandboxExtension,
 } = {}) {
   if (!config.newFoundation) assertDedicatedTarget(config.resourceGroup);
   if (config.resourceGroup !== 'agentweaver' && (config.bootstrapFoundationProbeInputs ||
@@ -280,7 +282,8 @@ export async function deploy(config, {
     config.bootstrapIdentityRouting || config.identityRoutingOnly || config.identityRoutingCertificatesOnly ||
     config.bootstrapIdentityBrokerState || config.alignExistingIdentityBrokerHostname ||
     config.bootstrapIdentityBrokerRuntime || config.bootstrapFoundationProbeInputs ||
-    config.bootstrapFoundationProbePostgres || config.gatewayNamespace || config.gatewaySecurityPolicy ||
+    config.bootstrapFoundationProbePostgres || config.installAgentSandbox ||
+    config.gatewayNamespace || config.gatewaySecurityPolicy ||
     config.verifyBrokerReadiness || config.registerBrokerCallback || config.confirmBrokerCallback ||
     config.acceptanceRunId || config.acceptanceRedirectUri || config.brokerImage
   )) {
@@ -294,7 +297,7 @@ export async function deploy(config, {
     config.bootstrapIdentityPostgres || config.bootstrapIdentityBrokerState ||
     config.alignExistingIdentityBrokerHostname || config.bootstrapIdentityBrokerRuntime ||
     config.bootstrapFoundationProbeInputs || config.bootstrapFoundationProbePostgres ||
-    config.bootstrapRuntimeIdentities
+    config.bootstrapRuntimeIdentities || config.installAgentSandbox
   )) {
     throw new Error('Identity-routing-only cannot be combined with callback registration or unrelated bootstrap options.');
   }
@@ -373,6 +376,7 @@ export async function deploy(config, {
     bootstrapIdentityBrokerConfigOnly: Boolean(config.bootstrapIdentityBrokerConfigOnly),
     bootstrapFoundationProbeInputs: Boolean(config.bootstrapFoundationProbeInputs),
     bootstrapFoundationProbePostgres: Boolean(config.bootstrapFoundationProbePostgres),
+    installAgentSandbox: Boolean(config.installAgentSandbox),
     ...(routingRequested ? { identityRoutingPlan: {
       gatewayNamespace: config.gatewayNamespace, gatewaySecurityPolicy: config.gatewaySecurityPolicy,
       upstreamClientId: config.upstreamClientId, verifyBrokerReadiness: Boolean(config.verifyBrokerReadiness),
@@ -564,6 +568,20 @@ export async function deploy(config, {
       throw new Error(`Infrastructure deployment succeeded, but runtime identity setup failed: ${redact(error.message)}`);
     }
   }
+  let agentSandboxExtension;
+  if (config.installAgentSandbox) {
+    try {
+      assertSourceUnchanged();
+      agentSandboxExtension = await installAgentSandbox({
+        resourceGroup: config.resourceGroup,
+        subscriptionId: config.subscriptionId,
+        clusterName: `${config.resourceGroup}-aks`,
+        execAz: boundAz,
+      });
+    } catch (error) {
+      throw new Error(`Infrastructure deployment succeeded, but Agent Sandbox extension setup failed: ${redact(error.message)}`);
+    }
+  }
   let identityPostgresBootstrap;
   if (config.bootstrapIdentityPostgres) {
     try {
@@ -704,6 +722,7 @@ export async function deploy(config, {
     resourceGroup: config.resourceGroup, deploymentName, deploymentId: deployment.id, azureMonitorAddon,
     containerNetworkLogs,
     ...(runtimeIdentities ? { runtimeIdentities } : {}),
+    ...(agentSandboxExtension ? { agentSandboxExtension } : {}),
     ...(identityPostgresBootstrap ? { identityPostgresBootstrap } : {}),
     ...(identityRouting ? { identityRouting } : {}),
     ...(identityBrokerState ? { identityBrokerState } : {}),
@@ -737,6 +756,7 @@ export function cliConfig(values) {
     brokerImage: values['identity-broker-image'],
     bootstrapFoundationProbeInputs: values['bootstrap-foundation-probe-inputs'] ?? false,
     bootstrapFoundationProbePostgres: values['bootstrap-foundation-probe-postgres'] ?? false,
+    installAgentSandbox: values['install-agent-sandbox'] ?? false,
     gatewayNamespace: values['identity-gateway-namespace'],
     gatewaySecurityPolicy: values['identity-gateway-security-policy'],
     upstreamClientId: values['identity-upstream-client-id'],
@@ -766,6 +786,7 @@ export async function setupIdentityBrokerProviders(config, dependencies = {}) {
       config.alignExistingIdentityBrokerHostname || config.bootstrapIdentityBrokerRuntime ||
       config.bootstrapIdentityBrokerConfigOnly ||
       config.bootstrapFoundationProbeInputs || config.bootstrapFoundationProbePostgres ||
+      config.installAgentSandbox ||
       config.gatewayNamespace || config.gatewaySecurityPolicy || config.upstreamClientId ||
       config.verifyBrokerReadiness || config.registerBrokerCallback || config.confirmBrokerCallback) {
     invalid('--identity-broker-provider-mode');
@@ -818,6 +839,7 @@ export const cliOptions = {
   'identity-broker-image': { type: 'string' },
   'bootstrap-foundation-probe-inputs': { type: 'boolean', default: false },
   'bootstrap-foundation-probe-postgres': { type: 'boolean', default: false },
+  'install-agent-sandbox': { type: 'boolean', default: false },
   'identity-gateway-namespace': { type: 'string' },
   'identity-gateway-security-policy': { type: 'string' },
   'identity-upstream-client-id': { type: 'string' },

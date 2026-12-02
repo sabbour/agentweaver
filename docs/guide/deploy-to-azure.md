@@ -220,6 +220,41 @@ SKU, workload runtime, VM size, or subnet, the deployment fails; delete that
 pool and run the deployment again. For the cost, see
 [Kata node pool](https://github.com/sabbour/agentweaver/blob/v1/infra/bicep/README.md#kata-node-pool).
 
+### Install the Azure-managed Agent Sandbox extension
+
+To install or reuse the Azure-managed Agent Sandbox extension (`Microsoft.AgentSandbox`)
+after the infrastructure receipt, add `--install-agent-sandbox` to `deploy.mjs`
+or `plan.mjs`. Without `--execute`, `deploy.mjs` and `plan.mjs` print the
+extension step in the offline plan without calling Azure or Kubernetes.
+
+When `--execute` and `--install-agent-sandbox` are set, the installer uses the
+same approved subscription, AKS cluster, and Kubernetes API to verify:
+
+- The cluster uses a managed identity and runs Kubernetes `1.35` or later.
+- The required Kata `RuntimeClass` exists and at least one Ready, schedulable
+  node matches its node selector.
+- No upstream or unmanaged Agent Sandbox controller owns the cluster. If an
+  upstream controller is present, the installer stops without removing it or
+  migrating workloads. For a manual handover, pause Sandbox writers and remove
+  only the conflicting controller objects while keeping the four Sandbox API
+  definitions, workspace storage share, and `agentweaver` namespace; retained
+  established CRDs do not block extension installation.
+
+After installation or reuse of extension `agent-sandbox`, the installer
+verifies `provisioningState: Succeeded`, a Ready controller Deployment and pod,
+and all four established Sandbox CRDs (`sandboxes.agents.x-k8s.io`,
+`sandboxclaims.extensions.agents.x-k8s.io`,
+`sandboxtemplates.extensions.agents.x-k8s.io`, and
+`sandboxwarmpools.extensions.agents.x-k8s.io`).
+
+Microsoft requires Kata v2 (`kata-vm-isolation-v2`, handler `kata-v2`, node
+label `kubernetes.azure.com/kata-vm-isolation-v2=true`) and service default
+extension version `1.0.7` or later for the generic extension path. As a
+non-production test configuration, the registered target `awwus2np01` opts in
+on its existing Kata v1 (`kata-vm-isolation`, handler `kata`, node label
+`kubernetes.azure.com/kata-vm-isolation=true`) runtime with extension version
+`1.0.7` and automatic minor upgrades disabled (`--auto-upgrade-mode none`).
+
 Both templates also end with the AKS Azure Monitor add-on enabled. The
 installer enables the add-on with the `<prefix>-law` workspace, or adopts it
 when it is already enabled. You cannot turn it off. The installer stops if the

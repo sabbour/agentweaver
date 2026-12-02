@@ -147,7 +147,18 @@ configured ingestion path. The `byokKeyVaultName` input adds a separate BYOK
 vault with purge protection and RBAC authorization. The Identity Broker
 workload identity receives Key Vault Secrets Officer on that vault only. The
 core vault permissions remain unchanged. The template does not create a
-workspace Azure Files share or install the Agent Sandbox controller.
+workspace Azure Files share or install the Agent Sandbox controller. To install
+or reuse the Azure-managed `Microsoft.AgentSandbox` extension after the
+checked infrastructure receipt, pass `--install-agent-sandbox` to
+`scripts/azure/deploy.mjs` (or preview the step in `scripts/azure/plan.mjs`).
+The installer verifies managed identity, Kubernetes `1.35` or later, the Kata
+`RuntimeClass` and Ready nodes, and stops without auto-uninstalling if an
+upstream or unmanaged controller owns the cluster (compatible retained Sandbox
+API definitions are permitted when no conflicting controller remains). The generic path requires Kata v2
+(`kata-vm-isolation-v2`, handler `kata-v2`) and extension version `1.0.7` or
+later; the registered non-production target `awwus2np01` uses its existing
+Kata v1 (`kata-vm-isolation`, handler `kata`) runtime with version `1.0.7` and
+automatic upgrades off as a test exception.
 The Foundation Probe has account-scoped Blob data access for its acceptance
 round trip. The Events & Sessions identity receives Storage Blob Data
 Contributor on `session-material` only. The focused repair template can add
