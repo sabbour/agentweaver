@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { parse } from 'yaml';
+import { parse, parseAllDocuments } from 'yaml';
 import { run as realRun } from '../../azure/lib/exec.mjs';
 import { OTHER_TEST_CLUSTER_CA_PEM, TEST_CLUSTER_CA_PEM } from '../../azure/p1-native-probes/test-fixtures.mjs';
 import {
@@ -28,6 +28,26 @@ const agentHostModelEgress = parse(readFileSync(
 const environmentRuntimeConfig = JSON.parse(readFileSync(
   path.join(root, 'deploy', 'k8s', 'runtime-configs', 'environment-runtime-config.json'), 'utf8',
 ));
+const baseDefaultDenyResources = parseAllDocuments(readFileSync(
+  path.join(root, 'deploy', 'k8s', 'base', 'networkpolicy-default-deny.yaml'), 'utf8',
+)).map(doc => doc.toJS());
+const allowDnsEgress = baseDefaultDenyResources.find(
+  r => r?.kind === 'NetworkPolicy' && r?.metadata?.name === 'allow-dns-egress',
+);
+
+function matchesPodSelector(selector, labels = {}) {
+  for (const [key, value] of Object.entries(selector.matchLabels ?? {})) {
+    if (labels[key] !== value) return false;
+  }
+  for (const expr of selector.matchExpressions ?? []) {
+    const hasKey = Object.hasOwn(labels, expr.key);
+    if (expr.operator === 'DoesNotExist' && hasKey) return false;
+    if (expr.operator === 'Exists' && !hasKey) return false;
+    if (expr.operator === 'In' && (!hasKey || !expr.values?.includes(labels[expr.key]))) return false;
+    if (expr.operator === 'NotIn' && hasKey && expr.values?.includes(labels[expr.key])) return false;
+  }
+  return true;
+}
 
 function makeResources(bindings, extraEnvData = {}) {
   const agentHost = structuredClone(agentHostRuntimeConfig);
@@ -42,6 +62,7 @@ function makeResources(bindings, extraEnvData = {}) {
     agentHost,
     envConfig,
     structuredClone(agentHostModelEgress),
+    structuredClone(allowDnsEgress),
   ];
 }
 
@@ -77,6 +98,8 @@ test('default parseDeployKustomizeArgs and stampAgentHostModelEgress output stay
     Object.keys(envConfig.data).some(k => k.startsWith('Environment__NetworkPolicy__Cilium__DeployTimeModelHosts__')),
     false,
   );
+  const legacyDnsPolicy = resources.find(r => r.kind === 'NetworkPolicy' && r.metadata?.name === 'allow-dns-egress');
+  assert.deepEqual(legacyDnsPolicy.spec.podSelector, {});
 });
 
 test('parseDeployKustomizeArgs accepts canonical mode without --execute and rejects invalid or duplicate flags', () => {
@@ -172,6 +195,60 @@ test('applyCanonicalEgressPlan hands off validated, deduplicated, sorted hosts, 
       { port: '53', protocol: 'TCP' },
     ],
   }]);
+  const dnsPolicy = plan.resources.find(r => r.kind === 'NetworkPolicy' && r.metadata?.name === 'allow-dns-egress');
+  assert.ok(dnsPolicy);
+  assert.deepEqual(dnsPolicy.spec.podSelector, {
+    matchExpressions: [{
+      key: 'agentweaver.dev/buildtest-role',
+      operator: 'DoesNotExist',
+    }],
+  });
+  assert.deepEqual(dnsPolicy.spec.policyTypes, allowDnsEgress.spec.policyTypes);
+  assert.deepEqual(dnsPolicy.spec.egress, allowDnsEgress.spec.egress);
+  assert.equal(matchesPodSelector(dnsPolicy.spec.podSelector, { 'agentweaver.dev/buildtest-role': 'command' }), false);
+  assert.equal(matchesPodSelector(dnsPolicy.spec.podSelector, { 'agentweaver.dev/buildtest-role': 'collector' }), false);
+  assert.equal(matchesPodSelector(dnsPolicy.spec.podSelector, { app: 'gateway' }), true);
+  assert.equal(matchesPodSelector(dnsPolicy.spec.podSelector, {}), true);
+});
+
+test('applyCanonicalEgressPlan rejects missing, duplicate, or altered allow-dns-egress policies', () => {
+  const missing = makeResources({}).filter(
+    r => !(r.kind === 'NetworkPolicy' && r.metadata?.name === 'allow-dns-egress'),
+  );
+  assert.throws(
+    () => applyCanonicalEgressPlan(missing),
+    /Kustomize must render the exact DNS-only NetworkPolicy\/allow-dns-egress in namespace agentweaver/,
+  );
+
+  const duplicate = [...makeResources({}), structuredClone(allowDnsEgress)];
+  assert.throws(
+    () => applyCanonicalEgressPlan(duplicate),
+    /Kustomize must render the exact DNS-only NetworkPolicy\/allow-dns-egress in namespace agentweaver/,
+  );
+
+  const alteredSelector = makeResources({});
+  alteredSelector.find(r => r.kind === 'NetworkPolicy' && r.metadata?.name === 'allow-dns-egress')
+    .spec.podSelector = { matchLabels: { app: 'gateway' } };
+  assert.throws(
+    () => applyCanonicalEgressPlan(alteredSelector),
+    /Kustomize must render the exact DNS-only NetworkPolicy\/allow-dns-egress in namespace agentweaver/,
+  );
+
+  const alteredEgress = makeResources({});
+  alteredEgress.find(r => r.kind === 'NetworkPolicy' && r.metadata?.name === 'allow-dns-egress')
+    .spec.egress.push({ ports: [{ protocol: 'TCP', port: 443 }] });
+  assert.throws(
+    () => applyCanonicalEgressPlan(alteredEgress),
+    /Kustomize must render the exact DNS-only NetworkPolicy\/allow-dns-egress in namespace agentweaver/,
+  );
+
+  const wrongNamespace = makeResources({});
+  wrongNamespace.find(r => r.kind === 'NetworkPolicy' && r.metadata?.name === 'allow-dns-egress')
+    .metadata.namespace = 'other';
+  assert.throws(
+    () => applyCanonicalEgressPlan(wrongNamespace),
+    /Kustomize must render the exact DNS-only NetworkPolicy\/allow-dns-egress in namespace agentweaver/,
+  );
 });
 
 test('applyCanonicalEgressPlan adds no DeployTimeModelHosts keys for empty bindings and rejects invalid hosts', () => {
@@ -287,6 +364,15 @@ test('canonical plan-only deployKustomize renders Kustomize with model-bindings 
       Object.values(envConfig.data).includes('west.openai.azure.com'),
     );
     assert.equal(result.seedPolicy.metadata.name, 'agenthost-platform-egress');
+    const renderedDnsPolicy = result.resources.find(
+      r => r.kind === 'NetworkPolicy' && r.metadata?.name === 'allow-dns-egress',
+    );
+    assert.deepEqual(renderedDnsPolicy.spec.podSelector, {
+      matchExpressions: [{
+        key: 'agentweaver.dev/buildtest-role',
+        operator: 'DoesNotExist',
+      }],
+    });
     assert.equal(
       logs.some(line => /Allowed AgentHost model egress/i.test(line)),
       false,

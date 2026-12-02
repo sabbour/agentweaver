@@ -1770,6 +1770,26 @@ function stampAgentHostRuntime(resources, tuple) {
 }
 
 const AGENTHOST_MODEL_EGRESS_POLICY = 'agenthost-model-egress';
+const ALLOW_DNS_EGRESS_POLICY = 'allow-dns-egress';
+const BUILDTEST_ROLE_LABEL = 'agentweaver.dev/buildtest-role';
+const EXPECTED_ALLOW_DNS_EGRESS_SPEC = {
+  podSelector: {},
+  policyTypes: ['Egress'],
+  egress: [{
+    to: [{
+      namespaceSelector: {
+        matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' },
+      },
+      podSelector: {
+        matchLabels: { 'k8s-app': 'kube-dns' },
+      },
+    }],
+    ports: [
+      { protocol: 'UDP', port: 53 },
+      { protocol: 'TCP', port: 53 },
+    ],
+  }],
+};
 const BYOK_HOST_SUFFIXES = ['.openai.azure.com', '.cognitiveservices.azure.com', '.services.ai.azure.com'];
 // The Copilot CLI reads endpoints.api from api.github.com/copilot_internal/user. The value depends
 // on the Copilot plan of the user; api.githubcopilot.com is the default.
@@ -1855,7 +1875,8 @@ export function stampAgentHostModelEgress(resources) {
  * Prepares the canonical fresh-dev egress render: validates, deduplicates, and sorts model hosts
  * from `ConfigMap/agenthost-runtime-v1`, writes them into `ConfigMap/environment-runtime-config`
  * (or adds no keys when empty), omits `CiliumNetworkPolicy/agenthost-model-egress` from the
- * returned resource list, and preserves the DNS-only `agenthost-platform-egress` seed.
+ * returned resource list, excludes `agentweaver.dev/buildtest-role` Pods from
+ * `NetworkPolicy/allow-dns-egress`, and preserves the DNS-only `agenthost-platform-egress` seed.
  */
 export function applyCanonicalEgressPlan(resources) {
   const modelHosts = extractAgentHostModelHosts(resources);
@@ -1865,6 +1886,21 @@ export function applyCanonicalEgressPlan(resources) {
       typeof environmentConfigs[0].data !== 'object' || Array.isArray(environmentConfigs[0].data)) {
     fail(`Kustomize must render exactly one ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} with data.`);
   }
+  const dnsPolicies = resources.filter(resource =>
+    resource.kind === 'NetworkPolicy' && resource.metadata?.name === ALLOW_DNS_EGRESS_POLICY);
+  const dnsPolicy = dnsPolicies[0];
+  if (dnsPolicies.length !== 1 || dnsPolicy.apiVersion !== 'networking.k8s.io/v1' ||
+      dnsPolicy.metadata?.namespace !== NAMESPACE ||
+      !isDeepStrictEqual(dnsPolicy.spec, EXPECTED_ALLOW_DNS_EGRESS_SPEC)) {
+    fail(`Kustomize must render the exact DNS-only NetworkPolicy/${ALLOW_DNS_EGRESS_POLICY} ` +
+      `in namespace ${NAMESPACE}.`);
+  }
+  dnsPolicy.spec.podSelector = {
+    matchExpressions: [{
+      key: BUILDTEST_ROLE_LABEL,
+      operator: 'DoesNotExist',
+    }],
+  };
   const envData = environmentConfigs[0].data;
   for (const key of Object.keys(envData)) {
     if (key.startsWith(DEPLOY_TIME_MODEL_HOST_PREFIX)) delete envData[key];
