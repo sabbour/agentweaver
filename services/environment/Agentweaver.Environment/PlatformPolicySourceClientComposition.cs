@@ -25,6 +25,12 @@ internal static class PlatformPolicySourceClientComposition
             expectedClientDnsName);
         builder.Services.AddSingleton(tlsIdentity);
         builder.Services.AddSingleton(new PlatformPolicySourceHttpClient(projectsBaseAddress, tlsIdentity));
+        builder.Services.AddSingleton<IPlatformPolicySourceReader>(services =>
+            services.GetRequiredService<PlatformPolicySourceHttpClient>());
+        builder.Services.AddScoped<ICanonicalPlatformPolicySourceReader>(services =>
+            new SerializedCanonicalPlatformPolicySourceReader(
+                projectsBaseAddress,
+                services.GetRequiredService<PlatformPolicySourceClientTlsIdentity>()));
         return true;
     }
 }

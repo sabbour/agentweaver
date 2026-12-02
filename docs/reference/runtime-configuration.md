@@ -1074,7 +1074,9 @@ hash.
 
 | Configuration path | Contract |
 | --- | --- |
-| `Environment:PlatformEgress:Source:Enabled` | Optional Boolean. Defaults to `false`. When `true`, startup validates and registers the source client but sends no request. |
+| `Environment:PlatformEgress:Mode` | Optional string, `"legacy"` (default) or `"canonical"`. In `"canonical"` mode, Environment enforces the pinned Platform Policy ceiling on per-run egress and keeps workload starts closed until guarded activation is implemented. |
+| `Environment:PlatformEgress:Pin:PolicyId`, `Revision`, `ContentSha256` | Required when `Environment:PlatformEgress:Mode` is `"canonical"`; rejected in `"legacy"` mode. Binds the exact approved Platform Policy identifier, positive revision, and 64-character lowercase SHA-256 hash. |
+| `Environment:PlatformEgress:Source:Enabled` | Optional Boolean. Defaults to `false`; must be `true` when `Environment:PlatformEgress:Mode` is `"canonical"`. When `true`, startup validates and registers the source client but sends no request. |
 | `Environment:PlatformEgress:Source:Tls:ClientCertificatePemPath`, `ClientPrivateKeyPemPath` | Absolute paths to the dedicated Environment client certificate and private key. The certificate must have the exact SAN `environment.agentweaver.svc.cluster.local` and the `clientAuth` purpose. |
 | `Environment:PlatformEgress:Source:Tls:ClientCertificateSha256` | SHA-256 fingerprint of the client certificate's DER bytes. |
 | `Environment:PlatformEgress:Source:Tls:BackendCaSha256` | SHA-256 fingerprint of the backend CA's DER bytes. |

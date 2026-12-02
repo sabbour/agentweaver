@@ -82,6 +82,14 @@ internal sealed class PlatformPolicySourceAdapter(
 
 internal static class PlatformPolicyCompilationHelper
 {
+    internal static PlatformEgressCandidateCompilationResult CompileCandidate(
+        NativeAcsArtifact artifact,
+        string sourceId,
+        string sourceRevision) =>
+        NativeAcsComposableDomainsProfile.IsCandidate(artifact)
+            ? PlatformEgressAcsCompiler.CompileComposedCandidate(artifact, sourceId, sourceRevision)
+            : PlatformEgressAcsCompiler.CompileCandidate(artifact, sourceId, sourceRevision);
+
     internal static PlatformEgressCandidateCompilationResult CompileSystemOnlyCandidate(
         NativeAcsArtifact artifact,
         string sourceId,
@@ -144,6 +152,13 @@ internal sealed class PlatformPolicyProofOrchestrator(
         {
             throw new PlatformPolicyProofException(
                 "policy_source_invalid", "The Platform Policy artifact hash does not match its content.");
+        }
+
+        if (CanonicalPlatformEgressCeilingOptions.Read(configuration).Enabled)
+        {
+            throw new PlatformPolicyProofException(
+                "canonical_shared_reconcile_disabled",
+                "Shared platform policy proof and additive reconciliation writes are disabled in closed canonical mode.");
         }
 
         var sourceId = $"projects-config:platform:default:{request.PolicyId}";
@@ -331,6 +346,13 @@ internal sealed class PlatformPolicyProofOrchestrator(
         {
             throw new PlatformPolicyProofException(
                 "policy_source_invalid", "The Platform Policy reconcile request is incomplete.");
+        }
+
+        if (CanonicalPlatformEgressCeilingOptions.Read(configuration).Enabled)
+        {
+            throw new PlatformPolicyProofException(
+                "canonical_shared_reconcile_disabled",
+                "Shared platform policy proof and additive reconciliation writes are disabled in closed canonical mode.");
         }
 
         if (sourceClient is null)

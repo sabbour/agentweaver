@@ -55,6 +55,7 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
     {
         request = (request ?? throw new ArgumentNullException(nameof(request))).Validate();
         ValidateRequestOwner(request, projectId, runId, environmentId);
+        egressManager.EnsureWorkloadStartAllowed();
         var acceptedCommand = await ResolveAcceptedCommandAsync(request.Checkpoint, cancellationToken)
             .ConfigureAwait(false);
         var context = await RequirePreparedBindingAsync(
@@ -747,6 +748,7 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
                 cancellationToken).ConfigureAwait(false);
             if (IsTerminal(state.Operation.Status))
                 return state;
+            egressManager.EnsureWorkloadStartAllowed();
             state = await AddAttemptAsync(state, CommandPodCreateAttempt, cancellationToken).ConfigureAwait(false);
             try
             {
@@ -819,6 +821,7 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
                 cancellationToken).ConfigureAwait(false);
             if (IsTerminal(state.Operation.Status))
                 return state;
+            egressManager.EnsureWorkloadStartAllowed();
             state = await AddAttemptAsync(state, CollectorPodCreateAttempt, cancellationToken).ConfigureAwait(false);
             try
             {
@@ -894,6 +897,7 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
             cancellationToken).ConfigureAwait(false);
         if (IsTerminal(state.Operation.Status))
             return state;
+        egressManager.EnsureWorkloadStartAllowed();
         var prefix = role == SandboxBuildTestLimits.CommandPolicyRole
             ? "command-pod:release:"
             : "collector-pod:release:";

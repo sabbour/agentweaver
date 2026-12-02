@@ -33,12 +33,60 @@ public sealed record EnvironmentEgressOperationResult(
 /// Authorizes each run's egress selection and coordinates generation-fenced policy effects with Cilium.
 /// Readiness is returned only after the exact policy and the caller's current authority are verified.
 /// </summary>
-public sealed class EnvironmentEgressManager(
-    IProjectsConfigClient projects,
-    CiliumEgressPolicyAdapter cilium,
-    CiliumEgressProviderOptions providerOptions,
-    IEnvironmentLifecycleStore lifecycleStore)
+public sealed class EnvironmentEgressManager
 {
+    private readonly IProjectsConfigClient projects;
+    private readonly CiliumEgressPolicyAdapter cilium;
+    private readonly CiliumEgressProviderOptions providerOptions;
+    private readonly IEnvironmentLifecycleStore lifecycleStore;
+    private readonly CiliumPlatformEgressOptions? platformOptions;
+    private readonly IPlatformPolicySourceReader? policySource;
+    private readonly CanonicalPlatformEgressCeilingOptions _canonicalCeiling;
+
+    public EnvironmentEgressManager(
+        IProjectsConfigClient projects,
+        CiliumEgressPolicyAdapter cilium,
+        CiliumEgressProviderOptions providerOptions,
+        IEnvironmentLifecycleStore lifecycleStore)
+        : this(projects, cilium, providerOptions, lifecycleStore, null, null, null)
+    {
+    }
+
+    internal EnvironmentEgressManager(
+        IProjectsConfigClient projects,
+        CiliumEgressPolicyAdapter cilium,
+        CiliumEgressProviderOptions providerOptions,
+        IEnvironmentLifecycleStore lifecycleStore,
+        CiliumPlatformEgressOptions? platformOptions,
+        CanonicalPlatformEgressCeilingOptions? canonicalCeilingOptions,
+        IPlatformPolicySourceReader? policySource)
+    {
+        this.projects = projects;
+        this.cilium = cilium;
+        this.providerOptions = providerOptions;
+        this.lifecycleStore = lifecycleStore;
+        this.platformOptions = platformOptions;
+        this.policySource = policySource;
+        _canonicalCeiling = ValidateCanonicalCeiling(canonicalCeilingOptions, platformOptions, policySource);
+    }
+
+    internal void EnsureWorkloadStartAllowed() => _canonicalCeiling.EnsureWorkloadStartAllowed();
+
+    private static CanonicalPlatformEgressCeilingOptions ValidateCanonicalCeiling(
+        CanonicalPlatformEgressCeilingOptions? options,
+        CiliumPlatformEgressOptions? ciliumPlatformOptions,
+        IPlatformPolicySourceReader? source)
+    {
+        var resolved = options ?? CanonicalPlatformEgressCeilingOptions.Disabled;
+        if (resolved.Enabled && (resolved.Pin is null || ciliumPlatformOptions is null || source is null))
+            throw new InvalidOperationException(
+                "Canonical platform egress mode requires a complete pin, Cilium platform options, and an authenticated Policy source reader.");
+        return resolved;
+    }
+
+    private Task EnforceCanonicalCeilingAsync(CompiledEgressIntent intent, CancellationToken cancellationToken) =>
+        CanonicalPlatformEgressCeilingEvaluator.EvaluateAsync(
+            intent, _canonicalCeiling, platformOptions, policySource, cancellationToken);
     /// <summary>
     /// Reserves, applies, and verifies a policy generation; known provider and authority failures return a not-ready result.
     /// </summary>
@@ -88,6 +136,7 @@ public sealed class EnvironmentEgressManager(
             var intent = Compile(selection);
             var network = ResolveNetworkProvider(selection, providerOptions, cilium, intent);
             TraceProviderResolution(trace, network.Resolution);
+            await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
             var selector = EnvironmentEgressSelector.Create(
                 request.Fence.Owner.EnvironmentId,
                 selection.TenantId,
@@ -141,6 +190,7 @@ public sealed class EnvironmentEgressManager(
 
                 if (requireCurrent is not null)
                     await requireCurrent(cancellationToken).ConfigureAwait(false);
+                await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
                 providerCallStarted = true;
                 await cilium.ApplyAsync(
                     selector,
@@ -154,6 +204,23 @@ public sealed class EnvironmentEgressManager(
                     request.PolicyGeneration,
                     cancellationToken).ConfigureAwait(false);
                 TracePolicyObservation(trace, observed);
+                try
+                {
+                    await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+                }
+                catch (CanonicalPlatformEgressCeilingException exception)
+                {
+                    if (!redrive)
+                    {
+                        await lifecycleStore.CompleteNetworkEffectAsync(
+                            reservation.OperationId,
+                            request.Fence,
+                            effectMayHaveApplied: true,
+                            exactGenerationVerified: false,
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    return new(false, false, observed, null, exception.Code, exception.Message);
+                }
                 if (redrive)
                 {
                     if (!observed.ObjectVerified)
@@ -273,6 +340,10 @@ public sealed class EnvironmentEgressManager(
         {
             return Failure(exception.Code, exception.Message);
         }
+        catch (CanonicalPlatformEgressCeilingException exception)
+        {
+            return Failure(exception.Code, exception.Message);
+        }
         catch (CiliumPolicyException exception)
         {
             return Failure(exception.Code, exception.Message);
@@ -379,6 +450,7 @@ public sealed class EnvironmentEgressManager(
                 $"{selector.Namespace}/{selector.PolicyName}",
                 request.PolicyGeneration,
                 cancellationToken).ConfigureAwait(false);
+            await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
             var observed = await cilium.VerifyAsync(
                 selector,
                 intent,
@@ -403,6 +475,7 @@ public sealed class EnvironmentEgressManager(
                     selection.Authorization,
                     requireRunSelection: true,
                     cancellationToken).ConfigureAwait(false);
+                await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
             }
             catch (ProjectsConfigApiException exception)
             {
@@ -413,6 +486,10 @@ public sealed class EnvironmentEgressManager(
                     null,
                     GetPostcheckFailureCode(exception),
                     exception.Message);
+            }
+            catch (CanonicalPlatformEgressCeilingException exception)
+            {
+                return new(false, false, observed, null, exception.Code, exception.Message);
             }
             var pin = PinNetworkPolicy(
                 network.Resolver,
@@ -434,6 +511,10 @@ public sealed class EnvironmentEgressManager(
             return Failure(exception.Code, exception.Message);
         }
         catch (EgressCompilationException exception)
+        {
+            return Failure(exception.Code, exception.Message);
+        }
+        catch (CanonicalPlatformEgressCeilingException exception)
         {
             return Failure(exception.Code, exception.Message);
         }
@@ -494,6 +575,7 @@ public sealed class EnvironmentEgressManager(
                 $"{selector.Namespace}/{selector.PolicyName}",
                 request.PolicyGeneration,
                 cancellationToken).ConfigureAwait(false);
+            await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
             var observed = await cilium.VerifyAsync(
                 selector, intent, request.PolicyGeneration, cancellationToken).ConfigureAwait(false);
             if (!observed.ObjectVerified ||
@@ -524,6 +606,7 @@ public sealed class EnvironmentEgressManager(
                     "The current egress intent differs from the provider observation.");
 
             // Recheck both owner fences after all upstream reads so a concurrent lifecycle or policy advance is not receipted.
+            await EnforceCanonicalCeilingAsync(currentIntent, cancellationToken).ConfigureAwait(false);
             await lifecycleStore.RequireVerifiedNetworkPolicyGenerationAsync(
                 request.Fence,
                 $"{selector.Namespace}/{selector.PolicyName}",
@@ -569,6 +652,14 @@ public sealed class EnvironmentEgressManager(
         {
             return VerificationFailure(
                 RuntimeEgressVerificationFailureCodes.SelectionChanged, exception.Message);
+        }
+        catch (CanonicalPlatformEgressCeilingException exception)
+        {
+            return VerificationFailure(
+                exception.SourceUnavailable
+                    ? RuntimeEgressVerificationFailureCodes.Unavailable
+                    : RuntimeEgressVerificationFailureCodes.SelectionChanged,
+                exception.Message);
         }
         catch (CiliumPolicyException exception)
         {
@@ -846,6 +937,8 @@ public sealed class EnvironmentEgressManager(
                     "environment_effect_owner_mismatch",
                     "The unresolved operation is not bound to this exact Environment policy resource.");
 
+            if (reservation.Kind != EnvironmentNetworkEffectKind.Revoke)
+                await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
             var observed = reservation.Kind == EnvironmentNetworkEffectKind.Revoke
                 ? await cilium.VerifyRevocationAsync(
                     selector,
@@ -875,6 +968,8 @@ public sealed class EnvironmentEgressManager(
                     selection.Authorization,
                     requireRunSelection: true,
                     cancellationToken).ConfigureAwait(false);
+                if (reservation.Kind != EnvironmentNetworkEffectKind.Revoke)
+                    await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
             }
             catch (ProjectsConfigApiException exception)
             {
@@ -887,6 +982,10 @@ public sealed class EnvironmentEgressManager(
                     exception.Message);
             }
             catch (EnvironmentLifecycleException exception)
+            {
+                return new(false, observed.Revoked, observed, null, exception.Code, exception.Message);
+            }
+            catch (CanonicalPlatformEgressCeilingException exception)
             {
                 return new(false, observed.Revoked, observed, null, exception.Code, exception.Message);
             }
@@ -931,6 +1030,10 @@ public sealed class EnvironmentEgressManager(
             return Failure(exception.Code, exception.Message);
         }
         catch (EgressCompilationException exception)
+        {
+            return Failure(exception.Code, exception.Message);
+        }
+        catch (CanonicalPlatformEgressCeilingException exception)
         {
             return Failure(exception.Code, exception.Message);
         }
@@ -1196,6 +1299,14 @@ public sealed class EnvironmentEgressManager(
             await lifecycleStore.RequireVerifiedNetworkPolicyGenerationAsync(
                 fence, $"{selector.Namespace}/{selector.PolicyName}", policyGeneration,
                 cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+        }
+        catch (CanonicalPlatformEgressCeilingException exception)
+        {
+            throw new CiliumPolicyException(exception.Code, exception.Message);
+        }
         var observation = await cilium.VerifyAsync(
             selector, intent, policyGeneration, cancellationToken).ConfigureAwait(false);
         if (!observation.ObjectVerified)
@@ -1210,6 +1321,14 @@ public sealed class EnvironmentEgressManager(
             await EnsureAuthorizationUnchangedAsync(
                 caller, fence.Owner, selection.Authorization, requireRunSelection: true,
                 cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+        }
+        catch (CanonicalPlatformEgressCeilingException exception)
+        {
+            throw new CiliumPolicyException(exception.Code, exception.Message);
+        }
         return observation;
     }
 

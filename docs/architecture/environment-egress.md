@@ -163,6 +163,27 @@ admitted policy source, reconciler worker, or shared egress provider from that
 observation. The candidate carries no authority to change provider policy or
 approve an artifact.
 
+When `Environment:PlatformEgress:Mode` is `"canonical"`, `EnvironmentEgressManager`
+uses a scoped, serialized authenticated reader (`ICanonicalPlatformPolicySourceReader`)
+that binds the head observation to `Environment:PlatformEgress:Pin` (`PolicyId`,
+`Revision`, `ContentSha256`), compiles the unadmitted candidate before additive
+deploy-host merging, rejects any `Environment:NetworkPolicy:Cilium:DeployTimeModelHosts`
+entry outside the approved destinations, and validates that each run's
+`ModelEndpoint` rules match an exact TCP/443 host in both the approved policy
+and the deployment configuration. Because scoped private-range protection and
+guarded activation are not yet verified in this slice, canonical non-System
+(`ModelEndpoint`) grant writes are refused fail-closed before reservation
+(`canonical_non_system_grant_unverified`). System-only checks run before
+reservation, at the provider write boundary, and before authoritative completion
+(`Completed` or `Reconciled`) or verification receipts; head drift after
+provider I/O records `ReconciliationRequired` without accepting a stale grant.
+Authorized revocations (`RevokeAsync` and `ReconcileAsync` for `Revoke`) do not
+depend on the policy head; unresolved `Apply` reservations fail pre-mutation in
+canonical mode when the head is unavailable or drifted. Workload starts, Sandbox
+recovery provisioning, and BuildTest pod creation and scheduling-gate release
+remain closed in `"canonical"` mode (`canonical_egress_activation_required`),
+while observe and cleanup paths remain unblocked.
+
 ```mermaid
 sequenceDiagram
     participant Admin as Platform administrator

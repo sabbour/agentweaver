@@ -267,6 +267,7 @@ public sealed class EnvironmentSandboxManager(
         ArgumentNullException.ThrowIfNull(request);
         request = request.Validate();
         sandboxOptions.Validate();
+        egressManager.EnsureWorkloadStartAllowed();
         var context = firstStartContext ?? await AuthorizeAsync(
                 caller,
                 projectId,
@@ -1691,6 +1692,7 @@ public sealed class EnvironmentSandboxManager(
         SandboxLeaseSnapshot lease,
         CancellationToken cancellationToken)
     {
+        egressManager.EnsureWorkloadStartAllowed();
         lease = await RequireCurrentLeaseAsync(context.Fence, lease, cancellationToken).ConfigureAwait(false);
         var recovery = ReadProviderRecoveryIntent(lease);
         if (!JsonNode.DeepEquals(

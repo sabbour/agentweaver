@@ -768,7 +768,7 @@ public sealed class SandboxBuildTestCommandContractTests
     private static SandboxBuildTestPodReference CollectorPod() =>
         new("sandbox", "collector-pod", "collector-uid", "18");
 
-    private static SandboxBuildTestTerminalEvidence CommandTerminal(int exitCode) =>
+    internal static SandboxBuildTestTerminalEvidence CommandTerminal(int exitCode) =>
         new(
             "command-uid",
             "buildtest-command",
