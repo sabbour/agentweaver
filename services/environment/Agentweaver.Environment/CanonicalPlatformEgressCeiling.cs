@@ -9,7 +9,9 @@ namespace Agentweaver.Environment;
 internal sealed record CanonicalPlatformEgressPin(
     string PolicyId,
     long Revision,
-    string ContentSha256);
+    string ContentSha256,
+    long? SourceEpoch = null,
+    string? ReceiptId = null);
 
 internal sealed record CanonicalPlatformEgressCeilingOptions(
     bool Enabled,
@@ -80,6 +82,8 @@ internal sealed record CanonicalPlatformEgressCeilingOptions(
             "PolicyId",
             "Revision",
             "ContentSha256",
+            "SourceEpoch",
+            "ReceiptId",
         };
         if (pinSection.GetChildren().Any(child => !allowedPinKeys.Contains(child.Key)))
             throw new InvalidOperationException(
@@ -102,9 +106,26 @@ internal sealed record CanonicalPlatformEgressCeilingOptions(
             throw new InvalidOperationException(
                 "Environment:PlatformEgress:Pin:ContentSha256 must be 64 lowercase hexadecimal characters.");
 
+        long? sourceEpoch = null;
+        var sourceEpochText = pinSection["SourceEpoch"];
+        if (sourceEpochText is not null)
+        {
+            if (string.IsNullOrEmpty(sourceEpochText) ||
+                !long.TryParse(sourceEpochText, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedEpoch) ||
+                parsedEpoch < 0)
+                throw new InvalidOperationException(
+                    "Environment:PlatformEgress:Pin:SourceEpoch must be a non-negative integer.");
+            sourceEpoch = parsedEpoch;
+        }
+
+        var receiptId = pinSection["ReceiptId"];
+        if (receiptId is not null && !PlatformPolicySourceHttpClient.IsValidReceiptId(receiptId))
+            throw new InvalidOperationException(
+                "Environment:PlatformEgress:Pin:ReceiptId must be a valid receipt identifier.");
+
         return new CanonicalPlatformEgressCeilingOptions(
             Enabled: true,
-            Pin: new CanonicalPlatformEgressPin(policyId, revision, contentSha256!));
+            Pin: new CanonicalPlatformEgressPin(policyId, revision, contentSha256!, sourceEpoch, receiptId));
     }
 
     private static bool IsLowercaseSha256(string? value) =>
@@ -126,7 +147,7 @@ internal sealed class SerializedCanonicalPlatformPolicySourceReader(
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await _client.ReadAsync(cancellationToken).ConfigureAwait(false);
+            return await _client.ReadApprovedAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -208,9 +229,20 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
                 $"The authoritative Platform Policy source is unavailable ({read.FailureCode ?? "unavailable"}).",
                 sourceUnavailable: true);
 
+        if (!string.Equals(observation.AdmissionState, "approved", StringComparison.Ordinal) ||
+            observation.AdmissionCheckpoint is not { } observedEpoch ||
+            observedEpoch < 0 ||
+            !PlatformPolicySourceHttpClient.IsValidReceiptId(observation.ApprovalReceiptId))
+            throw new CanonicalPlatformEgressCeilingException(
+                "platform_policy_not_approved",
+                "The Platform Policy observation is not an approved decision.");
+
         if (!string.Equals(observation.PolicyId, pin.PolicyId, StringComparison.Ordinal) ||
             observation.Revision != pin.Revision ||
-            !string.Equals(observation.ContentSha256, pin.ContentSha256, StringComparison.Ordinal))
+            !string.Equals(observation.ContentSha256, pin.ContentSha256, StringComparison.Ordinal) ||
+            (pin.SourceEpoch is { } expectedEpoch && observedEpoch != expectedEpoch) ||
+            (pin.ReceiptId is { } expectedReceiptId &&
+             !string.Equals(observation.ApprovalReceiptId, expectedReceiptId, StringComparison.Ordinal)))
             throw new CanonicalPlatformEgressCeilingException(
                 "platform_policy_pin_mismatch",
                 "The current Platform Policy head does not match the approved pin.");

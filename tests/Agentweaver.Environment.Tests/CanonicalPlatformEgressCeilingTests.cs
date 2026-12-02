@@ -138,8 +138,13 @@ public sealed class CanonicalPlatformEgressCeilingTests
             serializedReader.ReadAsync(),
             serializedReader.ReadAsync(),
             serializedReader.ReadAsync());
-        Assert.All(reads, result => Assert.False(string.Equals(
-            result.FailureCode, "policy_source_read_in_progress", StringComparison.Ordinal)));
+        Assert.All(reads, result =>
+        {
+            Assert.True(result.IsSuccess, result.FailureCode);
+            Assert.Equal("approved", result.Observation!.AdmissionState);
+            Assert.Equal(1L, result.Observation.AdmissionCheckpoint);
+            Assert.Equal("receipt-1", result.Observation.ApprovalReceiptId);
+        });
         Assert.Equal(3, server.RequestCount);
 
         // Existing shared reader keeps its single-flight rejection semantics for other callers.
@@ -1780,6 +1785,89 @@ public sealed class CanonicalPlatformEgressCeilingTests
             source);
     }
 
+    [Fact]
+    public async Task RejectsPendingObservationAndMismatchedEpochOrReceiptId()
+    {
+        var artifact = CreateFiniteArtifact("Allowlist", ["host-a.openai.azure.com"]);
+        var intent = new CompiledEgressIntent(
+            "run-1", "env-1", 1, 1, 1, "hash",
+            [DnsTcp(), DnsUdp()],
+            [],
+            false);
+        var platformOptions = new CiliumPlatformEgressOptions(
+            "agentweaver",
+            ExactHostVerifiedForKata: true,
+            AdditionalExcludedRanges: [],
+            DeployTimeModelHosts: [new PlatformEgressDestination("host-a.openai.azure.com", 443)]);
+        var basePin = new CanonicalPlatformEgressPin(PolicyId, PolicyRevision, artifact.ContentSha256, SourceEpoch: 7, ReceiptId: "receipt-7");
+        var ceiling = new CanonicalPlatformEgressCeilingOptions(true, basePin);
+
+        // 1. Pending observation is rejected.
+        var pendingObs = new PlatformPolicySourceReadResult(
+            new PlatformPolicySourceObservation(
+                $"projects-config:platform:default:{PolicyId}",
+                PolicyRevision.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                PolicyId, PolicyRevision, artifact.ContentSha256, DateTimeOffset.UtcNow,
+                artifact, "pending", null),
+            null);
+        var pendingEx = await Assert.ThrowsAsync<CanonicalPlatformEgressCeilingException>(() =>
+            CanonicalPlatformEgressCeilingEvaluator.EvaluateAsync(
+                intent, ceiling, platformOptions, new SequencePolicySourceReader([pendingObs]), CancellationToken.None));
+        Assert.Equal("platform_policy_not_approved", pendingEx.Code);
+
+        // 2. Mismatched epoch is rejected.
+        var wrongEpochObs = new PlatformPolicySourceReadResult(
+            new PlatformPolicySourceObservation(
+                $"projects-config:platform:default:{PolicyId}",
+                PolicyRevision.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                PolicyId, PolicyRevision, artifact.ContentSha256, DateTimeOffset.UtcNow,
+                artifact, "approved", 8L, "receipt-7"),
+            null);
+        var epochEx = await Assert.ThrowsAsync<CanonicalPlatformEgressCeilingException>(() =>
+            CanonicalPlatformEgressCeilingEvaluator.EvaluateAsync(
+                intent, ceiling, platformOptions, new SequencePolicySourceReader([wrongEpochObs]), CancellationToken.None));
+        Assert.Equal("platform_policy_pin_mismatch", epochEx.Code);
+
+        // 3. Mismatched receiptId is rejected.
+        var wrongReceiptObs = new PlatformPolicySourceReadResult(
+            new PlatformPolicySourceObservation(
+                $"projects-config:platform:default:{PolicyId}",
+                PolicyRevision.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                PolicyId, PolicyRevision, artifact.ContentSha256, DateTimeOffset.UtcNow,
+                artifact, "approved", 7L, "receipt-other"),
+            null);
+        var receiptEx = await Assert.ThrowsAsync<CanonicalPlatformEgressCeilingException>(() =>
+            CanonicalPlatformEgressCeilingEvaluator.EvaluateAsync(
+                intent, ceiling, platformOptions, new SequencePolicySourceReader([wrongReceiptObs]), CancellationToken.None));
+        Assert.Equal("platform_policy_pin_mismatch", receiptEx.Code);
+
+        // 4. Matching approved observation succeeds.
+        var matchingObs = new PlatformPolicySourceReadResult(
+            new PlatformPolicySourceObservation(
+                $"projects-config:platform:default:{PolicyId}",
+                PolicyRevision.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                PolicyId, PolicyRevision, artifact.ContentSha256, DateTimeOffset.UtcNow,
+                artifact, "approved", 7L, "receipt-7"),
+            null);
+        var evaluated = await CanonicalPlatformEgressCeilingEvaluator.EvaluateAsync(
+            intent, ceiling, platformOptions, new SequencePolicySourceReader([matchingObs]), CancellationToken.None);
+        Assert.Equal(intent, evaluated);
+
+        // 5. Invalid SourceEpoch or ReceiptId in configuration is rejected.
+        var badEpochConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Environment:PlatformEgress:Mode"] = "canonical",
+                ["Environment:PlatformEgress:Source:Enabled"] = "true",
+                ["Environment:PlatformEgress:Pin:PolicyId"] = PolicyId,
+                ["Environment:PlatformEgress:Pin:Revision"] = "3",
+                ["Environment:PlatformEgress:Pin:ContentSha256"] = new string('a', 64),
+                ["Environment:PlatformEgress:Pin:SourceEpoch"] = "-1",
+            })
+            .Build();
+        Assert.Throws<InvalidOperationException>(() => CanonicalPlatformEgressCeilingOptions.Read(badEpochConfig));
+    }
+
     private static PlatformPolicySourceReadResult SuccessResult(
         NativeAcsArtifact artifact,
         long revision = PolicyRevision) =>
@@ -1792,8 +1880,9 @@ public sealed class CanonicalPlatformEgressCeilingTests
                 artifact.ContentSha256,
                 DateTimeOffset.UtcNow,
                 artifact,
-                "pending",
-                null),
+                "approved",
+                1L,
+                "receipt-1"),
             null);
 
     private static NativeAcsArtifact CreateFiniteArtifact(string mode, string[] approvedHosts)

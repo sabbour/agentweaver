@@ -33,6 +33,7 @@ internal sealed class PlatformPolicySourceHttpClient : IPlatformPolicySourceRead
         "policy_source_peer_denied",
         "policy_source_request_invalid",
         "native_acs_policy_not_found",
+        "native_acs_policy_not_approved",
         "native_acs_policy_corrupt",
         "native_acs_policy_source_unavailable",
         "policy_source_internal_error",
@@ -64,8 +65,24 @@ internal sealed class PlatformPolicySourceHttpClient : IPlatformPolicySourceRead
         _handlerFactory = handlerFactory;
     }
 
-    public async Task<PlatformPolicySourceReadResult> ReadAsync(
-        CancellationToken cancellationToken = default)
+    public Task<PlatformPolicySourceReadResult> ReadAsync(
+        CancellationToken cancellationToken = default) =>
+        ReadInternalAsync(
+            PlatformPolicySourceClientTls.RoutePath,
+            ParseObservation,
+            cancellationToken);
+
+    internal Task<PlatformPolicySourceReadResult> ReadApprovedAsync(
+        CancellationToken cancellationToken = default) =>
+        ReadInternalAsync(
+            PlatformPolicySourceClientTls.ApprovedRoutePath,
+            ParseApprovedObservation,
+            cancellationToken);
+
+    private async Task<PlatformPolicySourceReadResult> ReadInternalAsync(
+        string routePath,
+        Func<byte[], PlatformPolicySourceReadResult> parseObservation,
+        CancellationToken cancellationToken)
     {
         if (Interlocked.CompareExchange(ref _readActive, 1, 0) != 0)
             return Failed("policy_source_read_in_progress");
@@ -81,8 +98,7 @@ internal sealed class PlatformPolicySourceHttpClient : IPlatformPolicySourceRead
                 BaseAddress = _projectsBaseAddress,
                 Timeout = Timeout.InfiniteTimeSpan,
             };
-            using var request = new HttpRequestMessage(
-                HttpMethod.Get, PlatformPolicySourceClientTls.RoutePath);
+            using var request = new HttpRequestMessage(HttpMethod.Get, routePath);
             using var response = await client.SendAsync(
                     request,
                     HttpCompletionOption.ResponseHeadersRead,
@@ -104,7 +120,7 @@ internal sealed class PlatformPolicySourceHttpClient : IPlatformPolicySourceRead
                     deadline.Token)
                 .ConfigureAwait(false);
             deadline.Token.ThrowIfCancellationRequested();
-            var result = ParseObservation(bytes);
+            var result = parseObservation(bytes);
             deadline.Token.ThrowIfCancellationRequested();
             return result;
         }
@@ -306,12 +322,93 @@ internal sealed class PlatformPolicySourceHttpClient : IPlatformPolicySourceRead
         return true;
     }
 
+    private static PlatformPolicySourceReadResult ParseApprovedObservation(byte[] bytes)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
+            var root = document.RootElement;
+            if (HasDuplicateProperties(root) ||
+                !HasExactProperties(
+                    root,
+                    "scopeType",
+                    "scopeId",
+                    "policyId",
+                    "revision",
+                    "contentSha256",
+                    "updatedAt",
+                    "artifact",
+                    "admission") ||
+                !TryGetString(root, "scopeType", out var scopeType) ||
+                scopeType != "platform" ||
+                !TryGetString(root, "scopeId", out var scopeId) ||
+                scopeId != "default" ||
+                !TryGetString(root, "policyId", out var policyId) ||
+                !IsPolicyId(policyId) ||
+                !root.TryGetProperty("revision", out var revisionElement) ||
+                revisionElement.ValueKind != JsonValueKind.Number ||
+                !revisionElement.TryGetInt64(out var revision) ||
+                revision <= 0 ||
+                !TryGetString(root, "contentSha256", out var contentSha256) ||
+                !TryGetDateTimeOffset(root, "updatedAt", out var updatedAt) ||
+                !TryReadArtifact(root.GetProperty("artifact"), out var artifact) ||
+                !TryReadApprovedAdmission(root.GetProperty("admission"), out var receiptId, out var epoch))
+                return Failed("policy_source_protocol_invalid");
+
+            var computedHash = NativeAcsArtifactHash.Compute(artifact);
+            if (!string.Equals(contentSha256, computedHash, StringComparison.Ordinal) ||
+                !string.Equals(artifact.ContentSha256, computedHash, StringComparison.Ordinal))
+                return Failed("policy_source_protocol_invalid");
+
+            var observation = new PlatformPolicySourceObservation(
+                $"projects-config:platform:default:{policyId}",
+                revision.ToString(CultureInfo.InvariantCulture),
+                policyId,
+                revision,
+                contentSha256,
+                updatedAt,
+                artifact,
+                "approved",
+                epoch,
+                receiptId);
+            return new PlatformPolicySourceReadResult(observation, null);
+        }
+        catch (Exception exception) when (exception is JsonException or ArgumentException or OverflowException)
+        {
+            return Failed("policy_source_protocol_invalid");
+        }
+    }
+
     private static bool TryReadAdmission(JsonElement element) =>
         HasExactProperties(element, "state", "checkpoint") &&
         TryGetString(element, "state", out var state) &&
         state == "pending" &&
         element.TryGetProperty("checkpoint", out var checkpoint) &&
         checkpoint.ValueKind == JsonValueKind.Null;
+
+    private static bool TryReadApprovedAdmission(
+        JsonElement element,
+        out string receiptId,
+        out long epoch)
+    {
+        receiptId = string.Empty;
+        epoch = -1;
+        return HasExactProperties(element, "state", "receiptId", "epoch") &&
+            TryGetString(element, "state", out var state) &&
+            state == "approved" &&
+            TryGetString(element, "receiptId", out receiptId) &&
+            IsValidReceiptId(receiptId) &&
+            element.TryGetProperty("epoch", out var epochElement) &&
+            epochElement.ValueKind == JsonValueKind.Number &&
+            epochElement.TryGetInt64(out epoch) &&
+            epoch >= 0;
+    }
+
+    internal static bool IsValidReceiptId(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        value.Length <= 128 &&
+        !value.Any(char.IsWhiteSpace) &&
+        !value.Any(char.IsControl);
 
     private static bool TryReadByteArray(JsonElement element, int maximumLength, out byte[] bytes)
     {
@@ -469,7 +566,8 @@ internal sealed record PlatformPolicySourceObservation(
     DateTimeOffset UpdatedAt,
     NativeAcsArtifact Artifact,
     string AdmissionState,
-    long? AdmissionCheckpoint);
+    long? AdmissionCheckpoint,
+    string? ApprovalReceiptId = null);
 
 internal sealed record PlatformPolicySourceReadResult(
     PlatformPolicySourceObservation? Observation,
