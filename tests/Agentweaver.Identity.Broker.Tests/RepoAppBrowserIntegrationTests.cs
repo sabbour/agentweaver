@@ -88,6 +88,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         var scopes = string.Join(
             " ",
             IdentityBrokerWebApplicationFactory.TestClientScopes.Concat(ProjectScopes));
+        EnsureWebClientBuildArtifactsPresent();
         var webClient = await StartWebClientAsync(brokerAuthority, browserRedirectUri, scopes);
         try
         {
