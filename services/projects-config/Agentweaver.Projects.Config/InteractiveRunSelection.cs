@@ -72,7 +72,7 @@ public sealed partial class ProjectsConfigService
         };
     }
 
-    /// <summary>Extracts exact TCP/443 model destinations from revision-bound direct BYOK selections only.</summary>
+    /// <summary>Extracts exact TCP/443 model destinations and required kube-dns TCP/UDP port-53 rules from revision-bound direct BYOK selections.</summary>
     private static ImmutableArray<NetworkEgressRule> ResolveInteractiveModelRequiredEgress(
         ResolvedModelSelections modelSelections,
         bool includeChildSelections)
@@ -116,8 +116,22 @@ public sealed partial class ProjectsConfigService
                 EgressProtocol.Tcp));
         }
 
-        return rules.Count == 0
-            ? []
-            : NetworkEgressRuleSemantics.NormalizeSet(rules, "interactive model egress");
+        if (rules.Count == 0)
+            return [];
+
+        rules.Add(new NetworkEgressRule(
+            NetworkEgressPurpose.DnsResolver,
+            NetworkEgressDestinationKind.KubernetesService,
+            "kube-system/kube-dns",
+            53,
+            EgressProtocol.Tcp));
+        rules.Add(new NetworkEgressRule(
+            NetworkEgressPurpose.DnsResolver,
+            NetworkEgressDestinationKind.KubernetesService,
+            "kube-system/kube-dns",
+            53,
+            EgressProtocol.Udp));
+
+        return NetworkEgressRuleSemantics.NormalizeSet(rules, "interactive model egress");
     }
 }

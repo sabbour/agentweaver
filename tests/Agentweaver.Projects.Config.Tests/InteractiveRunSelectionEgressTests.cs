@@ -43,6 +43,8 @@ public sealed partial class ProjectsConfigPostgresTests
                 {
                     EgressBaseline =
                     [
+                        DnsRule(EgressProtocol.Tcp),
+                        DnsRule(EgressProtocol.Udp),
                         Fqdn(NetworkEgressPurpose.ModelEndpoint, "model-a.example.com"),
                         Fqdn(NetworkEgressPurpose.ModelEndpoint, "model-b.example.com"),
                         Fqdn(NetworkEgressPurpose.PackageRegistry, "storage.example.com"),
@@ -64,6 +66,8 @@ public sealed partial class ProjectsConfigPostgresTests
                     ModelSelection = selectionA,
                     EgressNarrowing =
                     [
+                        DnsRule(EgressProtocol.Tcp),
+                        DnsRule(EgressProtocol.Udp),
                         Fqdn(NetworkEgressPurpose.ModelEndpoint, "model-a.example.com"),
                         Fqdn(NetworkEgressPurpose.ModelEndpoint, "model-b.example.com"),
                     ],
@@ -76,12 +80,17 @@ public sealed partial class ProjectsConfigPostgresTests
             var admittedA = await service.AcceptInteractiveRunSelectionAsync(
                 orchA, project.ProjectId, runAId,
                 new InteractiveRunSelectionRequest(configA.Revision), CancellationToken.None);
-            var expectedA = Fqdn(NetworkEgressPurpose.ModelEndpoint, "model-a.example.com");
-            Assert.Equal(expectedA, Assert.Single(admittedA.RequiredEgress));
+            NetworkEgressRule[] expectedA =
+            [
+                DnsRule(EgressProtocol.Tcp),
+                DnsRule(EgressProtocol.Udp),
+                Fqdn(NetworkEgressPurpose.ModelEndpoint, "model-a.example.com"),
+            ];
+            Assert.Equal(expectedA, admittedA.RequiredEgress);
 
             var readbackA = await service.GetRunSelectionAsync(
                 orchA, project.ProjectId, runAId, CancellationToken.None);
-            Assert.Equal(expectedA, Assert.Single(readbackA.RequiredEgress));
+            Assert.Equal(expectedA, readbackA.RequiredEgress);
 
             var selectionB = ToSlotBackedByokSelection(providerB, "high");
             var configB = await service.UpdateProjectConfigurationAsync(
@@ -95,14 +104,19 @@ public sealed partial class ProjectsConfigPostgresTests
             var admittedB = await service.AcceptInteractiveRunSelectionAsync(
                 orchB, project.ProjectId, runBId,
                 new InteractiveRunSelectionRequest(configB.Revision), CancellationToken.None);
-            var expectedB = Fqdn(NetworkEgressPurpose.ModelEndpoint, "model-b.example.com");
-            Assert.Equal(expectedB, Assert.Single(admittedB.RequiredEgress));
+            NetworkEgressRule[] expectedB =
+            [
+                DnsRule(EgressProtocol.Tcp),
+                DnsRule(EgressProtocol.Udp),
+                Fqdn(NetworkEgressPurpose.ModelEndpoint, "model-b.example.com"),
+            ];
+            Assert.Equal(expectedB, admittedB.RequiredEgress);
 
             var readbackB = await service.GetRunSelectionAsync(
                 orchB, project.ProjectId, runBId, CancellationToken.None);
-            Assert.Equal(expectedB, Assert.Single(readbackB.RequiredEgress));
-            Assert.Equal(expectedA, Assert.Single((await service.GetRunSelectionAsync(
-                orchA, project.ProjectId, runAId, CancellationToken.None)).RequiredEgress));
+            Assert.Equal(expectedB, readbackB.RequiredEgress);
+            Assert.Equal(expectedA, (await service.GetRunSelectionAsync(
+                orchA, project.ProjectId, runAId, CancellationToken.None)).RequiredEgress);
 
             // Disallowed direct endpoint outside allowlist must be rejected without saving a run snapshot.
             var selectionOutside = ToSlotBackedByokSelection(providerOutside, "high");
@@ -299,6 +313,8 @@ public sealed partial class ProjectsConfigPostgresTests
                 {
                     EgressBaseline =
                     [
+                        DnsRule(EgressProtocol.Tcp),
+                        DnsRule(EgressProtocol.Udp),
                         Fqdn(NetworkEgressPurpose.ModelEndpoint, "child-byok.example.com"),
                         Fqdn(NetworkEgressPurpose.PackageRegistry, "storage.example.com"),
                     ],
@@ -318,7 +334,12 @@ public sealed partial class ProjectsConfigPostgresTests
                 ProjectSettings() with
                 {
                     ModelSelection = null,
-                    EgressNarrowing = [Fqdn(NetworkEgressPurpose.ModelEndpoint, "child-byok.example.com")],
+                    EgressNarrowing =
+                    [
+                        DnsRule(EgressProtocol.Tcp),
+                        DnsRule(EgressProtocol.Udp),
+                        Fqdn(NetworkEgressPurpose.ModelEndpoint, "child-byok.example.com"),
+                    ],
                     ModelTaskOverrides =
                     [
                         new(ModelTaskKind.CodeWriting, ToSlotBackedByokOverride(unusedChildProvider, "high")),
@@ -337,7 +358,7 @@ public sealed partial class ProjectsConfigPostgresTests
                 disabledOrch, project.ProjectId, disabledRunId, CancellationToken.None)).RequiredEgress);
 
             // 2. MaxChildren > 0 (children eligible): HostedCopilot root + distinct direct child BYOK
-            // records only the child BYOK TCP/443 ModelEndpoint.
+            // records the child BYOK TCP/443 ModelEndpoint plus kube-dns TCP/53 and UDP/53.
             var childEligibleConfig = await gatedService.UpdateProjectConfigurationAsync(
                 owner, project.ProjectId, childDisabledConfig.Revision,
                 childDisabledConfig.Configuration with
@@ -355,10 +376,15 @@ public sealed partial class ProjectsConfigPostgresTests
             var eligibleAdmitted = await gatedService.AcceptInteractiveRunSelectionAsync(
                 eligibleOrch, project.ProjectId, eligibleRunId,
                 new InteractiveRunSelectionRequest(childEligibleConfig.Revision), CancellationToken.None);
-            var expectedChild = Fqdn(NetworkEgressPurpose.ModelEndpoint, "child-byok.example.com");
-            Assert.Equal(expectedChild, Assert.Single(eligibleAdmitted.RequiredEgress));
-            Assert.Equal(expectedChild, Assert.Single((await gatedService.GetRunSelectionAsync(
-                eligibleOrch, project.ProjectId, eligibleRunId, CancellationToken.None)).RequiredEgress));
+            NetworkEgressRule[] expectedChild =
+            [
+                DnsRule(EgressProtocol.Tcp),
+                DnsRule(EgressProtocol.Udp),
+                Fqdn(NetworkEgressPurpose.ModelEndpoint, "child-byok.example.com"),
+            ];
+            Assert.Equal(expectedChild, eligibleAdmitted.RequiredEgress);
+            Assert.Equal(expectedChild, (await gatedService.GetRunSelectionAsync(
+                eligibleOrch, project.ProjectId, eligibleRunId, CancellationToken.None)).RequiredEgress);
 
             // 3. Legacy gate off with MaxChildren > 0 still preserves empty RequiredEgress.
             var legacyRunId = "run-mixed-legacy-" + suffix;
@@ -369,6 +395,101 @@ public sealed partial class ProjectsConfigPostgresTests
                 new InteractiveRunSelectionRequest(childEligibleConfig.Revision), CancellationToken.None);
             Assert.Empty(legacyAdmitted.RequiredEgress);
         });
+
+    [Fact]
+    public async Task InteractiveAdmissionWithDirectByokRejectsMissingDnsProtocolWithoutSavingSelection() =>
+        await RunWithIsolatedProjectsAsync(async tests =>
+        {
+            await using var db = tests.CreateDbContext();
+            var authority = new ProjectsConfigPrivilegedAuthorityStore(
+                tests.CreateDbContextOptions(), TimeProvider.System);
+            var service = new ProjectsConfigService(
+                db, CreateProviderCatalog(), TimeProvider.System, admittedRunModelEgressEnabled: true);
+            var suffix = Guid.NewGuid().ToString("N")[..12];
+            var tenantId = "egress-dns-missing-" + suffix;
+            var admin = await SeedCallerAsync(db, authority, "dns-admin-" + suffix, tenantId,
+                ["api.read", "projects.admin"], ProjectAuthorityResourceType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId, ProjectAuthorityRole.PlatformAdmin);
+            var owner = await SeedCallerAsync(db, authority, "dns-owner-" + suffix, tenantId,
+                ["api.read", "projects.admin"], ProjectAuthorityResourceType.Tenant,
+                tenantId, ProjectAuthorityRole.TenantAdmin);
+
+            var provider = await SeedAvailablePlatformByokProviderWithUrlAsync(
+                tests, admin, "dns-byok-" + suffix, "https://model-dns.example.com/v1");
+            var modelRule = Fqdn(NetworkEgressPurpose.ModelEndpoint, "model-dns.example.com");
+
+            // 1. Platform baseline allows TCP/53 only (missing UDP/53).
+            var defaultsHead = await service.GetPlatformRuntimeDefaultsAsync(admin, CancellationToken.None);
+            var tcpOnlyDefaults = await service.UpdatePlatformRuntimeDefaultsAsync(
+                admin,
+                defaultsHead.Revision,
+                PlatformDefaults() with
+                {
+                    EgressBaseline = [DnsRule(EgressProtocol.Tcp), modelRule],
+                },
+                CancellationToken.None);
+
+            var project = await service.CreateProjectAsync(owner, "Missing DNS project " + suffix, CancellationToken.None);
+            var orchId = "dns-orch-" + suffix;
+            await SeedCallerAsync(db, authority, orchId, tenantId,
+                ["api.read", "projects.orchestrator"], ProjectAuthorityResourceType.Project,
+                project.ProjectId, ProjectAuthorityRole.Orchestrator);
+
+            var selection = ToSlotBackedByokSelection(provider, "high");
+            var tcpOnlyConfig = await service.UpdateProjectConfigurationAsync(
+                owner, project.ProjectId, project.ConfigurationRevision,
+                ProjectSettings() with
+                {
+                    ModelSelection = selection,
+                    EgressNarrowing = [DnsRule(EgressProtocol.Tcp), modelRule],
+                },
+                CancellationToken.None);
+
+            var missingUdpRunId = "run-missing-udp-" + suffix;
+            var missingUdpOrch = await ResolveCallerAsync(db, orchId, tenantId,
+                ["api.read", "projects.orchestrator"], project.ProjectId, missingUdpRunId);
+            var missingUdpEx = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+                service.AcceptInteractiveRunSelectionAsync(
+                    missingUdpOrch, project.ProjectId, missingUdpRunId,
+                    new InteractiveRunSelectionRequest(tcpOnlyConfig.Revision), CancellationToken.None));
+            Assert.Equal(StatusCodes.Status400BadRequest, missingUdpEx.StatusCode);
+            var missingUdpNotFound = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+                service.GetRunSelectionAsync(missingUdpOrch, project.ProjectId, missingUdpRunId, CancellationToken.None));
+            Assert.Equal(StatusCodes.Status404NotFound, missingUdpNotFound.StatusCode);
+
+            // 2. Platform baseline allows both DNS protocols, but project narrowing allows UDP/53 only (missing TCP/53).
+            _ = await service.UpdatePlatformRuntimeDefaultsAsync(
+                admin,
+                tcpOnlyDefaults.Revision,
+                PlatformDefaults() with
+                {
+                    EgressBaseline = [DnsRule(EgressProtocol.Tcp), DnsRule(EgressProtocol.Udp), modelRule],
+                },
+                CancellationToken.None);
+            var udpOnlyConfig = await service.UpdateProjectConfigurationAsync(
+                owner, project.ProjectId, tcpOnlyConfig.Revision,
+                tcpOnlyConfig.Configuration with
+                {
+                    EgressNarrowing = [DnsRule(EgressProtocol.Udp), modelRule],
+                },
+                CancellationToken.None);
+
+            var missingTcpRunId = "run-missing-tcp-" + suffix;
+            var missingTcpOrch = await ResolveCallerAsync(db, orchId, tenantId,
+                ["api.read", "projects.orchestrator"], project.ProjectId, missingTcpRunId);
+            var missingTcpEx = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+                service.AcceptInteractiveRunSelectionAsync(
+                    missingTcpOrch, project.ProjectId, missingTcpRunId,
+                    new InteractiveRunSelectionRequest(udpOnlyConfig.Revision), CancellationToken.None));
+            Assert.Equal(StatusCodes.Status400BadRequest, missingTcpEx.StatusCode);
+            var missingTcpNotFound = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+                service.GetRunSelectionAsync(missingTcpOrch, project.ProjectId, missingTcpRunId, CancellationToken.None));
+            Assert.Equal(StatusCodes.Status404NotFound, missingTcpNotFound.StatusCode);
+        });
+
+    private static NetworkEgressRule DnsRule(EgressProtocol protocol) =>
+        new(NetworkEgressPurpose.DnsResolver, NetworkEgressDestinationKind.KubernetesService,
+            "kube-system/kube-dns", 53, protocol);
 
     private static ModelSelectionOverride ToSlotBackedByokOverride(
         ModelProviderBindingRevision provider, string effort) =>

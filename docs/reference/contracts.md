@@ -1998,13 +1998,15 @@ distinct slot-backed BYOK provider heads used by the primary and task selections
 in `provider_id` order (`FOR SHARE`) through commit. When
 `ProjectsConfig:AdmittedRunModelEgressEnabled` is `true`, interactive admission
 records each owner-authorized, revision-bound direct BYOK model host
-(`NetworkEgressPurpose.ModelEndpoint`, `Fqdn`, TCP port `443`) in
-`EffectiveRunSelection.RequiredEgress` and validates it against the platform
-baseline and project narrowing: when resolved `RunLimits.MaxChildren` is `0`,
-only the root selection (`ModelSelection`) is included; when `MaxChildren > 0`,
-eligible task, role, and agent selections (`ModelSelections`) are also included
-in the shared run snapshot. Runs that use `HostedCopilot` or lack a
-revision-bound direct BYOK binding keep `RequiredEgress` empty. On a confirmed
+(`NetworkEgressPurpose.ModelEndpoint`, `Fqdn`, TCP port `443`) plus required
+`NetworkEgressPurpose.DnsResolver` (`KubernetesService`, `kube-system/kube-dns`,
+TCP/53 and UDP/53) rules in `EffectiveRunSelection.RequiredEgress` when at
+least one valid direct model host is present, and validates them against the
+platform baseline and project narrowing: when resolved `RunLimits.MaxChildren`
+is `0`, only the root selection (`ModelSelection`) is included; when
+`MaxChildren > 0`, eligible task, role, and agent selections (`ModelSelections`)
+are also included in the shared run snapshot. Runs that use `HostedCopilot` or
+lack a revision-bound direct BYOK binding keep `RequiredEgress` empty. On a confirmed
 serialization failure (`40001`) or run-selection primary-key collision
 (`PK_project_run_selections`), Projects retries up to three attempts in a fresh
 transaction and rechecks current project, tenant, role, and binding authority
