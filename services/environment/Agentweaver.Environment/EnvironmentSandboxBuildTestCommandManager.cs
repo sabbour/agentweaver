@@ -411,7 +411,8 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
         CiliumNetworkPolicyDocument actual)
     {
         var desired = definition.Resource;
-        if (!string.Equals(actual.Metadata.Name, desired.Metadata.Name, StringComparison.Ordinal) ||
+        if (actual.AdditionalProperties?.ContainsKey("specs") == true ||
+            !string.Equals(actual.Metadata.Name, desired.Metadata.Name, StringComparison.Ordinal) ||
             !string.Equals(actual.Metadata.Namespace, desired.Metadata.Namespace, StringComparison.Ordinal) ||
             string.IsNullOrWhiteSpace(actual.Metadata.Uid) ||
             string.Equals(actual.Metadata.Uid, PendingPolicyUid, StringComparison.Ordinal) ||

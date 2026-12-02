@@ -641,7 +641,8 @@ public sealed partial class AgentSandboxProvider
         var actualSpecHash = SandboxBuildTestCommandPolicyCanonicalization.ComputeSpecSha256(spec);
         var ingressEmpty = !spec.TryGetProperty("ingress", out var ingress) ||
             ingress.ValueKind == JsonValueKind.Array && ingress.GetArrayLength() == 0;
-        if (RequiredString(metadata, "name") != policyName ||
+        if (policy.Value.TryGetProperty("specs", out _) ||
+            RequiredString(metadata, "name") != policyName ||
             RequiredString(metadata, "namespace") != context.Descriptor.Namespace ||
             RequiredString(metadata, "uid") != policyBinding.PolicyUid ||
             actualLabels.Count != policyBinding.SelectorLabels.Count ||

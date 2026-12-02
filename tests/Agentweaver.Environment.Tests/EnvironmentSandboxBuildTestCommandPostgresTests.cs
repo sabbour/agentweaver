@@ -282,6 +282,52 @@ public sealed class EnvironmentSandboxBuildTestCommandPostgresTests(EnvironmentP
         Assert.DoesNotContain("command-pod:create", persisted.AttemptedEffects);
     }
 
+    [Theory]
+    [InlineData("command")]
+    [InlineData("collector")]
+    public async Task PublicManagerRejectsSiblingSpecsFieldBeforeBindingPolicy(string role)
+    {
+        var fixture = await CreateManagerFixtureAsync(versionTwo: true);
+        fixture.Provider.Complete = true;
+        var extraRule = JsonSerializer.SerializeToElement(new object[] { new { } });
+        fixture.Policies.TransformPersisted = policy =>
+            policy.Metadata.Labels.TryGetValue("agentweaver.dev/managed-buildtest", out _) &&
+            policy.Metadata.Annotations.TryGetValue(SandboxBuildTestLimits.PolicyRoleLabel, out var policyRole) &&
+            policyRole == role
+                ? policy with
+                {
+                    AdditionalProperties = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+                    {
+                        ["specs"] = extraRule
+                    }
+                }
+                : policy;
+
+        var failure = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() => fixture.ExecuteAsync());
+        Assert.Equal("buildtest_policy_mismatch", failure.Code);
+
+        var persisted = await Store().GetAsync(fixture.Owner, fixture.Command.OperationId, CancellationToken.None);
+        Assert.NotNull(persisted);
+        if (role == SandboxBuildTestLimits.CommandPolicyRole)
+        {
+            Assert.Equal("pending", persisted.Operation.ExpectedCommandPolicy.PolicyUid);
+            Assert.Equal(0, fixture.Provider.Creates);
+            Assert.Equal(0, fixture.Provider.GateReleases);
+        }
+        else
+        {
+            Assert.NotEqual("pending", persisted.Operation.ExpectedCommandPolicy.PolicyUid);
+            Assert.Equal("pending", persisted.Operation.CollectorPolicy!.PolicyUid);
+            Assert.Equal(0, fixture.Provider.CollectorCreates);
+            Assert.Equal(1, fixture.Provider.GateReleases);
+        }
+
+        var cleanFixture = await CreateManagerFixtureAsync(versionTwo: true);
+        cleanFixture.Provider.Complete = true;
+        var completed = await cleanFixture.ExecuteAsync();
+        Assert.Equal(SandboxBuildTestOperationStatus.Completed, completed.Operation.Status);
+    }
+
     [Fact]
     public async Task PublicManagerKeepsAnUncertainPolicyAttemptForReconciliationWithoutCreatingAgain()
     {
@@ -950,6 +996,7 @@ public sealed class EnvironmentSandboxBuildTestCommandPostgresTests(EnvironmentP
         private CiliumNetworkPolicyDocument? _lastAttempt;
         public bool FailNextCreate { get; set; }
         public Action? AfterCreate { get; set; }
+        public Func<CiliumNetworkPolicyDocument, CiliumNetworkPolicyDocument>? TransformPersisted { get; set; }
         public int Creates { get; private set; }
 
         public void MakeLastAttemptVisible()
@@ -976,6 +1023,8 @@ public sealed class EnvironmentSandboxBuildTestCommandPostgresTests(EnvironmentP
                     Uid = Guid.NewGuid().ToString("N"), ResourceVersion = "1", Generation = 1
                 }
             };
+            if (TransformPersisted is not null)
+                persisted = TransformPersisted(persisted);
             _lastAttempt = persisted;
             if (FailNextCreate)
             {

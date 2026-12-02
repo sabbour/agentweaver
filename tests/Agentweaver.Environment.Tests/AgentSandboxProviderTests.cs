@@ -889,6 +889,8 @@ public sealed partial class AgentSandboxProviderTests
         public JsonNode GetPod(SandboxBuildTestPodReference pod) =>
             _resources[$"api/v1/namespaces/{pod.KubernetesNamespace}/pods/{pod.Name}"];
 
+        public JsonNode GetResource(string path) => _resources[path];
+
         public void AddResource(string path, JsonNode resource) => _resources.Add(path, resource);
 
         public void EnableBuildTestWorkspace()
