@@ -16,6 +16,7 @@ import {
   parseDeployKustomizeArgs,
   stampAgentHostModelEgress,
 } from '../deploy-kustomize.mjs';
+import { applyTargetValues, targetValuePairs } from '../target-values.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const selectedTag = `sha-${'b'.repeat(40)}`;
@@ -107,9 +108,15 @@ test('parseDeployKustomizeArgs accepts canonical mode without --execute and reje
     parseDeployKustomizeArgs(['--image-tag', selectedTag, '--egress-mode', 'canonical']),
     { imageTag: selectedTag, egressMode: 'canonical', execute: false },
   );
+  assert.throws(
+    () => parseDeployKustomizeArgs(['--image-tag', selectedTag, '--egress-mode', 'canonical', '--execute']),
+    /--canonical-preflight is required/,
+  );
   assert.deepEqual(
-    parseDeployKustomizeArgs(['--image-tag', selectedTag, '--egress-mode', 'canonical', '--execute']),
-    { imageTag: selectedTag, egressMode: 'canonical', execute: true },
+    parseDeployKustomizeArgs([
+      '--image-tag', selectedTag, '--egress-mode', 'canonical', '--canonical-preflight', 'approved.json', '--execute',
+    ]),
+    { imageTag: selectedTag, egressMode: 'canonical', execute: true, canonicalPreflight: 'approved.json' },
   );
   assert.deepEqual(
     parseDeployKustomizeArgs([
@@ -300,7 +307,7 @@ test('canonical --execute and --remove-model-binding stop before any exec or wri
       { imageTag: selectedTag, egressMode: 'canonical', execute: true },
       { root, exec: trackingExec },
     ),
-    /Canonical egress execution \(--execute\) is disabled/,
+    /--canonical-preflight is required/,
   );
   await assert.rejects(
     deployKustomize(
@@ -523,7 +530,7 @@ test('parseDeployKustomizeArgs validates --canonical-preflight and stops --execu
       },
       { root, exec: (cmd, args) => { calls.push([cmd, args]); return { status: 0, stdout: '', stderr: '' }; } },
     ),
-    /Canonical egress execution \(--execute\) is disabled/,
+    /ENOENT/,
   );
   assert.deepEqual(calls, []);
 });
@@ -714,6 +721,12 @@ test('canonical preflight runs twice after final render, pins K8s server/CA via 
     assert.equal(result.preflight.passed, true);
     assert.equal(result.preflight.passes, 2);
     assert.equal(result.preflight.reservation, false);
+    const envConfig = result.resources.find(r => r.metadata?.name === 'environment-runtime-config');
+    assert.equal(envConfig.data.Environment__PlatformEgress__Mode, 'canonical');
+    assert.equal(envConfig.data.Environment__PlatformEgress__Source__Enabled, 'true');
+    assert.equal(envConfig.data.Environment__PlatformEgress__Pin__PolicyId, 'canonical');
+    assert.equal(envConfig.data.Environment__PlatformEgress__Pin__Revision, '4');
+    assert.equal(envConfig.data.Environment__PlatformEgress__Pin__ContentSha256, POLICY_SHA);
 
     const kubeGetCalls = ok.execCalls.filter(c => c.command === 'kubectl' && c.args[0] === 'get');
     assert.equal(kubeGetCalls.length, 2);
@@ -1051,6 +1064,783 @@ users:
     assert.equal(rawCa.status, 0);
     assert.equal(rawCa.stdout.includes(userSentinel), false);
     assert.equal(rawCa.stdout.trim(), encodedCa);
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+test('canonical --execute performs guarded fresh install, creates durable target/pin tie, permits exact replay, and blocks existing/changed/out-of-policy targets before writes', async () => {
+  const pairs = targetValuePairs(root, TARGET_RG);
+  const kustomizedInitial = realRun('kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')], { cwd: root });
+  assert.equal(kustomizedInitial.status, 0);
+  const initialDocs = parseAllDocuments(applyTargetValues(kustomizedInitial.stdout, pairs)).map(doc => doc.toJS());
+  const renderedBrokerMap = initialDocs.find(
+    doc => doc?.kind === 'ConfigMap' && doc?.metadata?.name === 'identity-broker-runtime-config-v4');
+  assert.ok(renderedBrokerMap);
+  const renderedGatewayConfig = initialDocs.find(
+    doc => doc?.kind === 'ConfigMap' && doc?.metadata?.name === 'gateway-runtime-config');
+  assert.ok(renderedGatewayConfig);
+  const targetBrokerIssuer = renderedGatewayConfig.data.Identity__Issuer.replace(/\/+$/, '');
+  const targetApiAudience = renderedGatewayConfig.data.Identity__Audience.replace(/\/+$/, '');
+  const targetGatewayUrl = 'https://api.6af2d5d83827af00019b70e2.westus2.aksapp.io';
+
+  const fixtureDir = mkdtempSync(path.join(tmpdir(), 'agentweaver-canonical-exec-'));
+  const approvedPath = path.join(fixtureDir, 'approved.json');
+  const approvedNoSourcePath = path.join(fixtureDir, 'approved-no-source.json');
+  const overlayPath = path.join(fixtureDir, 'model-bindings.json');
+  const baseSettings = JSON.parse(agentHostRuntimeConfig.data['appsettings.json']);
+  const policySourceFixture = {
+    environmentClientSecretName: 'environment-policy-source-tls',
+    environmentClientCertificateSha256: '1'.repeat(64),
+    projectsCertificateSha256: '3'.repeat(64),
+    backendCaSha256: '2'.repeat(64),
+    pinRetireAtUtc: '2099-01-01T00:00:00Z',
+  };
+  const executeApprovedInput = (overrides = {}) => approvedInputFixture({
+    gateway: {
+      gatewayUrl: targetGatewayUrl,
+      brokerIssuer: targetBrokerIssuer,
+      apiAudience: targetApiAudience,
+      ...overrides.gateway,
+    },
+    policyPin: { policyId: 'canonical', revision: 1, contentSha256: POLICY_SHA, ...overrides.policyPin },
+    top: { policySource: policySourceFixture, ...overrides.top },
+  });
+  const withoutSourceEpoch = executeApprovedInput();
+  delete withoutSourceEpoch.policyPin.sourceEpoch;
+  writeFileSync(approvedPath, JSON.stringify(withoutSourceEpoch, null, 2));
+  const noSourceInput = executeApprovedInput();
+  delete noSourceInput.policySource;
+  writeFileSync(approvedNoSourcePath, JSON.stringify(noSourceInput, null, 2));
+  writeFileSync(overlayPath, JSON.stringify({
+    kind: 'agentweaver.model-bindings-overlay',
+    schemaVersion: 1,
+    baseRevision: baseSettings.AgentHost.ModelBindingsRevision,
+    baseModelBindings: baseSettings.AgentHost.ModelBindings,
+    revision: 'p1-v1.0.2-test',
+    modelBindings: {
+      'byok-west': {
+        ModelId: 'gpt-4.1',
+        SourceMode: 'Byok',
+        Provider: {
+          Type: 'openai',
+          BaseUrl: 'https://west.openai.azure.com/openai/v1',
+          WireApi: 'responses',
+        },
+        SupportedReasoningEfforts: ['medium'],
+      },
+    },
+    rateCard: { id: 'byok-test', version: '2026-12-01' },
+    modelRates: { 'gpt-4.1': { input: '2', output: '8' } },
+  }, null, 2));
+
+  assert.throws(
+    () => parseDeployKustomizeArgs(['--image-tag', selectedTag, '--egress-mode', 'canonical', '--execute']),
+    /--canonical-preflight is required/,
+  );
+  assert.deepEqual(
+    parseDeployKustomizeArgs([
+      '--image-tag', selectedTag,
+      '--egress-mode', 'canonical',
+      '--canonical-preflight', 'approved.json',
+      '--execute',
+    ]),
+    {
+      imageTag: selectedTag,
+      egressMode: 'canonical',
+      execute: true,
+      canonicalPreflight: 'approved.json',
+    },
+  );
+
+  const encodedCa = Buffer.from(TEST_CLUSTER_CA_PEM, 'utf8').toString('base64');
+  const digestHex = 'f'.repeat(64);
+  const agentHostConfigBytes = Buffer.from(JSON.stringify({
+    os: 'linux',
+    architecture: 'amd64',
+    config: {
+      User: '1654:1654',
+      Entrypoint: ['dotnet', 'Agentweaver.AgentHost.dll'],
+      Labels: {
+        'org.opencontainers.image.revision': 'b'.repeat(40),
+        'io.agentweaver.source-tree': 'e'.repeat(40),
+        'org.opencontainers.image.version': '1.0.0',
+      },
+    },
+  }));
+  const agentHostConfigDigest = `sha256:${createHash('sha256').update(agentHostConfigBytes).digest('hex')}`;
+  const agentHostLayerBytes = Buffer.from('compressed-layer');
+  const agentHostLayerDigest = `sha256:${createHash('sha256').update(agentHostLayerBytes).digest('hex')}`;
+  const agentHostManifestBytes = Buffer.from(JSON.stringify({
+    schemaVersion: 2,
+    mediaType: 'application/vnd.oci.image.manifest.v1+json',
+    config: {
+      mediaType: 'application/vnd.oci.image.config.v1+json',
+      digest: agentHostConfigDigest,
+      size: agentHostConfigBytes.length,
+    },
+    layers: [{
+      mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+      digest: agentHostLayerDigest,
+      size: agentHostLayerBytes.length,
+    }],
+  }));
+  const agentHostDigest = `sha256:${createHash('sha256').update(agentHostManifestBytes).digest('hex')}`;
+  const brokerMigrationSa = (() => {
+    const kustomized = realRun('kubectl', ['kustomize', path.join(root, 'deploy', 'k8s', 'migrations', 'identity-broker')], { cwd: root });
+    assert.equal(kustomized.status, 0);
+    const docs = parseAllDocuments(applyTargetValues(kustomized.stdout, pairs)).map(doc => doc.toJS());
+    return docs.find(doc => doc?.kind === 'ServiceAccount' && doc?.metadata?.name === 'identity-broker-migration');
+  })();
+  const brokerMigrationClientId = brokerMigrationSa.metadata.annotations['azure.workload.identity/client-id'];
+  const brokerMigrationTenantId = brokerMigrationSa.metadata.annotations['azure.workload.identity/tenant-id'];
+  const fetchImpl = async url => {
+    const target = String(url);
+    if (target.includes('/token')) {
+      return new Response(JSON.stringify({ token: 'fake-token' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (target.includes('/manifests/')) {
+      return new Response(agentHostManifestBytes, {
+        status: 200,
+        headers: {
+          'content-type': 'application/vnd.oci.image.manifest.v1+json',
+          'docker-content-digest': agentHostDigest,
+        },
+      });
+    }
+    if (target.includes(`/blobs/${agentHostConfigDigest}`)) {
+      return new Response(agentHostConfigBytes, {
+        status: 200,
+        headers: { 'content-type': 'application/vnd.oci.image.config.v1+json' },
+      });
+    }
+    throw new Error(`Unexpected fetch URL: ${target}`);
+  };
+
+  const makeClusterHarness = ({
+    namespaceExists = false,
+    initialNamespaceAnnotations,
+    initialPlatformEgress,
+    brokerStaged = true,
+    secretsStaged = true,
+    denyInstallerRbacResource,
+  } = {}) => {
+    const writes = [];
+    const appliedWorkloads = [];
+    const appliedRbac = [];
+    const createdResources = new Map();
+    const grantedEnvironmentListResources = new Set();
+    if (namespaceExists) {
+      createdResources.set('Namespace/agentweaver', {
+        apiVersion: 'v1',
+        kind: 'Namespace',
+        metadata: {
+          name: 'agentweaver',
+          ...(initialNamespaceAnnotations ? { annotations: initialNamespaceAnnotations } : {}),
+        },
+        status: { phase: 'Active' },
+      });
+    }
+    if (initialPlatformEgress) {
+      createdResources.set('CiliumNetworkPolicy/agenthost-platform-egress', initialPlatformEgress);
+    }
+
+    const exec = (command, args, opts = {}) => {
+      if (command === 'kubectl' && args[0] === 'kustomize') {
+        return realRun(command, args, opts);
+      }
+      if (command === 'docker' && args[0] === 'buildx') {
+        const image = args[3] ?? '';
+        const digest = image.includes('agentweaver-agenthost') ? agentHostDigest : `sha256:${digestHex}`;
+        return { status: 0, stdout: `${digest}\n`, stderr: '' };
+      }
+      if (command === 'az' && args[0] === 'identity') {
+        return {
+          status: 0,
+          stdout: args.includes('tsv')
+            ? '11111111-1111-1111-1111-111111111111\n'
+            : JSON.stringify({
+              clientId: brokerMigrationClientId,
+              tenantId: brokerMigrationTenantId,
+            }),
+          stderr: '',
+        };
+      }
+      if (command === 'agentweaver') {
+        throw new Error(`Unexpected agentweaver CLI call during bootstrap: ${args.join(' ')}`);
+      }
+      if (command === 'dotnet' && args.includes('--check-fresh')) {
+        return { status: 0, stdout: freshnessStdout(), stderr: '' };
+      }
+      if (command === 'kubectl') {
+        if (args[0] === 'config' && args[1] === 'current-context') {
+          return { status: 0, stdout: `${TARGET_RG}-aks\n`, stderr: '' };
+        }
+        if (args[0] === 'config' && args[1] === 'view') {
+          if (args.includes('--output')) {
+            return { status: 0, stdout: `${KUBE_SERVER}:443\n`, stderr: '' };
+          }
+          return {
+            status: 0,
+            stdout: JSON.stringify([{ server: `${KUBE_SERVER}/`, 'certificate-authority-data': encodedCa }]),
+            stderr: '',
+          };
+        }
+        if (args[0] === 'auth' && args[1] === 'can-i') {
+          if (args.includes('--as') && args[args.indexOf('--as') + 1] === 'system:serviceaccount:agentweaver:environment' &&
+              args[2] === 'list' && [
+                'networkpolicies.networking.k8s.io',
+                'ciliumnetworkpolicies.cilium.io',
+                'ciliumclusterwidenetworkpolicies.cilium.io',
+              ].includes(args[3])) {
+            return {
+              status: 0,
+              stdout: grantedEnvironmentListResources.has(args[3]) ? 'yes\n' : 'no\n',
+              stderr: '',
+            };
+          }
+          if (denyInstallerRbacResource && args[3] === denyInstallerRbacResource) {
+            return { status: 0, stdout: 'no\n', stderr: '' };
+          }
+          return { status: 0, stdout: 'yes\n', stderr: '' };
+        }
+        if (args[0] === 'api-resources') {
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'get' && args[1] === '--raw') {
+          const ns = createdResources.get('Namespace/agentweaver');
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              apiVersion: 'v1',
+              kind: 'NamespaceList',
+              metadata: { resourceVersion: '100' },
+              items: ns ? [ns] : [],
+            }),
+            stderr: '',
+          };
+        }
+        if (args[0] === 'get') {
+          const kind = args[1].toLowerCase();
+          const name = args[2];
+          if (kind === 'secret') {
+            return {
+              status: 0,
+              stdout: secretsStaged
+                ? [
+                  'NAME TYPE',
+                  'agenthost-tls kubernetes.io/tls',
+                  'environment-tls kubernetes.io/tls',
+                  'environment-policy-source-tls kubernetes.io/tls',
+                  'events-and-sessions-tls kubernetes.io/tls',
+                  'gateway-tls kubernetes.io/tls',
+                  'identity-broker-internal-tls kubernetes.io/tls',
+                  'identity-broker-tls kubernetes.io/tls',
+                  'identity-broker-signing Opaque',
+                  'knowledge-tls kubernetes.io/tls',
+                  'mcp-tls kubernetes.io/tls',
+                  'orchestrator-tls kubernetes.io/tls',
+                  'projects-config-tls kubernetes.io/tls',
+                  'web-tls kubernetes.io/tls',
+                  'identity-broker-session-key Opaque',
+                  'events-and-sessions-session-key Opaque',
+                  'gateway-session-key Opaque',
+                  'projects-config-session-key Opaque',
+                ].join('\n')
+                : 'NAME TYPE\n',
+              stderr: '',
+            };
+          }
+          if (kind === 'storageclass') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                apiVersion: 'storage.k8s.io/v1',
+                kind: 'StorageClass',
+                metadata: { name },
+                provisioner: 'file.csi.azure.com',
+                mountOptions: ['dir_mode=0755', 'file_mode=0644', 'uid=1000', 'gid=1000', 'mfsymlinks', 'cache=strict', 'actimeo=30'],
+              }),
+              stderr: '',
+            };
+          }
+          if (kind === 'runtimeclass') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                apiVersion: 'node.k8s.io/v1',
+                kind: 'RuntimeClass',
+                metadata: { name },
+                scheduling: { nodeSelector: { 'agentweaver.io/pool': 'kata' } },
+              }),
+              stderr: '',
+            };
+          }
+          if (kind === 'nodes') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                items: [{
+                  metadata: { name: 'kata-node-1' },
+                  spec: { unschedulable: false },
+                  status: { conditions: [{ type: 'Ready', status: 'True' }] },
+                }],
+              }),
+              stderr: '',
+            };
+          }
+          if (kind === 'daemonset' && name === 'ama-logs') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                metadata: { uid: 'ama-uid', generation: 2 },
+                spec: { selector: { matchLabels: { 'ds': 'ama-logs' } } },
+                status: { observedGeneration: 2, desiredNumberScheduled: 1, updatedNumberScheduled: 1, numberReady: 1, numberAvailable: 1 },
+              }),
+              stderr: '',
+            };
+          }
+          if (kind === 'pods' || kind === 'jobs') {
+            if (kind === 'pods' && args.includes('--namespace') && args[args.indexOf('--namespace') + 1] === 'kube-system') {
+              return {
+                status: 0,
+                stdout: JSON.stringify({
+                  items: [{
+                    metadata: { ownerReferences: [{ uid: 'ama-uid' }] },
+                    spec: { nodeName: 'kata-node-1' },
+                    status: { conditions: [{ type: 'Ready', status: 'True' }] },
+                  }],
+                }),
+                stderr: '',
+              };
+            }
+            return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+          }
+          if (kind === 'pod') {
+            return { status: 0, stdout: JSON.stringify({ status: { phase: 'Succeeded' } }), stderr: '' };
+          }
+          if (kind === 'lease') {
+            const lease = createdResources.get('Lease/p1-db-maintenance-lock');
+            if (lease) {
+              return { status: 0, stdout: JSON.stringify(lease), stderr: '' };
+            }
+            return { status: 1, stdout: '', stderr: 'Error from server (NotFound): leases.coordination.k8s.io "p1-db-maintenance-lock" not found' };
+          }
+          if (kind === 'configmap' && name === 'identity-broker-runtime-config-v4') {
+            return { status: 0, stdout: brokerStaged ? JSON.stringify(renderedBrokerMap) : '', stderr: '' };
+          }
+          if (kind === 'configmap') {
+            const cm = createdResources.get(`ConfigMap/${name}`);
+            return { status: 0, stdout: cm ? JSON.stringify(cm) : '', stderr: '' };
+          }
+          if (kind.startsWith('ciliumnetworkpolic')) {
+            const policy = createdResources.get(`CiliumNetworkPolicy/${name}`);
+            return { status: 0, stdout: policy ? JSON.stringify(policy) : '', stderr: '' };
+          }
+          if (kind === 'serviceaccount') {
+            const sa = createdResources.get(`ServiceAccount/${name}`);
+            if (args.some(arg => arg.startsWith('--ignore-not-found'))) {
+              return { status: 0, stdout: sa ? JSON.stringify(sa) : '', stderr: '' };
+            }
+            return {
+              status: 0,
+              stdout: JSON.stringify(sa ?? {
+                apiVersion: 'v1',
+                kind: 'ServiceAccount',
+                metadata: {
+                  name,
+                  annotations: {
+                    'azure.workload.identity/client-id': '11111111-1111-1111-1111-111111111111',
+                  },
+                },
+              }),
+              stderr: '',
+            };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'logs') {
+          if (args[1]?.startsWith('pod/agentweaver-install-smoke-')) {
+            return { status: 0, stdout: 'SMOKE_OK\n', stderr: '' };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'create') {
+          const parsed = opts.input ? parse(opts.input) : undefined;
+          if (parsed?.kind === 'List') {
+            const smokePod = parsed.items.find(item => item.kind === 'Pod');
+            writes.push({ op: 'create-smoke', smokeArgs: smokePod?.spec?.containers?.[0]?.command?.slice(4) ?? [] });
+          } else if (parsed?.kind && parsed?.metadata?.name) {
+            const key = `${parsed.kind}/${parsed.metadata.name}`;
+            if (args.includes('--dry-run=server')) {
+              return { status: 0, stdout: `${key}\n`, stderr: '' };
+            }
+            if (createdResources.has(key) && parsed.kind === 'Namespace' &&
+                parsed.metadata.name === 'agentweaver') {
+              return { status: 1, stdout: '', stderr: `Error from server (AlreadyExists): ${key} already exists` };
+            }
+            if (parsed.kind === 'Namespace') {
+              assert.ok(args.includes('--server') && args.includes('--certificate-authority') &&
+                args.includes('--tls-server-name') && args.includes('--insecure-skip-tls-verify=false'));
+            }
+            if (parsed.kind === 'Lease') {
+              parsed.metadata.uid = 'lease-uid-1';
+              parsed.metadata.resourceVersion = '1';
+            }
+            createdResources.set(key, parsed);
+            writes.push({ op: 'create', key });
+          } else {
+            writes.push({ op: 'create', args });
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'apply') {
+          const list = parse(opts.input);
+          const items = list.items ?? [];
+          if (items.some(i => ['Role', 'RoleBinding', 'ClusterRole', 'ClusterRoleBinding'].includes(i.kind))) {
+            assert.equal(appliedWorkloads.length, 0);
+            appliedRbac.push(...items);
+            for (const item of items) {
+              for (const rule of item.rules ?? []) {
+                for (const group of rule.apiGroups ?? []) {
+                  for (const res of rule.resources ?? []) {
+                    grantedEnvironmentListResources.add(`${res}.${group}`);
+                  }
+                }
+              }
+            }
+            writes.push({ op: 'apply-rbac', count: items.length });
+          } else {
+            appliedWorkloads.push(...items);
+            writes.push({ op: 'apply', count: items.length });
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (['delete', 'patch', 'annotate', 'scale'].includes(args[0])) {
+          writes.push({ op: args[0], args });
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'wait' || args[0] === 'rollout') {
+          return { status: 0, stdout: '', stderr: '' };
+        }
+      }
+      throw new Error(`Unexpected command: ${command} ${args.join(' ')}`);
+    };
+
+    return { exec, writes, appliedWorkloads, appliedRbac, createdResources };
+  };
+
+  try {
+    // 1. Realistic first-run on empty target (missing Broker config & Secrets):
+    //    reserves Namespace/agentweaver atomically with canonical pin, then stops before migrations/workloads.
+    const stageRequired = makeClusterHarness({ brokerStaged: false, secretsStaged: false });
+    await assert.rejects(
+      deployKustomize(
+        {
+          imageTag: selectedTag,
+          egressMode: 'canonical',
+          execute: true,
+          resourceGroup: TARGET_RG,
+          agentHostEgressAudit: 'off',
+          modelBindings: overlayPath,
+          canonicalPreflight: approvedPath,
+        },
+        {
+          root,
+          exec: stageRequired.exec,
+          fetchImpl,
+          log: () => {},
+          sleep: async () => {},
+          verifyImageCapability: async () => {},
+          deleteMaintenanceLease: async () => {},
+        },
+      ),
+      /Live ConfigMap\/identity-broker-runtime-config-v4 is missing/,
+    );
+    const reservedNs = stageRequired.createdResources.get('Namespace/agentweaver');
+    assert.ok(reservedNs);
+    const rawPin = reservedNs.metadata?.annotations?.['agentweaver.io/canonical-install-pin'];
+    assert.ok(rawPin);
+    const pinData = JSON.parse(rawPin);
+    assert.equal(pinData.target, TARGET_RG);
+    assert.equal(pinData.policyId, 'canonical');
+    assert.equal(pinData.policyRevision, '1');
+    assert.equal(pinData.policyContentSha256, POLICY_SHA);
+    assert.equal(pinData.policySourceEpoch, undefined);
+    assert.equal(stageRequired.appliedWorkloads.length, 0);
+
+    // 2. Exact replay after staging Broker config and Secrets finishes control-plane deploy before policy approval,
+    //    verifies live HTTPRoute, and logs exact owner approval commands.
+    const replayLogs = [];
+    const replayAfterStaging = makeClusterHarness({
+      namespaceExists: true,
+      initialNamespaceAnnotations: { 'agentweaver.io/canonical-install-pin': rawPin },
+      brokerStaged: true,
+      secretsStaged: true,
+    });
+    const replayResult = await deployKustomize(
+      {
+        imageTag: selectedTag,
+        egressMode: 'canonical',
+        execute: true,
+        resourceGroup: TARGET_RG,
+        agentHostEgressAudit: 'off',
+        modelBindings: overlayPath,
+        canonicalPreflight: approvedPath,
+      },
+      {
+        root,
+        exec: replayAfterStaging.exec,
+        fetchImpl,
+        log: message => replayLogs.push(message),
+        sleep: async () => {},
+        verifyImageCapability: async () => {},
+        deleteMaintenanceLease: async () => {},
+      },
+    );
+    assert.equal(replayResult.egressMode, 'canonical');
+    assert.equal(replayResult.executed, true);
+    assert.equal(replayResult.canonicalPin.operationDigest, pinData.operationDigest);
+    assert.ok(replayResult.modelHosts.includes('west.openai.azure.com'));
+    const appliedEnvConfig = replayAfterStaging.appliedWorkloads.find(
+      r => r.kind === 'ConfigMap' && r.metadata?.name === 'environment-runtime-config',
+    );
+    assert.equal(appliedEnvConfig.data.Environment__PlatformEgress__Mode, 'canonical');
+    assert.equal(appliedEnvConfig.data.Environment__PlatformEgress__Source__Enabled, 'true');
+    assert.equal(appliedEnvConfig.data.Environment__PlatformEgress__Pin__PolicyId, 'canonical');
+    assert.equal(appliedEnvConfig.data.Environment__PlatformEgress__Pin__Revision, '1');
+    assert.equal(appliedEnvConfig.data.Environment__PlatformEgress__Pin__ContentSha256, POLICY_SHA);
+    assert.equal(
+      appliedEnvConfig.data.Environment__PlatformEgress__Source__Tls__ClientCertificatePemPath,
+      '/var/run/environment-policy-source-tls/tls.crt',
+    );
+    const appliedProjectsConfig = replayAfterStaging.appliedWorkloads.find(
+      r => r.kind === 'ConfigMap' && r.metadata?.name === 'projects-config-runtime-config',
+    );
+    assert.equal(appliedProjectsConfig.data.ProjectsConfig__PolicySource__Enabled, 'true');
+    assert.equal(replayAfterStaging.appliedRbac.length, 4);
+    assert.ok(replayAfterStaging.appliedRbac.some(r => r.kind === 'Role' && r.metadata.name === 'environment-canonical-egress-reader'));
+    assert.ok(replayAfterStaging.appliedRbac.some(r => r.kind === 'ClusterRole' && r.metadata.name === 'environment-canonical-egress-reader'));
+    assert.equal(
+      replayAfterStaging.appliedWorkloads.some(r => r.kind === 'CiliumNetworkPolicy' && r.metadata?.name === 'agenthost-model-egress'),
+      false,
+    );
+    const appliedDnsPolicy = replayAfterStaging.appliedWorkloads.find(
+      r => r.kind === 'NetworkPolicy' && r.metadata?.name === 'allow-dns-egress',
+    );
+    assert.deepEqual(appliedDnsPolicy.spec.podSelector, {
+      matchExpressions: [{ key: 'agentweaver.dev/buildtest-role', operator: 'DoesNotExist' }],
+    });
+    const smokeWrite = replayAfterStaging.writes.find(w => w.op === 'create-smoke');
+    assert.deepEqual(smokeWrite.smokeArgs, []);
+    assert.ok(replayLogs.some(line => line.includes('Control plane is ready with canonical egress restrictions and policy pending')));
+
+    // 3. Missing policySource in approved input stops before any exec or writes.
+    const unprovisioned = makeClusterHarness();
+    await assert.rejects(
+      deployKustomize(
+        {
+          imageTag: selectedTag,
+          egressMode: 'canonical',
+          execute: true,
+          resourceGroup: TARGET_RG,
+          agentHostEgressAudit: 'off',
+          modelBindings: overlayPath,
+          canonicalPreflight: approvedNoSourcePath,
+        },
+        { root, exec: unprovisioned.exec, fetchImpl, log: () => {} },
+      ),
+      /must include policySource when --execute is used/,
+    );
+    assert.deepEqual(unprovisioned.writes, []);
+
+    // 4. Existing target without canonical install pin stops before any writes.
+    const existingUnpinned = makeClusterHarness({ namespaceExists: true });
+    await assert.rejects(
+      deployKustomize(
+        {
+          imageTag: selectedTag,
+          egressMode: 'canonical',
+          execute: true,
+          resourceGroup: TARGET_RG,
+          agentHostEgressAudit: 'off',
+          modelBindings: overlayPath,
+          canonicalPreflight: approvedPath,
+        },
+        { root, exec: existingUnpinned.exec, fetchImpl, log: () => {} },
+      ),
+      /already exists without agentweaver\.io\/canonical-install-pin/,
+    );
+    assert.deepEqual(existingUnpinned.writes, []);
+
+    // 5. Changed policy pin or changed policySource stops before any writes.
+    const changedPinData = { ...pinData, policyRevision: '3' };
+    const mismatchedPinHarness = makeClusterHarness({
+      namespaceExists: true,
+      initialNamespaceAnnotations: { 'agentweaver.io/canonical-install-pin': JSON.stringify(changedPinData) },
+    });
+    await assert.rejects(
+      deployKustomize(
+        {
+          imageTag: selectedTag,
+          egressMode: 'canonical',
+          execute: true,
+          resourceGroup: TARGET_RG,
+          agentHostEgressAudit: 'off',
+          modelBindings: overlayPath,
+          canonicalPreflight: approvedPath,
+        },
+        { root, exec: mismatchedPinHarness.exec, fetchImpl, log: () => {} },
+      ),
+      /refusing a second or changed target operation/,
+    );
+    assert.deepEqual(mismatchedPinHarness.writes, []);
+
+    const changedSourcePath = path.join(fixtureDir, 'approved-changed-source.json');
+    const changedSourceInput = executeApprovedInput({
+      top: {
+        policySource: {
+          ...policySourceFixture,
+          environmentClientCertificateSha256: '9'.repeat(64),
+        },
+      },
+    });
+    delete changedSourceInput.policyPin.sourceEpoch;
+    writeFileSync(changedSourcePath, JSON.stringify(changedSourceInput, null, 2));
+    const mismatchedSourceHarness = makeClusterHarness({
+      namespaceExists: true,
+      initialNamespaceAnnotations: { 'agentweaver.io/canonical-install-pin': rawPin },
+    });
+    await assert.rejects(
+      deployKustomize(
+        {
+          imageTag: selectedTag,
+          egressMode: 'canonical',
+          execute: true,
+          resourceGroup: TARGET_RG,
+          agentHostEgressAudit: 'off',
+          modelBindings: overlayPath,
+          canonicalPreflight: changedSourcePath,
+        },
+        { root, exec: mismatchedSourceHarness.exec, fetchImpl, log: () => {} },
+      ),
+      /refusing a second or changed target operation/,
+    );
+    assert.deepEqual(mismatchedSourceHarness.writes, []);
+
+    // 6. Mismatched gateway.brokerIssuer or non-canonical/rev-1 policyPin stops before any writes.
+    const wrongIssuerPath = path.join(fixtureDir, 'approved-wrong-issuer.json');
+    const wrongIssuerInput = executeApprovedInput({
+      gateway: { brokerIssuer: 'https://wrong-issuer.example' },
+    });
+    delete wrongIssuerInput.policyPin.sourceEpoch;
+    writeFileSync(wrongIssuerPath, JSON.stringify(wrongIssuerInput, null, 2));
+    const wrongIssuerHarness = makeClusterHarness();
+    await assert.rejects(
+      deployKustomize(
+        {
+          imageTag: selectedTag,
+          egressMode: 'canonical',
+          execute: true,
+          resourceGroup: TARGET_RG,
+          agentHostEgressAudit: 'off',
+          modelBindings: overlayPath,
+          canonicalPreflight: wrongIssuerPath,
+        },
+        { root, exec: wrongIssuerHarness.exec, fetchImpl, log: () => {} },
+      ),
+      /does not match ConfigMap\/gateway-runtime-config Identity__Issuer/,
+    );
+    assert.deepEqual(wrongIssuerHarness.writes, []);
+
+    const wrongRevPath = path.join(fixtureDir, 'approved-wrong-rev.json');
+    const wrongRevInput = executeApprovedInput({ policyPin: { revision: 2 } });
+    delete wrongRevInput.policyPin.sourceEpoch;
+    writeFileSync(wrongRevPath, JSON.stringify(wrongRevInput, null, 2));
+    const wrongRevHarness = makeClusterHarness();
+    await assert.rejects(
+      deployKustomize(
+        {
+          imageTag: selectedTag,
+          egressMode: 'canonical',
+          execute: true,
+          resourceGroup: TARGET_RG,
+          agentHostEgressAudit: 'off',
+          modelBindings: overlayPath,
+          canonicalPreflight: wrongRevPath,
+        },
+        { root, exec: wrongRevHarness.exec, fetchImpl, log: () => {} },
+      ),
+      /policyPin\.policyId="canonical" and policyPin\.revision=1/,
+    );
+    assert.deepEqual(wrongRevHarness.writes, []);
+
+    // 6b. Missing installer RBAC to create canonical Environment read-only grants stops before writes.
+    for (const resource of [
+      'roles.rbac.authorization.k8s.io',
+      'rolebindings.rbac.authorization.k8s.io',
+      'clusterroles.rbac.authorization.k8s.io',
+      'clusterrolebindings.rbac.authorization.k8s.io',
+    ]) {
+      const deniedRbac = makeClusterHarness({ denyInstallerRbacResource: resource });
+      await assert.rejects(
+        deployKustomize(
+          {
+            imageTag: selectedTag,
+            egressMode: 'canonical',
+            execute: true,
+            resourceGroup: TARGET_RG,
+            agentHostEgressAudit: 'off',
+            modelBindings: overlayPath,
+            canonicalPreflight: approvedPath,
+          },
+          { root, exec: deniedRbac.exec, fetchImpl, log: () => {} },
+        ),
+        new RegExp(`cannot (?:create|get|patch) ${resource.replaceAll('.', '\\.')}`),
+      );
+      assert.deepEqual(deniedRbac.writes, []);
+    }
+
+    // 7. Non-System-only agenthost-platform-egress stops canonical install.
+    const widenedSeed = makeClusterHarness({
+      namespaceExists: true,
+      initialNamespaceAnnotations: { 'agentweaver.io/canonical-install-pin': rawPin },
+      initialPlatformEgress: {
+        apiVersion: 'cilium.io/v2',
+        kind: 'CiliumNetworkPolicy',
+        metadata: { name: 'agenthost-platform-egress', namespace: 'agentweaver' },
+        spec: {
+          endpointSelector: { matchLabels: { 'agentweaver.io/workload': 'agenthost' } },
+          egress: [{ toFQDNs: [{ matchName: 'extra.example.com' }] }],
+        },
+      },
+    });
+    await assert.rejects(
+      deployKustomize(
+        {
+          imageTag: selectedTag,
+          egressMode: 'canonical',
+          execute: true,
+          resourceGroup: TARGET_RG,
+          agentHostEgressAudit: 'off',
+          modelBindings: overlayPath,
+          canonicalPreflight: approvedPath,
+        },
+        {
+          root,
+          exec: widenedSeed.exec,
+          fetchImpl,
+          log: () => {},
+          sleep: async () => {},
+          verifyImageCapability: async () => {},
+          deleteMaintenanceLease: async () => {},
+        },
+      ),
+      /is not System-only \(DNS-only\)/,
+    );
   } finally {
     rmSync(fixtureDir, { recursive: true, force: true });
   }

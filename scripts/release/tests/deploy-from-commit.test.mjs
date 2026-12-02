@@ -1041,3 +1041,87 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
     return realGitExec(cmd, args, opts);
   }, root, headSha, headTree), false);
 });
+
+test('deployFromCommit parses and forwards --egress-mode canonical and --canonical-preflight safely', async () => {
+  assert.throws(
+    () => parseDeployFromCommitArgs([sourceSha, '--egress-mode', 'canonical', '--execute']),
+    /--canonical-preflight is required/,
+  );
+  assert.throws(
+    () => parseDeployFromCommitArgs([sourceSha, '--canonical-preflight', 'approved.json', '--execute']),
+    /--canonical-preflight requires --egress-mode canonical/,
+  );
+  assert.deepEqual(
+    parseDeployFromCommitArgs([
+      sourceSha, '--egress-mode', 'canonical', '--canonical-preflight', 'approved.json', '--execute',
+    ]),
+    {
+      sourceSha,
+      egressMode: 'canonical',
+      canonicalPreflight: path.resolve('approved.json'),
+    },
+  );
+
+  const canonical = setup();
+  let capturedDeployOptions;
+  let capturedDeployOverrides;
+  try {
+    await deployFromCommit({
+      sourceSha,
+      agentHostEgressAudit: 'off',
+      egressMode: 'canonical',
+      canonicalPreflight: 'approved.json',
+    }, {
+      root,
+      worktreePath: canonical.worktreePath,
+      exec: canonical.exec,
+      verifyImage: canonical.verifyImage,
+      deployKustomize: async (opts, ov) => {
+        capturedDeployOptions = opts;
+        capturedDeployOverrides = ov;
+        return { executed: true, egressMode: 'canonical' };
+      },
+      deployModule: {
+        DEPLOY_KUSTOMIZE_REGISTRY_OPTION: true,
+        DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
+        DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
+        DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+        DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
+        DEPLOY_KUSTOMIZE_CANONICAL_EGRESS_EXECUTE_OPTION: true,
+      },
+    });
+    assert.equal(capturedDeployOptions.egressMode, 'canonical');
+    assert.equal(capturedDeployOptions.canonicalPreflight, path.resolve('approved.json'));
+    assert.equal(capturedDeployOptions.execute, true);
+    assert.equal(capturedDeployOverrides.heldMaintenanceRunId, undefined);
+    assert.equal(
+      canonical.calls.some(({ name, args }) => name === 'kubectl' && args.includes('lease')),
+      false,
+    );
+
+    await assert.rejects(
+      deployFromCommit({
+        sourceSha,
+        agentHostEgressAudit: 'off',
+        egressMode: 'canonical',
+        canonicalPreflight: 'approved.json',
+      }, {
+        root,
+        worktreePath: canonical.worktreePath,
+        exec: canonical.exec,
+        verifyImage: canonical.verifyImage,
+        deployKustomize: async () => ({}),
+        deployModule: {
+          DEPLOY_KUSTOMIZE_REGISTRY_OPTION: true,
+          DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
+          DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
+          DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+          DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
+        },
+      }),
+      /predates canonical egress fresh-install execution support/,
+    );
+  } finally {
+    rmSync(canonical.testRoot, { recursive: true, force: true });
+  }
+});

@@ -137,11 +137,31 @@ deployments do not reset provider-owned rules. This seed does not activate the
 platform policy source or reconciler. In the default `legacy` egress mode, the
 `agenthost-model-egress` policy and its rendered model hosts remain unchanged.
 Pass `--egress-mode canonical` without `--execute` to render a plan-only
-canonical output that writes validated, sorted model hostnames into
-`ConfigMap/environment-runtime-config`, omits `agenthost-model-egress`, and
-keeps the DNS-only `agenthost-platform-egress` seed. Passing
-`--egress-mode canonical` with `--execute` stops before any cluster or database
-writes.
+canonical output that writes validated, sorted model hostnames and
+`Environment__PlatformEgress__Mode=canonical` into
+`ConfigMap/environment-runtime-config`, omits `agenthost-model-egress`,
+excludes BuildTest pods from `NetworkPolicy/allow-dns-egress`, and
+keeps the DNS-only `agenthost-platform-egress` seed.
+Pass `--egress-mode canonical --canonical-preflight <approved-input.json> --execute`
+to run a guarded fresh install on an approved target (also forwarded by
+`npm run azure:deploy-from-commit`). Before any write, the installer checks
+cluster-scoped prerequisites (`StorageClass`, `RuntimeClass`, Kata nodes,
+`DaemonSet/ama-logs`), installer RBAC for `environment-canonical-egress-reader`,
+`policySource` mTLS configuration, namespace absence, and PostgreSQL freshness. It then
+atomically creates `Namespace/agentweaver` with `agentweaver.io/canonical-install-pin`
+(`policyId: "canonical"`, `revision: 1`, `contentSha256`, without `sourceEpoch`).
+If `identity-broker-runtime-config-v4` or required Secrets are not yet staged in
+`Namespace/agentweaver`, the run stops before migrations and workload applies;
+an exact rerun after staging resumes without requiring prior policy approval.
+After applying `environment-canonical-egress-reader` RBAC and the control plane,
+the installer succeeds with the control plane ready and Policy pending (no
+live `HTTPRoute` is required yet). Complete Step 4 Gateway routing, verify the
+live `HTTPRoute` (`Accepted` and `ResolvedRefs`), `BackendTLSPolicy`,
+same-namespace `gateway:8443` backend, and issuer, then run
+`agentweaver auth login` and `agentweaver policy apply --scope platform --expected-revision none`
+on that target (no installer rerun required). Passing
+`--egress-mode canonical --execute` without `--canonical-preflight` or
+`policySource` stops before any command or write.
 
 The Azure managed identity, its federated identity credential, and the Broker
 database principal and permissions must already exist. The helper does not
