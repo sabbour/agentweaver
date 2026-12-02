@@ -6524,8 +6524,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         string rootSessionId)
     {
         const string outcomeGateRequestId = "outcome-gate-1";
-        var port = BrowserIntegrationReverseProxy.GetAvailablePort();
-        var brokerAuthority = $"https://broker.test:{port}";
+        var reverseProxy = await BrowserIntegrationReverseProxy.StartAsync(0);
+        var brokerAuthority = reverseProxy.BrokerAuthority;
         var brokerIssuer = new Uri(IdentityBrokerWebApplicationFactory.Issuer).AbsoluteUri;
         var identityProviderAuthority = FakeIdentityProvider.Authority;
         var browserRedirectUri = $"{brokerAuthority}/auth/callback";
@@ -6533,36 +6533,44 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             " ",
             IdentityBrokerWebApplicationFactory.TestClientScopes.Append("projects.orchestrator"));
 
-        await using var gateway = GatewayProductionResourceServer.Start(
-            signingKey,
-            (request, cancellationToken) =>
-                ForwardOwnerRequestAsync(request, projects.Client, cancellationToken),
-            (request, cancellationToken) =>
-                ForwardOwnerRequestAsync(request, events, cancellationToken),
-            orchestratorOwner: (request, cancellationToken) =>
-                ForwardOwnerRequestAsync(request, orchestrator, cancellationToken),
-            identityAudience: "https://api.test");
-
-        var webClient = await StartWebClientAsync(brokerAuthority, browserRedirectUri, scopes);
+        GatewayProductionResourceServer? gateway = null;
+        WebClientProcess? webClient = null;
+        HttpClient? brokerProxy = null;
+        HttpClient? fakeIdpProxy = null;
+        HttpClient? viteProxy = null;
+        WebApplicationFactory<WebHost::Program>? webCallbackFactory = null;
+        HttpClient? webCallback = null;
+        var redirectAdded = false;
         try
         {
+            gateway = GatewayProductionResourceServer.Start(
+                signingKey,
+                (request, cancellationToken) =>
+                    ForwardOwnerRequestAsync(request, projects.Client, cancellationToken),
+                (request, cancellationToken) =>
+                    ForwardOwnerRequestAsync(request, events, cancellationToken),
+                orchestratorOwner: (request, cancellationToken) =>
+                    ForwardOwnerRequestAsync(request, orchestrator, cancellationToken),
+                identityAudience: "https://api.test");
+            webClient = await StartWebClientAsync(brokerAuthority, browserRedirectUri, scopes);
             _fakeIdp.Subject = "coordination-runner";
             _fakeIdp.TenantIds = [TenantId];
             await AddBrowserRedirectUriAsync(browserRedirectUri);
+            redirectAdded = true;
 
-            using var brokerProxy = new HttpClient(_brokerFactory.Server.CreateHandler())
+            brokerProxy = new HttpClient(_brokerFactory.Server.CreateHandler())
             {
                 BaseAddress = new Uri(brokerAuthority)
             };
-            using var fakeIdpProxy = new HttpClient(_fakeIdp.Server.CreateHandler())
+            fakeIdpProxy = new HttpClient(_fakeIdp.Server.CreateHandler())
             {
                 BaseAddress = new Uri(identityProviderAuthority)
             };
-            using var viteProxy = new HttpClient
+            viteProxy = new HttpClient
             {
                 BaseAddress = webClient.BaseAddress
             };
-            using var webCallbackFactory = new WebApplicationFactory<WebHost::Program>()
+            webCallbackFactory = new WebApplicationFactory<WebHost::Program>()
                 .WithWebHostBuilder(builder =>
                 {
                     builder.UseWebRoot(Path.Combine(FindRepositoryRoot(), "apps", "web", "dist"));
@@ -6574,18 +6582,17 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                             ["VITE_OAUTH_REDIRECT_URI"] = browserRedirectUri,
                         }));
                 });
-            using var webCallback = webCallbackFactory.CreateClient(
+            webCallback = webCallbackFactory.CreateClient(
                 new WebApplicationFactoryClientOptions
                 {
-                    BaseAddress = new Uri($"https://web.broker.test:{port}")
+                    BaseAddress = new Uri(reverseProxy.WebAuthority)
                 });
-            await using var reverseProxy = await BrowserIntegrationReverseProxy.StartAsync(
-                port,
+            reverseProxy.PublishRouting(
                 brokerProxy,
                 gateway.Client,
                 viteProxy,
+                fakeIdpProxy,
                 webCallback);
-            reverseProxy.UseIdentityProvider(fakeIdpProxy);
 
             using var browser = await Playwright.CreateAsync();
             await using var chromium = await browser.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
@@ -6712,8 +6719,36 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         }
         finally
         {
-            await RemoveBrowserRedirectUriAsync(browserRedirectUri);
-            await StopWebClientAsync(webClient);
+            try
+            {
+                await reverseProxy.DisposeAsync();
+            }
+            finally
+            {
+                try
+                {
+                    webCallback?.Dispose();
+                    webCallbackFactory?.Dispose();
+                    viteProxy?.Dispose();
+                    fakeIdpProxy?.Dispose();
+                    brokerProxy?.Dispose();
+                    try
+                    {
+                        if (redirectAdded)
+                            await RemoveBrowserRedirectUriAsync(browserRedirectUri);
+                    }
+                    finally
+                    {
+                        if (gateway is not null)
+                            await gateway.DisposeAsync();
+                    }
+                }
+                finally
+                {
+                    if (webClient is not null)
+                        await StopWebClientAsync(webClient);
+                }
+            }
         }
     }
 
