@@ -31,7 +31,8 @@ export const DEPLOY_FROM_COMMIT_USAGE =
   'Usage: npm run azure:deploy-from-commit -- <full-lowercase-40-character-commit-sha> ' +
   '[--registry <registry>] [--resource-group <name>] [--projects-config-only] [--model-bindings <file.json>] ' +
   '[--remove-model-binding <reference>]... [--provider-host-request <file.json>] ' +
-  '[--provider-rate-card <file.json>] [--agenthost-egress-audit <mode>] ' +
+  '[--provider-rate-card <file.json>] [--egress-mode <legacy|canonical>] ' +
+  '[--canonical-preflight <file.json>] [--agenthost-egress-audit <mode>] ' +
   '[--log-analytics-workspace-id <customer-id>] --execute\n' +
   'Audit mode: off, allowed, or denied. Default: allowed (off for --projects-config-only).';
 
@@ -54,6 +55,9 @@ export function parseDeployFromCommitArgs(argv) {
   let logAnalyticsWorkspaceId;
   let hasAgentHostEgressAudit = false;
   let projectsConfigOnly = false;
+  let egressMode = 'legacy';
+  let hasEgressMode = false;
+  let canonicalPreflight;
   const removeModelBindings = [];
   for (let index = 1; index < argv.length; index += 1) {
     if (argv[index] === '--execute') {
@@ -93,6 +97,17 @@ export function parseDeployFromCommitArgs(argv) {
           removeModelBindings.includes(reference)) fail(DEPLOY_FROM_COMMIT_USAGE);
       removeModelBindings.push(reference);
       index += 1;
+    } else if (argv[index] === '--egress-mode') {
+      if (hasEgressMode) fail('--egress-mode may be specified only once.');
+      hasEgressMode = true;
+      egressMode = argv[++index];
+      if (!['legacy', 'canonical'].includes(egressMode)) {
+        fail('--egress-mode must be legacy or canonical.');
+      }
+    } else if (argv[index] === '--canonical-preflight') {
+      if (canonicalPreflight !== undefined || argv[index + 1] === undefined ||
+          argv[index + 1].startsWith('--')) fail(DEPLOY_FROM_COMMIT_USAGE);
+      canonicalPreflight = path.resolve(argv[++index]);
     } else if (argv[index] === '--agenthost-egress-audit') {
       if (hasAgentHostEgressAudit) fail('AgentHost egress audit can be specified only once.');
       const mode = argv[index + 1];
@@ -112,6 +127,18 @@ export function parseDeployFromCommitArgs(argv) {
     } else fail(DEPLOY_FROM_COMMIT_USAGE);
   }
   if (!execute) fail(DEPLOY_FROM_COMMIT_USAGE);
+  if (egressMode === 'canonical' && projectsConfigOnly) {
+    fail('--projects-config-only cannot be used with --egress-mode canonical.');
+  }
+  if (egressMode === 'canonical' && removeModelBindings.length) {
+    fail('--remove-model-binding cannot be used with --egress-mode canonical.');
+  }
+  if (canonicalPreflight !== undefined && egressMode !== 'canonical') {
+    fail('--canonical-preflight requires --egress-mode canonical.');
+  }
+  if (egressMode === 'canonical' && canonicalPreflight === undefined) {
+    fail('--canonical-preflight is required when --egress-mode canonical is used.');
+  }
   return {
     sourceSha: argv[0],
     ...(registry === DEFAULT_REGISTRY ? {} : { registry }),
@@ -122,6 +149,7 @@ export function parseDeployFromCommitArgs(argv) {
     ...(agentHostEgressAudit === undefined ? {} : { agentHostEgressAudit }),
     ...(logAnalyticsWorkspaceId === undefined ? {} : { logAnalyticsWorkspaceId }),
     ...(projectsConfigOnly ? { projectsConfigOnly: true } : {}),
+    ...(egressMode === 'canonical' ? { egressMode: 'canonical', canonicalPreflight } : {}),
     ...(resourceGroup === undefined || resourceGroup === 'agentweaver' ? {} : { resourceGroup }),
   };
 }
@@ -364,9 +392,22 @@ async function verifyLiveExactPairA(
 export async function deployFromCommit({
   sourceSha, registry = DEFAULT_REGISTRY, modelBindings, removeModelBindings, providerHostRequest,
   providerRateCard, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
-  logAnalyticsWorkspaceId,
+  logAnalyticsWorkspaceId, egressMode = 'legacy', canonicalPreflight,
 }, overrides = {}) {
   if (!SHA.test(sourceSha ?? '')) fail('source SHA must be a lowercase full 40-character commit SHA.');
+  if (!['legacy', 'canonical'].includes(egressMode)) fail('--egress-mode must be legacy or canonical.');
+  if (egressMode === 'canonical' && projectsConfigOnly) {
+    fail('--projects-config-only cannot be used with --egress-mode canonical.');
+  }
+  if (egressMode === 'canonical' && removeModelBindings?.length) {
+    fail('--remove-model-binding cannot be used with --egress-mode canonical.');
+  }
+  if (canonicalPreflight !== undefined && egressMode !== 'canonical') {
+    fail('--canonical-preflight requires --egress-mode canonical.');
+  }
+  if (egressMode === 'canonical' && !canonicalPreflight) {
+    fail('--canonical-preflight is required when --egress-mode canonical is used.');
+  }
   const auditMode = agentHostEgressAudit ?? (projectsConfigOnly ? 'off' : 'allowed');
   try {
     parseRegistryTarget(registry);
@@ -442,36 +483,39 @@ export async function deployFromCommit({
   let result;
   let failure;
   try {
-    acquireMaintenanceLease(exec, context, root, maintenanceRunId, overrides.now);
-    maintenanceLeaseHeld = true;
-
-    const stateRes = exec('kubectl', [
-      'get', 'configmap', MAINTENANCE_STATE_NAME, '--namespace', NAMESPACE, '--context', context,
-      '--ignore-not-found=true', '--output=json',
-    ], { cwd: root, check: false });
-    if (stateRes.status !== 0) {
-      fail(`could not read ${MAINTENANCE_STATE_NAME}: ${stateRes.stderr || stateRes.stdout || 'kubectl error'}`);
-    }
-    const stateData = stateRes.stdout?.trim()
-      ? (JSON.parse(stateRes.stdout).data ?? {})
-      : {};
-    const consumeGuardPending = stateData['projectsConfig.consumeGuardPending'] === 'true';
-    const consumeGuardRequired = stateData['projectsConfig.consumeGuardRequired'] === 'true';
+    let consumeGuardNeeded = false;
     const commitSupportsConsumeGuard = sourceSupportsConsumeGuard(exec, root, sourceSha, sourceTree);
-    let consumeGuardNeeded = consumeGuardPending || consumeGuardRequired;
-    if (!consumeGuardNeeded && !commitSupportsConsumeGuard) {
-      const exactPairA = typeof overrides.verifyExactPairA === 'function'
-        ? Boolean(await overrides.verifyExactPairA({ exec, context, root, sourceSha }))
-        : await verifyLiveExactPairA(
-          exec, context, root, registry, targetResourceGroup,
-          verifyImage, fetchImpl, overrides.registryOptions, maintenanceRunId,
-          () => { retainOuterLease = true; },
-        );
-      if (!exactPairA) {
-        fail(`source ${sourceSha} lacks AddNativeAcsProjectPolicyBaselineConsumeGuard and exact Pair A could not be verified.`);
+    if (egressMode !== 'canonical') {
+      acquireMaintenanceLease(exec, context, root, maintenanceRunId, overrides.now);
+      maintenanceLeaseHeld = true;
+
+      const stateRes = exec('kubectl', [
+        'get', 'configmap', MAINTENANCE_STATE_NAME, '--namespace', NAMESPACE, '--context', context,
+        '--ignore-not-found=true', '--output=json',
+      ], { cwd: root, check: false });
+      if (stateRes.status !== 0) {
+        fail(`could not read ${MAINTENANCE_STATE_NAME}: ${stateRes.stderr || stateRes.stdout || 'kubectl error'}`);
       }
-    } else if (consumeGuardNeeded && !commitSupportsConsumeGuard) {
-      fail(`source ${sourceSha} lacks AddNativeAcsProjectPolicyBaselineConsumeGuard required by ${MAINTENANCE_STATE_NAME}.`);
+      const stateData = stateRes.stdout?.trim()
+        ? (JSON.parse(stateRes.stdout).data ?? {})
+        : {};
+      const consumeGuardPending = stateData['projectsConfig.consumeGuardPending'] === 'true';
+      const consumeGuardRequired = stateData['projectsConfig.consumeGuardRequired'] === 'true';
+      consumeGuardNeeded = consumeGuardPending || consumeGuardRequired;
+      if (!consumeGuardNeeded && !commitSupportsConsumeGuard) {
+        const exactPairA = typeof overrides.verifyExactPairA === 'function'
+          ? Boolean(await overrides.verifyExactPairA({ exec, context, root, sourceSha }))
+          : await verifyLiveExactPairA(
+            exec, context, root, registry, targetResourceGroup,
+            verifyImage, fetchImpl, overrides.registryOptions, maintenanceRunId,
+            () => { retainOuterLease = true; },
+          );
+        if (!exactPairA) {
+          fail(`source ${sourceSha} lacks AddNativeAcsProjectPolicyBaselineConsumeGuard and exact Pair A could not be verified.`);
+        }
+      } else if (consumeGuardNeeded && !commitSupportsConsumeGuard) {
+        fail(`source ${sourceSha} lacks AddNativeAcsProjectPolicyBaselineConsumeGuard required by ${MAINTENANCE_STATE_NAME}.`);
+      }
     }
     if (!overrides.deployModule && (consumeGuardNeeded || commitSupportsConsumeGuard)) {
       const deployerSource = exec('git', ['show', `${sourceSha}:scripts/release/deploy-kustomize.mjs`],
@@ -548,6 +592,10 @@ export async function deployFromCommit({
         deployModule?.DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD !== true) {
       fail(`source ${sourceSha} predates Projects & Config consume-guard deployment support; select a newer source commit.`);
     }
+    if (egressMode === 'canonical' &&
+        deployModule?.DEPLOY_KUSTOMIZE_CANONICAL_EGRESS_EXECUTE_OPTION !== true) {
+      fail(`source ${sourceSha} predates canonical egress fresh-install execution support; select a newer source commit.`);
+    }
     const deployKustomize = overrides.deployKustomize ?? deployModule.deployKustomize;
     const supportsContextOverride = deployModule?.DEPLOY_KUSTOMIZE_CONTEXT_OPTION === true;
     usedHistoricalDeployer = !supportsContextOverride;
@@ -576,12 +624,13 @@ export async function deployFromCommit({
         { imageManifest, registry, ...modelOptions, ...hostRequestOptions, ...rateCardOptions,
           agentHostEgressAudit: auditMode,
           ...(auditMode === 'off' ? {} : { logAnalyticsWorkspaceId }),
+          ...(egressMode === 'canonical' ? { egressMode: 'canonical', canonicalPreflight: path.resolve(canonicalPreflight), execute: true } : {}),
           ...(resourceGroup === undefined ? {} : { resourceGroup }) },
         {
           root: worktreePath,
           context,
           registryOptions: overrides.registryOptions,
-          heldMaintenanceRunId: maintenanceRunId,
+          ...(maintenanceLeaseHeld ? { heldMaintenanceRunId: maintenanceRunId } : {}),
           onRetainLease: () => { retainOuterLease = true; },
           ...(overrides.deleteMaintenanceLease ? { deleteMaintenanceLease: overrides.deleteMaintenanceLease } : {}),
         });

@@ -143,8 +143,8 @@ Model options:
   --remove-model-binding <reference>   Remove this live BYOK model binding. You can repeat it.
   --provider-host-request <file.json>  Enable the private provider host-request channel with these pins.
   --provider-rate-card <file.json>     Enable the private Projects-to-Events rate-card channel.
-  --egress-mode <mode>                 legacy (default) or canonical (plan-only render of rendered choices, no manifest or apply; --execute stops before writes).
-  --canonical-preflight <file.json>    Run read-only canonical preflight checks after final render using this approved input file.
+  --egress-mode <mode>                 legacy (default) or canonical (plan-only without --execute; guarded fresh install with --execute and --canonical-preflight).
+  --canonical-preflight <file.json>    Approved canonical input file. Required for canonical --execute; also runs read-only preflight in plan-only mode.
 
 Audit option:
   --agenthost-egress-audit <mode>      off, allowed, or denied. Default allowed.
@@ -171,6 +171,7 @@ export const DEPLOY_KUSTOMIZE_CONTEXT_OPTION = true;
 export const DEPLOY_KUSTOMIZE_AUDIT_OPTION = true;
 export const DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD = true;
 export const DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION = true;
+export const DEPLOY_KUSTOMIZE_CANONICAL_EGRESS_EXECUTE_OPTION = true;
 const GUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 function fail(message) {
@@ -289,6 +290,9 @@ export function parseDeployKustomizeArgs(argv) {
   if (canonicalPreflight !== undefined && egressMode !== 'canonical') {
     fail('--canonical-preflight requires --egress-mode canonical.');
   }
+  if (egressMode === 'canonical' && execute && canonicalPreflight === undefined) {
+    fail('--canonical-preflight is required when --egress-mode canonical is used with --execute.');
+  }
   const options = {
     ...(registry === DEFAULT_REGISTRY ? {} : { registry }),
     ...(modelBindings === undefined ? {} : { modelBindings }),
@@ -367,8 +371,29 @@ function verifyAuthorization(exec, context, root, migrationsRequired) {
     }
 }
 
-function verifyEnvironmentRuntimeAuthorization(exec, context, root) {
-  for (const { verb, resource, resourceName, subresource, cluster } of ENVIRONMENT_RBAC_REQUIREMENTS) {
+const CANONICAL_ENVIRONMENT_RBAC_ROLE = 'environment-canonical-egress-reader';
+const CANONICAL_ENVIRONMENT_RBAC_REQUIREMENTS = [
+  ...rbacEntries('networking.k8s.io', 'networkpolicies', ['list']),
+  ...rbacEntries('cilium.io', 'ciliumnetworkpolicies', ['list']),
+  ...rbacEntries('cilium.io', 'ciliumclusterwidenetworkpolicies', ['list'], { cluster: true }),
+];
+const CANONICAL_INSTALLER_RBAC_PERMISSIONS = [
+  ['create', 'roles.rbac.authorization.k8s.io', false],
+  ['get', 'roles.rbac.authorization.k8s.io', false],
+  ['patch', 'roles.rbac.authorization.k8s.io', false],
+  ['create', 'rolebindings.rbac.authorization.k8s.io', false],
+  ['get', 'rolebindings.rbac.authorization.k8s.io', false],
+  ['patch', 'rolebindings.rbac.authorization.k8s.io', false],
+  ['create', 'clusterroles.rbac.authorization.k8s.io', true],
+  ['get', 'clusterroles.rbac.authorization.k8s.io', true],
+  ['patch', 'clusterroles.rbac.authorization.k8s.io', true],
+  ['create', 'clusterrolebindings.rbac.authorization.k8s.io', true],
+  ['get', 'clusterrolebindings.rbac.authorization.k8s.io', true],
+  ['patch', 'clusterrolebindings.rbac.authorization.k8s.io', true],
+];
+
+function checkEnvironmentRbacRequirements(exec, context, root, requirements) {
+  for (const { verb, resource, resourceName, subresource, cluster } of requirements) {
     const target = resourceName ? `${resource}/${resourceName}` : resource;
     const args = ['auth', 'can-i', verb, target];
     if (subresource) args.push(`--subresource=${subresource}`);
@@ -393,6 +418,74 @@ function verifyEnvironmentRuntimeAuthorization(exec, context, root) {
         `then retry deployment.`);
     }
   }
+}
+
+function verifyEnvironmentRuntimeAuthorization(exec, context, root, { canonical = false } = {}) {
+  checkEnvironmentRbacRequirements(exec, context, root, ENVIRONMENT_RBAC_REQUIREMENTS);
+  if (!canonical) return;
+  for (const [verb, resource, cluster] of CANONICAL_INSTALLER_RBAC_PERMISSIONS) {
+    const args = ['auth', 'can-i', verb, resource, '--context', context];
+    if (!cluster) args.push('--namespace', NAMESPACE);
+    const result = exec('kubectl', args, { check: false, cwd: root });
+    if (result.status !== 0 || result.stdout.trim().toLowerCase() !== 'yes') {
+      fail(`The selected identity cannot ${verb} ${resource}` +
+        `${cluster ? ' at cluster scope' : ` in namespace ${NAMESPACE}`}; ` +
+        'this permission is required to install canonical Environment read-only RBAC grants.');
+    }
+  }
+}
+
+function applyAndVerifyCanonicalEnvironmentRbac(exec, context, root, log) {
+  const rbacList = {
+    apiVersion: 'v1',
+    kind: 'List',
+    items: [
+      {
+        apiVersion: 'rbac.authorization.k8s.io/v1',
+        kind: 'Role',
+        metadata: { name: CANONICAL_ENVIRONMENT_RBAC_ROLE, namespace: NAMESPACE },
+        rules: [
+          { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ['list'] },
+          { apiGroups: ['cilium.io'], resources: ['ciliumnetworkpolicies'], verbs: ['list'] },
+        ],
+      },
+      {
+        apiVersion: 'rbac.authorization.k8s.io/v1',
+        kind: 'RoleBinding',
+        metadata: { name: CANONICAL_ENVIRONMENT_RBAC_ROLE, namespace: NAMESPACE },
+        subjects: [{ kind: 'ServiceAccount', name: 'environment', namespace: NAMESPACE }],
+        roleRef: {
+          apiGroup: 'rbac.authorization.k8s.io',
+          kind: 'Role',
+          name: CANONICAL_ENVIRONMENT_RBAC_ROLE,
+        },
+      },
+      {
+        apiVersion: 'rbac.authorization.k8s.io/v1',
+        kind: 'ClusterRole',
+        metadata: { name: CANONICAL_ENVIRONMENT_RBAC_ROLE },
+        rules: [
+          { apiGroups: ['cilium.io'], resources: ['ciliumclusterwidenetworkpolicies'], verbs: ['list'] },
+        ],
+      },
+      {
+        apiVersion: 'rbac.authorization.k8s.io/v1',
+        kind: 'ClusterRoleBinding',
+        metadata: { name: CANONICAL_ENVIRONMENT_RBAC_ROLE },
+        subjects: [{ kind: 'ServiceAccount', name: 'environment', namespace: NAMESPACE }],
+        roleRef: {
+          apiGroup: 'rbac.authorization.k8s.io',
+          kind: 'ClusterRole',
+          name: CANONICAL_ENVIRONMENT_RBAC_ROLE,
+        },
+      },
+    ],
+  };
+  must(exec, 'kubectl', ['apply', '--filename', '-', '--context', context], {
+    cwd: root, input: stringify(rbacList),
+  }, 'Could not apply canonical Environment read-only RBAC grants');
+  checkEnvironmentRbacRequirements(exec, context, root, CANONICAL_ENVIRONMENT_RBAC_REQUIREMENTS);
+  log(`Applied and verified canonical read-only list RBAC (${CANONICAL_ENVIRONMENT_RBAC_ROLE}) for ${ENVIRONMENT_SERVICE_ACCOUNT}.`);
 }
 
 const WORKSPACE_MOUNT_OPTIONS = [
@@ -1803,6 +1896,12 @@ const COPILOT_MODEL_HOSTS = [
 const DNS_NAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 const DEPLOY_TIME_MODEL_HOST_PREFIX = 'Environment__NetworkPolicy__Cilium__DeployTimeModelHosts__';
+const CANONICAL_PLATFORM_EGRESS_MODE_KEY = 'Environment__PlatformEgress__Mode';
+const CANONICAL_PLATFORM_EGRESS_SOURCE_ENABLED_KEY = 'Environment__PlatformEgress__Source__Enabled';
+const CANONICAL_PLATFORM_EGRESS_PIN_POLICY_ID_KEY = 'Environment__PlatformEgress__Pin__PolicyId';
+const CANONICAL_PLATFORM_EGRESS_PIN_REVISION_KEY = 'Environment__PlatformEgress__Pin__Revision';
+const CANONICAL_PLATFORM_EGRESS_PIN_SHA_KEY = 'Environment__PlatformEgress__Pin__ContentSha256';
+const CANONICAL_INSTALL_PIN_ANNOTATION = 'agentweaver.io/canonical-install-pin';
 
 /**
  * Extracts, validates, deduplicates, and sorts the HTTPS model hosts from the rendered
@@ -1878,7 +1977,7 @@ export function stampAgentHostModelEgress(resources) {
  * returned resource list, excludes `agentweaver.dev/buildtest-role` Pods from
  * `NetworkPolicy/allow-dns-egress`, and preserves the DNS-only `agenthost-platform-egress` seed.
  */
-export function applyCanonicalEgressPlan(resources) {
+export function applyCanonicalEgressPlan(resources, approvedPreflight) {
   const modelHosts = extractAgentHostModelHosts(resources);
   const environmentConfigs = resources.filter(resource =>
     resource.kind === 'ConfigMap' && resource.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
@@ -1908,6 +2007,13 @@ export function applyCanonicalEgressPlan(resources) {
   modelHosts.forEach((host, index) => {
     envData[`${DEPLOY_TIME_MODEL_HOST_PREFIX}${index}`] = host;
   });
+  envData[CANONICAL_PLATFORM_EGRESS_MODE_KEY] = 'canonical';
+  if (approvedPreflight?.policyPin) {
+    envData[CANONICAL_PLATFORM_EGRESS_SOURCE_ENABLED_KEY] = 'true';
+    envData[CANONICAL_PLATFORM_EGRESS_PIN_POLICY_ID_KEY] = approvedPreflight.policyPin.policyId;
+    envData[CANONICAL_PLATFORM_EGRESS_PIN_REVISION_KEY] = String(approvedPreflight.policyPin.revision);
+    envData[CANONICAL_PLATFORM_EGRESS_PIN_SHA_KEY] = approvedPreflight.policyPin.contentSha256;
+  }
   const filteredResources = resources.filter(resource =>
     !(resource.kind === 'CiliumNetworkPolicy' && resource.metadata?.name === AGENTHOST_MODEL_EGRESS_POLICY));
   return {
@@ -1987,10 +2093,20 @@ function validateHttpsUrl(value, label, originOnly) {
   return originOnly ? parsed.origin : value.replace(/\/+$/, '');
 }
 
-export function parseApprovedCanonicalPreflightInput(source, expectedResourceGroup = 'agentweaver') {
+export function parseApprovedCanonicalPreflightInput(
+  source,
+  expectedResourceGroup = 'agentweaver',
+  { requireSourceEpoch = true } = {},
+) {
   const input = parseStrictJson(source, 'approved canonical preflight input');
-  assertExactKeys(input, ['schemaVersion', 'target', 'kubernetes', 'gateway', 'policyPin', 'freshness'],
-    'approved canonical preflight input');
+  const allowedTopKeys = ['schemaVersion', 'target', 'kubernetes', 'gateway', 'policyPin', 'freshness', 'policySource'];
+  const requiredTopKeys = ['schemaVersion', 'target', 'kubernetes', 'gateway', 'policyPin', 'freshness'];
+  if (!isPlainObject(input) ||
+      Object.keys(input).some(key => !allowedTopKeys.includes(key)) ||
+      requiredTopKeys.some(key => !Object.hasOwn(input, key))) {
+    fail('approved canonical preflight input must be a JSON object with keys: ' +
+      `${requiredTopKeys.join(', ')} (optional: policySource).`);
+  }
   if (input.schemaVersion !== 1) {
     fail('approved canonical preflight input schemaVersion must be 1.');
   }
@@ -2035,8 +2151,15 @@ export function parseApprovedCanonicalPreflightInput(source, expectedResourceGro
     fail('gateway.tenantId must be a valid tenant GUID.');
   }
 
-  assertExactKeys(input.policyPin, ['policyId', 'revision', 'contentSha256', 'sourceEpoch'],
-    'approved canonical preflight policyPin');
+  const allowedPinKeys = ['policyId', 'revision', 'contentSha256', 'sourceEpoch'];
+  const requiredPinKeys = requireSourceEpoch
+    ? allowedPinKeys
+    : ['policyId', 'revision', 'contentSha256'];
+  if (!isPlainObject(input.policyPin) ||
+      Object.keys(input.policyPin).some(key => !allowedPinKeys.includes(key)) ||
+      requiredPinKeys.some(key => !Object.hasOwn(input.policyPin, key))) {
+    fail(`approved canonical preflight policyPin must be a JSON object with keys: ${requiredPinKeys.join(', ')}.`);
+  }
   if (typeof input.policyPin.policyId !== 'string' || !input.policyPin.policyId.trim() ||
       input.policyPin.policyId.length > 128) {
     fail('policyPin.policyId must be a non-empty policy identifier.');
@@ -2047,7 +2170,8 @@ export function parseApprovedCanonicalPreflightInput(source, expectedResourceGro
   if (typeof input.policyPin.contentSha256 !== 'string' || !HEX_64.test(input.policyPin.contentSha256)) {
     fail('policyPin.contentSha256 must be a 64-character lowercase SHA-256 hex string.');
   }
-  if (!Number.isSafeInteger(input.policyPin.sourceEpoch) || input.policyPin.sourceEpoch < 0) {
+  if (input.policyPin.sourceEpoch !== undefined &&
+      (!Number.isSafeInteger(input.policyPin.sourceEpoch) || input.policyPin.sourceEpoch < 0)) {
     fail('policyPin.sourceEpoch must be a safe non-negative integer.');
   }
 
@@ -2058,6 +2182,44 @@ export function parseApprovedCanonicalPreflightInput(source, expectedResourceGro
   }
   if (typeof input.freshness.planSha256 !== 'string' || !HEX_64.test(input.freshness.planSha256)) {
     fail('freshness.planSha256 must be a 64-character lowercase SHA-256 hex string.');
+  }
+
+  let policySource;
+  if (input.policySource !== undefined) {
+    assertExactKeys(input.policySource, [
+      'environmentClientSecretName',
+      'environmentClientCertificateSha256',
+      'projectsCertificateSha256',
+      'backendCaSha256',
+      'pinRetireAtUtc',
+    ], 'approved canonical preflight policySource');
+    const secretName = input.policySource.environmentClientSecretName;
+    if (typeof secretName !== 'string' || !DEPLOYMENT_NAME.test(secretName) ||
+        secretName === 'environment-tls') {
+      fail('policySource.environmentClientSecretName must be a dedicated Kubernetes TLS Secret name.');
+    }
+    const envCertSha = input.policySource.environmentClientCertificateSha256;
+    const projectsCertSha = input.policySource.projectsCertificateSha256;
+    const backendCaSha = input.policySource.backendCaSha256;
+    if (typeof envCertSha !== 'string' || !HEX_64.test(envCertSha) ||
+        typeof projectsCertSha !== 'string' || !HEX_64.test(projectsCertSha) ||
+        typeof backendCaSha !== 'string' || !HEX_64.test(backendCaSha)) {
+      fail('policySource certificate and CA SHA-256 digests must be 64-character lowercase hex strings.');
+    }
+    if (envCertSha === projectsCertSha) {
+      fail('policySource.environmentClientCertificateSha256 and projectsCertificateSha256 must be distinct.');
+    }
+    const retireAt = input.policySource.pinRetireAtUtc;
+    if (typeof retireAt !== 'string' || !retireAt.endsWith('Z') || !Number.isFinite(Date.parse(retireAt))) {
+      fail('policySource.pinRetireAtUtc must be a UTC ISO-8601 timestamp ending in Z.');
+    }
+    policySource = {
+      environmentClientSecretName: secretName,
+      environmentClientCertificateSha256: envCertSha,
+      projectsCertificateSha256: projectsCertSha,
+      backendCaSha256: backendCaSha,
+      pinRetireAtUtc: retireAt,
+    };
   }
 
   return {
@@ -2078,12 +2240,13 @@ export function parseApprovedCanonicalPreflightInput(source, expectedResourceGro
       policyId: input.policyPin.policyId,
       revision: input.policyPin.revision,
       contentSha256: input.policyPin.contentSha256,
-      sourceEpoch: input.policyPin.sourceEpoch,
+      ...(input.policyPin.sourceEpoch !== undefined ? { sourceEpoch: input.policyPin.sourceEpoch } : {}),
     },
     freshness: {
       sourceSha: input.freshness.sourceSha,
       planSha256: input.freshness.planSha256,
     },
+    ...(policySource ? { policySource } : {}),
   };
 }
 
@@ -2471,6 +2634,346 @@ async function runCanonicalPreflight(exec, context, root, resourceGroup, approve
   };
 }
 
+export function buildCanonicalInstallPinData(approvedPreflight, modelHosts, digests) {
+  const sortedModelHosts = [...modelHosts].sort();
+  const sortedImages = Object.fromEntries(
+    [...digests.entries()].sort(([a], [b]) => a.localeCompare(b)),
+  );
+  const modelHostsSha256 = createHash('sha256')
+    .update(JSON.stringify(sortedModelHosts), 'utf8')
+    .digest('hex');
+  const pinIdentity = {
+    policyId: approvedPreflight.policyPin.policyId,
+    revision: approvedPreflight.policyPin.revision,
+    contentSha256: approvedPreflight.policyPin.contentSha256,
+  };
+  const operationDigest = createHash('sha256')
+    .update(JSON.stringify({
+      schemaVersion: 1,
+      target: approvedPreflight.target,
+      kubernetes: approvedPreflight.kubernetes,
+      gateway: approvedPreflight.gateway,
+      policyPin: pinIdentity,
+      freshness: approvedPreflight.freshness,
+      policySource: approvedPreflight.policySource ?? null,
+      modelHosts: sortedModelHosts,
+      images: sortedImages,
+    }), 'utf8')
+    .digest('hex');
+  return {
+    schemaVersion: '1',
+    target: approvedPreflight.target,
+    kubernetesApiServer: approvedPreflight.kubernetes.apiServer,
+    kubernetesCaSha256: approvedPreflight.kubernetes.caSha256,
+    policyId: approvedPreflight.policyPin.policyId,
+    policyRevision: String(approvedPreflight.policyPin.revision),
+    policyContentSha256: approvedPreflight.policyPin.contentSha256,
+    sourceSha: approvedPreflight.freshness.sourceSha,
+    planSha256: approvedPreflight.freshness.planSha256,
+    modelHostsSha256,
+    operationDigest,
+  };
+}
+
+function kubectlWithPinnedTrust(exec, context, root, resourceGroup, approvedKube, args, options = {}) {
+  const env = kubectlChildEnv();
+  const { server, hostname, caPem, caSha256 } = readVerifiedKubernetesClusterTrust(
+    exec, context, root, resourceGroup, approvedKube, env);
+  const caDir = mkdtempSync(path.join(tmpdir(), 'agentweaver-kube-ca-'));
+  const caFile = path.join(caDir, 'ca.pem');
+  let res;
+  try {
+    writeFileSync(caFile, caPem, 'utf8');
+    res = exec('kubectl', [
+      ...args,
+      '--context', context,
+      '--server', server,
+      '--certificate-authority', caFile,
+      '--tls-server-name', hostname,
+      '--insecure-skip-tls-verify=false',
+      '--request-timeout=15s',
+    ], { check: false, cwd: root, env, ...options });
+  } finally {
+    rmSync(caDir, { recursive: true, force: true });
+  }
+  const postTrust = readVerifiedKubernetesClusterTrust(
+    exec, context, root, resourceGroup, approvedKube, env);
+  if (postTrust.server !== server || postTrust.caSha256 !== caSha256) {
+    fail('Kubernetes cluster trust drifted during the pinned Kubernetes operation.');
+  }
+  return res;
+}
+
+function readCanonicalNamespaceList(exec, context, root, resourceGroup, approvedKube) {
+  const listRes = kubectlWithPinnedTrust(
+    exec, context, root, resourceGroup, approvedKube,
+    ['get', '--raw', `/api/v1/namespaces?fieldSelector=${encodeURIComponent(`metadata.name=${NAMESPACE}`)}`],
+  );
+  if (listRes.status !== 0) {
+    fail(`Kubernetes namespace preflight failed: ${redact((listRes.stderr || listRes.stdout || `exit ${listRes.status}`).trim())}`);
+  }
+  const list = parseStrictJson(listRes.stdout, 'Kubernetes NamespaceList');
+  if (!isPlainObject(list) ||
+      list.apiVersion !== 'v1' ||
+      list.kind !== 'NamespaceList' ||
+      !Array.isArray(list.items) ||
+      !isPlainObject(list.metadata)) {
+    fail('Kubernetes returned an invalid or unexpected NamespaceList response.');
+  }
+  if ((typeof list.metadata.continue === 'string' && list.metadata.continue.length > 0) ||
+      (list.metadata.continue !== undefined && typeof list.metadata.continue !== 'string') ||
+      (list.metadata.remainingItemCount !== undefined && list.metadata.remainingItemCount !== 0)) {
+    fail('Kubernetes returned an incomplete NamespaceList page.');
+  }
+  return list;
+}
+
+function mountCoversFile(mounts, volumes, filePath, requireSecret = false) {
+  if (typeof filePath !== 'string' || !filePath.startsWith('/')) return false;
+  const normalized = path.posix.normalize(filePath);
+  for (const mount of mounts ?? []) {
+    const mountPath = typeof mount?.mountPath === 'string' ? path.posix.normalize(mount.mountPath) : '';
+    if (!mountPath || !mountPath.startsWith('/')) continue;
+    if (normalized !== mountPath && !normalized.startsWith(mountPath.endsWith('/') ? mountPath : `${mountPath}/`)) {
+      continue;
+    }
+    const volume = (volumes ?? []).find(v => v?.name === mount.name);
+    if (!volume) continue;
+    if (requireSecret && !volume.secret?.secretName) continue;
+    if (!requireSecret && !volume.secret?.secretName && !volume.configMap?.name) continue;
+    return true;
+  }
+  return false;
+}
+
+const POLICY_SOURCE_TLS_MOUNT = '/var/run/environment-policy-source-tls';
+
+export function applyCanonicalPolicySourceWiring(resources, policySource) {
+  if (!policySource) return;
+  const envDeployment = resources.find(r => r.kind === 'Deployment' && r.metadata?.name === 'environment');
+  const envPodSpec = envDeployment?.spec?.template?.spec;
+  const envContainer = envPodSpec?.containers?.find(c => c?.name === 'environment');
+  const envConfig = resources.find(r => r.kind === 'ConfigMap' && r.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
+  const projectsConfig = resources.find(r =>
+    r.kind === 'ConfigMap' && r.metadata?.name === PROJECTS_CONFIG_RUNTIME_CONFIG);
+  if (!envPodSpec || !envContainer || !envConfig?.data || !projectsConfig?.data) {
+    fail('Kustomize must render Deployment/environment and runtime ConfigMaps for canonical policySource wiring.');
+  }
+  if (!envPodSpec.volumes.some(v => v.name === 'policy-source-tls')) {
+    envPodSpec.volumes.push({
+      name: 'policy-source-tls',
+      secret: {
+        secretName: policySource.environmentClientSecretName,
+        optional: false,
+        defaultMode: 288,
+        items: [
+          { key: 'tls.crt', path: 'tls.crt' },
+          { key: 'tls.key', path: 'tls.key' },
+        ],
+      },
+    });
+  }
+  if (!envContainer.volumeMounts.some(m => m.name === 'policy-source-tls')) {
+    envContainer.volumeMounts.push({
+      name: 'policy-source-tls',
+      mountPath: POLICY_SOURCE_TLS_MOUNT,
+      readOnly: true,
+    });
+  }
+  Object.assign(envConfig.data, {
+    Environment__PlatformEgress__Source__Enabled: 'true',
+    Environment__PlatformEgress__Source__Tls__ClientCertificatePemPath: `${POLICY_SOURCE_TLS_MOUNT}/tls.crt`,
+    Environment__PlatformEgress__Source__Tls__ClientPrivateKeyPemPath: `${POLICY_SOURCE_TLS_MOUNT}/tls.key`,
+    Environment__PlatformEgress__Source__Tls__ClientCertificateSha256: policySource.environmentClientCertificateSha256,
+    Environment__PlatformEgress__Source__Tls__BackendCaSha256: policySource.backendCaSha256,
+    Environment__PlatformEgress__Source__Tls__ProjectsPins__0__Sha256: policySource.projectsCertificateSha256,
+    Environment__PlatformEgress__Source__Tls__ProjectsPins__0__RetireAtUtc: policySource.pinRetireAtUtc,
+  });
+  Object.assign(projectsConfig.data, {
+    ProjectsConfig__PolicySource__Enabled: 'true',
+    ProjectsConfig__PolicySource__BackendCaSha256: policySource.backendCaSha256,
+    ProjectsConfig__PolicySource__EnvironmentPins__0__Sha256: policySource.environmentClientCertificateSha256,
+    ProjectsConfig__PolicySource__EnvironmentPins__0__RetireAtUtc: policySource.pinRetireAtUtc,
+  });
+}
+
+export function verifyCanonicalRuntimeSourceConfig(resources, now = Date.now) {
+  const envConfig = resources.find(r => r.kind === 'ConfigMap' && r.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
+  const envData = envConfig?.data ?? {};
+  const envDeployment = resources.find(r => r.kind === 'Deployment' && r.metadata?.name === 'environment');
+  const envPodSpec = envDeployment?.spec?.template?.spec;
+  const envContainer = envPodSpec?.containers?.find(c => c?.name === 'environment');
+  const envValues = { ...envData };
+  for (const entry of envContainer?.env ?? []) {
+    if (typeof entry?.name === 'string' && typeof entry?.value === 'string') {
+      envValues[entry.name] = entry.value;
+    }
+  }
+  if (envValues[CANONICAL_PLATFORM_EGRESS_SOURCE_ENABLED_KEY] !== 'true') {
+    fail(`${CANONICAL_PLATFORM_EGRESS_SOURCE_ENABLED_KEY} must be "true" in canonical mode.`);
+  }
+  const tlsPrefix = 'Environment__PlatformEgress__Source__Tls__';
+  const clientCertPath = envValues[`${tlsPrefix}ClientCertificatePemPath`];
+  const clientKeyPath = envValues[`${tlsPrefix}ClientPrivateKeyPemPath`];
+  const clientCertSha = envValues[`${tlsPrefix}ClientCertificateSha256`];
+  const backendCaPath = envValues[`${tlsPrefix}BackendCaPemPath`] ?? '/var/run/service-backend-ca/ca.crt';
+  const backendCaSha = envValues[`${tlsPrefix}BackendCaSha256`];
+  const pin0Sha = envValues[`${tlsPrefix}ProjectsPins__0__Sha256`];
+  const pin0Retire = envValues[`${tlsPrefix}ProjectsPins__0__RetireAtUtc`];
+  if (!clientCertPath?.startsWith('/') || !clientKeyPath?.startsWith('/') ||
+      !HEX_64.test((clientCertSha ?? '').toLowerCase()) ||
+      !HEX_64.test((backendCaSha ?? '').toLowerCase()) ||
+      !HEX_64.test((pin0Sha ?? '').toLowerCase()) ||
+      typeof pin0Retire !== 'string' || !pin0Retire.endsWith('Z') ||
+      !Number.isFinite(Date.parse(pin0Retire)) || Date.parse(pin0Retire) <= now()) {
+    fail('Canonical mode requires a complete Environment:PlatformEgress:Source:Tls profile ' +
+      '(ClientCertificatePemPath, ClientPrivateKeyPemPath, ClientCertificateSha256, BackendCaSha256, ' +
+      'and active ProjectsPins__0) on ConfigMap/environment-runtime-config.');
+  }
+  if (!mountCoversFile(envContainer?.volumeMounts, envPodSpec?.volumes, clientCertPath, true) ||
+      !mountCoversFile(envContainer?.volumeMounts, envPodSpec?.volumes, clientKeyPath, true) ||
+      !mountCoversFile(envContainer?.volumeMounts, envPodSpec?.volumes, backendCaPath, false)) {
+    fail('Deployment/environment must mount the Secret-backed Environment:PlatformEgress:Source:Tls client ' +
+      'certificate, private key, and backend CA files.');
+  }
+  const projectsBase = envValues.ProjectsConfig__BaseAddress;
+  if (projectsBase !== 'https://projects-config.agentweaver.svc.cluster.local:8443/') {
+    fail('ConfigMap/environment-runtime-config must set ProjectsConfig__BaseAddress to ' +
+      'https://projects-config.agentweaver.svc.cluster.local:8443/.');
+  }
+  const projectsConfig = resources.find(r =>
+    r.kind === 'ConfigMap' && r.metadata?.name === PROJECTS_CONFIG_RUNTIME_CONFIG);
+  const projectsDeployment = resources.find(r =>
+    r.kind === 'Deployment' && r.metadata?.name === 'projects-config');
+  const projectsValues = { ...(projectsConfig?.data ?? {}) };
+  const projectsContainer = projectsDeployment?.spec?.template?.spec?.containers?.find(
+    c => c?.name === 'projects-config');
+  for (const entry of projectsContainer?.env ?? []) {
+    if (typeof entry?.name === 'string' && typeof entry?.value === 'string') {
+      projectsValues[entry.name] = entry.value;
+    }
+  }
+  if (projectsValues.ProjectsConfig__PolicySource__Enabled !== 'true') {
+    fail('ProjectsConfig__PolicySource__Enabled must be "true" when Environment:PlatformEgress:Source:Enabled is true.');
+  }
+  const envEgress = resources.find(r =>
+    r.kind === 'CiliumNetworkPolicy' && r.metadata?.name === 'environment-agenthost-egress');
+  const projectsNet = resources.find(r =>
+    r.kind === 'CiliumNetworkPolicy' && r.metadata?.name === 'projects-config-network');
+  const hasEnvToProjects = (envEgress?.spec?.egress ?? []).some(rule =>
+    (rule.toEndpoints ?? []).some(ep => ep.matchLabels?.['agentweaver.io/workload'] === 'projects-config') &&
+    (rule.toPorts ?? []).some(tp => (tp.ports ?? []).some(p => String(p.port) === '8443' && p.protocol === 'TCP')));
+  const hasProjectsFromEnv = (projectsNet?.spec?.ingress ?? []).some(rule =>
+    (rule.fromEndpoints ?? []).some(ep => ep.matchLabels?.['agentweaver.io/workload'] === 'environment') &&
+    (rule.toPorts ?? []).some(tp => (tp.ports ?? []).some(p => String(p.port) === '8443' && p.protocol === 'TCP')));
+  if (!hasEnvToProjects || !hasProjectsFromEnv) {
+    fail('CiliumNetworkPolicy rules must allow environment -> projects-config on TCP 8443 for canonical Policy source reads.');
+  }
+}
+
+export function verifyCanonicalGatewaySettings(resources, gateway) {
+  const gatewayConfig = resources.find(resource =>
+    resource.kind === 'ConfigMap' && resource.metadata?.name === 'gateway-runtime-config');
+  const renderedIssuer = gatewayConfig?.data?.Identity__Issuer;
+  if (renderedIssuer && new URL(gateway.brokerIssuer).origin !== new URL(renderedIssuer).origin) {
+    fail(`approved gateway.brokerIssuer (${gateway.brokerIssuer}) does not match ` +
+      `ConfigMap/gateway-runtime-config Identity__Issuer (${renderedIssuer}).`);
+  }
+  const renderedAudience = gatewayConfig?.data?.Identity__Audience;
+  if (renderedAudience &&
+      gateway.apiAudience.replace(/\/+$/, '') !== renderedAudience.replace(/\/+$/, '')) {
+    fail(`approved gateway.apiAudience (${gateway.apiAudience}) does not match ` +
+      `ConfigMap/gateway-runtime-config Identity__Audience (${renderedAudience}).`);
+  }
+  const envConfig = resources.find(resource =>
+    resource.kind === 'ConfigMap' && resource.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
+  const renderedTenant = envConfig?.data?.Environment__Database__WorkloadIdentity__TenantId;
+  if (renderedTenant && gateway.tenantId.toLowerCase() !== renderedTenant.toLowerCase()) {
+    fail(`approved gateway.tenantId (${gateway.tenantId}) does not match ` +
+      `ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} tenant (${renderedTenant}).`);
+  }
+}
+
+async function ensureCanonicalFreshInstallOrReplay(
+  exec, context, root, resourceGroup, approvedPreflight, resources, modelHosts, digests, log,
+) {
+  const expectedPin = buildCanonicalInstallPinData(approvedPreflight, modelHosts, digests);
+  const namespaceList = readCanonicalNamespaceList(
+    exec, context, root, resourceGroup, approvedPreflight.kubernetes);
+  if (namespaceList.items.length === 0) {
+    const runBootstrapCheckOnce = () => {
+      const list = readCanonicalNamespaceList(
+        exec, context, root, resourceGroup, approvedPreflight.kubernetes);
+      if (list.items.length > 0) {
+        fail(`Namespace/${NAMESPACE} already exists or is terminating; fresh install requires it to be absent.`);
+      }
+      const postgres = verifyCanonicalPostgresFreshness(
+        exec, root, resourceGroup, approvedPreflight.freshness);
+      return { itemsCount: 0, postgres };
+    };
+    const first = runBootstrapCheckOnce();
+    const second = runBootstrapCheckOnce();
+    if (!isDeepStrictEqual(first, second)) {
+      fail('Canonical fresh install preflight detected drift between repeated read-only checks.');
+    }
+    requireClusterPermission(exec, context, root, 'create', 'namespaces',
+      'create the fresh target namespace');
+    const namespaceResource = structuredClone(resources.find(resource =>
+      resource.kind === 'Namespace' && resource.metadata?.name === NAMESPACE));
+    if (!namespaceResource) {
+      fail(`Kustomize must render Namespace/${NAMESPACE} for canonical fresh install.`);
+    }
+    namespaceResource.metadata.annotations = {
+      ...(namespaceResource.metadata.annotations ?? {}),
+      [CANONICAL_INSTALL_PIN_ANNOTATION]: JSON.stringify(expectedPin),
+    };
+    const createRes = kubectlWithPinnedTrust(
+      exec, context, root, resourceGroup, approvedPreflight.kubernetes,
+      ['create', '--filename', '-'],
+      { input: stringify(namespaceResource) },
+    );
+    if (createRes.status !== 0) {
+      fail(`Could not create Namespace/${NAMESPACE}: ${redact((createRes.stderr || createRes.stdout || `exit ${createRes.status}`).trim())}`);
+    }
+    log(`Created Namespace/${NAMESPACE} with atomic canonical install pin for target ` +
+      `${approvedPreflight.target} (policy ${approvedPreflight.policyPin.policyId} rev ` +
+      `${approvedPreflight.policyPin.revision}).`);
+    return { replay: false, pin: expectedPin };
+  }
+  if (namespaceList.items.length !== 1) {
+    fail(`Kubernetes returned an unexpected NamespaceList for Namespace/${NAMESPACE}.`);
+  }
+  const namespaceObj = namespaceList.items[0];
+  if (namespaceObj?.status?.phase === 'Terminating' || namespaceObj?.metadata?.deletionTimestamp) {
+    fail(`Namespace/${NAMESPACE} is terminating; canonical fresh install requires an absent or active matching pinned target.`);
+  }
+  const rawPin = namespaceObj?.metadata?.annotations?.[CANONICAL_INSTALL_PIN_ANNOTATION];
+  if (typeof rawPin !== 'string' || !rawPin.trim()) {
+    fail(`Namespace/${NAMESPACE} already exists without ${CANONICAL_INSTALL_PIN_ANNOTATION}; ` +
+      'canonical fresh install refuses existing targets.');
+  }
+  let existingPin;
+  try {
+    existingPin = parseStrictJson(rawPin, `Namespace/${NAMESPACE} ${CANONICAL_INSTALL_PIN_ANNOTATION}`);
+  } catch (error) {
+    fail(`Namespace/${NAMESPACE} has an invalid ${CANONICAL_INSTALL_PIN_ANNOTATION} annotation: ${error.message}`);
+  }
+  if (!isDeepStrictEqual(existingPin, expectedPin)) {
+    fail(`Existing ${CANONICAL_INSTALL_PIN_ANNOTATION} on Namespace/${NAMESPACE} does not match the target, ` +
+      'policy pin, or operation; refusing a second or changed target operation.');
+  }
+  const verifyTrustOnce = () => readVerifiedKubernetesClusterTrust(
+    exec, context, root, resourceGroup, approvedPreflight.kubernetes, kubectlChildEnv());
+  const firstTrust = verifyTrustOnce();
+  const secondTrust = verifyTrustOnce();
+  if (firstTrust.server !== secondTrust.server || firstTrust.caSha256 !== secondTrust.caSha256) {
+    fail('Canonical replay preflight detected Kubernetes cluster trust drift.');
+  }
+  log(`Verified exact canonical install pin replay for target ${approvedPreflight.target} ` +
+    `(policy ${approvedPreflight.policyPin.policyId} rev ${approvedPreflight.policyPin.revision}).`);
+  return { replay: true, pin: expectedPin };
+}
+
 const AGENTHOST_PLATFORM_EGRESS_POLICY = 'agenthost-platform-egress';
 const AGENTHOST_PLATFORM_EGRESS_SEED = {
   apiVersion: 'cilium.io/v2',
@@ -2499,8 +3002,8 @@ const AGENTHOST_PLATFORM_EGRESS_SEED = {
   },
 };
 
-/** Creates the provider-owned DNS seed when absent; it does not compare an existing policy spec. */
-export function ensureAgentHostPlatformEgressSeed(exec, context, root) {
+/** Creates the provider-owned DNS seed when absent; in canonical mode, requires any existing policy to be System-only (DNS-only). */
+export function ensureAgentHostPlatformEgressSeed(exec, context, root, { requireSystemOnly = false } = {}) {
   const existing = kubectl(exec, context, [
     'get', 'ciliumnetworkpolicies.cilium.io', AGENTHOST_PLATFORM_EGRESS_POLICY,
     '--ignore-not-found=true', '--output=json',
@@ -2516,6 +3019,10 @@ export function ensureAgentHostPlatformEgressSeed(exec, context, root) {
         policy.metadata?.name !== AGENTHOST_PLATFORM_EGRESS_POLICY ||
         policy.metadata?.namespace !== NAMESPACE) {
       fail(`Kubernetes returned an unexpected object for CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY}.`);
+    }
+    if (requireSystemOnly && !isDeepStrictEqual(policy.spec, AGENTHOST_PLATFORM_EGRESS_SEED.spec)) {
+      fail(`CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} is not System-only (DNS-only); ` +
+        'refusing canonical install.');
     }
     return false;
   }
@@ -3362,9 +3869,8 @@ export async function deployKustomize(options, overrides = {}) {
   if (!['legacy', 'canonical'].includes(egressMode)) {
     fail('--egress-mode must be legacy or canonical.');
   }
-  if (egressMode === 'canonical' && options.execute !== false) {
-    fail('Canonical egress execution (--execute) is disabled until the guarded Projects-to-Environment ' +
-      'proof route and target prerequisites are ready; omit --execute to render the canonical plan only.');
+  if (egressMode === 'canonical' && options.execute !== false && options.canonicalPreflight === undefined) {
+    fail('--canonical-preflight is required when --egress-mode canonical is used with --execute.');
   }
   const selectedRegistry = options.registry ?? DEFAULT_REGISTRY;
   try {
@@ -3384,7 +3890,16 @@ export async function deployKustomize(options, overrides = {}) {
     : parseApprovedCanonicalPreflightInput(
       readFileSync(path.resolve(root, options.canonicalPreflight), 'utf8'),
       resourceGroup,
+      { requireSourceEpoch: options.execute === false },
     );
+  if (egressMode === 'canonical' && options.execute !== false) {
+    if (!approvedPreflight?.policySource) {
+      fail('approved canonical preflight input must include policySource when --execute is used.');
+    }
+    if (approvedPreflight.policyPin.policyId !== 'canonical' || approvedPreflight.policyPin.revision !== 1) {
+      fail('Canonical fresh install requires policyPin.policyId="canonical" and policyPin.revision=1.');
+    }
+  }
   const modelBindings = options.modelBindings === undefined ? undefined
     : parseModelBindingsOverlay(readFileSync(path.resolve(root, options.modelBindings), 'utf8'));
   const providerHostRequest = options.providerHostRequest === undefined ? undefined
@@ -3395,7 +3910,7 @@ export async function deployKustomize(options, overrides = {}) {
     ? new Map(IMAGE_REPOSITORIES.map(repository => [repository, options.imageTag]))
     : parseImageManifest(readFileSync(path.resolve(root, options.imageManifest), 'utf8'));
 
-  if (egressMode === 'canonical') {
+  if (egressMode === 'canonical' && options.execute === false) {
     const pairs = targetValuePairs(root, resourceGroup);
     const rendered = applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
       { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
@@ -3413,7 +3928,7 @@ export async function deployKustomize(options, overrides = {}) {
       log('Enabled private Projects-to-Events rate-card authentication and network wiring.');
     }
     stampEventsRuntimeConfigDigest(resources);
-    const canonical = applyCanonicalEgressPlan(resources);
+    const canonical = applyCanonicalEgressPlan(resources, approvedPreflight);
     log(canonical.modelHosts.length
       ? `Prepared ${canonical.modelHosts.length} deploy-time model host(s) for Environment canonical egress ` +
         `configuration (${canonical.modelHosts.join(', ')}); omitted CiliumNetworkPolicy/${AGENTHOST_MODEL_EGRESS_POLICY} ` +
@@ -3463,13 +3978,11 @@ export async function deployKustomize(options, overrides = {}) {
   }
   verifyAuthorization(exec, context, root,
     [...requestedImages.keys()].some(repository => MIGRATION_IMAGES.has(repository)));
-  verifyEnvironmentRuntimeAuthorization(exec, context, root);
+  verifyEnvironmentRuntimeAuthorization(exec, context, root, { canonical: egressMode === 'canonical' });
   const needsProjectsConfigMigrationGuard =
     requestedImages.has('agentweaver.projects.config') ||
     Boolean(overrides.heldMaintenanceRunId);
-  const leaseState = needsProjectsConfigMigrationGuard
-    ? acquireOrVerifyMaintenanceLease(exec, context, root, overrides.heldMaintenanceRunId, now)
-    : undefined;
+  let leaseState;
   let retainLeaseOnExit = false;
   try {
     const missingRepositories = IMAGE_REPOSITORIES.filter(repository => !digests.has(repository));
@@ -3510,7 +4023,7 @@ export async function deployKustomize(options, overrides = {}) {
 
     const rendered = applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
       { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
-    const resources = parseKustomizeResources(rendered).items;
+    let resources = parseKustomizeResources(rendered).items;
     const deployments = resources.filter(resource => resource.kind === 'Deployment')
       .map(resource => resource.metadata?.name);
     if (deployments.length !== DEPLOYMENTS.length || deployments.some(name => !DEPLOYMENT_NAME.test(name ?? '')) ||
@@ -3536,11 +4049,35 @@ export async function deployKustomize(options, overrides = {}) {
       preserveLiveAgentHostSettings(resources, liveAgentHostSettings, agentHostTuple);
     }
     stampAgentHostRuntime(resources, agentHostTuple);
-    const modelHosts = stampAgentHostModelEgress(resources);
-    log(modelHosts.length
-      ? `Allowed AgentHost model egress to ${modelHosts.join(', ')} on TCP 443.`
-      : 'No HostedCopilot or BYOK model bindings; AgentHost model egress allows DNS only.');
-    const probeUrls = byokEndpointProbeUrls(resources);
+    const probeUrls = egressMode === 'canonical' ? [] : byokEndpointProbeUrls(resources);
+    const prerequisites = verifyClusterPrerequisites(exec, context, root, resources, auditMode, log);
+    let modelHosts;
+    let canonicalPin;
+    if (egressMode === 'canonical') {
+      const canonical = applyCanonicalEgressPlan(resources, approvedPreflight);
+      resources = canonical.resources;
+      modelHosts = canonical.modelHosts;
+      applyCanonicalPolicySourceWiring(resources, approvedPreflight.policySource);
+      verifyCanonicalRuntimeSourceConfig(resources, now);
+      verifyCanonicalGatewaySettings(resources, approvedPreflight.gateway);
+      log(modelHosts.length
+        ? `Prepared ${modelHosts.length} deploy-time model host(s) for Environment canonical egress ` +
+          `configuration (${modelHosts.join(', ')}); omitted CiliumNetworkPolicy/${AGENTHOST_MODEL_EGRESS_POLICY} ` +
+          `and kept DNS-only CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} seed.`
+        : `No HostedCopilot or BYOK model bindings; omitted CiliumNetworkPolicy/${AGENTHOST_MODEL_EGRESS_POLICY}, ` +
+          `added no DeployTimeModelHosts keys, and kept DNS-only CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} seed.`);
+      const pinState = await ensureCanonicalFreshInstallOrReplay(
+        exec, context, root, resourceGroup, approvedPreflight, resources, modelHosts, digests, log);
+      canonicalPin = pinState.pin;
+    } else {
+      modelHosts = stampAgentHostModelEgress(resources);
+      log(modelHosts.length
+        ? `Allowed AgentHost model egress to ${modelHosts.join(', ')} on TCP 443.`
+        : 'No HostedCopilot or BYOK model bindings; AgentHost model egress allows DNS only.');
+    }
+    if (needsProjectsConfigMigrationGuard) {
+      leaseState = acquireOrVerifyMaintenanceLease(exec, context, root, overrides.heldMaintenanceRunId, now);
+    }
     const brokerRuntimeConfig = findBrokerRuntimeConfig(resources);
     const providerSetup = preflightBrokerRuntimeConfig(exec, context, root, brokerRuntimeConfig, resources, resourceGroup);
     if (providerSetup?.configMap) {
@@ -3558,7 +4095,6 @@ export async function deployKustomize(options, overrides = {}) {
         desiredRuntimeMaps.some(resource => resource.metadata?.namespace !== NAMESPACE || resource.immutable !== true)) {
       fail('Kustomize must render both immutable AgentHost runtime ConfigMaps in namespace agentweaver.');
     }
-    const prerequisites = verifyClusterPrerequisites(exec, context, root, resources, auditMode, log);
     const existingRuntimeMaps = new Map([...RUNTIME_CONFIG_MAPS].map(name => [
       name, readExistingNamedRuntimeConfigMap(exec, context, root, name),
     ]));
@@ -3745,7 +4281,8 @@ export async function deployKustomize(options, overrides = {}) {
       ensureBrokerMigrationResources(brokerMigrationResources, exec, context, root, log);
     }
 
-    const createdPlatformEgressSeed = ensureAgentHostPlatformEgressSeed(exec, context, root);
+    const createdPlatformEgressSeed = ensureAgentHostPlatformEgressSeed(
+      exec, context, root, { requireSystemOnly: egressMode === 'canonical' });
     log(createdPlatformEgressSeed
       ? `Created CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} DNS-only seed.`
       : `Kept existing CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY}.`);
@@ -3925,6 +4462,9 @@ export async function deployKustomize(options, overrides = {}) {
           `Could not create ConfigMap/${PROJECTS_CONFIG_RUNTIME_CONFIG}`, { input: stringify(runtimeConfig) });
       }
 
+      if (egressMode === 'canonical') {
+        applyAndVerifyCanonicalEnvironmentRbac(exec, context, root, log);
+      }
       kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
         { input: stringify(workloads) });
       if (providerSetup) {
@@ -3964,7 +4504,23 @@ export async function deployKustomize(options, overrides = {}) {
       }
       await runInstallSmokeCheck(exec, context, root, prerequisites, agentHostTuple.image, probeUrls, auditMode,
         overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))), log);
-      return { context, namespace: NAMESPACE, deployments, images: Object.fromEntries(digests) };
+      if (egressMode === 'canonical') {
+        log('Control plane is ready with canonical egress restrictions and policy pending. ' +
+          'Workload starts remain closed until Step 4 Gateway routing is verified and the policy owner commits ' +
+          `policyId="${approvedPreflight.policyPin.policyId}" revision=1 on this target.`);
+      }
+      return {
+        context,
+        namespace: NAMESPACE,
+        deployments,
+        images: Object.fromEntries(digests),
+        ...(egressMode === 'canonical' ? {
+          egressMode: 'canonical',
+          executed: true,
+          modelHosts,
+          canonicalPin,
+        } : {}),
+      };
     } finally {
       writeFileSync(kustomizationPath, originalKustomization);
     }

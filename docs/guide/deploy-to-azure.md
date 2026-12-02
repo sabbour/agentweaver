@@ -711,7 +711,47 @@ wins the create race, the helper leaves that object unchanged.
 
 Use `--egress-mode canonical --canonical-preflight <approved-input.json>` without
 `--execute` to verify fresh-install prerequisites after final Kustomize render.
-Canonical `--execute` is disabled and stops before any command or write.
+Add `--execute` with `--canonical-preflight <approved-input.json>` to run the
+guarded fresh install on that approved target (`deploy-from-commit.mjs` forwards
+both flags). For `--execute`, set `policyPin.policyId` to `"canonical"`,
+`policyPin.revision` to `1` (`policyPin.sourceEpoch` is optional and omitted from
+the bootstrap pin), and include `policySource` (`environmentClientSecretName`,
+`environmentClientCertificateSha256`, `projectsCertificateSha256`,
+`backendCaSha256`, `pinRetireAtUtc`). Passing `--egress-mode canonical --execute`
+without `--canonical-preflight` or `policySource` stops before any command or write.
+
+Before any write, the installer verifies cluster-scoped prerequisites, installer
+RBAC for `environment-canonical-egress-reader`, `policySource` mTLS wiring,
+namespace absence, and PostgreSQL freshness. It atomically creates `Namespace/agentweaver` with
+`agentweaver.io/canonical-install-pin`, then checks `identity-broker-runtime-config-v4`
+and required Secrets. If Broker config or Secrets are not yet staged in the new
+namespace, stage them and rerun the exact same command (exact replay does not
+require prior policy approval). Once staged, the installer applies
+`environment-canonical-egress-reader` RBAC and deploys the control plane with
+canonical restrictions (`agenthost-model-egress` omitted,
+`agenthost-platform-egress` DNS-only, `allow-dns-egress` excluding
+`buildtest-role`), finishing with the control plane ready and Policy pending.
+
+After Step 4 Gateway routing is applied on that target:
+
+1. Verify the live `HTTPRoute` (`gateway-api-host` or `gateway-api` in
+   namespace `agentweaver`) reports `Accepted=True` and `ResolvedRefs=True`,
+   the matching `BackendTLSPolicy` is present, its backend is the
+   same-namespace `gateway:8443` Service, and the issuer matches the target
+   Gateway/Broker configuration:
+
+```powershell
+kubectl get httproute gateway-api-host gateway-api --namespace agentweaver --output jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.hostnames[*]}{"\t"}{.spec.rules[*].backendRefs[*].name}{":"}{.spec.rules[*].backendRefs[*].port}{"\t"}{.status.parents[*].conditions[*].type}{"="}{.status.parents[*].conditions[*].status}{"\n"}{end}'
+kubectl get backendtlspolicy gateway-api --namespace agentweaver --output yaml
+```
+
+2. Sign in and commit the initial Platform Policy (`policyId="canonical"`,
+   `revision=1`) on that target (no second installer run is required):
+
+```powershell
+agentweaver auth login --gateway-url <gatewayUrl> --broker-issuer <brokerIssuer> --client-id <clientId> --api-audience <apiAudience> --tenant-id <tenantId>
+agentweaver policy apply --scope platform --input <export-file> --expected-revision none --reason "<reason>" --gateway-url <gatewayUrl> --broker-issuer <brokerIssuer> --client-id <clientId> --api-audience <apiAudience> --tenant-id <tenantId>
+```
 
 Prerequisites:
 
