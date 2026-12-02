@@ -3,9 +3,10 @@
 Control where AgentHost can send network traffic through the canonical
 Platform Policy.
 Keep existing shared Gateway access and its access checks. Prove safe
-admission, enforcement and recovery for each affected target. See the
-[installer cutover](./installer-egress-policy-cutover.md) for deployment
-integration.
+admission, enforcement and recovery for each affected target. This
+specification governs live Policy edits and their affected enrolled targets.
+The [fresh development installer design](./installer-egress-policy-cutover.md)
+specifies how to pin one approved Policy for a new target.
 
 ## Problem and goals
 
@@ -112,8 +113,10 @@ every affected target.
 ## Rollout and compatibility
 
 Deploy-time model hosts enter the provider as configuration, not as a second
-policy writer. Use the [installer cutover specification](./installer-egress-policy-cutover.md)
-to preserve effective protection during a transition.
+policy writer. The [fresh development installer design](./installer-egress-policy-cutover.md)
+covers verification and activation of one target against its pinned Policy.
+The live edit workflow above, including multi-target reservations, receipts,
+and Policy commits, applies to enrolled targets affected by a live Policy edit.
 
 <a id="open-questions-and-decisions"></a>
 
