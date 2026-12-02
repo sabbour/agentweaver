@@ -584,7 +584,14 @@ The bundle separates three projected Kubernetes identities:
 `environment-platform-policy-sealed-epoch` denies in-scope policy mutation,
    collection deletion, namespace deletion, and policy CRD changes. Its only
    update exception is the dedicated writer's compare-and-swap update of the
-   named policy or its exact abort-marker handoff.
+   named policy or its exact abort-marker handoff. Kubernetes does not invoke a
+   `ValidatingAdmissionPolicy` on writes to `ValidatingAdmissionPolicy` or
+   `ValidatingAdmissionPolicyBinding` objects, so `platform-policy-fence.yaml`
+   contains no self-match rules. Protecting the seal relies on existing
+   authorized cluster-administrator RBAC boundaries; operators verify live
+   cluster grants (including wildcard and group-derived bindings) on
+   `admissionregistration.k8s.io` and `rbac.authorization.k8s.io` before relying
+   on the seal, and point-in-time checks do not prove continuous enforcement.
 
 The source bundle is not an enrollment profile and does not establish that a
 cluster uses or enforces it. Do not add it to an active overlay as part of this
