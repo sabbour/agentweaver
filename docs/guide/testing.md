@@ -380,7 +380,8 @@ authorization.
 Run the Web build and the focused browser journeys from the repository root:
 
 ```powershell
-npm --prefix apps/web run build
+npm ci --prefix apps/web
+npm run build --prefix apps/web
 node --test apps/web/e2e/cos.e2e.test.mjs apps/web/e2e/priority-links.e2e.test.mjs apps/web/e2e/artifact.e2e.test.mjs apps/web/e2e/board-delete.e2e.test.mjs
 ```
 
