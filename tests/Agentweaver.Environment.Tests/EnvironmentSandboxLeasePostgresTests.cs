@@ -878,6 +878,153 @@ public sealed class EnvironmentSandboxLeasePostgresTests(EnvironmentPostgresFixt
         Assert.False(retirementReplay.IsCurrent);
     }
 
+    [Fact]
+    public async Task UnknownReleaseDetachAndCompleteRejectConcurrentLateCleanupUnderOwnerLock()
+    {
+        var time = new MutableTimeProvider(new DateTimeOffset(2026, 10, 6, 12, 0, 0, TimeSpan.Zero));
+        var owner = NewOwner();
+        var lifecycle = new EnvironmentLifecycleStore(fixture.DataSource, time);
+        var fence = await RegisterAsync(lifecycle, owner);
+        var store = new EnvironmentSandboxLeaseStore(fixture.DataSource, time);
+
+        // Prepare an attached workspace volume at transition revision 4.
+        var storage = new ProviderResourceRef(ProviderSeam.Storage, "azure-files-csi", "share-1", 1);
+        var storageBinding = new WorkspaceVolumeProviderBindingSnapshot(
+            storage.ProviderId, "1.0.0", 1, "storage-1", Json("{}"), Json("{}"));
+        var specification = Json("{\"projectId\":\"" + owner.ProjectId + "\",\"volumeId\":\"workspace-1\",\"consistency\":\"Strict\"}");
+        await lifecycle.CreateWorkspaceVolumeAsync(fence, "workspace-1", specification, "vol-create-1", CancellationToken.None);
+        var provRes = await lifecycle.ReserveWorkspaceVolumeProvisionAsync(
+            fence, "workspace-1", 1, 0, 0, "vol-prov-1", CancellationToken.None);
+        var provDone = await lifecycle.CompleteWorkspaceVolumeProvisionAsync(
+            provRes.OperationId, fence, true, storage, storageBinding, true, CancellationToken.None);
+        var bindRes = await lifecycle.ReserveWorkspaceVolumeBindAsync(
+            fence, "workspace-1", provDone.TargetTransitionRevision, storage.Generation, 0, "vol-bind-1", CancellationToken.None);
+        var bindDone = await lifecycle.CompleteWorkspaceVolumeBindAsync(
+            bindRes.OperationId, fence, true, storage, true, CancellationToken.None);
+        var attachRes = await lifecycle.ReserveWorkspaceVolumeAttachAsync(
+            fence, "workspace-1", bindDone.TargetTransitionRevision, storage.Generation, 0, "vol-attach-1", CancellationToken.None);
+        var attachDone = await lifecycle.CompleteWorkspaceVolumeAttachAsync(
+            attachRes.OperationId, fence, true, storage, true, CancellationToken.None);
+
+        // Provision a Sandbox lease, begin retirement, and record an Unknown ForRelease attempt.
+        var reservation = await store.ReserveProvisionAsync(fence, "provision-1", Intent(), CancellationToken.None);
+        var provisionAttempt = await SandboxLeaseProviderAttemptTestSupport.BeginProvisionAttemptAsync(
+            store, reservation.Lease, CancellationToken.None);
+        var provisioned = Provisioned(reservation.Lease.ResourceGeneration);
+        _ = await SandboxLeaseProviderAttemptTestSupport.CompleteProvisionAsync(
+            store, reservation.Lease.OperationId, fence, provisioned, true, CancellationToken.None,
+            provisionAttempt.AttemptId);
+        var retiring = await store.BeginRetirementAsync(
+            fence, reservation.Lease.ResourceGeneration, reservation.Lease.ProviderFencingGeneration,
+            SandboxRetirementReason.AuthorizedAbandon, "abandon-1",
+            new SandboxRetirementAuthorization("https://projects.example", "actor-1", 1),
+            terminalEvidence: null, CancellationToken.None);
+        var releaseAttemptRequest = SandboxProviderAttemptRequest.ForRelease(retiring, retiring.ProvisionedResource!);
+        var releaseAttempt = await store.BeginProviderAttemptAsync(releaseAttemptRequest, CancellationToken.None);
+        var unknownAttempt = await store.RecordProviderAttemptOutcomeAsync(
+            releaseAttempt.Attempt.AttemptId, fence,
+            Json("{\"errorCode\":\"provider_result_unknown\",\"effectMayHaveApplied\":true}"),
+            effectMayHaveApplied: true, failureCode: "provider_result_unknown", CancellationToken.None);
+        Assert.Equal(SandboxProviderAttemptState.Unknown, unknownAttempt.State);
+
+        var guard = new SandboxReleaseDetachGuard(
+            retiring.OperationId,
+            retiring.ResourceGeneration,
+            retiring.ProviderFencingGeneration,
+            retiring.CurrentFencingGeneration,
+            unknownAttempt.AttemptId,
+            releaseAttemptRequest.RequestFingerprint);
+
+        // Insert a pending late-resource cleanup record to simulate concurrent late arrival.
+        await using (var conn = await fixture.DataSource.OpenConnectionAsync(CancellationToken.None))
+        await using (var cmd = new Npgsql.NpgsqlCommand("""
+            INSERT INTO "environment"."sandbox_late_resource_cleanups"
+                (tenant_id, project_id, run_id, environment_id, resource_generation,
+                 provider_resource_fingerprint, resource_json, release_idempotency_key,
+                 provision_attempt_id, created_at, updated_at)
+            VALUES
+                (@t, @p, @r, @e, @rg, @fp, @rj::jsonb, 'late-1', @pa, @now, @now)
+            """, conn))
+        {
+            cmd.Parameters.AddWithValue("t", owner.TenantId);
+            cmd.Parameters.AddWithValue("p", owner.ProjectId);
+            cmd.Parameters.AddWithValue("r", owner.RunId);
+            cmd.Parameters.AddWithValue("e", owner.EnvironmentId);
+            cmd.Parameters.AddWithValue("rg", retiring.ResourceGeneration);
+            cmd.Parameters.AddWithValue("fp", SandboxProviderAttemptRequest.Fingerprint("late-res"));
+            cmd.Parameters.AddWithValue("rj", JsonSerializer.Serialize(provisioned, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            cmd.Parameters.AddWithValue("pa", provisionAttempt.AttemptId);
+            cmd.Parameters.AddWithValue("now", time.GetUtcNow());
+            await cmd.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+
+        // 1. ReserveWorkspaceVolumeDetachAsync with guard rejects under owner lock.
+        var reserveBlocked = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            lifecycle.ReserveWorkspaceVolumeDetachAsync(
+                fence, "workspace-1", attachDone.TargetTransitionRevision, 1, 0, "detach-1", guard, CancellationToken.None));
+        Assert.Equal("sandbox_late_cleanup_pending", reserveBlocked.Code);
+
+        // 2. Clear late cleanup, reserve detach, re-insert late cleanup, then CompleteWorkspaceVolumeDetachAsync rejects.
+        await using (var conn = await fixture.DataSource.OpenConnectionAsync(CancellationToken.None))
+        await using (var del = new Npgsql.NpgsqlCommand("""
+            DELETE FROM "environment"."sandbox_late_resource_cleanups"
+            WHERE tenant_id = @t AND project_id = @p AND run_id = @r AND environment_id = @e
+            """, conn))
+        {
+            del.Parameters.AddWithValue("t", owner.TenantId);
+            del.Parameters.AddWithValue("p", owner.ProjectId);
+            del.Parameters.AddWithValue("r", owner.RunId);
+            del.Parameters.AddWithValue("e", owner.EnvironmentId);
+            await del.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+
+        var detachReservation = await lifecycle.ReserveWorkspaceVolumeDetachAsync(
+            fence, "workspace-1", attachDone.TargetTransitionRevision, 1, 0, "detach-1", guard, CancellationToken.None);
+
+        await using (var conn = await fixture.DataSource.OpenConnectionAsync(CancellationToken.None))
+        await using (var cmd = new Npgsql.NpgsqlCommand("""
+            INSERT INTO "environment"."sandbox_late_resource_cleanups"
+                (tenant_id, project_id, run_id, environment_id, resource_generation,
+                 provider_resource_fingerprint, resource_json, release_idempotency_key,
+                 provision_attempt_id, created_at, updated_at)
+            VALUES
+                (@t, @p, @r, @e, @rg, @fp, @rj::jsonb, 'late-2', @pa, @now, @now)
+            """, conn))
+        {
+            cmd.Parameters.AddWithValue("t", owner.TenantId);
+            cmd.Parameters.AddWithValue("p", owner.ProjectId);
+            cmd.Parameters.AddWithValue("r", owner.RunId);
+            cmd.Parameters.AddWithValue("e", owner.EnvironmentId);
+            cmd.Parameters.AddWithValue("rg", retiring.ResourceGeneration);
+            cmd.Parameters.AddWithValue("fp", SandboxProviderAttemptRequest.Fingerprint("late-res-2"));
+            cmd.Parameters.AddWithValue("rj", JsonSerializer.Serialize(provisioned, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            cmd.Parameters.AddWithValue("pa", provisionAttempt.AttemptId);
+            cmd.Parameters.AddWithValue("now", time.GetUtcNow());
+            await cmd.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+
+        var completeDetachBlocked = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            lifecycle.CompleteWorkspaceVolumeDetachAsync(
+                detachReservation.OperationId, fence, true, storage, true, guard, CancellationToken.None));
+        Assert.Equal("sandbox_late_cleanup_pending", completeDetachBlocked.Code);
+        var volumeAfter = await lifecycle.GetWorkspaceVolumeAsync(fence, "workspace-1", CancellationToken.None);
+        Assert.Equal(EnvironmentWorkspaceVolumeState.Attached, volumeAfter!.Phase);
+
+        // 3. CompleteReleaseAsync rejects under owner lock and leaves lease Releasing + attempt Unknown.
+        var releaseBlocked = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            store.CompleteReleaseAsync(
+                retiring.OperationId,
+                fence,
+                retiring.ProviderFencingGeneration,
+                new SandboxReleaseReceipt(provisioned.Resource, "abandon-1", SandboxReleaseDisposition.KnownOwnedAbsent),
+                CancellationToken.None,
+                providerAttemptId: unknownAttempt.AttemptId));
+        Assert.Equal("sandbox_late_cleanup_pending", releaseBlocked.Code);
+        Assert.Equal(SandboxLeaseState.Releasing, (await store.GetCurrentAsync(fence, CancellationToken.None))!.State);
+        var attemptsAfter = await store.GetProviderAttemptsAsync(fence, retiring.OperationId, CancellationToken.None);
+        Assert.Equal(SandboxProviderAttemptState.Unknown, attemptsAfter.Single(a => a.AttemptId == unknownAttempt.AttemptId).State);
+    }
+
     private static async Task<EnvironmentGenerationFence> RegisterAsync(
         EnvironmentLifecycleStore lifecycle,
         EnvironmentOwnerIdentity owner)

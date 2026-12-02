@@ -1459,6 +1459,26 @@ public sealed class EnvironmentLifecycleStore(
         long expectedDataGeneration,
         string idempotencyKey,
         CancellationToken cancellationToken) =>
+        ReserveWorkspaceVolumeDetachAsync(
+            environmentFence,
+            volumeId,
+            expectedTransitionRevision,
+            expectedResourceGeneration,
+            expectedDataGeneration,
+            idempotencyKey,
+            releaseGuard: null,
+            cancellationToken);
+
+    /// <summary>Reserves detachment after verifying an Unknown Sandbox release guard under the owner lock.</summary>
+    public Task<EnvironmentWorkspaceVolumeTransitionReservation> ReserveWorkspaceVolumeDetachAsync(
+        EnvironmentGenerationFence environmentFence,
+        string volumeId,
+        long expectedTransitionRevision,
+        long expectedResourceGeneration,
+        long expectedDataGeneration,
+        string idempotencyKey,
+        SandboxReleaseDetachGuard? releaseGuard,
+        CancellationToken cancellationToken) =>
         ReserveWorkspaceVolumeOperationAsync(
             environmentFence,
             volumeId,
@@ -1469,7 +1489,8 @@ public sealed class EnvironmentLifecycleStore(
             EnvironmentWorkspaceVolumeOperation.Detach,
             idempotencyKey,
             specificationJson: null,
-            cancellationToken);
+            cancellationToken,
+            releaseGuard: releaseGuard);
 
     /// <summary>Records the detach result for the exact Sandbox and volume generations.</summary>
     public Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeDetachAsync(
@@ -1478,6 +1499,26 @@ public sealed class EnvironmentLifecycleStore(
         bool effectMayHaveApplied,
         ProviderResourceRef? providerResource,
         bool effectVerified,
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? beforeCommitCheck = null) =>
+        CompleteWorkspaceVolumeDetachAsync(
+            operationId,
+            environmentFence,
+            effectMayHaveApplied,
+            providerResource,
+            effectVerified,
+            releaseGuard: null,
+            cancellationToken,
+            beforeCommitCheck);
+
+    /// <summary>Records the detach result after verifying an Unknown Sandbox release guard under the owner lock.</summary>
+    public Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeDetachAsync(
+        Guid operationId,
+        EnvironmentGenerationFence environmentFence,
+        bool effectMayHaveApplied,
+        ProviderResourceRef? providerResource,
+        bool effectVerified,
+        SandboxReleaseDetachGuard? releaseGuard,
         CancellationToken cancellationToken,
         Func<CancellationToken, Task>? beforeCommitCheck = null) =>
         CompleteWorkspaceVolumeTransitionCoreAsync(
@@ -1490,7 +1531,8 @@ public sealed class EnvironmentLifecycleStore(
             effectVerified,
             durableFlushVerified: false,
             cancellationToken,
-            beforeCommitCheck: beforeCommitCheck);
+            beforeCommitCheck: beforeCommitCheck,
+            releaseGuard: releaseGuard);
 
     /// <summary>Marks a detach operation as reconciled under its Environment owner fence.</summary>
     public Task<EnvironmentWorkspaceVolumeTransitionResult> MarkWorkspaceVolumeDetachReconciledAsync(
@@ -1959,7 +2001,8 @@ public sealed class EnvironmentLifecycleStore(
         string? specificationJson,
         CancellationToken cancellationToken,
         P1InvocationBinding? p1Binding = null,
-        Func<CancellationToken, Task>? beforeCommitCheck = null) =>
+        Func<CancellationToken, Task>? beforeCommitCheck = null,
+        SandboxReleaseDetachGuard? releaseGuard = null) =>
         ReserveWorkspaceVolumeTransitionCoreAsync(
             new WorkspaceVolumeTransitionCommand(
                 environmentFence,
@@ -1973,14 +2016,16 @@ public sealed class EnvironmentLifecycleStore(
                 specificationJson),
             cancellationToken,
             p1Binding,
-            beforeCommitCheck);
+            beforeCommitCheck,
+            releaseGuard);
 
     /// <summary>Locks the owner, validates expected volume revisions, and records an idempotent provider reservation.</summary>
     private async Task<EnvironmentWorkspaceVolumeTransitionReservation> ReserveWorkspaceVolumeTransitionCoreAsync(
         WorkspaceVolumeTransitionCommand request,
         CancellationToken cancellationToken,
         P1InvocationBinding? p1Binding = null,
-        Func<CancellationToken, Task>? beforeCommitCheck = null)
+        Func<CancellationToken, Task>? beforeCommitCheck = null,
+        SandboxReleaseDetachGuard? releaseGuard = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         ValidateWorkspaceVolumeCommand(request);
@@ -1991,6 +2036,14 @@ public sealed class EnvironmentLifecycleStore(
             .ConfigureAwait(false);
         await RequireActiveInTransactionAsync(connection, transaction, request.EnvironmentFence, cancellationToken)
             .ConfigureAwait(false);
+        if (releaseGuard is not null)
+            await RequireSandboxUnknownReleaseGuardAsync(
+                connection,
+                transaction,
+                request.EnvironmentFence.Owner,
+                request.EnvironmentFence.LifecycleGeneration,
+                releaseGuard,
+                cancellationToken).ConfigureAwait(false);
         if (p1Binding is not null)
         {
             await EnvironmentP1CreationLinkStore.RequireRetainedResourceLinkAsync(
@@ -2168,7 +2221,8 @@ public sealed class EnvironmentLifecycleStore(
         CancellationToken cancellationToken,
         WorkspaceVolumeFlushEvidence? flushEvidence = null,
         Func<CancellationToken, Task>? beforeCommitCheck = null,
-        P1InvocationBinding? p1Binding = null)
+        P1InvocationBinding? p1Binding = null,
+        SandboxReleaseDetachGuard? releaseGuard = null)
     {
         ArgumentNullException.ThrowIfNull(fence);
         if (expectedOperation == EnvironmentWorkspaceVolumeOperation.Flush && effectVerified && flushEvidence is null)
@@ -2181,6 +2235,14 @@ public sealed class EnvironmentLifecycleStore(
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         await AcquireOwnerLockAsync(connection, transaction, fence.Owner, cancellationToken).ConfigureAwait(false);
+        if (releaseGuard is not null)
+            await RequireSandboxUnknownReleaseGuardAsync(
+                connection,
+                transaction,
+                fence.Owner,
+                fence.LifecycleGeneration,
+                releaseGuard,
+                cancellationToken).ConfigureAwait(false);
         var operation = await ReadWorkspaceVolumeOperationByIdAsync(
             connection, transaction, operationId, fence.Owner, cancellationToken).ConfigureAwait(false)
             ?? throw new EnvironmentLifecycleException(
@@ -2680,6 +2742,98 @@ public sealed class EnvironmentLifecycleStore(
             throw new EnvironmentLifecycleException(
                 "environment_volume_flush_evidence_corrupt",
                 $"The saved workspace flush evidence is invalid ({exception.GetType().Name}).");
+        }
+    }
+
+    private static async Task RequireSandboxUnknownReleaseGuardAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        EnvironmentOwnerIdentity owner,
+        long lifecycleGeneration,
+        SandboxReleaseDetachGuard guard,
+        CancellationToken cancellationToken)
+    {
+        await using (var pendingLateCleanup = new NpgsqlCommand($"""
+            SELECT 1
+            FROM {SandboxLateResourceCleanups}
+            WHERE tenant_id = @tenant_id AND project_id = @project_id
+              AND run_id = @run_id AND environment_id = @environment_id
+              AND release_receipt_json IS NULL
+            LIMIT 1
+            """, connection, transaction))
+        {
+            AddOwnerParameters(pendingLateCleanup, owner);
+            if (await pendingLateCleanup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
+                throw new EnvironmentLifecycleException(
+                    "sandbox_late_cleanup_pending",
+                    "A late Sandbox resource must be cleaned up before another provider effect can begin.");
+        }
+
+        await using (var activeLease = new NpgsqlCommand($"""
+            SELECT 1
+            FROM {SandboxLeases}
+            WHERE tenant_id = @tenant_id AND project_id = @project_id
+              AND run_id = @run_id AND environment_id = @environment_id
+              AND lifecycle_generation = @lifecycle_generation
+              AND resource_generation = @resource_generation
+              AND provider_fencing_generation = @provider_fencing_generation
+              AND current_fencing_generation = @current_fencing_generation
+              AND operation_id = @operation_id
+              AND lease_state = 'Releasing' AND is_current = TRUE
+            LIMIT 1
+            """, connection, transaction))
+        {
+            AddOwnerParameters(activeLease, owner);
+            activeLease.Parameters.AddWithValue("lifecycle_generation", NpgsqlDbType.Bigint, lifecycleGeneration);
+            activeLease.Parameters.AddWithValue("resource_generation", NpgsqlDbType.Bigint, guard.ResourceGeneration);
+            activeLease.Parameters.AddWithValue("provider_fencing_generation", NpgsqlDbType.Bigint, guard.ProviderFencingGeneration);
+            activeLease.Parameters.AddWithValue("current_fencing_generation", NpgsqlDbType.Bigint, guard.CurrentFencingGeneration);
+            activeLease.Parameters.AddWithValue("operation_id", NpgsqlDbType.Uuid, guard.SandboxOperationId);
+            if (await activeLease.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+                throw new EnvironmentLifecycleException(
+                    "sandbox_fence_stale",
+                    "The Sandbox lease is no longer the exact current retiring resource.");
+        }
+
+        await using (var attemptCheck = new NpgsqlCommand($"""
+            SELECT
+                EXISTS (
+                    SELECT 1
+                    FROM {SandboxProviderAttempts}
+                    WHERE tenant_id = @tenant_id AND project_id = @project_id
+                      AND run_id = @run_id AND environment_id = @environment_id
+                      AND lifecycle_generation = @lifecycle_generation
+                      AND resource_generation = @resource_generation
+                      AND provider_fencing_generation = @provider_fencing_generation
+                      AND operation_id = @operation_id
+                      AND effect_kind = 'Release'
+                      AND attempt_id = @attempt_id
+                      AND request_fingerprint = @request_fingerprint
+                      AND attempt_state = 'Unknown'
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM {SandboxProviderAttempts}
+                    WHERE tenant_id = @tenant_id AND project_id = @project_id
+                      AND run_id = @run_id AND environment_id = @environment_id
+                      AND attempt_state IN ('InProgress', 'LegacyUnknown')
+                )
+            """, connection, transaction))
+        {
+            AddOwnerParameters(attemptCheck, owner);
+            attemptCheck.Parameters.AddWithValue("lifecycle_generation", NpgsqlDbType.Bigint, lifecycleGeneration);
+            attemptCheck.Parameters.AddWithValue("resource_generation", NpgsqlDbType.Bigint, guard.ResourceGeneration);
+            attemptCheck.Parameters.AddWithValue("provider_fencing_generation", NpgsqlDbType.Bigint, guard.ProviderFencingGeneration);
+            attemptCheck.Parameters.AddWithValue("operation_id", NpgsqlDbType.Uuid, guard.SandboxOperationId);
+            attemptCheck.Parameters.AddWithValue("attempt_id", NpgsqlDbType.Uuid, guard.AttemptId);
+            attemptCheck.Parameters.AddWithValue("request_fingerprint", NpgsqlDbType.Text, guard.RequestFingerprint);
+            await using var reader = await attemptCheck.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ||
+                !reader.GetBoolean(0) ||
+                reader.GetBoolean(1))
+                throw new EnvironmentLifecycleException(
+                    "sandbox_provider_attempt_unresolved",
+                    "A prior Sandbox release attempt has no durable result; another release call was not started.");
         }
     }
 

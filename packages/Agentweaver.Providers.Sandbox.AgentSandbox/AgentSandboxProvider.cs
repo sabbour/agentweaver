@@ -953,6 +953,86 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
                 : SandboxReleaseDisposition.KnownOwnedAbsent).ValidateFor(request);
     }
 
+    /// <summary>
+    /// Confirms without mutating Kubernetes that the exact claim, warm pool, template,
+    /// and all claim-linked or operation-labelled Sandbox and Pod children are absent.
+    /// </summary>
+    public async Task<SandboxReleaseReceipt?> ConfirmReleaseAbsentAsync(
+        SandboxReleaseRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        request = (request ?? throw new ArgumentNullException(nameof(request))).Validate();
+        var clusterIdentity = await _client.GetClusterIdentityAsync(cancellationToken).ConfigureAwait(false);
+        var (_, descriptor) = ReadBinding(
+            request.Fence,
+            request.Resource,
+            request.FencingGeneration,
+            request.ProviderBinding,
+            clusterIdentity);
+
+        var claim = await _client.GetStrictObjectAsync(
+            ExtensionsApiGroup,
+            "sandboxclaims",
+            descriptor.Namespace,
+            descriptor.ClaimName,
+            cancellationToken).ConfigureAwait(false);
+        if (claim is not null)
+            return null;
+
+        var pool = await _client.GetStrictObjectAsync(
+            ExtensionsApiGroup,
+            "sandboxwarmpools",
+            descriptor.Namespace,
+            descriptor.WarmPoolName,
+            cancellationToken).ConfigureAwait(false);
+        if (pool is not null)
+            return null;
+
+        var template = await _client.GetStrictObjectAsync(
+            ExtensionsApiGroup,
+            "sandboxtemplates",
+            descriptor.Namespace,
+            descriptor.TemplateName,
+            cancellationToken).ConfigureAwait(false);
+        if (template is not null)
+            return null;
+
+        var claimSandboxes = await FindClaimSandboxesAsync(descriptor, cancellationToken).ConfigureAwait(false);
+        if (claimSandboxes.Count != 0)
+            return null;
+
+        var claimPods = await FindClaimPodsAsync(descriptor, cancellationToken).ConfigureAwait(false);
+        if (claimPods.Count != 0)
+            return null;
+
+        var operationSelector = ImmutableDictionary<string, string>.Empty
+            .Add(ManagedLabel, "true")
+            .Add(OwnerLabel, descriptor.OwnerFingerprint)
+            .Add(OperationLabel, Guid.ParseExact(descriptor.OperationId, "N").ToString("N"));
+        var operationSandboxes = await _client.ListAsync(
+            SandboxesApiGroup,
+            "sandboxes",
+            descriptor.Namespace,
+            operationSelector,
+            cancellationToken).ConfigureAwait(false);
+        if (operationSandboxes.Count != 0)
+            return null;
+
+        var operationPods = await _client.ListAsync(
+            string.Empty,
+            "pods",
+            descriptor.Namespace,
+            operationSelector,
+            cancellationToken).ConfigureAwait(false);
+        if (operationPods.Count != 0)
+            return null;
+
+        return new SandboxReleaseReceipt(
+            request.Resource,
+            request.IdempotencyKey,
+            SandboxReleaseDisposition.KnownOwnedAbsent).ValidateFor(request);
+    }
+
     /// <summary>Requires the selected candidate to match the configured adapter and all required capabilities.</summary>
     /// <exception cref="SandboxProviderException">Provider, version, options revision, or capability requirements differ.</exception>
     private static void ValidateCandidate(ProviderCandidate candidate, AgentSandboxOptions options)

@@ -124,6 +124,94 @@ public sealed partial class KubernetesAgentSandboxClient
         return document.RootElement.Clone();
     }
 
+    /// <summary>
+    /// Reads a namespaced Kubernetes resource and returns null only for a Kubernetes Status
+    /// NotFound matching the exact requested group, resource, and object name.
+    /// </summary>
+    public async Task<JsonElement?> GetStrictObjectAsync(
+        string apiGroup,
+        string resource,
+        string kubernetesNamespace,
+        string name,
+        CancellationToken cancellationToken = default,
+        string? apiVersion = null)
+    {
+        using var response = await SendAsync(
+            HttpMethod.Get,
+            NamespacedResourcePath(apiGroup, resource, kubernetesNamespace, name, apiVersion),
+            null,
+            "read-resource",
+            effectMayHaveApplied: false,
+            cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            using var notFoundDocument = await ReadDocumentAsync(
+                response, effectMayHaveApplied: false, cancellationToken).ConfigureAwait(false);
+            if (IsObjectNotFoundStatus(notFoundDocument.RootElement, apiGroup, resource, name))
+                return null;
+            throw new SandboxProviderException(
+                "kubernetes_not_found_ambiguous",
+                $"Kubernetes 404 for {resource}/{name} did not confirm object-level absence.",
+                effectMayHaveApplied: false);
+        }
+
+        await RequireSuccessAsync(response, "read-resource", false).ConfigureAwait(false);
+        using var document = await ReadDocumentAsync(
+            response, effectMayHaveApplied: false, cancellationToken).ConfigureAwait(false);
+        return document.RootElement.Clone();
+    }
+
+    private static bool IsObjectNotFoundStatus(
+        JsonElement root,
+        string apiGroup,
+        string resource,
+        string name)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            return false;
+        if (!root.TryGetProperty("kind", out var kind) ||
+            kind.ValueKind != JsonValueKind.String ||
+            !string.Equals(kind.GetString(), "Status", StringComparison.Ordinal))
+            return false;
+        if (!root.TryGetProperty("status", out var status) ||
+            status.ValueKind != JsonValueKind.String ||
+            !string.Equals(status.GetString(), "Failure", StringComparison.Ordinal))
+            return false;
+        if (!root.TryGetProperty("reason", out var reason) ||
+            reason.ValueKind != JsonValueKind.String ||
+            !string.Equals(reason.GetString(), "NotFound", StringComparison.Ordinal))
+            return false;
+        if (root.TryGetProperty("code", out var code) &&
+            (code.ValueKind != JsonValueKind.Number || !code.TryGetInt32(out var statusCode) || statusCode != 404))
+            return false;
+        if (!root.TryGetProperty("details", out var details) ||
+            details.ValueKind != JsonValueKind.Object)
+            return false;
+        if (!details.TryGetProperty("name", out var detailsName) ||
+            detailsName.ValueKind != JsonValueKind.String ||
+            !string.Equals(detailsName.GetString(), name, StringComparison.Ordinal))
+            return false;
+        if (!details.TryGetProperty("kind", out var detailsKind) ||
+            detailsKind.ValueKind != JsonValueKind.String ||
+            !string.Equals(detailsKind.GetString(), resource, StringComparison.Ordinal))
+            return false;
+        if (string.IsNullOrEmpty(apiGroup))
+        {
+            if (details.TryGetProperty("group", out var detailsGroup) &&
+                detailsGroup.ValueKind != JsonValueKind.Null &&
+                !(detailsGroup.ValueKind == JsonValueKind.String && string.IsNullOrEmpty(detailsGroup.GetString())))
+                return false;
+        }
+        else if (!details.TryGetProperty("group", out var detailsGroup) ||
+                 detailsGroup.ValueKind != JsonValueKind.String ||
+                 !string.Equals(detailsGroup.GetString(), apiGroup, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     /// <summary>Reads a cluster-scoped Kubernetes resource, returning null when it does not exist.</summary>
     public async Task<JsonElement?> GetClusterAsync(
         string apiGroup,

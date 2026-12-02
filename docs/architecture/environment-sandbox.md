@@ -1008,6 +1008,17 @@ receipt must identify the exact provider resource and release idempotency key.
 the claim and children are absent. Permission, transport, or ownership errors
 remain errors.
 
+If a retiring release attempt records an `Unknown` provider outcome, retrying
+the authorized retirement does not send a second delete or adopt an
+`InProgress` attempt. Instead, `EnvironmentSandboxManager` matches the exact
+recorded `Unknown` attempt, checks that no late-resource cleanup is pending, and
+calls `ConfirmReleaseAbsentAsync`. `AgentSandboxProvider` validates the pinned
+cluster and namespaces, then reads the claim, warm pool, template, and both
+claim-linked and operation-labelled `Sandbox` and `Pod` children. If any object
+remains or a read fails, the stop stays pending and workspace detachment does
+not run. When all are absent, `EnvironmentSandboxManager` detaches the
+workspace and completes the original attempt with `KnownOwnedAbsent`.
+
 Retiring Sandbox placement does not transition the Environment to `Released`
 and does not release, delete, or erase its Workspace volume. Storage retention
 and cleanup continue through the independent Workspace lifecycle. There is no

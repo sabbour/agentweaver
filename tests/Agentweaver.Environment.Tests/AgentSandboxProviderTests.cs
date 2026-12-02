@@ -851,6 +851,416 @@ public sealed partial class AgentSandboxProviderTests
         Assert.Equal(8, handler.CreateCount);
     }
 
+    [Fact]
+    public async Task ConfirmReleaseAbsentReturnsKnownOwnedAbsentWithoutDeletesOnlyWhenAllOwnedObjectsAreGone()
+    {
+        var (handler, provider, fence, request) = CreateConfirmAbsentContext(Guid.NewGuid());
+
+        var provisioned = await provider.ProvisionAsync(request);
+        var releaseRequest = new SandboxReleaseRequest(
+            fence,
+            provisioned.Resource,
+            1,
+            provisioned.ProviderBinding,
+            "release-confirm-absent").Validate();
+
+        // While the claim still exists, read-only confirmation returns null and sends no DELETE.
+        handler.DeleteUidPreconditions.Clear();
+        Assert.Null(await provider.ConfirmReleaseAbsentAsync(releaseRequest));
+        Assert.Empty(handler.DeleteUidPreconditions);
+
+        // Release deletes claim, pool, and template.
+        var released = await provider.ReleaseAsync(releaseRequest);
+        Assert.Equal(SandboxReleaseDisposition.Released, released.Disposition);
+        handler.DeleteUidPreconditions.Clear();
+
+        // Now all objects are absent: read-only confirmation returns KnownOwnedAbsent with zero deletes.
+        var confirmed = await provider.ConfirmReleaseAbsentAsync(releaseRequest);
+        Assert.NotNull(confirmed);
+        Assert.Equal(SandboxReleaseDisposition.KnownOwnedAbsent, confirmed.Disposition);
+        Assert.Equal(releaseRequest.Resource, confirmed.Resource);
+        Assert.Equal("release-confirm-absent", confirmed.IdempotencyKey);
+        Assert.Empty(handler.DeleteUidPreconditions);
+    }
+
+    [Theory]
+    [InlineData("claim")]
+    [InlineData("pool")]
+    [InlineData("template")]
+    [InlineData("claim-sandbox")]
+    [InlineData("claim-pod")]
+    [InlineData("op-sandbox")]
+    [InlineData("op-pod")]
+    public async Task ConfirmReleaseAbsentReturnsNullWhenAnySurvivorOrReplacementExists(string survivorKind)
+    {
+        var operationId = Guid.NewGuid();
+        var (handler, provider, fence, request) = CreateConfirmAbsentContext(operationId);
+        var provisioned = await provider.ProvisionAsync(request);
+        var releaseRequest = new SandboxReleaseRequest(
+            fence,
+            provisioned.Resource,
+            1,
+            provisioned.ProviderBinding,
+            "release-survivor").Validate();
+        await provider.ReleaseAsync(releaseRequest);
+        handler.DeleteUidPreconditions.Clear();
+
+        var descriptor = JsonSerializer.Deserialize<JsonElement>(
+            provisioned.ProviderBinding.ReleaseDescriptor.GetRawText());
+        var claimName = descriptor.GetProperty("claimName").GetString()!;
+        var poolName = descriptor.GetProperty("warmPoolName").GetString()!;
+        var templateName = descriptor.GetProperty("templateName").GetString()!;
+        var ownerFingerprint = descriptor.GetProperty("ownerFingerprint").GetString()!;
+        var opLabel = operationId.ToString("N");
+
+        switch (survivorKind)
+        {
+            case "claim":
+                handler.AddResource(
+                    $"apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxclaims/{claimName}",
+                    new JsonObject { ["metadata"] = new JsonObject { ["name"] = claimName, ["uid"] = "replacement-claim-uid" } });
+                break;
+            case "pool":
+                handler.AddResource(
+                    $"apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxwarmpools/{poolName}",
+                    new JsonObject { ["metadata"] = new JsonObject { ["name"] = poolName, ["uid"] = "replacement-pool-uid" } });
+                break;
+            case "template":
+                handler.AddResource(
+                    $"apis/extensions.agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxtemplates/{templateName}",
+                    new JsonObject { ["metadata"] = new JsonObject { ["name"] = templateName, ["uid"] = "replacement-template-uid" } });
+                break;
+            case "claim-sandbox":
+                handler.SandboxesListOverride = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["metadata"] = new JsonObject
+                        {
+                            ["name"] = "survivor-sandbox",
+                            ["uid"] = "survivor-sandbox-uid",
+                            ["ownerReferences"] = new JsonArray
+                            {
+                                new JsonObject { ["controller"] = true, ["uid"] = provisioned.Resource.ResourceId }
+                            }
+                        }
+                    }
+                };
+                break;
+            case "claim-pod":
+                handler.SetPodList(new JsonObject
+                {
+                    ["items"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["metadata"] = new JsonObject
+                            {
+                                ["name"] = "survivor-pod",
+                                ["labels"] = new JsonObject
+                                {
+                                    ["agents.x-k8s.io/claim-uid"] = provisioned.Resource.ResourceId
+                                }
+                            }
+                        }
+                    }
+                });
+                break;
+            case "op-sandbox":
+                handler.SandboxesListOverride = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["metadata"] = new JsonObject
+                        {
+                            ["name"] = "op-sandbox",
+                            ["uid"] = "op-sandbox-uid",
+                            ["labels"] = new JsonObject
+                            {
+                                ["agentweaver.dev/managed-sandbox"] = "true",
+                                ["agentweaver.dev/sandbox-owner"] = ownerFingerprint,
+                                ["agentweaver.dev/sandbox-operation"] = opLabel
+                            }
+                        }
+                    }
+                };
+                break;
+            case "op-pod":
+                handler.SetPodList(new JsonObject
+                {
+                    ["items"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["metadata"] = new JsonObject
+                            {
+                                ["name"] = "op-pod",
+                                ["labels"] = new JsonObject
+                                {
+                                    ["agentweaver.dev/managed-sandbox"] = "true",
+                                    ["agentweaver.dev/sandbox-owner"] = ownerFingerprint,
+                                    ["agentweaver.dev/sandbox-operation"] = opLabel
+                                }
+                            }
+                        }
+                    }
+                });
+                break;
+        }
+
+        Assert.Null(await provider.ConfirmReleaseAbsentAsync(releaseRequest));
+        Assert.Empty(handler.DeleteUidPreconditions);
+    }
+
+    [Fact]
+    public async Task ConfirmReleaseAbsentFailsOnListErrorCancellationOrClusterMismatch()
+    {
+        var (handler, provider, fence, request) = CreateConfirmAbsentContext(Guid.NewGuid());
+        var provisioned = await provider.ProvisionAsync(request);
+        var releaseRequest = new SandboxReleaseRequest(
+            fence,
+            provisioned.Resource,
+            1,
+            provisioned.ProviderBinding,
+            "release-errors").Validate();
+        await provider.ReleaseAsync(releaseRequest);
+
+        handler.FailGetOrListPath = "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes";
+        await Assert.ThrowsAsync<SandboxProviderException>(() =>
+            provider.ConfirmReleaseAbsentAsync(releaseRequest));
+        handler.FailGetOrListPath = null;
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            provider.ConfirmReleaseAbsentAsync(releaseRequest, cts.Token));
+
+        handler.ClusterNamespaceUid = null;
+        var otherClusterProvider = new AgentSandboxProvider(
+            new AgentSandboxOptions(
+                AgentSandboxOptions.CurrentOptionsSchemaVersion,
+                "options-1",
+                "agentweaver",
+                "azure-files-csi",
+                "ghcr.io/agentweaver/agenthost@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "linux/amd64",
+                1,
+                "kata-vm",
+                "kata-qemu",
+                "500m",
+                "512Mi",
+                1,
+                1,
+                new(30, 30, 30, 30, 30, 120)),
+            new KubernetesAgentSandboxClient(
+                new HttpClient(handler) { BaseAddress = new Uri("https://kubernetes.example/") },
+                KubernetesTestCaCertificate.Other),
+            TimeProvider.System);
+        var mismatch = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+            otherClusterProvider.ConfirmReleaseAbsentAsync(releaseRequest));
+        Assert.Equal("provider_binding_mismatch", mismatch.Code);
+    }
+
+    [Theory]
+    [InlineData("empty-404")]
+    [InlineData("plain-text-404")]
+    [InlineData("wrong-name")]
+    [InlineData("wrong-kind")]
+    [InlineData("wrong-group")]
+    public async Task ConfirmReleaseAbsentFailsClosedOnUnservedOrAmbiguous404(string mode)
+    {
+        var (handler, provider, fence, request) = CreateConfirmAbsentContext(Guid.NewGuid());
+        var provisioned = await provider.ProvisionAsync(request);
+        var releaseRequest = new SandboxReleaseRequest(
+            fence,
+            provisioned.Resource,
+            1,
+            provisioned.ProviderBinding,
+            "release-ambiguous-404").Validate();
+        await provider.ReleaseAsync(releaseRequest);
+
+        handler.NotFoundResponseOverride = path =>
+        {
+            if (!path.Contains("/sandboxclaims/", StringComparison.Ordinal))
+                return null;
+            return mode switch
+            {
+                "empty-404" => new HttpResponseMessage(HttpStatusCode.NotFound),
+                "plain-text-404" => new HttpResponseMessage(HttpStatusCode.NotFound)
+                {
+                    Content = new StringContent("404 page not found", Encoding.UTF8, "text/plain")
+                },
+                "wrong-name" => new HttpResponseMessage(HttpStatusCode.NotFound)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        kind = "Status",
+                        apiVersion = "v1",
+                        status = "Failure",
+                        reason = "NotFound",
+                        code = 404,
+                        details = new { name = "other-claim", group = "extensions.agents.x-k8s.io", kind = "sandboxclaims" }
+                    }), Encoding.UTF8, "application/json")
+                },
+                "wrong-kind" => new HttpResponseMessage(HttpStatusCode.NotFound)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        kind = "Status",
+                        apiVersion = "v1",
+                        status = "Failure",
+                        reason = "NotFound",
+                        code = 404,
+                        details = new { name = path.Split('/')[^1], group = "extensions.agents.x-k8s.io", kind = "sandboxwarmpools" }
+                    }), Encoding.UTF8, "application/json")
+                },
+                "wrong-group" => new HttpResponseMessage(HttpStatusCode.NotFound)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        kind = "Status",
+                        apiVersion = "v1",
+                        status = "Failure",
+                        reason = "NotFound",
+                        code = 404,
+                        details = new { name = path.Split('/')[^1], group = "other.group", kind = "sandboxclaims" }
+                    }), Encoding.UTF8, "application/json")
+                },
+                _ => null
+            };
+        };
+
+        await Assert.ThrowsAsync<SandboxProviderException>(() =>
+            provider.ConfirmReleaseAbsentAsync(releaseRequest));
+    }
+
+    private static (
+        FakeKubernetesHandler Handler,
+        AgentSandboxProvider Provider,
+        EnvironmentGenerationFence Fence,
+        SandboxProvisionRequest Request) CreateConfirmAbsentContext(Guid operationId)
+    {
+        var options = new AgentSandboxOptions(
+            AgentSandboxOptions.CurrentOptionsSchemaVersion,
+            "options-1",
+            "agentweaver",
+            "azure-files-csi",
+            "ghcr.io/agentweaver/agenthost@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "linux/amd64",
+            1,
+            "kata-vm",
+            "kata-qemu",
+            "500m",
+            "512Mi",
+            1,
+            1,
+            new(30, 30, 30, 30, 30, 120));
+        var handler = new FakeKubernetesHandler();
+        var provider = new AgentSandboxProvider(
+            options,
+            new KubernetesAgentSandboxClient(
+                new HttpClient(handler) { BaseAddress = new Uri("https://kubernetes.example/") },
+                KubernetesTestCaCertificate.Primary),
+            TimeProvider.System);
+        var owner = new EnvironmentOwnerIdentity("tenant-a", "project-a", "run-a", "environment-a");
+        var fence = new EnvironmentGenerationFence(owner, 1);
+        var registration = AgentSandboxProviderMetadata.CreateRegistration(options);
+        var catalog = ProviderCatalog.Create(
+            [registration],
+            [new ProviderSelection(ProviderSeam.Sandbox, registration.Descriptor.Id)],
+            []);
+        Assert.True(catalog.IsSuccess);
+        var resolution = new ProviderResolver(catalog.Value!).Resolve(new ProviderResolutionRequest(
+            ProviderSeam.Sandbox,
+            null,
+            AgentSandboxProviderMetadata.AdapterVersion,
+            options.OptionsSchemaVersion,
+            registration.Descriptor.AdvertisedCapabilities));
+        Assert.True(resolution.IsSuccess);
+        var candidate = resolution.Value!.Candidate!;
+        var storageResource = new ProviderResourceRef(
+            ProviderSeam.Storage,
+            "azure-files-csi",
+            "workspace-claim-uid",
+            1);
+        var plannedResource = SandboxResourceIdentity.CreatePlannedReference(
+            candidate.ProviderId,
+            candidate.OptionsRevision,
+            fence,
+            1,
+            1,
+            operationId);
+        var workspaceSpec = new WorkspaceVolumeSpec(
+            "workspace-a",
+            owner.ProjectId,
+            new WorkspaceVolumeOwner(WorkspaceVolumeOwnerKind.Run, owner.RunId),
+            owner.EnvironmentId,
+            WorkspaceVolumeBindingMode.Environment,
+            WorkspaceVolumeAccessMode.ReadWriteOnce,
+            10,
+            "azure-files",
+            WorkspaceVolumeConsistency.Strict,
+            WorkspaceVolumeReclaimPolicy.Delete,
+            WorkspaceVolumeOwnerDeletionPolicy.Delete,
+            []);
+        var workspaceReference = new WorkspaceVolumeReference(owner.ProjectId, "workspace-a", 1);
+        var mount = new WorkspaceVolumeMountDeclaration(
+            workspaceReference,
+            "/workspace/agentweaver/project",
+            ReadOnly: false);
+        var storageBinding = new WorkspaceVolumeProviderBindingSnapshot(
+            storageResource.ProviderId,
+            "1.0.0",
+            1,
+            "storage-options-1",
+            Json("{\"namespace\":\"agentweaver\"}"),
+            Json("{\"namespace\":\"agentweaver\",\"claimName\":\"workspace-claim\",\"claimUid\":\"workspace-claim-uid\"}"));
+        var storage = new WorkspaceVolumeResource(
+            storageResource,
+            ImmutableHashSet.Create(
+                StringComparer.Ordinal,
+                WorkspaceVolumeCapabilities.ReadWriteOnce,
+                WorkspaceVolumeCapabilities.ReadOnlyMount),
+            storageBinding);
+        var profile = new WorkspaceSandboxAttachmentProfile(
+            plannedResource,
+            Enum.GetValues<WorkspaceVolumeAccessMode>().ToImmutableHashSet(),
+            ImmutableHashSet.Create(WorkspaceVolumeAttachmentProtocol.PersistentVolumeClaim),
+            ImmutableHashSet.Create(StringComparer.Ordinal, storageResource.ProviderId),
+            SupportsReadOnlyMounts: true);
+        var negotiation = WorkspaceVolumeAttachmentNegotiator.Negotiate(
+            owner.ProjectId,
+            owner.EnvironmentId,
+            owner.RunId,
+            workspaceSpec,
+            storage,
+            new WorkspaceVolumeMountManifest([mount]),
+            mount,
+            plannedResource,
+            fence,
+            dataGeneration: 0,
+            profile,
+            WorkspaceVolumeAttachmentProtocol.PersistentVolumeClaim);
+        var attachmentDescriptor = JsonSerializer.SerializeToElement(
+            new AgentSandboxPersistentVolumeClaimAttachment(
+                1,
+                storageResource.ProviderId,
+                "agentweaver",
+                "workspace-claim",
+                "workspace-claim-uid"));
+        var request = new SandboxProvisionRequest(
+            fence,
+            candidate,
+            1,
+            1,
+            operationId,
+            ImmutableDictionary.CreateRange(
+                StringComparer.Ordinal,
+                [new KeyValuePair<string, string>("egress.example/selector", "environment-a")]),
+            new SandboxWorkspaceAttachment(negotiation, attachmentDescriptor));
+        return (handler, provider, fence, request);
+    }
+
     private static JsonSerializerOptions RecoveryJsonOptions()
     {
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
@@ -885,6 +1295,37 @@ public sealed partial class AgentSandboxProviderTests
         public bool FailNextClaimCreate { get; set; }
         public string? DryRunBuildTestPodSelectorFault { get; set; }
         public string? CreateBuildTestPodSelectorFault { get; set; }
+        public string? FailGetOrListPath { get; set; }
+        public JsonArray? SandboxesListOverride { get; set; }
+        public string? ClusterNamespaceUid { get; set; }
+        public Func<string, HttpResponseMessage?>? NotFoundResponseOverride { get; set; }
+
+        public void SetPodList(JsonObject podList) => _podList = podList;
+
+        private static HttpResponseMessage? TryBuildObjectNotFoundResponse(string path)
+        {
+            const string prefix = "apis/extensions.agents.x-k8s.io/v1beta1/namespaces/";
+            if (!path.StartsWith(prefix, StringComparison.Ordinal))
+                return null;
+            var parts = path[prefix.Length..].Split('/');
+            if (parts.Length != 3 ||
+                parts[1] is not ("sandboxclaims" or "sandboxwarmpools" or "sandboxtemplates"))
+                return null;
+            return JsonResponse(HttpStatusCode.NotFound, new JsonObject
+            {
+                ["kind"] = "Status",
+                ["apiVersion"] = "v1",
+                ["status"] = "Failure",
+                ["reason"] = "NotFound",
+                ["code"] = 404,
+                ["details"] = new JsonObject
+                {
+                    ["name"] = parts[2],
+                    ["group"] = "extensions.agents.x-k8s.io",
+                    ["kind"] = parts[1]
+                }
+            });
+        }
 
         public JsonNode GetPod(SandboxBuildTestPodReference pod) =>
             _resources[$"api/v1/namespaces/{pod.KubernetesNamespace}/pods/{pod.Name}"];
@@ -1205,6 +1646,13 @@ public sealed partial class AgentSandboxProviderTests
             var path = request.RequestUri!.AbsolutePath.TrimStart('/');
             if (request.Method == HttpMethod.Get)
             {
+                if (FailGetOrListPath is not null && string.Equals(path, FailGetOrListPath, StringComparison.Ordinal))
+                    return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+                if (path == "api/v1/namespaces/kube-system" && ClusterNamespaceUid is not null)
+                    return JsonResponse(HttpStatusCode.OK, new JsonObject
+                    {
+                        ["metadata"] = new JsonObject { ["name"] = "kube-system", ["uid"] = ClusterNamespaceUid }
+                    });
                 if (path.EndsWith("/log", StringComparison.Ordinal))
                 {
                     var body = Logs.GetValueOrDefault(request.RequestUri.PathAndQuery, "");
@@ -1288,7 +1736,33 @@ public sealed partial class AgentSandboxProviderTests
                     return JsonResponse(HttpStatusCode.OK, new JsonObject { ["items"] = new JsonArray() });
                 }
                 if (path == "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes")
-                    return JsonResponse(HttpStatusCode.OK, new JsonObject { ["items"] = new JsonArray() });
+                {
+                    if (SandboxesListOverride is null)
+                        return JsonResponse(HttpStatusCode.OK, new JsonObject { ["items"] = new JsonArray() });
+                    var sandboxSelector = request.RequestUri.Query.TrimStart('?')
+                        .Split('&', StringSplitOptions.RemoveEmptyEntries)
+                        .Select(part => part.Split('=', 2))
+                        .Where(parts => parts.Length == 2 && parts[0] == "labelSelector")
+                        .Select(parts => Uri.UnescapeDataString(parts[1]))
+                        .SingleOrDefault();
+                    if (sandboxSelector is null)
+                        return JsonResponse(HttpStatusCode.OK, new JsonObject { ["items"] = SandboxesListOverride.DeepClone() });
+                    var selectorPairs = sandboxSelector.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                        .Select(entry => entry.Split('=', 2))
+                        .Where(parts => parts.Length == 2)
+                        .Select(parts => (Key: parts[0], Value: parts[1]))
+                        .ToArray();
+                    var matchedSandboxes = new JsonArray();
+                    foreach (var item in SandboxesListOverride)
+                    {
+                        var labels = item?["metadata"]?["labels"]?.AsObject();
+                        if (labels is not null && selectorPairs.All(pair =>
+                                labels.TryGetPropertyValue(pair.Key, out var value) &&
+                                string.Equals(value?.GetValue<string>(), pair.Value, StringComparison.Ordinal)))
+                            matchedSandboxes.Add(item!.DeepClone());
+                    }
+                    return JsonResponse(HttpStatusCode.OK, new JsonObject { ["items"] = matchedSandboxes });
+                }
                 if (path == "api/v1/namespaces/agentweaver/events")
                 {
                     var imageEventTime = _imageEventTime
@@ -1309,9 +1783,13 @@ public sealed partial class AgentSandboxProviderTests
                         }
                     });
                 }
-                return _resources.TryGetValue(path, out var resource)
-                    ? JsonResponse(HttpStatusCode.OK, resource)
-                    : new HttpResponseMessage(HttpStatusCode.NotFound);
+                if (_resources.TryGetValue(path, out var resource))
+                    return JsonResponse(HttpStatusCode.OK, resource);
+                if (NotFoundResponseOverride?.Invoke(path) is { } customNotFound)
+                    return customNotFound;
+                if (TryBuildObjectNotFoundResponse(path) is { } k8sNotFound)
+                    return k8sNotFound;
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
             }
 
             if (request.Method == HttpMethod.Post)

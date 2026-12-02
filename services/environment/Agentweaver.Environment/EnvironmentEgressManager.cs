@@ -70,6 +70,8 @@ public sealed class EnvironmentEgressManager
         _canonicalCeiling = ValidateCanonicalCeiling(canonicalCeilingOptions, platformOptions, policySource);
     }
 
+    internal bool IsCanonicalModeEnabled => _canonicalCeiling.Enabled;
+
     internal void EnsureWorkloadStartAllowed() => _canonicalCeiling.EnsureWorkloadStartAllowed();
 
     private static CanonicalPlatformEgressCeilingOptions ValidateCanonicalCeiling(
