@@ -570,6 +570,55 @@ test('identity-routing-only reuses target and registration preflights without AR
   assert.ok(!ownerCalls.some(args => args[0] === 'deployment'));
 });
 
+test('Agent Sandbox extension install is default-off, offline-safe in summary, and runs after checked infra receipt', async () => {
+  assert.equal(cliOptions['install-agent-sandbox'].type, 'boolean');
+  assert.equal(cliOptions['install-agent-sandbox'].default, false);
+  assert.equal(cliConfig({}).installAgentSandbox, false);
+  assert.equal(cliConfig({ 'install-agent-sandbox': true }).installAgentSandbox, true);
+
+  const offline = await deploy({ ...fixture, installAgentSandbox: true }, {
+    sourceResolver: () => source,
+    execAz() { throw new Error('cloud call'); },
+    installAgentSandbox() { throw new Error('dry-run extension write'); },
+  });
+  assert.equal(offline.executed, false);
+  assert.equal(offline.installAgentSandbox, true);
+
+  await assert.rejects(deploy({
+    ...fixture, installAgentSandbox: true, identityRoutingOnly: true,
+    gatewayNamespace: 'agentweaver-gateway', gatewaySecurityPolicy: 'baseline',
+    upstreamClientId: ids.subscriptionId,
+  }), /cannot be combined/);
+
+  await assert.rejects(deploy({
+    ...fixture, installAgentSandbox: true, bootstrapIdentityBrokerConfigOnly: true,
+    upstreamClientId: ids.subscriptionId,
+  }), /cannot be combined/);
+
+  const steps = [];
+  const az = fakeAzure();
+  const receipt = await deploy({ ...fixture, execute: true, installAgentSandbox: true }, {
+    sourceResolver: () => source,
+    execAz(args, options) {
+      if (args[0] === 'deployment' && args[2] === 'create') steps.push('infra-create');
+      if (args[0] === 'aks' && args[1] === 'update') steps.push('acns');
+      return az(args, options);
+    },
+    installAgentSandbox(config) {
+      steps.push('agent-sandbox');
+      assert.equal(config.resourceGroup, 'agentweaver');
+      assert.equal(config.subscriptionId, ids.subscriptionId);
+      assert.equal(config.clusterName, 'agentweaver-aks');
+      assert.equal(typeof config.execAz, 'function');
+      return { action: 'installed', extensionName: 'agent-sandbox', extensionType: 'Microsoft.AgentSandbox' };
+    },
+  });
+  assert.deepEqual(steps, ['infra-create', 'acns', 'agent-sandbox']);
+  assert.deepEqual(receipt.receipt.agentSandboxExtension, {
+    action: 'installed', extensionName: 'agent-sandbox', extensionType: 'Microsoft.AgentSandbox',
+  });
+});
+
 test('Entra application preflight does not add a subscription flag to az ad app show', async () => {
   const calls = [];
   const routing = { bootstrapIdentityRouting: true, gatewayNamespace: 'agentweaver-gateway',
