@@ -1280,6 +1280,179 @@ public sealed class EnvironmentEgressManagerTests
         Assert.Equal(1, reconciled.Binding.AppliedIntentGeneration);
     }
 
+    [Fact]
+    public async Task OwnerReconciliationRecoversRevokeWithoutRunSelectionAndReplaysIdempotently()
+    {
+        var projects = new FakeProjectsConfigClient(AuthorizationContext(), Selection());
+        var ciliumStore = new FakeCiliumPolicyResourceStore();
+        var applyRequest = ApplyRequest();
+        var lifecycle = new FakeEnvironmentLifecycleStore(applyRequest.Fence);
+
+        var applied = await Manager(projects, ciliumStore, lifecycle)
+            .ApplyAndVerifyAsync(Caller(), applyRequest, CancellationToken.None);
+        Assert.True(applied.ReadyForDispatch, applied.FailureMessage);
+        Assert.Equal(1, projects.SelectionReads);
+
+        lifecycle.CompleteAsStale = true;
+        var revokeRequest = new ApplyEnvironmentEgressRequest(
+            applyRequest.Fence, 2, 1, "idempotency-revoke-2");
+        var lostRevoke = await Manager(projects, ciliumStore, lifecycle)
+            .RevokeAsync(Caller(), revokeRequest, CancellationToken.None);
+        Assert.False(lostRevoke.ReadyForDispatch);
+        Assert.Equal("environment_fence_changed", lostRevoke.FailureCode);
+        var unresolved = Assert.IsType<EnvironmentNetworkEffectReservation>(lifecycle.LastEffect);
+        Assert.Equal(EnvironmentNetworkEffectKind.Revoke, unresolved.Kind);
+        Assert.Equal(EnvironmentNetworkEffectState.ReconciliationRequired, unresolved.State);
+
+        var currentFence = new EnvironmentGenerationFence(
+            applyRequest.Fence.Owner,
+            applyRequest.Fence.LifecycleGeneration + 1);
+        var writeOnlyProjects = new FakeProjectsConfigClient(
+            AuthorizationContext(canReadSelection: false, canWrite: true),
+            Selection());
+        var reconcileManager = Manager(writeOnlyProjects, ciliumStore, lifecycle);
+
+        var reconciled = await reconcileManager.ReconcileAsync(
+            Caller(),
+            new ReconcileEnvironmentEgressRequest(currentFence, unresolved.OperationId),
+            CancellationToken.None);
+
+        Assert.False(reconciled.ReadyForDispatch);
+        Assert.True(reconciled.Revoked);
+        Assert.Null(reconciled.Binding);
+        Assert.Null(reconciled.FailureCode);
+        Assert.True(reconciled.AppliedState!.ObjectVerified);
+        Assert.True(reconciled.AppliedState.Revoked);
+        Assert.Equal(2, reconciled.AppliedState.AppliedIntentGeneration);
+        Assert.Equal(EnvironmentNetworkEffectState.Reconciled, lifecycle.Effect(unresolved.OperationId).State);
+        Assert.Equal(0, writeOnlyProjects.SelectionReads);
+        Assert.Equal(1, ciliumStore.CreateCount);
+        Assert.Equal(1, ciliumStore.ReplaceCount);
+
+        var replayed = await reconcileManager.ReconcileAsync(
+            Caller(),
+            new ReconcileEnvironmentEgressRequest(currentFence, unresolved.OperationId),
+            CancellationToken.None);
+
+        Assert.False(replayed.ReadyForDispatch);
+        Assert.True(replayed.Revoked);
+        Assert.Null(replayed.FailureCode);
+        Assert.Equal(0, writeOnlyProjects.SelectionReads);
+        Assert.Equal(1, ciliumStore.CreateCount);
+        Assert.Equal(1, ciliumStore.ReplaceCount);
+    }
+
+    [Fact]
+    public async Task OwnerReconciliationRejectsRevokeWhenAuthorityChangesOrFenceOrObjectIsStale()
+    {
+        var applyRequest = ApplyRequest();
+        var selector = EnvironmentEgressSelector.Create(
+            applyRequest.Fence.Owner.EnvironmentId,
+            TenantId,
+            ProjectId,
+            RunId,
+            Options().Namespace);
+        var ciliumStore = new FakeCiliumPolicyResourceStore();
+        var ciliumAdapter = new CiliumEgressPolicyAdapter(ciliumStore, Options());
+        var lifecycle = new FakeEnvironmentLifecycleStore(applyRequest.Fence);
+        var reservation = await lifecycle.ReserveNetworkEffectAsync(
+            applyRequest.Fence,
+            $"{selector.Namespace}/{selector.PolicyName}",
+            2,
+            0,
+            EnvironmentNetworkEffectKind.Revoke,
+            "Revoke:idempotency-revoke-stale",
+            CancellationToken.None);
+        _ = await ciliumAdapter.RevokeAsync(selector, 2, 0, CancellationToken.None);
+        lifecycle.AdvanceFence(applyRequest.Fence.Owner);
+        await lifecycle.CompleteNetworkEffectAsync(
+            reservation.OperationId,
+            applyRequest.Fence,
+            effectMayHaveApplied: true,
+            exactGenerationVerified: false,
+            CancellationToken.None);
+        var currentFence = new EnvironmentGenerationFence(
+            applyRequest.Fence.Owner,
+            applyRequest.Fence.LifecycleGeneration + 1);
+
+        var staleFenceProjects = new FakeProjectsConfigClient(
+            AuthorizationContext(canReadSelection: false, canWrite: true),
+            Selection());
+        var staleFenceResult = await Manager(staleFenceProjects, ciliumStore, lifecycle).ReconcileAsync(
+            Caller(),
+            new ReconcileEnvironmentEgressRequest(applyRequest.Fence, reservation.OperationId),
+            CancellationToken.None);
+        Assert.False(staleFenceResult.ReadyForDispatch);
+        Assert.Equal("environment_fence_stale", staleFenceResult.FailureCode);
+        Assert.Equal(EnvironmentNetworkEffectState.ReconciliationRequired, lifecycle.Effect(reservation.OperationId).State);
+
+        var changingProjects = new FakeProjectsConfigClient(
+            [
+                AuthorizationContext(canReadSelection: false, canWrite: true),
+                AuthorizationContext(canReadSelection: false, canWrite: false),
+            ],
+            Selection());
+        var changedAuthorityResult = await Manager(changingProjects, ciliumStore, lifecycle).ReconcileAsync(
+            Caller(),
+            new ReconcileEnvironmentEgressRequest(currentFence, reservation.OperationId),
+            CancellationToken.None);
+        Assert.False(changedAuthorityResult.ReadyForDispatch);
+        Assert.Equal("authorization_changed", changedAuthorityResult.FailureCode);
+        Assert.Equal(EnvironmentNetworkEffectState.ReconciliationRequired, lifecycle.Effect(reservation.OperationId).State);
+
+        var existingPolicy = ciliumStore.Resources[(selector.Namespace, selector.PolicyName)];
+        ciliumStore.Update(existingPolicy with
+        {
+            Metadata = existingPolicy.Metadata with
+            {
+                Annotations = existingPolicy.Metadata.Annotations.SetItem(
+                    CiliumEgressPolicyAdapter.IntentGenerationAnnotation, "1")
+            }
+        });
+        var wrongObjectResult = await Manager(staleFenceProjects, ciliumStore, lifecycle).ReconcileAsync(
+            Caller(),
+            new ReconcileEnvironmentEgressRequest(currentFence, reservation.OperationId),
+            CancellationToken.None);
+        Assert.False(wrongObjectResult.ReadyForDispatch);
+        Assert.False(wrongObjectResult.Revoked);
+        Assert.Equal("environment_effect_observation_mismatch", wrongObjectResult.FailureCode);
+        Assert.Equal(EnvironmentNetworkEffectState.ReconciliationRequired, lifecycle.Effect(reservation.OperationId).State);
+    }
+
+    [Fact]
+    public async Task OwnerReconciliationStillRequiresRunSelectionForApplyEffects()
+    {
+        var projects = new FakeProjectsConfigClient(AuthorizationContext(), Selection());
+        var ciliumStore = new FakeCiliumPolicyResourceStore();
+        var request = ApplyRequest();
+        var lifecycle = new FakeEnvironmentLifecycleStore(request.Fence)
+        {
+            CompleteAsStale = true
+        };
+
+        var first = await Manager(projects, ciliumStore, lifecycle)
+            .ApplyAndVerifyAsync(Caller(), request, CancellationToken.None);
+        Assert.False(first.ReadyForDispatch);
+        var unresolved = Assert.IsType<EnvironmentNetworkEffectReservation>(lifecycle.LastEffect);
+        Assert.Equal(EnvironmentNetworkEffectState.ReconciliationRequired, unresolved.State);
+
+        var currentFence = new EnvironmentGenerationFence(
+            request.Fence.Owner,
+            request.Fence.LifecycleGeneration + 1);
+        var writeOnlyProjects = new FakeProjectsConfigClient(
+            AuthorizationContext(canReadSelection: false, canWrite: true),
+            Selection());
+        var denied = await Manager(writeOnlyProjects, ciliumStore, lifecycle).ReconcileAsync(
+            Caller(),
+            new ReconcileEnvironmentEgressRequest(currentFence, unresolved.OperationId),
+            CancellationToken.None);
+
+        Assert.False(denied.ReadyForDispatch);
+        Assert.Equal("run_selection_not_authorized", denied.FailureCode);
+        Assert.Equal(0, writeOnlyProjects.SelectionReads);
+        Assert.Equal(EnvironmentNetworkEffectState.ReconciliationRequired, lifecycle.Effect(unresolved.OperationId).State);
+    }
+
     private static RuntimeOwnerContext FirstStartOwner() =>
         new(1, "https://identity.example", "actor-a", TenantId, ProjectId, RunId, "session-a",
             RuntimeActionContract.CoordinatorRootStepId, "model", "turn-a", 1, 2, 3,
@@ -1575,7 +1748,7 @@ public sealed class EnvironmentEgressManagerTests
                 _owners[Key(fence.Owner)] = new EnvironmentLifecycleSnapshot(fence, EnvironmentLifecycleState.Active);
         }
 
-        public bool CompleteAsStale { get; init; }
+        public bool CompleteAsStale { get; set; }
         public bool FailCompletion { get; init; }
         public int OwnerSnapshotReads { get; private set; }
         public EnvironmentNetworkEffectReservation? LastEffect { get; private set; }

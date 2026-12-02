@@ -917,7 +917,7 @@ public sealed class EnvironmentEgressManager
                 throw new ArgumentException("A provider operation ID is required.", nameof(request));
             var trace = TraceOperation("reconcile");
             await lifecycleStore.RequireActiveAsync(request.Fence, cancellationToken).ConfigureAwait(false);
-            var selection = await GetAuthorizedSelectionAsync(
+            var authorization = await GetAuthorizedProjectContextAsync(
                 caller, request.Fence.Owner, cancellationToken).ConfigureAwait(false);
             var reservation = await lifecycleStore.GetNetworkEffectAsync(
                 request.OperationId,
@@ -929,6 +929,95 @@ public sealed class EnvironmentEgressManager
                 return Failure(
                     "environment_effect_not_reconcilable",
                     "Only an owner-recorded unresolved provider effect can be reconciled.");
+
+            if (reservation.Kind == EnvironmentNetworkEffectKind.Revoke)
+            {
+                var revokeSelector = EnvironmentEgressSelector.Create(
+                    request.Fence.Owner.EnvironmentId,
+                    request.Fence.Owner.TenantId,
+                    request.Fence.Owner.ProjectId,
+                    request.Fence.Owner.RunId,
+                    providerOptions.Namespace);
+                var expectedRevokeResourceId = $"{revokeSelector.Namespace}/{revokeSelector.PolicyName}";
+                if (!string.Equals(reservation.ResourceId, expectedRevokeResourceId, StringComparison.Ordinal))
+                    return Failure(
+                        "environment_effect_owner_mismatch",
+                        "The unresolved operation is not bound to this exact Environment policy resource.");
+
+                TraceProvider(
+                    trace,
+                    NetworkPolicyLayer.L3L4,
+                    CiliumEgressPolicyAdapter.ProviderId,
+                    providerOptions.AdapterVersion);
+                var observedRevocation = await cilium.VerifyRevocationAsync(
+                    revokeSelector,
+                    reservation.PolicyGeneration,
+                    cancellationToken).ConfigureAwait(false);
+                TracePolicyObservation(trace, observedRevocation);
+                if (!observedRevocation.Exists ||
+                    !observedRevocation.ObjectVerified ||
+                    !observedRevocation.Revoked)
+                    return new(
+                        false,
+                        false,
+                        observedRevocation,
+                        null,
+                        "environment_effect_observation_mismatch",
+                        "The current provider object does not exactly match the owner-recorded operation; reconciliation is withheld.");
+
+                try
+                {
+                    await lifecycleStore.RequireActiveAsync(request.Fence, cancellationToken).ConfigureAwait(false);
+                    await EnsureAuthorizationUnchangedAsync(
+                        caller,
+                        request.Fence.Owner,
+                        authorization,
+                        requireRunSelection: false,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (ProjectsConfigApiException exception)
+                {
+                    return new(
+                        false,
+                        observedRevocation.Revoked,
+                        observedRevocation,
+                        null,
+                        GetPostcheckFailureCode(exception),
+                        exception.Message);
+                }
+                catch (EnvironmentLifecycleException exception)
+                {
+                    return new(
+                        false,
+                        observedRevocation.Revoked,
+                        observedRevocation,
+                        null,
+                        exception.Code,
+                        exception.Message);
+                }
+
+                var reconciledRevoke = await lifecycleStore.MarkNetworkEffectReconciledAsync(
+                    reservation.OperationId,
+                    request.Fence,
+                    new EnvironmentNetworkEffectObservation(
+                        observedRevocation.ObjectVerified,
+                        observedRevocation.AppliedIntentGeneration,
+                        observedRevocation.Revoked,
+                        observedRevocation.IntentHash),
+                    cancellationToken).ConfigureAwait(false);
+                if (reconciledRevoke.State != EnvironmentNetworkEffectState.Reconciled)
+                    return new(
+                        false,
+                        observedRevocation.Revoked,
+                        observedRevocation,
+                        null,
+                        "environment_effect_reconciliation_conflict",
+                        "The Environment owner did not accept the exact observed provider result.");
+                return new(false, true, observedRevocation, null, null, null);
+            }
+
+            var selection = await GetAuthorizedSelectionWithContextAsync(
+                caller, request.Fence.Owner, authorization, cancellationToken).ConfigureAwait(false);
 
             var intent = Compile(selection);
             var network = ResolveNetworkProvider(selection, providerOptions, cilium, intent);
@@ -945,18 +1034,12 @@ public sealed class EnvironmentEgressManager
                     "environment_effect_owner_mismatch",
                     "The unresolved operation is not bound to this exact Environment policy resource.");
 
-            if (reservation.Kind != EnvironmentNetworkEffectKind.Revoke)
-                await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
-            var observed = reservation.Kind == EnvironmentNetworkEffectKind.Revoke
-                ? await cilium.VerifyRevocationAsync(
-                    selector,
-                    reservation.PolicyGeneration,
-                    cancellationToken).ConfigureAwait(false)
-                : await cilium.VerifyAsync(
-                    selector,
-                    intent,
-                    reservation.PolicyGeneration,
-                    cancellationToken).ConfigureAwait(false);
+            await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+            var observed = await cilium.VerifyAsync(
+                selector,
+                intent,
+                reservation.PolicyGeneration,
+                cancellationToken).ConfigureAwait(false);
             TracePolicyObservation(trace, observed);
             if (!observed.ObjectVerified)
                 return new(
@@ -976,8 +1059,7 @@ public sealed class EnvironmentEgressManager
                     selection.Authorization,
                     requireRunSelection: true,
                     cancellationToken).ConfigureAwait(false);
-                if (reservation.Kind != EnvironmentNetworkEffectKind.Revoke)
-                    await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+                await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
             }
             catch (ProjectsConfigApiException exception)
             {
@@ -1015,8 +1097,6 @@ public sealed class EnvironmentEgressManager
                     null,
                     "environment_effect_reconciliation_conflict",
                     "The Environment owner did not accept the exact observed provider result.");
-            if (reservation.Kind == EnvironmentNetworkEffectKind.Revoke)
-                return new(false, true, observed, null, null, null);
 
             var pin = PinNetworkPolicy(
                 network.Resolver,
@@ -1075,6 +1155,16 @@ public sealed class EnvironmentEgressManager
     {
         var authorization = await GetAuthorizedProjectContextAsync(
             caller, owner, cancellationToken).ConfigureAwait(false);
+        return await GetAuthorizedSelectionWithContextAsync(
+            caller, owner, authorization, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<AuthorizedSelection> GetAuthorizedSelectionWithContextAsync(
+        CurrentCallerRequest caller,
+        EnvironmentOwnerIdentity owner,
+        ProjectAuthorizationContextResponse authorization,
+        CancellationToken cancellationToken)
+    {
         RequirePermission(
             authorization,
             owner.ProjectId,
