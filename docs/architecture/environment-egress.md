@@ -175,13 +175,18 @@ and the deployment configuration. In the authenticated first-start path
 `ApplyChildFirstStartAndVerifyAsync`), Environment also verifies the workload's
 `RuntimeOwnerContext` model route, `RuntimeModelBindingPin`,
 `ModelProviderBindingRevision`, and `PlatformEgressHostValidator` host/port
-rules before reservation: `HostedCopilot` routes project no model destination,
-and `Byok` routes require an exact TCP/443 host that is in the pinned policy,
-the deployment ceiling, and the admitted run intent. Because scoped
-private-range protection and guarded activation are not yet verified in this
-slice, canonical non-System (`ModelEndpoint`) grant writes are refused
-fail-closed before reservation (`canonical_non_system_grant_unverified`), and
-apply/readback retains the original compiled run intent. System-only checks run
+rules before reservation, and projects an owner-scoped `CompiledEgressIntent`
+inside `ApplyAndVerifyCoreAsync`: `HostedCopilot` routes project no
+`ModelEndpoint` rule, `Byok` routes keep only the owner's exact TCP/443
+`ModelEndpoint` rule when permitted by the pinned policy, deployment ceiling,
+and admitted run intent, non-model admitted rules are preserved, incomplete DNS
+remains rejected without adding DNS rules after compilation, and
+`PurposeGroups` and `RequiresL7Mediation` are rebuilt from the projected rules.
+Because scoped private-range protection and guarded activation are not yet
+verified in this slice, canonical non-System (`ModelEndpoint`) grant writes in
+the admitted run intent remain refused fail-closed before reservation
+(`canonical_non_system_grant_unverified`), including for a brokered workload in
+a mixed direct run. System-only checks run
 before reservation, at the provider write boundary, and before authoritative
 completion (`Completed` or `Reconciled`) or verification receipts; head drift
 after provider I/O records `ReconciliationRequired` without accepting a stale
