@@ -314,13 +314,87 @@ function readRuntimeClassAndReadyNodes(baseArgs, execKubectl, policy) {
   return readyNodes.length;
 }
 
+function pickAllowlistedEntries(record, predicate) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return {};
+  return Object.fromEntries(Object.entries(record).filter(([key]) => predicate(key)));
+}
+
+function isDeploymentLabelKey(key) {
+  return key === 'app.kubernetes.io/name' ||
+    key === 'app' ||
+    key === 'meta.helm.sh/release-name' ||
+    key === 'app.kubernetes.io/managed-by' ||
+    key.startsWith('aks.azure.com/') ||
+    key.includes('azure-extensions');
+}
+
+function isDeploymentAnnotationKey(key) {
+  return key === 'meta.helm.sh/release-name' ||
+    key.startsWith('aks.azure.com/') ||
+    key.includes('azure-extensions');
+}
+
+export function projectDeploymentList(list) {
+  const items = Array.isArray(list?.items) ? list.items : [];
+  return {
+    items: items.map(deployment => {
+      const projected = {
+        metadata: {
+          name: deployment?.metadata?.name,
+          labels: pickAllowlistedEntries(deployment?.metadata?.labels, isDeploymentLabelKey),
+          annotations: pickAllowlistedEntries(deployment?.metadata?.annotations, isDeploymentAnnotationKey),
+        },
+      };
+      if (isAgentSandboxControllerDeployment(projected)) {
+        projected.spec = {
+          replicas: deployment?.spec?.replicas,
+          selector: {
+            matchLabels: deployment?.spec?.selector?.matchLabels &&
+              typeof deployment.spec.selector.matchLabels === 'object'
+              ? deployment.spec.selector.matchLabels
+              : {},
+          },
+        };
+        projected.status = {
+          readyReplicas: deployment?.status?.readyReplicas,
+          availableReplicas: deployment?.status?.availableReplicas,
+        };
+      }
+      return projected;
+    }),
+  };
+}
+
+export function projectPodList(list) {
+  const items = Array.isArray(list?.items) ? list.items : [];
+  return {
+    items: items.map(pod => ({
+      metadata: {
+        name: pod?.metadata?.name,
+        labels: pod?.metadata?.labels && typeof pod.metadata.labels === 'object' ? pod.metadata.labels : {},
+      },
+      status: {
+        phase: pod?.status?.phase,
+        conditions: Array.isArray(pod?.status?.conditions)
+          ? pod.status.conditions.map(condition => ({ type: condition?.type, status: condition?.status }))
+          : [],
+      },
+    })),
+  };
+}
+
 function readControllerDeployments(baseArgs, execKubectl) {
   const managed = [];
   const unmanaged = [];
   for (const namespace of CONTROLLER_NAMESPACES) {
     const result = execKubectl([
       ...baseArgs, 'get', 'deployments', '--namespace', namespace, '-o', 'json',
-    ], { check: false, timeout: COMMAND_TIMEOUT_MS });
+    ], {
+      check: false,
+      timeout: COMMAND_TIMEOUT_MS,
+      projectJson: projectDeploymentList,
+      preserveProjectedJson: true,
+    });
     const list = parseJsonResult(result, `Deployment lookup in namespace ${namespace}`);
     const items = Array.isArray(list?.items) ? list.items : [];
     for (const deployment of items) {
@@ -378,7 +452,12 @@ function assertControllerReady(baseArgs, execKubectl, managedDeployments) {
   }
   const podsResult = execKubectl([
     ...baseArgs, 'get', 'pods', '--namespace', namespace, '-o', 'json',
-  ], { check: false, timeout: COMMAND_TIMEOUT_MS });
+  ], {
+    check: false,
+    timeout: COMMAND_TIMEOUT_MS,
+    projectJson: projectPodList,
+    preserveProjectedJson: true,
+  });
   const podList = parseJsonResult(podsResult, `Pod lookup in namespace ${namespace}`);
   const pods = Array.isArray(podList?.items) ? podList.items : [];
   const selectorLabels = Object.entries(deployment?.spec?.selector?.matchLabels ?? {});
