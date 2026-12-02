@@ -73,6 +73,69 @@ Config saves the Policy change.
 - Preserve the mutual TLS service contract and the permissions of each
   identity that reads, applies, or proves the policy.
 
+### Seal and RBAC boundary
+
+`ValidatingAdmissionPolicy/environment-platform-policy-sealed-epoch` and
+`ValidatingAdmissionPolicyBinding/environment-platform-policy-sealed-epoch`
+(`deploy/k8s/rbac/platform-egress-proof/` and
+`deploy/k8s/rbac/platform-egress-proof/seal/`) guard in-scope `NetworkPolicy`,
+`CiliumNetworkPolicy`, `CiliumClusterwideNetworkPolicy`, `Namespace`, `Pod`
+label, `CiliumEndpoint`, and policy CRD changes. Kubernetes does not invoke a
+`ValidatingAdmissionPolicy` to guard mutations to `ValidatingAdmissionPolicy`
+or `ValidatingAdmissionPolicyBinding` objects (`admissionregistration.k8s.io`),
+so `platform-policy-fence.yaml` contains no self-match rules.
+
+Protecting the admission policy and binding relies on existing authorized
+cluster-administrator RBAC boundaries rather than new role grants. Across the
+checked-in manifests in `deploy/k8s/`:
+
+- **Proof identities** (`deploy/k8s/rbac/platform-egress-proof/`):
+  - `environment-platform-policy-worker` has no Kubernetes policy-read or
+    policy-write `Role`, `ClusterRole`, `RoleBinding`, or `ClusterRoleBinding`.
+  - `environment-platform-policy-reader` holds `Role/environment-platform-policy-reader`
+    (`list` on `networkpolicies.networking.k8s.io` and
+    `ciliumnetworkpolicies.cilium.io`; `get` on
+    `ciliumnetworkpolicies.cilium.io/agenthost-platform-egress`) and
+    `ClusterRole/environment-platform-policy-reader` (`list` on
+    `ciliumclusterwidenetworkpolicies.cilium.io`; `get` on
+    `namespaces/agentweaver`), bound only to
+    `ServiceAccount/environment-platform-policy-reader`.
+  - `environment-platform-egress-writer` holds
+    `Role/environment-platform-egress-writer` (`get` and `update` on
+    `ciliumnetworkpolicies.cilium.io/agenthost-platform-egress`), bound only to
+    `ServiceAccount/environment-platform-egress-writer`.
+- **Environment runtime identity** (`environment`): has no RBAC roles or
+  bindings in the default workload Kustomize apply set. The optional
+  `deploy/k8s/rbac/platform-egress/` bundle grants only `get`, `update`, and
+  `patch` on `ciliumnetworkpolicies.cilium.io/agenthost-platform-egress`. The
+  proposed `deploy/k8s/proposed/environment-agent-sandbox-rbac.yaml` grants only
+  sandbox, pod, PVC, `ciliumnetworkpolicies`, `runtimeclasses`, `storageclasses`,
+  and `persistentvolumes` verbs.
+- **Workload, migration, and probe identities**: `events-and-sessions`,
+  `knowledge`, `orchestrator`, `projects-config`, `gateway`, `mcp`, `web`,
+  `identity-broker`, `p1-postgres-migration`, `identity-broker-migration`,
+  `projects-config-migration`, and `foundation-probe` have no checked-in
+  Kubernetes `Role`, `ClusterRole`, `RoleBinding`, or `ClusterRoleBinding`
+  grants.
+
+Evaluating the checked-in `ClusterRole` and `ClusterRoleBinding` manifests
+(including `ServiceAccount`, `User`, and Kubernetes `ServiceAccount` group
+subjects `system:serviceaccounts`, `system:serviceaccounts:agentweaver`, and
+`system:authenticated`, as well as wildcard rules) shows no effective grant
+for any of these identities to create, update, patch, or delete
+`ValidatingAdmissionPolicy/environment-platform-policy-sealed-epoch` or
+`ValidatingAdmissionPolicyBinding/environment-platform-policy-sealed-epoch`,
+and no binding to an unknown `ClusterRole`.
+
+Before relying on the seal on a live cluster, operators verify effective live
+grants—including wildcard rules and group-derived bindings—on
+`validatingadmissionpolicies`, `validatingadmissionpolicybindings`, `roles`,
+`rolebindings`, `clusterroles`, and `clusterrolebindings` for all cluster
+subjects (for example with `kubectl auth can-i` and
+`kubectl get clusterrolebindings,rolebindings`). These checks and policy
+snapshots show the state at the time of each read. Continuous enforcement
+requires separate evidence.
+
 ## Failure and recovery
 
 - Fail closed when policy evaluation, inventory, readback, identity, authority,

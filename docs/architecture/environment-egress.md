@@ -347,7 +347,18 @@ the Reader, the Writer, and PostgreSQL, and the
 definition. The `ValidatingAdmissionPolicyBinding` that seals policy writes
 lives separately under `deploy/k8s/rbac/platform-egress-proof/seal/` so peer
 setup completes before the epoch is sealed. Neither bundle is part of the
-default Kustomize apply set.
+default Kustomize apply set. Because Kubernetes does not invoke a
+`ValidatingAdmissionPolicy` on writes to `ValidatingAdmissionPolicy` or
+`ValidatingAdmissionPolicyBinding` objects, `platform-policy-fence.yaml`
+contains no self-match rules; protecting the seal relies on existing
+authorized cluster-administrator RBAC boundaries. Checked-in `ClusterRole` and
+`ClusterRoleBinding` manifests grant none of the workload, proof, or migration
+identities effective write access (including via wildcards or `ServiceAccount`
+group bindings) to `ValidatingAdmissionPolicy/environment-platform-policy-sealed-epoch`
+or `ValidatingAdmissionPolicyBinding/environment-platform-policy-sealed-epoch`.
+Operators verify live cluster grants (including wildcard and group-derived
+bindings) before relying on the seal, and point-in-time checks or snapshots do
+not prove continuous enforcement.
 
 The reader, writer, and isolated preparation worker run in three separate Pods
 using role-specific early host startup (`Environment:PlatformPolicyProof:Role`

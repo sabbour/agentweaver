@@ -215,7 +215,10 @@ test('policy proof RBAC and fence contain only the reviewed reads and named writ
   assert.match(JSON.stringify(fence), /ciliumclusterwidenetworkpolicies/);
   assert.match(JSON.stringify(fence), /customresourcedefinitions/);
   assert.match(JSON.stringify(fence), /ciliumendpoints/);
-  assert.match(JSON.stringify(fence), /validatingadmissionpolicies/);
+  assert.doesNotMatch(
+    JSON.stringify(fence.spec),
+    /admissionregistration\.k8s\.io|validatingadmissionpolicies|validatingadmissionpolicybindings/);
+  assert.doesNotMatch(fence.spec.validations[0].message, /admission guard mutation/i);
   assert.doesNotMatch(JSON.stringify(fence), /"namespaceSelector"/);
 
   const text = readFileSync(path.join(proofDir, 'environment-platform-policy-reader.yaml'), 'utf8') +
@@ -624,4 +627,87 @@ test('administrative guides gate installation and preserve existing RBAC during 
   assert.match(architecture, /administrator-applied Role[\s\S]*get`, `update`, and `patch`/i);
   assert.match(architecture, /provider uses the named grant to read and replace/i);
   assert.match(architecture, /Note over C,K: Environment Role grants get, update, and patch/i);
+});
+
+test('checked-in RBAC manifests grant protected identities no effective admission-guard writes', () => {
+  const workload = renderKustomization(path.join(root, 'deploy', 'k8s'));
+  const proof = renderKustomization(proofDir);
+  const platformEgress = renderKustomization(platformEgressDir);
+
+  const protectedServiceAccounts = [
+    'environment',
+    'environment-platform-policy-worker',
+    'environment-platform-policy-reader',
+    'environment-platform-egress-writer',
+    'events-and-sessions',
+    'knowledge',
+    'orchestrator',
+    'projects-config',
+    'gateway',
+    'mcp',
+    'web',
+    'identity-broker',
+    'p1-postgres-migration',
+    'identity-broker-migration',
+    'projects-config-migration',
+    'foundation-probe',
+  ];
+
+  const allManifests = [...resources, ...workload, ...platformEgress, ...proof];
+  const clusterRoles = new Map(
+    allManifests
+      .filter(r => r.kind === 'ClusterRole')
+      .map(r => [r.metadata.name, r]));
+  const clusterRoleBindings = allManifests.filter(r => r.kind === 'ClusterRoleBinding');
+
+  const guardName = 'environment-platform-policy-sealed-epoch';
+  const guardResources = ['validatingadmissionpolicies', 'validatingadmissionpolicybindings'];
+  const writeVerbs = new Set(['create', 'update', 'patch', 'delete', 'deletecollection', '*']);
+
+  const saGroups = new Set([
+    'system:serviceaccounts',
+    'system:serviceaccounts:agentweaver',
+    'system:authenticated',
+  ]);
+  const saUsers = new Set(
+    protectedServiceAccounts.map(sa => `system:serviceaccount:agentweaver:${sa}`));
+  const saNames = new Set(protectedServiceAccounts);
+
+  const matchesProtectedSubject = subject => {
+    if (subject.kind === 'ServiceAccount') {
+      return subject.namespace === 'agentweaver' && saNames.has(subject.name);
+    }
+    if (subject.kind === 'User') return saUsers.has(subject.name);
+    if (subject.kind === 'Group') return saGroups.has(subject.name);
+    return false;
+  };
+
+  const ruleGrantsGuardWrite = rule => {
+    const groups = rule.apiGroups ?? [];
+    const res = rule.resources ?? [];
+    const verbs = rule.verbs ?? [];
+    const names = rule.resourceNames ?? [];
+
+    const matchesGroup = groups.includes('admissionregistration.k8s.io') || groups.includes('*');
+    const matchesResource = res.includes('*') || guardResources.some(gr => res.includes(gr));
+    const matchesVerb = verbs.some(v => writeVerbs.has(v));
+    const matchesName = names.length === 0 || names.includes(guardName) || names.includes('*');
+
+    return matchesGroup && matchesResource && matchesVerb && matchesName;
+  };
+
+  for (const binding of clusterRoleBindings) {
+    if (!(binding.subjects ?? []).some(matchesProtectedSubject)) continue;
+
+    assert.equal(binding.roleRef?.kind, 'ClusterRole',
+      `ClusterRoleBinding/${binding.metadata.name} must reference a ClusterRole`);
+    const role = clusterRoles.get(binding.roleRef.name);
+    assert.ok(role,
+      `ClusterRoleBinding/${binding.metadata.name} references unknown ClusterRole/${binding.roleRef.name}`);
+
+    for (const rule of role.rules ?? []) {
+      assert.equal(ruleGrantsGuardWrite(rule), false,
+        `ClusterRoleBinding/${binding.metadata.name} -> ClusterRole/${role.metadata.name} grants admission-guard write`);
+    }
+  }
 });
