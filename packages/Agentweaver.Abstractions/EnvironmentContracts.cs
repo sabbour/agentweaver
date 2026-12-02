@@ -538,6 +538,15 @@ public sealed record EnvironmentWorkspaceVolumeCleanupLease(
     }
 }
 
+/// <summary>Owner-lock guard verifying an Unknown Sandbox release before workspace detachment.</summary>
+public sealed record SandboxReleaseDetachGuard(
+    Guid SandboxOperationId,
+    long ResourceGeneration,
+    long ProviderFencingGeneration,
+    long CurrentFencingGeneration,
+    Guid AttemptId,
+    string RequestFingerprint);
+
 /// <summary>
 /// Environment owner persistence boundary for lifecycle fences, provider-effect reservations,
 /// workspace-volume generations, durable flush evidence, and cleanup leases.
@@ -801,6 +810,25 @@ public interface IEnvironmentLifecycleStore
         string idempotencyKey,
         CancellationToken cancellationToken);
 
+    /// <summary>Reserves detachment after verifying an Unknown Sandbox release guard under the owner lock.</summary>
+    Task<EnvironmentWorkspaceVolumeTransitionReservation> ReserveWorkspaceVolumeDetachAsync(
+        EnvironmentGenerationFence environmentFence,
+        string volumeId,
+        long expectedTransitionRevision,
+        long expectedResourceGeneration,
+        long expectedDataGeneration,
+        string idempotencyKey,
+        SandboxReleaseDetachGuard? releaseGuard,
+        CancellationToken cancellationToken) =>
+        ReserveWorkspaceVolumeDetachAsync(
+            environmentFence,
+            volumeId,
+            expectedTransitionRevision,
+            expectedResourceGeneration,
+            expectedDataGeneration,
+            idempotencyKey,
+            cancellationToken);
+
     /// <summary>Completes detachment and optionally rechecks authority before committing owner state.</summary>
     Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeDetachAsync(
         Guid operationId,
@@ -810,6 +838,25 @@ public interface IEnvironmentLifecycleStore
         bool effectVerified,
         CancellationToken cancellationToken,
         Func<CancellationToken, Task>? beforeCommitCheck = null);
+
+    /// <summary>Completes detachment after verifying an Unknown Sandbox release guard under the owner lock.</summary>
+    Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeDetachAsync(
+        Guid operationId,
+        EnvironmentGenerationFence environmentFence,
+        bool effectMayHaveApplied,
+        ProviderResourceRef? providerResource,
+        bool effectVerified,
+        SandboxReleaseDetachGuard? releaseGuard,
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? beforeCommitCheck = null) =>
+        CompleteWorkspaceVolumeDetachAsync(
+            operationId,
+            environmentFence,
+            effectMayHaveApplied,
+            providerResource,
+            effectVerified,
+            cancellationToken,
+            beforeCommitCheck);
 
     /// <summary>Reconciles an uncertain detachment against provider state.</summary>
     Task<EnvironmentWorkspaceVolumeTransitionResult> MarkWorkspaceVolumeDetachReconciledAsync(

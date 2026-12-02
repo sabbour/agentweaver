@@ -876,6 +876,15 @@ public interface ISandboxProvider
         SandboxReleaseRequest request,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Confirms without mutating Kubernetes that the exact Sandbox claim, pool, template,
+    /// and all claim-linked or operation-labelled Sandbox and Pod children are absent.
+    /// </summary>
+    Task<SandboxReleaseReceipt?> ConfirmReleaseAbsentAsync(
+        SandboxReleaseRequest request,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult<SandboxReleaseReceipt?>(null);
+
     /// <summary>Removes a partial claim after owner-authorized retirement.</summary>
     Task<SandboxPartialReleaseReceipt> ReleasePartialAsync(
         SandboxPartialReleaseRequest request,

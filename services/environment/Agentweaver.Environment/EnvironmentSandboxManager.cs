@@ -1068,7 +1068,8 @@ public sealed class EnvironmentSandboxManager(
         await requireCurrent(cancellationToken).ConfigureAwait(false);
         return await ReconcileCurrentLeaseAsync(
             caller, context, networkPolicyGeneration: null, cancellationToken,
-            lease.OperationId, lease.ResourceGeneration, requireCurrent, revalidateRunSelection: true)
+            lease.OperationId, lease.ResourceGeneration, requireCurrent, revalidateRunSelection: true,
+            allowUnknownReleaseConfirmation: egressManager.IsCanonicalModeEnabled)
             .ConfigureAwait(false)
             ?? throw new RuntimeAuthorizationException("runtime_start_retirement_lease_missing");
     }
@@ -1264,7 +1265,8 @@ public sealed class EnvironmentSandboxManager(
         await requireCurrent(cancellationToken).ConfigureAwait(false);
         var reconciled = await ReconcileCurrentLeaseAsync(
             caller, context, networkPolicyGeneration: null, cancellationToken,
-            lease.OperationId, lease.ResourceGeneration, requireCurrent, revalidateRunSelection: false)
+            lease.OperationId, lease.ResourceGeneration, requireCurrent, revalidateRunSelection: false,
+            allowUnknownReleaseConfirmation: egressManager.IsCanonicalModeEnabled)
             .ConfigureAwait(false);
         var lateResource = await ReconcileNextLateResourceCleanupAsync(
             caller, context, cancellationToken, lease.OperationId, lease.ResourceGeneration,
@@ -1347,7 +1349,8 @@ public sealed class EnvironmentSandboxManager(
         Guid? expectedOperationId = null,
         long? expectedResourceGeneration = null,
         Func<CancellationToken, Task>? beforeCommitCheck = null,
-        bool revalidateRunSelection = true)
+        bool revalidateRunSelection = true,
+        bool allowUnknownReleaseConfirmation = false)
     {
         async Task RevalidateOwnerAsync(CancellationToken token)
         {
@@ -1460,7 +1463,8 @@ public sealed class EnvironmentSandboxManager(
                 await RevalidateOwnerAsync(cancellationToken).ConfigureAwait(false);
                 if (lease.State == SandboxLeaseState.Releasing)
                     return await ReleaseRetiringLeaseAsync(
-                        caller, context, lease, cancellationToken, beforeCommitCheck, revalidateRunSelection)
+                        caller, context, lease, cancellationToken, beforeCommitCheck, revalidateRunSelection,
+                        allowUnknownReleaseConfirmation)
                         .ConfigureAwait(false);
                 if (lease.State == SandboxLeaseState.Active && networkPolicyGeneration is > 0)
                     return await ObserveAsync(
@@ -1491,7 +1495,8 @@ public sealed class EnvironmentSandboxManager(
 
         if (lease.State == SandboxLeaseState.Releasing)
             return await ReleaseRetiringLeaseAsync(
-                caller, context, lease, cancellationToken, beforeCommitCheck, revalidateRunSelection)
+                caller, context, lease, cancellationToken, beforeCommitCheck, revalidateRunSelection,
+                allowUnknownReleaseConfirmation)
                 .ConfigureAwait(false);
         return ToResult(lease);
     }
@@ -2059,7 +2064,8 @@ public sealed class EnvironmentSandboxManager(
         SandboxLeaseSnapshot lease,
         CancellationToken cancellationToken,
         Func<CancellationToken, Task>? beforeCommitCheck = null,
-        bool revalidateRunSelection = true)
+        bool revalidateRunSelection = true,
+        bool allowUnknownReleaseConfirmation = false)
     {
         if (lease.State != SandboxLeaseState.Releasing || lease.ProvisionedResource is null)
             return ToResult(lease);
@@ -2103,87 +2109,113 @@ public sealed class EnvironmentSandboxManager(
                 ?? throw new EnvironmentLifecycleException(
                     "sandbox_release_intent_missing",
                     "The retiring Sandbox lease is missing its durable release idempotency key.")).Validate();
-        var attemptReservation = await leaseStore.BeginProviderAttemptAsync(
-            SandboxProviderAttemptRequest.ForRelease(lease, provisionedResource),
-            cancellationToken).ConfigureAwait(false);
-        if (attemptReservation.Attempt.State is not (
-                SandboxProviderAttemptState.InProgress or SandboxProviderAttemptState.ResultRecorded) ||
-            attemptReservation.Attempt.State == SandboxProviderAttemptState.InProgress &&
-                attemptReservation.Replayed)
-            throw new EnvironmentLifecycleException(
-                "sandbox_provider_attempt_unresolved",
-                "A prior Sandbox release attempt has no durable result; another release call was not started.",
-                SandboxProviderAttemptReceipt.From(attemptReservation.Attempt));
-
+        var expectedAttemptRequest = SandboxProviderAttemptRequest.ForRelease(lease, provisionedResource);
+        Guid attemptId;
         SandboxReleaseReceipt receipt;
-        if (attemptReservation.Replayed)
+        var recoveredUnknownAttempt = false;
+        try
         {
-            receipt = attemptReservation.Attempt.Outcome is { } savedOutcome
-                ? JsonSerializer.Deserialize<SandboxReleaseReceipt>(savedOutcome.GetRawText(), JsonOptions)
-                    ?? throw new InvalidOperationException("The saved Sandbox release outcome is empty.")
-                : throw new EnvironmentLifecycleException(
-                    "sandbox_provider_attempt_outcome_missing",
-                    "The recorded Sandbox release attempt has no receipt outcome.",
+            var attemptReservation = await leaseStore.BeginProviderAttemptAsync(
+                expectedAttemptRequest,
+                cancellationToken).ConfigureAwait(false);
+            if (attemptReservation.Attempt.State is not (
+                    SandboxProviderAttemptState.InProgress or SandboxProviderAttemptState.ResultRecorded) ||
+                attemptReservation.Attempt.State == SandboxProviderAttemptState.InProgress &&
+                    attemptReservation.Replayed)
+                throw new EnvironmentLifecycleException(
+                    "sandbox_provider_attempt_unresolved",
+                    "A prior Sandbox release attempt has no durable result; another release call was not started.",
                     SandboxProviderAttemptReceipt.From(attemptReservation.Attempt));
-        }
-        else
-        {
-            try
-            {
-                await RevalidateAsync(cancellationToken).ConfigureAwait(false);
-                receipt = await sandboxProvider.ReleaseAsync(releaseRequest, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (SandboxProviderException exception)
-            {
-                await RecordReleaseFailureAsync(
-                    attemptReservation.Attempt.AttemptId,
-                    new { errorCode = exception.Code, effectMayHaveApplied = exception.EffectMayHaveApplied },
-                    exception.EffectMayHaveApplied,
-                    exception.Code).ConfigureAwait(false);
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                await RecordReleaseFailureAsync(
-                    attemptReservation.Attempt.AttemptId,
-                    new { errorCode = "provider_cancelled", effectMayHaveApplied = true },
-                    effectMayHaveApplied: true,
-                    failureCode: "provider_cancelled").ConfigureAwait(false);
-                throw;
-            }
-            catch (Exception exception) when (
-                exception is IOException or HttpRequestException or TimeoutException or
-                    ArgumentException or InvalidOperationException or JsonException)
-            {
-                await RecordReleaseFailureAsync(
-                    attemptReservation.Attempt.AttemptId,
-                    new { errorCode = "provider_result_unknown", effectMayHaveApplied = true },
-                    effectMayHaveApplied: true,
-                    failureCode: "provider_result_unknown").ConfigureAwait(false);
-                throw;
-            }
 
-            try
+            attemptId = attemptReservation.Attempt.AttemptId;
+            if (attemptReservation.Replayed)
             {
-                receipt = receipt.ValidateFor(releaseRequest);
+                receipt = attemptReservation.Attempt.Outcome is { } savedOutcome
+                    ? JsonSerializer.Deserialize<SandboxReleaseReceipt>(savedOutcome.GetRawText(), JsonOptions)
+                        ?? throw new InvalidOperationException("The saved Sandbox release outcome is empty.")
+                    : throw new EnvironmentLifecycleException(
+                        "sandbox_provider_attempt_outcome_missing",
+                        "The recorded Sandbox release attempt has no receipt outcome.",
+                        SandboxProviderAttemptReceipt.From(attemptReservation.Attempt));
             }
-            catch (ArgumentException)
+            else
             {
-                await RecordReleaseFailureAsync(
-                    attemptReservation.Attempt.AttemptId,
+                try
+                {
+                    await RevalidateAsync(cancellationToken).ConfigureAwait(false);
+                    receipt = await sandboxProvider.ReleaseAsync(releaseRequest, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (SandboxProviderException exception)
+                {
+                    await RecordReleaseFailureAsync(
+                        attemptId,
+                        new { errorCode = exception.Code, effectMayHaveApplied = exception.EffectMayHaveApplied },
+                        exception.EffectMayHaveApplied,
+                        exception.Code).ConfigureAwait(false);
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    await RecordReleaseFailureAsync(
+                        attemptId,
+                        new { errorCode = "provider_cancelled", effectMayHaveApplied = true },
+                        effectMayHaveApplied: true,
+                        failureCode: "provider_cancelled").ConfigureAwait(false);
+                    throw;
+                }
+                catch (Exception exception) when (
+                    exception is IOException or HttpRequestException or TimeoutException or
+                        ArgumentException or InvalidOperationException or JsonException)
+                {
+                    await RecordReleaseFailureAsync(
+                        attemptId,
+                        new { errorCode = "provider_result_unknown", effectMayHaveApplied = true },
+                        effectMayHaveApplied: true,
+                        failureCode: "provider_result_unknown").ConfigureAwait(false);
+                    throw;
+                }
+
+                try
+                {
+                    receipt = receipt.ValidateFor(releaseRequest);
+                }
+                catch (ArgumentException)
+                {
+                    await RecordReleaseFailureAsync(
+                        attemptId,
+                        JsonSerializer.SerializeToElement(receipt, JsonOptions),
+                        effectMayHaveApplied: true,
+                        failureCode: "provider_invalid_receipt").ConfigureAwait(false);
+                    throw;
+                }
+                await leaseStore.RecordProviderAttemptOutcomeAsync(
+                    attemptId,
+                    lease.Fence,
                     JsonSerializer.SerializeToElement(receipt, JsonOptions),
                     effectMayHaveApplied: true,
-                    failureCode: "provider_invalid_receipt").ConfigureAwait(false);
-                throw;
+                    failureCode: null,
+                    CancellationToken.None).ConfigureAwait(false);
             }
-            await leaseStore.RecordProviderAttemptOutcomeAsync(
-                attemptReservation.Attempt.AttemptId,
-                lease.Fence,
-                JsonSerializer.SerializeToElement(receipt, JsonOptions),
-                effectMayHaveApplied: true,
-                failureCode: null,
-                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (EnvironmentLifecycleException exception)
+            when (allowUnknownReleaseConfirmation && exception.Code == "sandbox_provider_attempt_unresolved")
+        {
+            var recovered = await TryRecoverUnknownReleaseAttemptAsync(
+                caller,
+                context,
+                lease,
+                detachment.SuspendRelease,
+                releaseRequest,
+                expectedAttemptRequest,
+                exception,
+                RevalidateAsync,
+                cancellationToken).ConfigureAwait(false);
+            if (recovered is null)
+                throw;
+            attemptId = recovered.Value.AttemptId;
+            receipt = recovered.Value.Receipt;
+            recoveredUnknownAttempt = true;
         }
         receipt = receipt.ValidateFor(releaseRequest);
         var current = await leaseStore.GetCurrentAsync(context.Fence, cancellationToken).ConfigureAwait(false);
@@ -2194,13 +2226,25 @@ public sealed class EnvironmentSandboxManager(
             throw new EnvironmentLifecycleException(
                 "sandbox_fence_stale",
                 "The Sandbox lease changed during provider release; the receipt was not accepted.");
+        if (recoveredUnknownAttempt)
+            await EnsureNoPendingLateCleanupAsync(context.Fence, cancellationToken).ConfigureAwait(false);
         await RevalidateAsync(cancellationToken).ConfigureAwait(false);
         await RequireSuspendReleaseAsync(caller, detachment.SuspendRelease, cancellationToken).ConfigureAwait(false);
+        var detachGuard = recoveredUnknownAttempt
+            ? new SandboxReleaseDetachGuard(
+                lease.OperationId,
+                lease.ResourceGeneration,
+                lease.ProviderFencingGeneration,
+                lease.CurrentFencingGeneration,
+                attemptId,
+                expectedAttemptRequest.RequestFingerprint)
+            : null;
         await DetachWorkspaceAfterSandboxReleaseAsync(
             context.Fence,
             lease,
             cancellationToken,
-            beforeCommitCheck: CheckReleaseAuthorityAsync).ConfigureAwait(false);
+            beforeCommitCheck: CheckReleaseAuthorityAsync,
+            releaseGuard: detachGuard).ConfigureAwait(false);
         await RevalidateAsync(cancellationToken).ConfigureAwait(false);
         await RequireSuspendReleaseAsync(caller, detachment.SuspendRelease, cancellationToken).ConfigureAwait(false);
         current = await leaseStore.GetCurrentAsync(context.Fence, cancellationToken).ConfigureAwait(false);
@@ -2218,7 +2262,7 @@ public sealed class EnvironmentSandboxManager(
             receipt,
             CancellationToken.None,
             CheckReleaseAuthorityAsync,
-            attemptReservation.Attempt.AttemptId).ConfigureAwait(false);
+            attemptId).ConfigureAwait(false);
         return ToResult(released);
 
         async Task CheckReleaseAuthorityAsync(CancellationToken token)
@@ -2239,6 +2283,88 @@ public sealed class EnvironmentSandboxManager(
                 effectMayHaveApplied,
                 failureCode,
                 CancellationToken.None);
+    }
+
+    private async Task<(Guid AttemptId, SandboxReleaseReceipt Receipt)?> TryRecoverUnknownReleaseAttemptAsync(
+        CurrentCallerRequest caller,
+        AuthorizedSandboxContext context,
+        SandboxLeaseSnapshot lease,
+        RuntimeSuspendPlacementReleaseRequest? suspendRelease,
+        SandboxReleaseRequest releaseRequest,
+        SandboxProviderAttemptRequest expectedAttemptRequest,
+        EnvironmentLifecycleException unresolvedException,
+        Func<CancellationToken, Task> revalidateAsync,
+        CancellationToken cancellationToken)
+    {
+        if (unresolvedException.ProviderAttempt is { } rejected)
+        {
+            if (rejected.State != SandboxProviderAttemptState.Unknown ||
+                rejected.OperationId != lease.OperationId ||
+                rejected.LifecycleGeneration != context.Fence.LifecycleGeneration ||
+                rejected.ResourceGeneration != lease.ResourceGeneration ||
+                rejected.ProviderFencingGeneration != lease.ProviderFencingGeneration ||
+                rejected.EffectKind != SandboxProviderEffectKind.Release ||
+                !string.Equals(
+                    rejected.RequestFingerprint,
+                    expectedAttemptRequest.RequestFingerprint,
+                    StringComparison.Ordinal))
+                return null;
+        }
+
+        var attempts = await leaseStore.GetProviderAttemptsAsync(
+            context.Fence,
+            lease.OperationId,
+            cancellationToken).ConfigureAwait(false);
+        if (attempts.Any(attempt =>
+                attempt.State is SandboxProviderAttemptState.InProgress or
+                    SandboxProviderAttemptState.LegacyUnknown))
+            return null;
+
+        SandboxProviderAttemptSnapshot? recoveredAttempt = null;
+        foreach (var attempt in attempts)
+        {
+            if (attempt.State == SandboxProviderAttemptState.Unknown)
+            {
+                if (attempt.Request != expectedAttemptRequest ||
+                    (unresolvedException.ProviderAttempt is { } rejectedAttempt &&
+                     attempt.AttemptId != rejectedAttempt.AttemptId) ||
+                    recoveredAttempt is not null)
+                    return null;
+                recoveredAttempt = attempt;
+            }
+        }
+        if (recoveredAttempt is null)
+            return null;
+
+        await EnsureNoPendingLateCleanupAsync(context.Fence, cancellationToken).ConfigureAwait(false);
+        await revalidateAsync(cancellationToken).ConfigureAwait(false);
+        await RequireSuspendReleaseAsync(caller, suspendRelease, cancellationToken).ConfigureAwait(false);
+
+        var confirmedReceipt = await sandboxProvider.ConfirmReleaseAbsentAsync(
+            releaseRequest,
+            cancellationToken).ConfigureAwait(false);
+        if (confirmedReceipt is null)
+            return null;
+
+        confirmedReceipt = confirmedReceipt.ValidateFor(releaseRequest);
+        if (confirmedReceipt.Disposition != SandboxReleaseDisposition.KnownOwnedAbsent)
+            throw new EnvironmentLifecycleException(
+                "sandbox_release_receipt_mismatch",
+                "Confirmed Sandbox absence must return a KnownOwnedAbsent receipt.");
+
+        return (recoveredAttempt.AttemptId, confirmedReceipt);
+    }
+
+    private async Task EnsureNoPendingLateCleanupAsync(
+        EnvironmentGenerationFence fence,
+        CancellationToken cancellationToken)
+    {
+        var lateCleanups = await leaseStore.GetLateResourceCleanupRecordsAsync(fence, cancellationToken)
+            .ConfigureAwait(false);
+        if (lateCleanups.Items.Any(item => item.Receipt.ReleaseReceipt is null))
+            throw new EnvironmentLifecycleException(
+                "sandbox_late_cleanup_pending",
+                "A late Sandbox resource must be cleaned up before another provider effect can begin.");
     }
 
     /// <summary>Reads the exact run selection, confirms authorization is stable, and requires an active Environment.</summary>
@@ -2499,14 +2625,16 @@ public sealed class EnvironmentSandboxManager(
         SandboxLeaseSnapshot lease,
         CancellationToken cancellationToken,
         bool allowUnprovisionedResource = false,
-        Func<CancellationToken, Task>? beforeCommitCheck = null)
+        Func<CancellationToken, Task>? beforeCommitCheck = null,
+        SandboxReleaseDetachGuard? releaseGuard = null)
     {
         var detach = await ReadWorkspaceDetachmentAsync(
             fence, lease, cancellationToken, allowUnprovisionedResource).ConfigureAwait(false);
         var negotiation = ReadProviderRecoveryIntent(lease).Workspace.Negotiation;
         await DetachWorkspaceAttachmentAsync(
             fence, lease.OperationId, negotiation.Volume, negotiation.StorageResource,
-            detach.DataGeneration, detach.TransitionRevision, cancellationToken, beforeCommitCheck)
+            detach.DataGeneration, detach.TransitionRevision, cancellationToken, beforeCommitCheck,
+            releaseGuard)
             .ConfigureAwait(false);
     }
 
@@ -2629,7 +2757,8 @@ public sealed class EnvironmentSandboxManager(
         long dataGeneration,
         long attachmentTransitionRevision,
         CancellationToken cancellationToken,
-        Func<CancellationToken, Task>? beforeCommitCheck = null)
+        Func<CancellationToken, Task>? beforeCommitCheck = null,
+        SandboxReleaseDetachGuard? releaseGuard = null)
     {
         var reservation = await lifecycleStore.ReserveWorkspaceVolumeDetachAsync(
             fence,
@@ -2638,6 +2767,7 @@ public sealed class EnvironmentSandboxManager(
             volume.ResourceGeneration,
             dataGeneration,
             WorkspaceAttachmentIdempotencyKey("detach", sandboxOperationId),
+            releaseGuard,
             cancellationToken).ConfigureAwait(false);
         if (reservation.EnvironmentFence != fence ||
             reservation.VolumeId != volume.VolumeId ||
@@ -2657,6 +2787,7 @@ public sealed class EnvironmentSandboxManager(
             effectMayHaveApplied: true,
             storageResource,
             effectVerified: true,
+            releaseGuard,
             cancellationToken,
             beforeCommitCheck).ConfigureAwait(false);
         if (completed.EnvironmentFence != fence ||

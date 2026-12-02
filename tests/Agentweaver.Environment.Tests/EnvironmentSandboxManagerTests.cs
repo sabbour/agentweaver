@@ -579,6 +579,178 @@ public sealed class EnvironmentSandboxManagerTests
         Assert.True(leases.Completed);
     }
 
+    [Fact]
+    public async Task UnknownReleaseRecoversExactAttemptWithZeroRepeatDeletesAndReusesDetachAfterInterruption()
+    {
+        var (manager, _, leases, lifecycle, provider, fence, _, attemptId, retirement) =
+            CreateUnknownReleaseRecoveryManager(SandboxProviderAttemptState.Unknown);
+        leases.FailNextCompleteRelease = true;
+
+        // First recovery confirms absence and detaches the workspace, then is interrupted before CompleteReleaseAsync commits.
+        await Assert.ThrowsAsync<IOException>(() =>
+            manager.RetireCoordinatorFirstStartAsync(
+                Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None));
+        Assert.Equal(0, provider.ReleaseCalls);
+        Assert.Equal(1, provider.ConfirmCalls);
+        Assert.Equal(1, lifecycle.DetachReserveCalls);
+        var firstDetachKey = lifecycle.LastDetachIdempotencyKey;
+        Assert.NotNull(firstDetachKey);
+        Assert.Equal(SandboxLeaseState.Releasing, (await leases.GetCurrentAsync(fence, CancellationToken.None))!.State);
+
+        // Retry after interruption recovers the same Unknown attempt, reuses the exact detach key, and commits Released.
+        leases.FailNextCompleteRelease = false;
+        var completed = await manager.RetireCoordinatorFirstStartAsync(
+            Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.Equal(SandboxLeaseState.Released, completed.State);
+        Assert.Equal(0, provider.ReleaseCalls);
+        Assert.Equal(2, provider.ConfirmCalls);
+        Assert.Equal(2, lifecycle.DetachReserveCalls);
+        Assert.Equal(firstDetachKey, lifecycle.LastDetachIdempotencyKey);
+        Assert.Equal(attemptId, leases.CompletedAttemptId);
+        Assert.NotNull(leases.CompletedReceipt);
+        Assert.Equal(SandboxReleaseDisposition.KnownOwnedAbsent, leases.CompletedReceipt!.Disposition);
+
+        // Replay after completion returns Released without calling ConfirmReleaseAbsentAsync or ReleaseAsync.
+        var replayed = await manager.RetireCoordinatorFirstStartAsync(
+            Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None);
+        Assert.Equal(SandboxLeaseState.Released, replayed.State);
+        Assert.Equal(0, provider.ReleaseCalls);
+        Assert.Equal(2, provider.ConfirmCalls);
+    }
+
+    [Fact]
+    public async Task LegacyAbandonAndReconcileKeepUnknownReleasePendingWithoutConfirming()
+    {
+        var (manager, _, leases, lifecycle, provider, fence, retiringLease, _, _) =
+            CreateUnknownReleaseRecoveryManager(SandboxProviderAttemptState.Unknown);
+
+        var abandonBlocked = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            manager.AbandonAsync(
+                Caller(),
+                fence.Owner.ProjectId,
+                fence.Owner.RunId,
+                fence.Owner.EnvironmentId,
+                new SandboxAbandonApiRequest(
+                    retiringLease.ResourceGeneration,
+                    retiringLease.ProviderFencingGeneration,
+                    retiringLease.ReleaseIdempotencyKey!),
+                CancellationToken.None));
+        Assert.Equal("sandbox_provider_attempt_unresolved", abandonBlocked.Code);
+
+        var reconcileBlocked = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            manager.ReconcileAsync(
+                Caller(),
+                fence.Owner.ProjectId,
+                fence.Owner.RunId,
+                fence.Owner.EnvironmentId,
+                networkPolicyGeneration: null,
+                CancellationToken.None));
+        Assert.Equal("sandbox_provider_attempt_unresolved", reconcileBlocked.Code);
+
+        Assert.Equal(0, provider.ReleaseCalls);
+        Assert.Equal(0, provider.ConfirmCalls);
+        Assert.Equal(0, lifecycle.DetachReserveCalls);
+        Assert.Equal(SandboxLeaseState.Releasing, (await leases.GetCurrentAsync(fence, CancellationToken.None))!.State);
+    }
+
+    [Fact]
+    public async Task CanonicalDisabledKeepsUnknownReleasePendingOnCoordinatorRetirement()
+    {
+        var (manager, _, leases, lifecycle, provider, fence, _, _, retirement) =
+            CreateUnknownReleaseRecoveryManager(SandboxProviderAttemptState.Unknown, canonicalEnabled: false);
+
+        var blocked = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            manager.RetireCoordinatorFirstStartAsync(
+                Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None));
+
+        Assert.Equal("sandbox_provider_attempt_unresolved", blocked.Code);
+        Assert.Equal(0, provider.ReleaseCalls);
+        Assert.Equal(0, provider.ConfirmCalls);
+        Assert.Equal(0, lifecycle.DetachReserveCalls);
+        Assert.Equal(SandboxLeaseState.Releasing, (await leases.GetCurrentAsync(fence, CancellationToken.None))!.State);
+    }
+
+    [Fact]
+    public async Task UnknownReleaseLeavesStopPendingAndSkipsDetachmentWhenAttemptIsInProgress()
+    {
+        var (manager, _, leases, lifecycle, provider, fence, _, _, retirement) =
+            CreateUnknownReleaseRecoveryManager(SandboxProviderAttemptState.InProgress);
+
+        var blocked = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            manager.RetireCoordinatorFirstStartAsync(
+                Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None));
+
+        Assert.Equal("sandbox_provider_attempt_unresolved", blocked.Code);
+        Assert.Equal(0, provider.ReleaseCalls);
+        Assert.Equal(0, provider.ConfirmCalls);
+        Assert.Equal(0, lifecycle.DetachReserveCalls);
+        Assert.Equal(SandboxLeaseState.Releasing, (await leases.GetCurrentAsync(fence, CancellationToken.None))!.State);
+    }
+
+    [Theory]
+    [InlineData("survivor")]
+    [InlineData("read-error")]
+    [InlineData("cancelled")]
+    public async Task UnknownReleaseLeavesStopPendingAndSkipsDetachmentWhenProviderCannotConfirm(string mode)
+    {
+        var (manager, _, leases, lifecycle, provider, fence, _, _, retirement) =
+            CreateUnknownReleaseRecoveryManager(SandboxProviderAttemptState.Unknown);
+        switch (mode)
+        {
+            case "survivor":
+                provider.ReturnNullOnConfirm = true;
+                var unresolved = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                    manager.RetireCoordinatorFirstStartAsync(
+                        Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None));
+                Assert.Equal("sandbox_provider_attempt_unresolved", unresolved.Code);
+                break;
+            case "read-error":
+                provider.ConfirmException = new SandboxProviderException(
+                    "kubernetes_list_failed", "List failed.", effectMayHaveApplied: false);
+                var readFailed = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                    manager.RetireCoordinatorFirstStartAsync(
+                        Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None));
+                Assert.Equal("kubernetes_list_failed", readFailed.Code);
+                break;
+            case "cancelled":
+                provider.ConfirmException = new OperationCanceledException();
+                await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                    manager.RetireCoordinatorFirstStartAsync(
+                        Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None));
+                break;
+        }
+
+        Assert.Equal(0, provider.ReleaseCalls);
+        Assert.Equal(1, provider.ConfirmCalls);
+        Assert.Equal(0, lifecycle.DetachReserveCalls);
+        Assert.Equal(SandboxLeaseState.Releasing, (await leases.GetCurrentAsync(fence, CancellationToken.None))!.State);
+    }
+
+    [Fact]
+    public async Task UnknownReleaseRejectsPendingLateCleanupAndStaleFenceWithoutDetachment()
+    {
+        var (manager, _, leases, lifecycle, provider, fence, _, _, retirement) =
+            CreateUnknownReleaseRecoveryManager(SandboxProviderAttemptState.Unknown);
+        leases.HasPendingLateCleanup = true;
+
+        var latePending = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            manager.RetireCoordinatorFirstStartAsync(
+                Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None));
+        Assert.Equal("sandbox_late_cleanup_pending", latePending.Code);
+        Assert.Equal(0, provider.ConfirmCalls);
+        Assert.Equal(0, lifecycle.DetachReserveCalls);
+
+        leases.HasPendingLateCleanup = false;
+        leases.AdvanceFenceOnConfirm = true;
+        provider.OnConfirm = () => leases.AdvanceCurrentFencingGeneration();
+        var stale = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            manager.RetireCoordinatorFirstStartAsync(
+                Caller(), retirement, _ => Task.CompletedTask, CancellationToken.None));
+        Assert.Equal("sandbox_fence_stale", stale.Code);
+        Assert.Equal(0, lifecycle.DetachReserveCalls);
+    }
+
     private static (
         EnvironmentSandboxManager Manager,
         MutableProjectsConfigClient Projects,
@@ -1434,5 +1606,387 @@ public sealed class EnvironmentSandboxManagerTests
             SandboxPartialReleaseRequest request,
             CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("Partial release is not part of an unauthorized provision.");
+    }
+
+    private static (
+        EnvironmentSandboxManager Manager,
+        MutableProjectsConfigClient Projects,
+        UnknownReleaseRecoveryLeaseStore LeaseStore,
+        UnknownReleaseRecoveryLifecycleStore LifecycleStore,
+        ConfirmAbsentSandboxProvider Provider,
+        EnvironmentGenerationFence Fence,
+        SandboxLeaseSnapshot RetiringLease,
+        Guid AttemptId,
+        RuntimeRunStartRetirementRequest Retirement) CreateUnknownReleaseRecoveryManager(
+            SandboxProviderAttemptState attemptState,
+            bool canonicalEnabled = true)
+    {
+        var rootSessionId = Guid.NewGuid().ToString("N");
+        var bootstrapOperationId = Guid.NewGuid();
+        var acceptedSelectionHash = new string('a', 64);
+        var authorization = CreateReadAuthorization();
+        var selection = EnvironmentEgressManagerTests.Selection() with
+        {
+            ProjectId = "project-a",
+            RunId = "run-a"
+        };
+        var runtimeOwner = new RuntimeOwnerContext(
+            1, authorization.Issuer, authorization.ActorId, "tenant-a",
+            "project-a", "run-a", rootSessionId, RuntimeActionContract.CoordinatorRootStepId,
+            "platform-model", "first-turn", selection.ProjectRevision,
+            selection.ProjectConfigurationRevision, selection.PlatformRuntimeRevision,
+            selection.ContextRevision, acceptedSelectionHash, 1, 0, 1, 1);
+        var environmentId = RuntimeRunStartKeys.EnvironmentId(runtimeOwner);
+        var owner = new EnvironmentOwnerIdentity("tenant-a", "project-a", "run-a", environmentId);
+        var fence = new EnvironmentGenerationFence(owner, 1);
+        var now = DateTimeOffset.Parse("2026-10-06T12:00:00Z");
+        var baseLease = CreateCurrentLease(fence, now, "sandbox-a");
+        var planned = SandboxResourceIdentity.CreatePlannedReference(
+            baseLease.ProvisionIntent.ProviderId, baseLease.ProvisionIntent.OptionsRevision,
+            fence, baseLease.ResourceGeneration, baseLease.ProviderFencingGeneration, baseLease.OperationId);
+        var storage = new ProviderResourceRef(ProviderSeam.Storage, "storage-provider", "storage-claim", 1);
+        var volumeId = RuntimeRunStartKeys.WorkspaceVolumeId(runtimeOwner);
+        var sandboxKey = RuntimeRunStartKeys.SandboxIdempotencyKey(runtimeOwner, bootstrapOperationId);
+        var releaseKey = $"coordinator-bootstrap-retire-{bootstrapOperationId:N}";
+        var volume = new WorkspaceVolumeReference(owner.ProjectId, volumeId, 1);
+        var negotiation = new WorkspaceVolumeAttachmentNegotiation(
+            owner.ProjectId, owner.EnvironmentId, owner.RunId, volume, planned, storage, fence,
+            0, "/workspace", false, WorkspaceVolumeAttachmentProtocol.PersistentVolumeClaim);
+        var recovery = new EnvironmentSandboxManager.SandboxProviderRecoveryIntent(
+            1, new SandboxProvisionApiRequest(volumeId, 1, 0, "/workspace", false, 1, sandboxKey),
+            new SandboxWorkspaceAttachment(negotiation, JsonSerializer.SerializeToElement(new { })),
+            ImmutableDictionary<string, string>.Empty, 2);
+        var retiringLease = baseLease with
+        {
+            State = SandboxLeaseState.Releasing,
+            CurrentFencingGeneration = baseLease.ProviderFencingGeneration + 1,
+            RetirementReason = SandboxRetirementReason.AuthorizedAbandon,
+            ReleaseIdempotencyKey = releaseKey,
+            RetiringActorId = "actor-a",
+            RetiringMembershipRevision = 1,
+            RetiringIssuer = "https://projects.example",
+            LeaseRevision = 2,
+            ProvisionIntent = baseLease.ProvisionIntent with
+            {
+                SelectionSnapshot = JsonSerializer.SerializeToElement(selection, new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+                ProviderRequest = JsonSerializer.SerializeToElement(recovery, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+            }
+        };
+        var attemptRequest = SandboxProviderAttemptRequest.ForRelease(retiringLease, retiringLease.ProvisionedResource!);
+        var attemptId = Guid.NewGuid();
+        var attempt = new SandboxProviderAttemptSnapshot(
+            attemptId,
+            attemptRequest,
+            attemptState,
+            attemptState == SandboxProviderAttemptState.Unknown
+                ? JsonSerializer.SerializeToElement(new { errorCode = "provider_result_unknown", effectMayHaveApplied = true })
+                : null,
+            attemptState == SandboxProviderAttemptState.Unknown ? "provider_result_unknown" : null,
+            now,
+            attemptState == SandboxProviderAttemptState.Unknown ? now : null,
+            ResolvedAt: null).Validate();
+
+        var projects = new MutableProjectsConfigClient(authorization, selection);
+        var lifecycle = new UnknownReleaseRecoveryLifecycleStore(fence, volume, storage);
+        var leases = new UnknownReleaseRecoveryLeaseStore(fence, retiringLease, attempt);
+        var provider = new ConfirmAbsentSandboxProvider();
+        var egress = canonicalEnabled
+            ? new EnvironmentEgressManager(
+                projects,
+                null!,
+                null!,
+                lifecycle,
+                new CiliumPlatformEgressOptions(
+                    "agentweaver",
+                    ExactHostVerifiedForKata: true,
+                    AdditionalExcludedRanges: [],
+                    DeployTimeModelHosts: []),
+                new CanonicalPlatformEgressCeilingOptions(
+                    Enabled: true,
+                    Pin: new CanonicalPlatformEgressPin("policy-1", 1, new string('b', 64))),
+                new NoOpPlatformPolicySourceReader())
+            : new EnvironmentEgressManager(projects, null!, null!, lifecycle);
+        var manager = new EnvironmentSandboxManager(
+            projects, lifecycle, leases, provider, null!, null!, null!, egress);
+        var placement = new RuntimeRunStartPlacementReceipt(
+            1, environmentId, "runtime-profile", volumeId, sandboxKey, 1, 0, 1,
+            retiringLease.OperationId, retiringLease.ProvisionedResource!.Resource,
+            fence.LifecycleGeneration, baseLease.LeaseRevision,
+            retiringLease.ProviderFencingGeneration, baseLease.CurrentFencingGeneration, now.AddMinutes(10));
+        var retirement = new RuntimeRunStartRetirementRequest(
+            1, runtimeOwner, bootstrapOperationId, Guid.NewGuid(), 1, placement);
+        return (manager, projects, leases, lifecycle, provider, fence, retiringLease, attemptId, retirement);
+    }
+
+    private sealed class UnknownReleaseRecoveryLifecycleStore(
+        EnvironmentGenerationFence fence,
+        WorkspaceVolumeReference volume,
+        ProviderResourceRef storageResource) :
+        EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(fence), IEnvironmentLifecycleStore
+    {
+        private readonly JsonElement _empty = JsonSerializer.SerializeToElement(new { });
+        private readonly Guid _operation = Guid.NewGuid();
+        private long _transitionRevision = 2;
+        private EnvironmentWorkspaceVolumeState _phase = EnvironmentWorkspaceVolumeState.Attached;
+        public int DetachReserveCalls { get; private set; }
+        public string? LastDetachIdempotencyKey { get; private set; }
+
+        private WorkspaceVolumeProviderBindingSnapshot Binding =>
+            new(storageResource.ProviderId, "1.0.0", 1, "rev-1", _empty, _empty);
+
+        public override Task<EnvironmentWorkspaceVolumeSnapshot?> GetWorkspaceVolumeAsync(
+            EnvironmentGenerationFence requestedFence, string volumeId, CancellationToken cancellationToken)
+        {
+            Assert.Equal(fence, requestedFence);
+            return Task.FromResult<EnvironmentWorkspaceVolumeSnapshot?>(new(
+                fence, volumeId, _transitionRevision, volume.ResourceGeneration, 0, _phase,
+                _phase == EnvironmentWorkspaceVolumeState.Attached
+                    ? EnvironmentWorkspaceVolumeOperation.Attach
+                    : EnvironmentWorkspaceVolumeOperation.Detach,
+                _empty, storageResource, Binding));
+        }
+
+        public Task<WorkspaceVolumeFlushEvidence?> GetWorkspaceVolumeFlushEvidenceAsync(
+            EnvironmentGenerationFence requestedFence, string volumeId, long expectedTransitionRevision,
+            CancellationToken cancellationToken) =>
+            Task.FromResult<WorkspaceVolumeFlushEvidence?>(null);
+
+        public override Task<EnvironmentWorkspaceVolumeTransitionReservation> ReserveWorkspaceVolumeDetachAsync(
+            EnvironmentGenerationFence requestedFence,
+            string volumeId,
+            long expectedTransitionRevision,
+            long expectedResourceGeneration,
+            long expectedDataGeneration,
+            string idempotencyKey,
+            CancellationToken cancellationToken)
+        {
+            DetachReserveCalls++;
+            LastDetachIdempotencyKey = idempotencyKey;
+            var replayed = _phase == EnvironmentWorkspaceVolumeState.Bound &&
+                           _transitionRevision == expectedTransitionRevision + 1;
+            return Task.FromResult(new EnvironmentWorkspaceVolumeTransitionReservation(
+                _operation,
+                requestedFence,
+                volumeId,
+                expectedTransitionRevision,
+                expectedResourceGeneration,
+                expectedDataGeneration,
+                storageResource,
+                Binding,
+                expectedTransitionRevision + 1,
+                expectedResourceGeneration,
+                expectedDataGeneration,
+                EnvironmentWorkspaceVolumeState.Bound,
+                EnvironmentWorkspaceVolumeOperation.Detach,
+                replayed
+                    ? EnvironmentWorkspaceVolumeTransitionState.Completed
+                    : EnvironmentWorkspaceVolumeTransitionState.Reserved,
+                replayed));
+        }
+
+        public override Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeDetachAsync(
+            Guid operationId,
+            EnvironmentGenerationFence requestedFence,
+            bool effectMayHaveApplied,
+            ProviderResourceRef? providerResource,
+            bool effectVerified,
+            CancellationToken cancellationToken,
+            Func<CancellationToken, Task>? beforeCommitCheck = null)
+        {
+            _transitionRevision = 3;
+            _phase = EnvironmentWorkspaceVolumeState.Bound;
+            return Task.FromResult(new EnvironmentWorkspaceVolumeTransitionResult(
+                operationId, requestedFence, volume.VolumeId, 2, 1, 0, storageResource, 3, 1, 0,
+                storageResource, EnvironmentWorkspaceVolumeState.Bound,
+                EnvironmentWorkspaceVolumeOperation.Detach,
+                EnvironmentWorkspaceVolumeTransitionState.Completed, false));
+        }
+    }
+
+    private sealed class UnknownReleaseRecoveryLeaseStore(
+        EnvironmentGenerationFence fence,
+        SandboxLeaseSnapshot lease,
+        SandboxProviderAttemptSnapshot attempt) : RuntimeResumeBootstrapTests.SourceLeases(lease), ISandboxLeaseStore
+    {
+        private SandboxLeaseSnapshot _lease = lease;
+        private SandboxProviderAttemptSnapshot _attempt = attempt;
+        public bool FailNextCompleteRelease { get; set; }
+        public bool HasPendingLateCleanup { get; set; }
+        public bool AdvanceFenceOnConfirm { get; set; }
+        public Guid? CompletedAttemptId { get; private set; }
+        public SandboxReleaseReceipt? CompletedReceipt { get; private set; }
+
+        public void AdvanceCurrentFencingGeneration()
+        {
+            if (AdvanceFenceOnConfirm)
+                _lease = _lease with { CurrentFencingGeneration = _lease.CurrentFencingGeneration + 1 };
+        }
+
+        public override Task<SandboxLeaseSnapshot?> GetCurrentAsync(
+            EnvironmentGenerationFence requestedFence, CancellationToken cancellationToken)
+        {
+            Assert.Equal(fence, requestedFence);
+            return Task.FromResult<SandboxLeaseSnapshot?>(_lease.IsCurrent ? _lease : null);
+        }
+
+        public new Task<SandboxLeaseSnapshot?> GetAsync(
+            EnvironmentGenerationFence requestedFence, long resourceGeneration, CancellationToken cancellationToken)
+        {
+            Assert.Equal(fence, requestedFence);
+            return Task.FromResult<SandboxLeaseSnapshot?>(
+                _lease.ResourceGeneration == resourceGeneration ? _lease : null);
+        }
+
+        public new Task<SandboxLeaseSnapshot> BeginRetirementAsync(
+            EnvironmentGenerationFence requestedFence,
+            long resourceGeneration,
+            long providerFencingGeneration,
+            SandboxRetirementReason reason,
+            string idempotencyKey,
+            SandboxRetirementAuthorization? authorization,
+            SandboxTerminalEvidence? terminalEvidence,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(_lease);
+
+        public override Task<SandboxProviderAttemptReservation> BeginProviderAttemptAsync(
+            SandboxProviderAttemptRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (_attempt.State == SandboxProviderAttemptState.Completed)
+                return Task.FromResult(new SandboxProviderAttemptReservation(_attempt, Replayed: true));
+            throw new EnvironmentLifecycleException(
+                "sandbox_provider_attempt_unresolved",
+                "A prior Sandbox provider attempt has no durable resolution; another provider effect is blocked.",
+                SandboxProviderAttemptReceipt.From(_attempt));
+        }
+
+        public override Task<ImmutableArray<SandboxProviderAttemptSnapshot>> GetProviderAttemptsAsync(
+            EnvironmentGenerationFence currentFence, Guid operationId, CancellationToken cancellationToken)
+        {
+            Assert.Equal(fence, currentFence);
+            Assert.Equal(_lease.OperationId, operationId);
+            return Task.FromResult(ImmutableArray.Create(_attempt));
+        }
+
+        public override Task<(ImmutableArray<SandboxLateResourceCleanupRecord> Items, bool HasMore)>
+            GetLateResourceCleanupRecordsAsync(EnvironmentGenerationFence currentFence, CancellationToken cancellationToken)
+        {
+            if (!HasPendingLateCleanup)
+                return Task.FromResult((ImmutableArray<SandboxLateResourceCleanupRecord>.Empty, false));
+            var readItem = new SandboxLateResourceCleanupReadItem(
+                _lease.Fence,
+                _lease.OperationId,
+                _lease.ResourceGeneration,
+                _lease.ProviderFencingGeneration,
+                _lease.CurrentFencingGeneration,
+                SandboxProviderAttemptRequest.Fingerprint("late"),
+                _lease.ProvisionedResource!.Resource,
+                ProvisionAttempt: null,
+                ReleaseAttempt: null,
+                DateTimeOffset.UtcNow,
+                DateTimeOffset.UtcNow,
+                ClaimExpiresAt: null,
+                ReleaseReceipt: null,
+                ProviderObservation: null);
+            var record = new SandboxLateResourceCleanupRecord(
+                _lease,
+                _lease.ProvisionedResource!,
+                readItem);
+            return Task.FromResult((ImmutableArray.Create(record), false));
+        }
+
+        public Task<bool> HasOutstandingLateResourceCleanupAsync(
+            EnvironmentGenerationFence requestedFence,
+            Guid operationId,
+            long resourceGeneration,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(HasPendingLateCleanup);
+
+        public new Task<SandboxLeaseSnapshot> CompleteReleaseAsync(
+            Guid operationId,
+            EnvironmentGenerationFence requestedFence,
+            long providerFencingGeneration,
+            SandboxReleaseReceipt receipt,
+            CancellationToken cancellationToken,
+            Func<CancellationToken, Task>? beforeCommitCheck = null,
+            Guid? providerAttemptId = null)
+        {
+            if (FailNextCompleteRelease)
+            {
+                FailNextCompleteRelease = false;
+                throw new IOException("Simulated interruption before release commit.");
+            }
+            CompletedAttemptId = providerAttemptId;
+            CompletedReceipt = receipt;
+            _attempt = _attempt with
+            {
+                State = SandboxProviderAttemptState.Completed,
+                Outcome = JsonSerializer.SerializeToElement(receipt),
+                FailureCode = null,
+                OutcomeRecordedAt = DateTimeOffset.UtcNow,
+                ResolvedAt = DateTimeOffset.UtcNow
+            };
+            _lease = _lease with
+            {
+                State = SandboxLeaseState.Released,
+                IsCurrent = false,
+                LeaseExpiresAt = null,
+                LeaseRevision = _lease.LeaseRevision + 1
+            };
+            return Task.FromResult(_lease);
+        }
+    }
+
+    private sealed class ConfirmAbsentSandboxProvider : ISandboxProvider
+    {
+        public int ReleaseCalls { get; private set; }
+        public int ConfirmCalls { get; private set; }
+        public bool ReturnNullOnConfirm { get; set; }
+        public Exception? ConfirmException { get; set; }
+        public Action? OnConfirm { get; set; }
+
+        public Task<SandboxProvisionedResource> ProvisionAsync(
+            SandboxProvisionRequest request, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<SandboxObservation> DescribeAsync(
+            SandboxDescribeRequest request, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<SandboxObservation>> ListOwnedAsync(
+            SandboxListOwnedRequest request, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<SandboxReleaseReceipt> ReleaseAsync(
+            SandboxReleaseRequest request, CancellationToken cancellationToken = default)
+        {
+            ReleaseCalls++;
+            throw new InvalidOperationException("ReleaseAsync must not be called during Unknown release recovery.");
+        }
+
+        public Task<SandboxReleaseReceipt?> ConfirmReleaseAbsentAsync(
+            SandboxReleaseRequest request, CancellationToken cancellationToken = default)
+        {
+            ConfirmCalls++;
+            OnConfirm?.Invoke();
+            if (ConfirmException is not null)
+                throw ConfirmException;
+            if (ReturnNullOnConfirm)
+                return Task.FromResult<SandboxReleaseReceipt?>(null);
+            return Task.FromResult<SandboxReleaseReceipt?>(new SandboxReleaseReceipt(
+                request.Resource,
+                request.IdempotencyKey,
+                SandboxReleaseDisposition.KnownOwnedAbsent));
+        }
+
+        public Task<SandboxPartialReleaseReceipt> ReleasePartialAsync(
+            SandboxPartialReleaseRequest request, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class NoOpPlatformPolicySourceReader : IPlatformPolicySourceReader
+    {
+        public Task<PlatformPolicySourceReadResult> ReadAsync(CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
     }
 }

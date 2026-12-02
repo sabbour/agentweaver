@@ -1556,6 +1556,22 @@ public sealed class EnvironmentSandboxLeaseStore(
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return lease;
         }
+        if (attempt.State == SandboxProviderAttemptState.Unknown)
+        {
+            await using var pendingLateCleanup = new NpgsqlCommand($"""
+                SELECT 1
+                FROM {LateResourceCleanups}
+                WHERE tenant_id = @tenant_id AND project_id = @project_id
+                  AND run_id = @run_id AND environment_id = @environment_id
+                  AND release_receipt_json IS NULL
+                LIMIT 1
+                """, connection, transaction);
+            AddOwnerParameters(pendingLateCleanup, fence.Owner);
+            if (await pendingLateCleanup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
+                throw new EnvironmentLifecycleException(
+                    "sandbox_late_cleanup_pending",
+                    "A late Sandbox resource must be cleaned up before another provider effect can begin.");
+        }
         if (lease.Fence != fence ||
             lease.State != SandboxLeaseState.Releasing ||
             lease.ProviderFencingGeneration != providerFencingGeneration ||
