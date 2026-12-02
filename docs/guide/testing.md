@@ -324,7 +324,7 @@ Run the egress installation and persistence checks:
 ```powershell
 node --test scripts\azure\tests\deploy.test.mjs scripts\azure\tests\plan.test.mjs scripts\azure\tests\infrastructure.test.mjs
 node --test scripts\release\tests\deploy-from-commit.test.mjs scripts\release\tests\simple-workflows.test.mjs
-dotnet test tests\Agentweaver.Environment.Tests\Agentweaver.Environment.Tests.csproj --configuration Release --filter "FullyQualifiedName~EnvironmentEgressAuditImporterTests|FullyQualifiedName~EnvironmentEgressAuditPostgresTests"
+dotnet test tests\Agentweaver.Environment.Tests\Agentweaver.Environment.Tests.csproj --configuration Release --filter "FullyQualifiedName~EnvironmentEgressAuditImporterTests|FullyQualifiedName~EnvironmentEgressAuditPostgresTests|FullyQualifiedName~EnvironmentActivationEgressEvidenceTests"
 dotnet test tests\Agentweaver.Persistence.Postgres.Tests\Agentweaver.Persistence.Postgres.Tests.csproj --configuration Release --filter "FullyQualifiedName~PlannedRuntimeGrantsTests"
 node --test scripts\azure\tests\p1-postgres-plan.test.mjs
 ```

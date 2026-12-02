@@ -182,6 +182,7 @@ builder.Services.AddSingleton<IContainerNetworkLogSource>(services =>
     new AzureContainerNetworkLogSource(
         services.GetRequiredService<IContainerNetworkLogQuery>(),
         services.GetRequiredService<EnvironmentEgressIngestionOptions>()));
+builder.Services.AddSingleton<AzureContainerNetworkLogActivationEvidenceReader>();
 builder.Services.AddHostedService<EnvironmentEgressAuditImporter>();
 builder.Services.AddScoped<
     IEnvironmentRuntimeBootstrapProfileReplacementStore,

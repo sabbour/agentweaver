@@ -115,6 +115,50 @@ The current [run egress read](#read-stored-run-egress) returns stored attributed
 flows with `coverage: "Unavailable"`. Collector and importer configuration do
 not prove that a particular deployment has ingested live flow records.
 
+## Activation egress evidence
+
+`AzureContainerNetworkLogActivationEvidenceReader` reads bounded
+`ContainerNetworkLogs` rows through `IContainerNetworkLogQuery` for one owner
+probe. The owner supplies the pinned AKS cluster resource ID, Log Analytics
+workspace ID, Pod namespace, Pod name, node name (`NodeName`), source IP,
+source port, Cilium `SourceIdentity`, required `agentweaver.dev/probe-attempt`
+identity, observation window (at most 15 minutes), expected destination IP,
+port, protocol (`TCP` or `UDP`), verdict, and expected policy (`name`,
+`namespace`, and `kind`). Operators cannot submit flow JSON as evidence.
+
+The matcher requires at least one matching `EGRESS` policy-verdict row
+(`EventType.type == 5`) in the window with exact node, source, and destination
+bindings (including `source_port`), `Reply` not `true`, and the expected
+verdict. For `FORWARDED`, it requires `Reply` equal to `false`, an empty
+`DropReason`, matching entries in `Policies.egress_allowed_by`, and an empty
+`Policies.egress_denied_by`. For `DROPPED`, it requires `DropReason` equal to
+`POLICY_DENY` (Cilium `v1.19.6` explicit policy-deny attribution; default
+`POLICY_DENIED` is rejected), matching entries in `Policies.egress_denied_by`,
+and an empty `Policies.egress_allowed_by`. Because Cilium `v1.19.6`
+`decodeIsReply` emits `nil` for drops, a `null` `Reply` is accepted only on an
+explicit `POLICY_DENY` policy-verdict record whose node, source/destination
+tuple, attempt, and policy attribution already match. Every matching policy
+entry must report one consistent positive Cilium `revision` across the probe
+(integer or protobuf decimal string); this Cilium revision is separate from
+Kubernetes `resourceVersion`.
+
+Azure `ContainerNetworkLogs` documents `EventType`, `NodeName`, `FlowType`,
+`Reply`, and `Policies` arrays, but does not document how `AdditionalFlowData`
+nests `source.labels` (and Cilium `v1.19.6` endpoints have no Pod UID). The
+reader fails closed when `AdditionalFlowData` lacks the expected
+`source.labels` attempt entry.
+
+One per-tuple result does not prove a whole multi-case activation window. A
+caller verifying multiple required cases must require one consistent
+`CiliumRevision` across all required cases or aggregate them in one check.
+
+The reader fails closed on partial query errors, saturated results (more than
+100 rows), missing `Reply` flags on `FORWARDED` rows, duplicate or ambiguous
+JSON fields, malformed or coerced labels, stale or out-of-window rows, generic
+or unattributed drops (`POLICY_DENIED`), mismatched identities, nodes, event
+types, or connection ports, conflicting verdicts, missing or mixed Cilium
+revisions. Workload starts remain disabled in canonical mode.
+
 ## Platform egress snapshot compiler
 
 The [canonical egress conversion decision](https://github.com/sabbour/agentweaver/issues/2631#issuecomment-6754767134)
