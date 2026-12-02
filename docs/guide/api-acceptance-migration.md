@@ -686,7 +686,9 @@ node scripts\acceptance\api\runtime-provider-egress-journeys.mjs `
 `result.json` keeps the two journeys separate. It records the exact apphost,
 emitted operation set, provider revision, enforced request and Policy revision,
 bound approval audit, priced-turn result, denial receipt, native no-send receipt,
-and cleanup result.
+shared dispatch ID, and cleanup result. The denial and complete zero-event
+no-send fact must match the same attempt and valid, nonzero dispatch ID. A
+missing, invalid, different, or duplicate dispatch identity fails the pairing.
 `commands.jsonl` records only command identity, timing, exit status, and
 timeout state. A journey fails when its functional checks or owned cleanup
 fail.
@@ -695,9 +697,13 @@ The project case remains a runtime dependency on
 [#2659](https://github.com/sabbour/agentweaver/issues/2659): the deployed
 AgentHost must emit the exact provider-host denial and native no-send evidence,
 and the selected non-production target must expose the matching enforced
-Policy readback. The checked-in local tests validate schemas, command plans,
-key handling, policy readback, denial pairing, and dry-run behavior. They do
-not send a model request or prove deployed enforcement.
+Policy readback. Every traversed runtime-history page must report
+`complete: true`. Incomplete history stops the project approval and retry, but
+the runner still cleans up the denied disposable run. The checked-in local
+tests use synthetic data to validate schemas, command plans, key handling,
+Policy readback, exact denial pairing, incomplete-history behavior, cleanup,
+and dry-run behavior. They do not send a model request or prove deployed
+enforcement.
 
 ## Next step
 

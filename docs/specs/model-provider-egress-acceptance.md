@@ -41,4 +41,15 @@ exercises the normal provider commands and these Gateway operations:
 
 The runner's local dry run creates no evidence and sends no request. The project
 denial journey depends on the deployed #2659 enforcement contract to return one
-exact provider-host denial paired with complete native no-send evidence.
+owner-backed provider-host denial paired with one complete zero-event native
+no-send witness. The two facts must name the same exact attempt and one valid,
+nonzero dispatch ID. The runner rejects a missing, invalid, different, or
+duplicate dispatch identity. It preserves the owner-decision and complete
+zero-send checks.
+
+Runtime history must report `complete: true` after cursor traversal. Incomplete
+history does not approve or retry the provider request. The runner still
+cleans up the denied disposable run. A successful result records the shared
+dispatch ID together with the owner-decision and native-no-send receipt IDs.
+Controlled runner tests use synthetic data. They do not add a runtime producer
+or count as live evidence.

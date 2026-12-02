@@ -147,10 +147,12 @@ test('provider request matching and Policy readback reject ambiguity and stale r
 
 test('no-send validation requires one exact denial and complete empty native range', () => {
   const attemptId = randomUUID();
+  const dispatchId = randomUUID();
   const denial = {
     factId: randomUUID(),
     kind: 'denied',
     attemptId,
+    dispatchId,
     stage: project.denial.stage,
     reasonCode: project.denial.reasonCode,
     ownerDecision: { state: 'available', receiptId: randomUUID() },
@@ -159,6 +161,7 @@ test('no-send validation requires one exact denial and complete empty native ran
     factId: randomUUID(),
     kind: 'nativeNoSend',
     attemptId,
+    dispatchId,
     nativeNoSend: {
       state: 'available',
       receiptId: randomUUID(),
@@ -171,12 +174,44 @@ test('no-send validation requires one exact denial and complete empty native ran
   }, project);
   assert.equal(evidence.denial, denial);
   assert.equal(evidence.noSend, noSend);
-  assert.throws(() => requireNoSendEvidence({
-    history: {
-      complete: true,
-      items: [denial, { ...noSend, nativeNoSend: { ...noSend.nativeNoSend, eventCount: 1 } }],
+  assert.equal(evidence.dispatchId, dispatchId);
+
+  const invalid = [
+    value => { delete value.denial.dispatchId; },
+    value => { value.denial.dispatchId = '00000000-0000-0000-0000-000000000000'; },
+    value => { value.denial.dispatchId = 'not-a-uuid'; },
+    value => { delete value.noSend.dispatchId; },
+    value => { value.noSend.dispatchId = '00000000-0000-0000-0000-000000000000'; },
+    value => { value.noSend.dispatchId = 'not-a-uuid'; },
+    value => { value.noSend.dispatchId = randomUUID(); },
+    value => { value.noSend.attemptId = randomUUID(); },
+    value => { value.items.push({ ...value.noSend, factId: randomUUID() }); },
+    value => { value.items.push({ ...value.denial, factId: randomUUID() }); },
+    value => { delete value.denial.ownerDecision.receiptId; },
+    value => { delete value.noSend.nativeNoSend.receiptId; },
+    value => {
+      value.noSend.nativeNoSend = {
+        ...value.noSend.nativeNoSend,
+        eventCount: 1,
+      };
     },
-  }, project), /complete empty/);
+  ];
+  for (const mutate of invalid) {
+    const value = {
+      denial: structuredClone(denial),
+      noSend: structuredClone(noSend),
+      items: [],
+    };
+    value.items = [value.denial, value.noSend];
+    mutate(value);
+    assert.throws(() => requireNoSendEvidence({
+      history: { complete: true, items: value.items },
+    }, project), /exact owner-backed|exact complete empty/);
+  }
+
+  assert.throws(() => requireNoSendEvidence({
+    history: { complete: false, items: [denial, noSend] },
+  }, project), /complete history/);
 });
 
 test('approval audit must bind the request to the enforced Policy artifact', () => {
@@ -234,6 +269,193 @@ test('dry-run validates the exact apphost hash without network or evidence', asy
       dryRun: true,
     }, { ...process.env, AGENTWEAVER_CLI_PATH: cliPath });
     assert.equal(runnerResult, 0);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test('terminal observation page limit prevents approval and retry while denied-run cleanup still runs', async () => {
+  const scratch = path.join(directory, `provider-journey-limit-${randomUUID()}`);
+  await mkdir(scratch, { recursive: true });
+  try {
+    const cliPath = path.join(scratch, apphostName);
+    const inputPath = path.join(scratch, 'case.json');
+    const outputPath = path.join(scratch, 'evidence');
+    await writeFile(cliPath, 'native apphost fixture');
+    const apphostSha256 = createHash('sha256').update(await readFile(cliPath)).digest('hex');
+    const input = structuredClone(project);
+    input.apphostSha256 = apphostSha256;
+    for (const turn of [input.deniedTurn, input.retryTurn]) {
+      turn.apphostSha256 = apphostSha256;
+    }
+    await writeFile(inputPath, JSON.stringify(input));
+
+    const calls = [];
+    let observationPages = 0;
+    const ok = body => ({
+      startedAt: new Date().toISOString(),
+      completedAt: new Date().toISOString(),
+      durationMs: 0,
+      exitCode: 0,
+      signal: null,
+      stdout: JSON.stringify(body),
+      stderr: '',
+      timedOut: false,
+    });
+    const operations = [
+      'createPlatformByokProviderDraft',
+      'readPlatformByokProviderDraft',
+      'setPlatformByokProviderCredential',
+      'listPlatformByokProviderDrafts',
+      'listPlatformEgressDestinations',
+      'readPlatformNativeAcsPolicy',
+      'writePlatformNativeAcsPolicy',
+      'listPlatformGovernanceDecisions',
+      'activatePlatformByokProviderDraft',
+      'deactivatePlatformByokProviderDraft',
+      'disablePlatformByokProviderCredential',
+      'removePlatformByokProvider',
+      'readProjectByokProviderDraft',
+      'getAuthorizationContext',
+      'getRunSelection',
+      'readDecisions',
+      'dispatchCoordinatorExecution',
+      'readRuntimeObservationV2',
+      'readRunStatus',
+      'readRunUsage',
+    ].map(operationId => ({ operationId }));
+    const runCommand = (_cli, args) => {
+      calls.push(args);
+      if (args[0] === '--version') return ok({ version: 'fixture' });
+      if (args[1] === 'operations') return ok(operations);
+      if (args[0] === 'auth') {
+        const bound = args.includes('projects.orchestrator');
+        return ok({
+          isSignedIn: true,
+          actorId: input.expectedActorId,
+          tenantId: input.target.tenantId,
+          projectId: bound ? input.deniedTurn.target.projectId : null,
+          runId: bound ? input.deniedTurn.target.runId : null,
+        });
+      }
+      if (args.includes('/api/v1/authorization/context')) {
+        const bound = args.includes('projects.orchestrator');
+        return ok({
+          status: 200,
+          body: {
+            actorId: input.expectedActorId,
+            tenantId: input.target.tenantId,
+            boundProjectId: bound ? input.deniedTurn.target.projectId : null,
+            boundRunId: bound ? input.deniedTurn.target.runId : null,
+          },
+        });
+      }
+      if (args[2] === 'getAuthorizationContext') {
+        return ok({
+          status: 200,
+          body: {
+            actorId: input.expectedActorId,
+            tenantId: input.target.tenantId,
+            boundProjectId: input.deniedTurn.target.projectId,
+            boundRunId: input.deniedTurn.target.runId,
+          },
+        });
+      }
+      if (args.includes('/api/v1/policies/platform')) {
+        return ok({ status: 200, body: policyWith() });
+      }
+      if (args.includes(`/api/v1/projects/${input.provider.projectId}/byok-providers/${input.provider.providerId}`)) {
+        return ok({
+          status: 200,
+          body: {
+            id: input.provider.providerId,
+            scope: 'project',
+            projectId: input.provider.projectId,
+            revision: input.provider.providerRevision,
+            state: 'Available',
+            base_url: input.provider.baseUrl,
+            model: input.provider.model,
+          },
+        });
+      }
+      if (args[0] === 'platform' && args[1] === 'egress') {
+        if (args.includes('approve')) return ok({ approvalStatus: 'enforced' });
+        return ok({
+          requests: [{
+            requestId: input.provider.requestId,
+            providerId: input.provider.providerId,
+            providerRevision: input.provider.providerRevision,
+            host: input.provider.host,
+            port: input.provider.port,
+            approvalStatus: 'pending',
+          }],
+        });
+      }
+      if (args[2] === 'getRunSelection') {
+        const selection = input.deniedTurn.expectedSelection;
+        return ok({
+          status: 200,
+          body: {
+            projectId: input.deniedTurn.target.projectId,
+            runId: input.deniedTurn.target.runId,
+            projectConfigurationRevision: selection.projectConfigurationRevision,
+            modelSelection: {
+              reference: selection.modelSelectionReference,
+              sourceMode: 'byok',
+              modelBindingPin: {
+                sourceMode: 'byok',
+                modelSelectionReference: selection.modelSelectionReference,
+                modelId: selection.modelId,
+              },
+            },
+            runLimits: selection.runLimits,
+          },
+        });
+      }
+      if (args[2] === 'readDecisions') {
+        return ok({
+          status: 200,
+          body: {
+            stateVersion: input.deniedTurn.expectedDecisionStateVersion,
+            canDispatch: true,
+          },
+        });
+      }
+      if (args[2] === 'dispatchCoordinatorExecution') {
+        return ok({ status: 200, body: { isComplete: false } });
+      }
+      if (args[2] === 'readRuntimeObservationV2') {
+        observationPages += 1;
+        return ok({
+          status: 200,
+          body: {
+            history: {
+              complete: true,
+              nextCursor: `cursor-${observationPages}`,
+              items: [],
+            },
+          },
+        });
+      }
+      return ok({});
+    };
+
+    const code = await runCase(
+      { inputPath, outputPath, dryRun: false },
+      { ...process.env, AGENTWEAVER_CLI_PATH: cliPath },
+      { runCommand },
+    );
+    assert.equal(code, 1);
+    const result = JSON.parse(await readFile(path.join(outputPath, 'result.json'), 'utf8'));
+    assert.equal(result.status, 'failed');
+    assert.match(result.journey.failure, /still has history after the page limit/);
+    assert.equal(result.journey.retry, 'failed');
+    assert.equal(result.journey.cleanup.status, 'passed');
+    assert.equal(observationPages, 100);
+    assert.equal(calls.filter(args => args.includes('approve')).length, 0);
+    assert.equal(calls.filter(args => args[2] === 'dispatchCoordinatorExecution').length, 1);
+    assert.equal(calls.filter(args => args[2] === 'cancelProjectRun').length, 1);
+    assert.equal(calls.filter(args => args[2] === 'readRunStatus').length, 1);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

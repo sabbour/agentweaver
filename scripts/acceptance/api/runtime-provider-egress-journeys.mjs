@@ -396,23 +396,40 @@ export function requireNoSendEvidence(page, input) {
   const denials = items.filter(fact =>
     fact?.kind === 'denied'
       && fact.stage === input.denial.stage
-      && fact.reasonCode === input.denial.reasonCode
-      && fact.ownerDecision?.state === 'available'
-      && uuid(fact.attemptId));
+      && fact.reasonCode === input.denial.reasonCode);
   if (denials.length !== 1) {
     throw new Error('The runtime history does not contain one exact owner-backed network denial.');
   }
   const denial = denials[0];
+  if (denial.ownerDecision?.state !== 'available'
+    || !uuid(denial.attemptId)
+    || !uuid(denial.dispatchId)
+    || !uuid(denial.ownerDecision?.receiptId)) {
+    throw new Error('The runtime history does not contain one exact owner-backed network denial.');
+  }
   const noSends = items.filter(fact =>
     fact?.kind === 'nativeNoSend'
-      && fact.attemptId === denial.attemptId
-      && fact.nativeNoSend?.state === 'available'
-      && fact.nativeNoSend?.rangeComplete === true
-      && fact.nativeNoSend?.eventCount === 0);
+      && (fact.attemptId?.toLowerCase() === denial.attemptId.toLowerCase()
+        || fact.dispatchId?.toLowerCase() === denial.dispatchId.toLowerCase()));
   if (noSends.length !== 1) {
-    throw new Error('The runtime history does not prove a complete empty native-send range.');
+    throw new Error(
+      'The runtime history does not prove one exact complete empty native-send range for the denied dispatch.',
+    );
   }
-  return { denial, noSend: noSends[0] };
+  const noSend = noSends[0];
+  if (!uuid(noSend.attemptId)
+    || noSend.attemptId.toLowerCase() !== denial.attemptId.toLowerCase()
+    || !uuid(noSend.dispatchId)
+    || noSend.dispatchId.toLowerCase() !== denial.dispatchId.toLowerCase()
+    || noSend.nativeNoSend?.state !== 'available'
+    || !uuid(noSend.nativeNoSend?.receiptId)
+    || noSend.nativeNoSend?.rangeComplete !== true
+    || noSend.nativeNoSend?.eventCount !== 0) {
+    throw new Error(
+      'The runtime history does not prove one exact complete empty native-send range for the denied dispatch.',
+    );
+  }
+  return { dispatchId: denial.dispatchId, denial, noSend };
 }
 
 export function requireApprovalAudit(page, expected) {
@@ -568,6 +585,7 @@ async function observeNoSend(execute, input) {
   let lastFailure = null;
   while (Date.now() < deadline) {
     const pages = [];
+    let historyComplete = null;
     let cursor = null;
     const seen = new Set();
     for (let index = 0; index < 100; index += 1) {
@@ -575,7 +593,16 @@ async function observeNoSend(execute, input) {
         input, input.deniedTurn, 100, cursor);
       const page = restBody(await execute(command), command.id);
       pages.push(...(page.history?.items ?? []));
-      if (page.history?.nextCursor == null) break;
+      historyComplete = historyComplete === null
+        ? page.history?.complete
+        : historyComplete === true && page.history?.complete === true;
+      if (historyComplete !== true) {
+        throw new Error('The runtime observation did not return complete history.');
+      }
+      if (page.history?.nextCursor == null) {
+        cursor = null;
+        break;
+      }
       if (typeof page.history.nextCursor !== 'string'
         || seen.has(page.history.nextCursor)) {
         throw new Error('The runtime observation cursor is malformed or repeated.');
@@ -583,9 +610,12 @@ async function observeNoSend(execute, input) {
       seen.add(page.history.nextCursor);
       cursor = page.history.nextCursor;
     }
+    if (cursor !== null) {
+      throw new Error('The runtime observation still has history after the page limit.');
+    }
     try {
       return requireNoSendEvidence({
-        history: { complete: true, items: pages },
+        history: { complete: historyComplete, items: pages },
       }, input);
     } catch (error) {
       lastFailure = error;
@@ -1003,6 +1033,7 @@ async function runProjectJourney(execute, input, outputPath, env) {
     denial: noSend ? {
       stage: input.denial.stage,
       reasonCode: input.denial.reasonCode,
+      dispatchId: noSend.dispatchId,
       ownerDecisionReceiptId: noSend.denial.ownerDecision?.receiptId,
       nativeNoSendReceiptId: noSend.noSend.nativeNoSend?.receiptId,
     } : null,
