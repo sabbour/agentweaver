@@ -968,8 +968,9 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
             artifact.ContentSha256,
             DateTimeOffset.UtcNow,
             artifact,
-            "pending",
-            null));
+            "approved",
+            1L,
+            "receipt-1"));
 
         var projects = new ProjectsClient(
             Authorization(owner, true,
