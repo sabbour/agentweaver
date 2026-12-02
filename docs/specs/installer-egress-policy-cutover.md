@@ -1,81 +1,89 @@
-# Specification: Preserve network protection during installer cutover
+<a id="specification-preserve-network-protection-during-installer-cutover"></a>
 
-The installer currently includes `agenthost-model-egress.yaml` in
-[Kustomize](../../deploy/k8s/base/kustomization.yaml) and stamps deploy-time
-destinations into it in the default `legacy` egress mode. The canonical Policy
-provider owns the replacement configuration for targets that use it.
-In plan-only `canonical` mode (`--egress-mode canonical` without `--execute`),
-the installer validates, deduplicates, and sorts the model hosts from the final
-AgentHost configuration into the Environment runtime configuration, omits
-`agenthost-model-egress.yaml` from that render, and keeps the DNS-only
-`agenthost-platform-egress` seed. Running `--egress-mode canonical` with
-`--execute` stops before any cluster or database writes until the guarded proof
-route and target prerequisites are ready. Existing legacy access grants remain
-until the target completes the safe handoff.
+# Specification: Protect network access on fresh development installs
 
-After implementation, a target using canonical Policy will pass deploy-time
-destinations as provider input rather than editing a second writable policy.
-Use the implementation's supported deployment-destination input. Keep its
-spelling owned by the active configuration contract rather than duplicating
-it here.
-Retain the last verified restrictions through preparation and handoff.
-Prove that the replacement enforces the exact rules without relying on access
-granted by the old policy.
-Expose new non-System grants after authorized commit and matching
-enforcement proof. If inspection, application or readback fails, stop
-cutover, retain the last verified restrictions and preserve pre-existing
-objects. Resume against the same intended policy.
+**Status:** Reviewed design; implementation pending.
 
-**Acceptance:** Test missing objects, existing objects, and a partial apply.
-Evaluate the replacement's exact rules without counting access granted by the
-old policy.
-Probe a newly proposed host during preparation and observe denial. For
-target-specific acceptance, prove the host is denied without relying on any
-legacy grant. After handoff, read back the effective policy and probe an
-approved and an unapproved host. On failure, verify the last verified
-restrictions remain in effect. Apply the
-[canonical egress rules](./canonical-platform-egress-rollout.md) to
-that target.
+A fresh development install must keep AgentHost network access within one
+approved Platform Policy. This specification covers one new target.
+[Live Policy edits on enrolled targets](./canonical-platform-egress-rollout.md)
+follow a separate process.
 
-## Read-only Kata install verification
+## Current source behavior
 
-The release operator can replay a bounded capture with
-`scripts/release/verify-kata-egress.mjs`. The command reads two local JSON
-files. The independently pinned expectation identifies the exact cluster,
-namespace UID, isolated Kata workload UID, candidate Cilium policy identity,
-policy resource version, intent generation and hash, complete policy-record
-digest, probe window, and destinations. The captured record provides the same
-bindings, complete policy inventories at both ends of the window, five probe results,
-native Kubernetes Pod and Service readbacks, and matching Hubble Cilium flows.
-Pod and Service UIDs come from Kubernetes readbacks. Application observations
-provide result data, destination, and source address and port. Cilium flows
-carry the corresponding source connection, destination, protocol, verdict, and
-policy-drop reason.
+The [installer](../../scripts/release/deploy-kustomize.mjs) defaults to `legacy`
+mode. With `--egress-mode canonical` and no `--execute`, it renders a plan:
+it passes validated model hostnames from the final AgentHost configuration to
+Environment, omits `agenthost-model-egress`, and keeps the DNS-only
+`agenthost-platform-egress` seed. The preview grants no access. The installer
+refuses `--egress-mode canonical --execute` before cluster or database writes.
+Keep that refusal until guarded activation and owner-bound policy writes exist.
 
-The verifier requires successful approved HTTPS, DNS, and owner-Service
-observations with matching forwarded flows. It requires a timeout and a
-matching Cilium `DROPPED` flow for both an unapproved destination and an
-excluded address. It rejects a legacy `agenthost-model-egress` policy,
-overlapping grants, binding drift, inventory drift, missing evidence,
-contradictory results, and a timeout that has no matching policy drop.
+The [live Policy compiler](../../services/environment/Agentweaver.Environment/PlatformEgressAcsCompiler.cs)
+adds deploy-time hosts to Allowlist policies. That behavior is unchanged and
+does not check the fresh-install ceiling.
 
-The complete deterministic policy-record digest includes each object UID,
-specification, and resource version. Kubernetes list resource versions are
-required diagnostic data but are outside that digest. The opaque proof-ledger
-snapshot ID is not part of the input. This lets the verifier accept a harmless
-collection-version change while rejecting object drift.
+## Intended behavior
 
-The operator command accepts either `--capture <bounded-capture.json>` or
-`--sources <native-source.json>`. The source form maps native Kubernetes Pod
-and Service readbacks, policy inventories, application observations, and
-Cilium flow exports into the verified capture fields. The source-to-capture
-mapping rejects Pod runtime-class or label drift before replay.
+1. Verify the approved Platform Policy revision and its content hash through
+   the existing authenticated owner path. Pin both for the fresh target.
+   The pinned policy is the ceiling: reject the install if any configured
+   model host and port pair falls outside it. Reject missing approval, an
+   unverifiable revision, or a hash mismatch. Before any cluster or database
+   writes, refuse an existing installation or a changed pin. Retry only the
+   same fresh-install operation on the same target with the original pin.
+   Do not combine grants from the policy and the deployment configuration.
+2. Keep the shared policy limited to System traffic. Environment owns each
+   workload policy and binds it to the workload's current generation. For
+   model traffic, allow only host and port pairs in the pinned ceiling,
+   the deployment configuration, and the authorized intent for that run.
+   Preserve default denial, existing private-range exclusions and System
+   exceptions. Keep existing BuildTest policies deny-only.
+3. Keep AgentHost and BuildTest workloads stopped during preparation. Before
+   using the proposed guarded installer action, the release operator verifies
+   the exact target and its effective protection. The guard uses the existing
+   policy owner to verify current authority and independent live Kata
+   observations of allowed and denied traffic. The observations must bind the
+   exact target, pinned revision and content hash, and current effective policy
+   identity and version. Keep starts closed if authority or evidence is missing,
+   stale or mismatched. A changed effective policy blocks starts even when the
+   target and pin match, authority is current, and offline replay passes.
+   Kubernetes object readback and offline capture replay never open starts.
 
-This is an offline replay of operator evidence. The verifier does not run
-Kubernetes commands, contact a target, mutate resources, sign a receipt, or
-grant product authority. Its pass result means that the bounded capture matches
-the pinned expectation. `captureClass: "fixture-test-data"` is test data and
-cannot support a live result. A `sanitized-exact-capture` retains the
-`offline-capture-replay` scope and does not activate canonical execution.
-Sanitization must preserve the target, UID, revision, connection, and
-destination relationships used by the verifier.
+## Failure and recovery
+
+If preparation, activation or readback fails, keep starts closed and retain the
+last verified restrictions. Resolve the failure before retrying. Do not fall
+back to legacy grants.
+
+When authority for an existing grant is withdrawn, Environment must remove
+access from the affected workload through its existing generation-fenced
+owner revoke path, which rejects a stale generation, or stop the workload.
+Blocking new starts is not revocation. The owner revoke operation exists;
+wiring the fresh-install revocation trigger to revoke or stop is remaining
+source work.
+
+## Source acceptance
+
+| Case | Expected result |
+| --- | --- |
+| Plan-only canonical mode before guarded activation is implemented | The plan retains the DNS-only seed and omits the model policy. It grants no access. `--execute` still refuses before writes, and the default mode is unchanged. |
+| Existing installation, or retry with a different target, revision or content hash | Refuse before cluster or database writes. After a recoverable failure, accept a retry of the same fresh-install operation with its original target and pin. |
+| Missing approval, wrong revision or hash, or a model host or port outside the ceiling, including a deploy-time host the live compiler would add | Reject before enabling starts or granting model access. Live-edit behavior stays unchanged. |
+| Two runs with different authorized model destinations, and BuildTest command and collector workloads | Read back the effective rules: the shared policy grants System traffic only, each run gets its own permitted intersection, excluded destinations stay denied, and BuildTest remains deny-only. |
+| Missing or stale authority, wrong target or policy evidence, partial apply, or failed readback | Keep starts closed and retain the last verified restrictions. Retry the same pin after the failure is resolved. Replay and object readback alone leave starts closed. |
+| Current authority and a passing offline replay for the exact target and pin, but the effective policy identity or version changed | Reject activation and keep starts closed. |
+| Current authority and independently observed live Kata allows and denials that match the exact target, pin, and effective policy identity and version | The guarded installer action opens starts without widening the verified policy. |
+| Withdraw authority after a workload receives a grant | Observe the generation-bound deny-all replacement or a confirmed workload stop. A stale generation cannot restore the grant. |
+
+## Live acceptance
+
+Record live results for the approved fresh development target separately in
+the release acceptance pull request under [#2714](https://github.com/sabbour/agentweaver/issues/2714).
+Verify that matching Cilium flows show approved traffic passing and unapproved
+and excluded traffic being denied, without relying on overlapping grants.
+Check effective policy after activation and verify actual revocation and safe
+recovery. Use the [release runner's Kata capture guide](../../releases/README.md#replay-a-kata-egress-capture)
+for evidence inputs and offline replay. Source completion depends on the
+guarded installer path and owner-bound behavior passing source tests, not on
+live release results.
