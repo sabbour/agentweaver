@@ -192,22 +192,43 @@ packet allow safe, and a CIDR deny cannot subtract an FQDN or endpoint grant.
 An extra exact grant in an ordinary input such as `agenthost-model-egress`
 blocks the proof.
 
-The optional proof RBAC is under
-`deploy/k8s/rbac/platform-egress-proof/`. It creates the
-`environment-platform-policy-reader` ServiceAccount with only the three policy
-list operations, `get` on namespace `agentweaver`, and named `get` on
-`CiliumNetworkPolicy/agenthost-platform-egress`. It gives the separate
+The optional proof bundle is under `deploy/k8s/rbac/platform-egress-proof/`. It
+creates the `environment-platform-policy-reader` ServiceAccount with only the
+three policy list operations, `get` on namespace `agentweaver`, and named `get`
+on `CiliumNetworkPolicy/agenthost-platform-egress`. It gives the separate
 `environment-platform-egress-writer` ServiceAccount only `get` and `update` on
-`CiliumNetworkPolicy/agenthost-platform-egress`. The validating admission
-policy protects relevant namespaces, Pod and `CiliumEndpoint` labels, policy
-resources, custom resource definitions, and the admission policy and binding
-during a sealed epoch. The bundle is not part of the default Kustomize apply set.
+`CiliumNetworkPolicy/agenthost-platform-egress`. It also defines the private
+`environment-platform-policy-worker` Service, the read-only secret and CA
+mounts, the `CiliumNetworkPolicy` routes between Projects & Config, the Worker,
+the Reader, the Writer, and PostgreSQL, and the
+`ValidatingAdmissionPolicy/environment-platform-policy-sealed-epoch`
+definition. The `ValidatingAdmissionPolicyBinding` that seals policy writes
+lives separately under `deploy/k8s/rbac/platform-egress-proof/seal/` so peer
+setup completes before the epoch is sealed. Neither bundle is part of the
+default Kustomize apply set.
 
-The reader, writer, and isolated preparation worker run in three separate Pods,
-each with its own ServiceAccount, short-lived projected token, and Kubernetes
-`SelfSubjectReview` check before proof work and after token rotation. The
-worker calls the reader and writer over mutual TLS using two private calls
-(`Read evidence` and `Apply saved operation`). At the receipt boundary,
+The reader, writer, and isolated preparation worker run in three separate Pods
+using role-specific early host startup (`Environment:PlatformPolicyProof:Role`
+set to `Reader`, `Writer`, or `Worker`) with only their health endpoints
+(`Kestrel:Endpoints:Https:Url` on port 8443) and private proof routes
+(`Kestrel:Endpoints:PlatformPolicyReaderPeer:Url` on port 8444,
+`Kestrel:Endpoints:PlatformPolicyWriterPeer:Url` on port 8445, and
+`Kestrel:Endpoints:PlatformPolicyProof:Url` on port 8444), without legacy
+Environment lifecycle services. Each Pod uses its own ServiceAccount,
+short-lived projected token, and Kubernetes `SelfSubjectReview` check before
+proof work and after token rotation. The Reader uses no database connection.
+The Worker and Writer each run a distinct narrow database authority check
+(`VerifyPlatformPolicyWorkerAuthorityAsync` and
+`VerifyPlatformPolicyWriterAuthorityAsync`) that rejects the schema owner and
+the ordinary Environment runtime principal. An operator creates the distinct
+`agentweaver-id-environment-platform-policy-worker` and
+`agentweaver-id-environment-platform-policy-writer` database roles, and the
+schema owner provisions their exact reviewed grants with
+`dotnet Agentweaver.Environment.dll --provision-platform-policy-peer-roles`
+using `Environment:Migration:PlanSha256`. The ordinary
+`agentweaver-id-environment` role is unchanged. The worker calls the reader and
+writer over mutual TLS using two private calls (`Read evidence` and `Apply
+saved operation`). At the receipt boundary,
 `EvaluateForReceipt` requires a universal Kubernetes `NetworkPolicy` egress
 default-deny witness (`podSelector: {}`, explicit `Egress` in `policyTypes`, and
 no egress allow rules) without subtracting unaccepted Cilium denies. Reserved

@@ -22,7 +22,7 @@ runtime role receives exactly `SELECT, INSERT, UPDATE` on
 `casting_generation_requests`; this grant is included in the same reviewed plan.
 Source validation does not perform a migration, grant or deployment action.
 The offline plan hash for this source catalog is
-`618af4d4515b6fbd807f88aeeaa581a9ecdfc70f35c7d93955f1385ffdb96636`.
+`ac1f6f403db47277c136eb8826b775e87f914ef99adbbce39934df6f3af68194`.
 It is not an approval receipt. The runner uses its explicit registered
 version list, not contiguous numbering; the absent 017 does not require a
 placeholder. The Core list is 1-16, 18-33, and 35-51; 034 is not in the

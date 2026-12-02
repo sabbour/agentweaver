@@ -142,7 +142,13 @@ test('policy proof RBAC and fence contain only the reviewed reads and named writ
   const writerRole = rendered.find(resource =>
     resource.kind === 'Role' && resource.metadata.name === 'environment-platform-egress-writer');
   const fence = rendered.find(resource => resource.kind === 'ValidatingAdmissionPolicy');
-  const binding = rendered.find(resource => resource.kind === 'ValidatingAdmissionPolicyBinding');
+  const bindingInBootstrap = rendered.find(resource => resource.kind === 'ValidatingAdmissionPolicyBinding');
+  assert.equal(bindingInBootstrap, undefined);
+
+  const sealRendered = renderKustomization(path.join(proofDir, 'seal'));
+  assert.equal(sealRendered.length, 1);
+  const binding = sealRendered[0];
+  assert.equal(binding.kind, 'ValidatingAdmissionPolicyBinding');
 
   assert.deepEqual(ruleEntries(readerRole, 'namespaced').sort(), expectedEntries('namespaced', [
     ['networking.k8s.io', ['networkpolicies'], ['list']],
@@ -175,6 +181,16 @@ test('policy proof RBAC and fence contain only the reviewed reads and named writ
     'environment-platform-policy-reader',
     'environment-platform-policy-worker',
   ]);
+  for (const [deploymentName, peerKey, peerPort] of [
+    ['environment-platform-policy-worker', 'Kestrel__Endpoints__PlatformPolicyProof__Url', 'https://+:8444'],
+    ['environment-platform-policy-reader', 'Kestrel__Endpoints__PlatformPolicyReaderPeer__Url', 'https://+:8444'],
+    ['environment-platform-policy-writer', 'Kestrel__Endpoints__PlatformPolicyWriterPeer__Url', 'https://+:8445'],
+  ]) {
+    const dep = peerDeployments.find(item => item.metadata.name === deploymentName);
+    const env = Object.fromEntries(dep.spec.template.spec.containers[0].env.map(item => [item.name, item.value]));
+    assert.equal(env.Kestrel__Endpoints__Https__Url, 'https://+:8443');
+    assert.equal(env[peerKey], peerPort);
+  }
   assert.equal(rendered.find(resource =>
     resource.kind === 'RoleBinding' &&
     resource.metadata.name === readerRole.metadata.name).subjects[0].name,
@@ -230,6 +246,57 @@ test('policy proof RBAC and fence contain only the reviewed reads and named writ
   }
   const readerDep = peerDeployments.find(item => item.metadata.name === 'environment-platform-policy-reader');
   assert.equal(readerDep.spec.template.metadata.labels?.['azure.workload.identity/use'], undefined);
+
+  // Verify private Services for Worker, Reader, and Writer.
+  const peerServices = rendered.filter(resource =>
+    resource.kind === 'Service' && resource.metadata.name.startsWith('environment-platform-policy-'));
+  assert.deepEqual(
+    peerServices.map(s => [s.metadata.name, s.spec.ports[0].port, s.spec.ports[0].targetPort])
+      .sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ['environment-platform-policy-reader', 8444, 'peer'],
+      ['environment-platform-policy-worker', 8444, 'proof'],
+      ['environment-platform-policy-writer', 8445, 'peer'],
+    ]);
+
+  // Verify exact image digest pin, read-only cert/config mounts, and no ExactHostVerifiedForKata flag.
+  const rootKustomization = parse(readFileSync(path.join(root, 'deploy', 'k8s', 'kustomization.yaml'), 'utf8'));
+  const expectedEnvDigest = rootKustomization.images.find(i => i.name === 'ghcr.io/sabbour/agentweaver.environment').digest;
+  const expectedEnvImage = `ghcr.io/sabbour/agentweaver.environment@${expectedEnvDigest}`;
+  for (const dep of peerDeployments) {
+    const container = dep.spec.template.spec.containers[0];
+    assert.equal(container.image, expectedEnvImage);
+    assert.equal(container.securityContext.readOnlyRootFilesystem, true);
+    assert.equal(container.securityContext.runAsNonRoot, true);
+    assert.deepEqual(container.securityContext.capabilities.drop, ['ALL']);
+    assert.equal(container.env.some(e => e.name.includes('ExactHostVerifiedForKata')), false);
+    for (const mount of container.volumeMounts) {
+      if (mount.name !== 'tmp') assert.equal(mount.readOnly, true);
+    }
+    for (const vol of dep.spec.template.spec.volumes) {
+      if (vol.secret) {
+        assert.equal(vol.secret.defaultMode, 288);
+        assert.equal(vol.secret.optional, false);
+      }
+    }
+  }
+
+  // Verify CiliumNetworkPolicy repository labels and Projects<->Worker/Reader/Writer, DNS, and DB routes.
+  const cnp = name => rendered.find(r => r.kind === 'CiliumNetworkPolicy' && r.metadata.name === name);
+  const workerNet = cnp('environment-platform-policy-worker-network');
+  const projectsWorkerNet = cnp('projects-config-platform-policy-worker-network');
+  const readerNet = cnp('environment-platform-policy-reader-network');
+  const writerNet = cnp('environment-platform-policy-writer-network');
+  assert.ok(workerNet && projectsWorkerNet && readerNet && writerNet);
+  assert.match(JSON.stringify(workerNet), /"k8s:k8s-app":"kube-dns"/);
+  assert.match(JSON.stringify(workerNet), /"agentweaver-pg\.privatelink\.postgres\.database\.azure\.com"/);
+  assert.match(JSON.stringify(workerNet), /"agentweaver\.io\/workload":"projects-config"/);
+  assert.match(JSON.stringify(projectsWorkerNet), /"agentweaver\.io\/workload":"environment-platform-policy-worker"/);
+  assert.match(JSON.stringify(projectsWorkerNet), /"k8s:k8s-app":"kube-dns"/);
+  assert.match(JSON.stringify(readerNet), /"k8s:io\.kubernetes\.pod\.namespace":"agentweaver"/);
+  assert.match(JSON.stringify(writerNet), /"agentweaver-pg\.privatelink\.postgres\.database\.azure\.com"/);
+  assert.equal(workload.some(r =>
+    r.kind === 'Service' && r.metadata.name === 'environment-platform-policy-worker'), false);
 });
 
 function evaluateFenceCel(expression, env) {

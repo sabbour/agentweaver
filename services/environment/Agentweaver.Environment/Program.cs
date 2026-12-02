@@ -23,13 +23,16 @@ using static Program;
 var runMigrations = args.Length == 1 && args[0] == "--migrate";
 if (args.Contains("--migrate", StringComparer.Ordinal) && !runMigrations)
     throw new ArgumentException("The --migrate command must be used by itself.", nameof(args));
+var provisionPeerRoles = args.Length == 1 && args[0] == "--provision-platform-policy-peer-roles";
+if (args.Contains("--provision-platform-policy-peer-roles", StringComparer.Ordinal) && !provisionPeerRoles)
+    throw new ArgumentException("The --provision-platform-policy-peer-roles command must be used by itself.", nameof(args));
 var enrollTargetFile = args.Length == 2 && args[0] == "--enroll-platform-policy-target" ? args[1] : null;
 var withdrawTargetFile = args.Length == 2 && args[0] == "--withdraw-platform-policy-target" ? args[1] : null;
 if ((args.Contains("--enroll-platform-policy-target", StringComparer.Ordinal) && enrollTargetFile is null) ||
     (args.Contains("--withdraw-platform-policy-target", StringComparer.Ordinal) && withdrawTargetFile is null))
     throw new ArgumentException("Target enrollment and withdrawal commands require a single JSON file path.", nameof(args));
 
-var isMaintenanceCommand = runMigrations || enrollTargetFile is not null || withdrawTargetFile is not null;
+var isMaintenanceCommand = runMigrations || provisionPeerRoles || enrollTargetFile is not null || withdrawTargetFile is not null;
 var builder = WebApplication.CreateBuilder(isMaintenanceCommand ? [] : args);
 if (isMaintenanceCommand)
 {
@@ -71,6 +74,17 @@ if (isMaintenanceCommand)
             return;
         }
 
+        if (provisionPeerRoles)
+        {
+            var markers = await ProvisionPlatformPolicyPeerRolesAsync(
+                migrationDataSource,
+                migrationOptions,
+                builder.Configuration);
+            foreach (var marker in markers)
+                Console.WriteLine(marker);
+            return;
+        }
+
         await EnvironmentMigrator.VerifyMigrationsAppliedAsync(migrationDataSource, migrationOptions);
         var proofStore = new PlatformPolicyProofStore(migrationDataSource, TimeProvider.System);
         if (enrollTargetFile is not null)
@@ -106,6 +120,25 @@ if (isMaintenanceCommand)
     return;
 }
 
+var kubernetesBaseAddress = EnvironmentHttpTransport.ResolveKubernetesApiServer(builder.Configuration);
+var serviceAccountToken = builder.Configuration["Kubernetes:ServiceAccountTokenFile"] ??
+    "/var/run/secrets/kubernetes.io/serviceaccount/token";
+var serviceAccountCa = builder.Configuration["Kubernetes:CertificateAuthorityFile"] ??
+    "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+var ciliumOptions = ReadCiliumOptions(builder.Configuration);
+var ciliumPlatformOptions = ReadCiliumPlatformEgressOptions(builder.Configuration, ciliumOptions);
+if (await TryBuildPlatformPolicyPeerHostAsync(
+        builder,
+        kubernetesBaseAddress,
+        serviceAccountToken,
+        serviceAccountCa,
+        ciliumOptions,
+        ciliumPlatformOptions) is { } peerApp)
+{
+    peerApp.Run();
+    return;
+}
+
 var runtime = EnvironmentPostgresDataSource.ReadRuntimeConnection(builder.Configuration);
 var identity = builder.Configuration.GetSection("Environment:Authentication");
 var authority = Required(identity["Authority"], "Environment:Authentication:Authority");
@@ -116,20 +149,6 @@ var audience = Required(identity["Audience"], "Environment:Authentication:Audien
 var projectsBaseAddress = EnvironmentHttpTransport.RequireTrustedHttpsBaseUri(
     Required(builder.Configuration["ProjectsConfig:BaseAddress"], "ProjectsConfig:BaseAddress"),
     "ProjectsConfig:BaseAddress");
-var kubernetesBaseAddress = EnvironmentHttpTransport.ResolveKubernetesApiServer(builder.Configuration);
-var serviceAccountToken = builder.Configuration["Kubernetes:ServiceAccountTokenFile"] ??
-    "/var/run/secrets/kubernetes.io/serviceaccount/token";
-var serviceAccountCa = builder.Configuration["Kubernetes:CertificateAuthorityFile"] ??
-    "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
-var ciliumOptions = ReadCiliumOptions(builder.Configuration);
-var ciliumPlatformOptions = ReadCiliumPlatformEgressOptions(builder.Configuration, ciliumOptions);
-var platformPolicyTopology = PlatformPolicyPeerComposition.Configure(
-    builder,
-    kubernetesBaseAddress,
-    serviceAccountToken,
-    serviceAccountCa,
-    ciliumOptions,
-    ciliumPlatformOptions);
 var azureFilesOptions = ReadAzureFilesOptions(builder.Configuration);
 var sandboxOptions = ReadSandboxOptions(builder.Configuration);
 var configuredEgressAuditOptions = EnvironmentEgressIngestionOptions.Read(builder.Configuration);
@@ -334,20 +353,14 @@ if (runtimeBootstrapEnabled)
     app.MapEnvironmentRuntimeBootstrap();
 var dataSource = app.Services.GetRequiredService<NpgsqlDataSource>();
 var dbOptions = app.Services.GetRequiredService<DbContextOptions<EnvironmentDbContext>>();
-var requiresDatabase = platformPolicyTopology?.Role != "Reader";
-if (requiresDatabase)
-{
-    await EnvironmentMigrator.VerifyMigrationsAppliedAsync(dataSource, dbOptions);
-    await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(dataSource);
-}
+await EnvironmentMigrator.VerifyMigrationsAppliedAsync(dataSource, dbOptions);
+await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(dataSource);
 app.UseRunEgressNoStore();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
 app.MapGet("/health/ready", async (CancellationToken cancellationToken) =>
 {
-    if (!requiresDatabase)
-        return Results.Ok(new { status = "ready" });
     try
     {
         await EnvironmentMigrator.VerifyMigrationsAppliedAsync(
@@ -367,19 +380,14 @@ app.MapGet("/health/ready", async (CancellationToken cancellationToken) =>
     }
 });
 app.MapEnvironmentEndpoints();
-if (platformPolicyTopology is not null)
-    PlatformPolicyPeerComposition.Map(app, platformPolicyTopology);
 // Snapshots have no selected implementation, and Application Hosting has none in this release.
 app.MapPlatformComponentOwner(platformComponentAuthentication, (services, ct) =>
     PlatformComponentCatalogReporter.CreateOwnerReportAsync(
         PlatformComponentOwners.Environment,
         async token =>
         {
-            if (requiresDatabase)
-            {
-                await EnvironmentMigrator.VerifyMigrationsAppliedAsync(dataSource, dbOptions, token);
-                await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(dataSource, token);
-            }
+            await EnvironmentMigrator.VerifyMigrationsAppliedAsync(dataSource, dbOptions, token);
+            await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(dataSource, token);
             return true;
         },
         (readiness, observedAt) =>
@@ -521,6 +529,156 @@ internal sealed class KubernetesServiceAccountHandler : DelegatingHandler
 /// <summary>Provides test-visible configuration readers for the Environment service's Sandbox providers.</summary>
 public partial class Program
 {
+    internal static async Task<string[]> ProvisionPlatformPolicyPeerRolesAsync(
+        NpgsqlDataSource migrationDataSource,
+        DbContextOptions<EnvironmentDbContext> migrationOptions,
+        IConfiguration configuration,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(migrationDataSource);
+        ArgumentNullException.ThrowIfNull(migrationOptions);
+        ArgumentNullException.ThrowIfNull(configuration);
+
+        var supportedVersions = EnvironmentMigrator.ValidateMigrationCatalog(migrationOptions);
+        var planSha256 = configuration["Environment:Migration:PlanSha256"] ?? "";
+        var workerRole = configuration["Environment:Migration:PlatformPolicyWorkerRole"];
+        if (string.IsNullOrWhiteSpace(workerRole))
+            workerRole = "agentweaver-id-environment-platform-policy-worker";
+        var writerRole = configuration["Environment:Migration:PlatformPolicyWriterRole"];
+        if (string.IsNullOrWhiteSpace(writerRole))
+            writerRole = "agentweaver-id-environment-platform-policy-writer";
+
+        var workerPlan = PlannedRuntimeGrants.Load(
+            "platform-policy-worker",
+            EnvironmentDbContext.Schema,
+            workerRole,
+            planSha256,
+            supportedVersions);
+        var writerPlan = PlannedRuntimeGrants.Load(
+            "platform-policy-writer",
+            EnvironmentDbContext.Schema,
+            writerRole,
+            planSha256,
+            supportedVersions);
+
+        await EnvironmentMigrator.VerifyMigrationsAppliedAsync(
+            migrationDataSource,
+            migrationOptions,
+            cancellationToken).ConfigureAwait(false);
+
+        await using var grantConnection = await migrationDataSource.OpenConnectionAsync(cancellationToken)
+            .ConfigureAwait(false);
+        await PlannedRuntimeGrants.ApplyAndVerifyAsync(grantConnection, workerPlan, cancellationToken)
+            .ConfigureAwait(false);
+        await PlannedRuntimeGrants.ApplyAndVerifyAsync(grantConnection, writerPlan, cancellationToken)
+            .ConfigureAwait(false);
+        var applied = await EnvironmentMigrator.ReadAppliedVersionsAsync(migrationOptions, cancellationToken)
+            .ConfigureAwait(false);
+        return
+        [
+            PlannedRuntimeGrants.FormatMarker(workerPlan, applied),
+            PlannedRuntimeGrants.FormatMarker(writerPlan, applied),
+        ];
+    }
+
+    internal static async Task<WebApplication?> TryBuildPlatformPolicyPeerHostAsync(
+        WebApplicationBuilder builder,
+        Uri kubernetesBaseAddress,
+        string serviceAccountToken,
+        string serviceAccountCa,
+        CiliumEgressProviderOptions ciliumOptions,
+        CiliumPlatformEgressOptions ciliumPlatformOptions,
+        NpgsqlDataSource? overrideDataSource = null)
+    {
+        var topology = PlatformPolicyPeerComposition.Configure(
+            builder,
+            kubernetesBaseAddress,
+            serviceAccountToken,
+            serviceAccountCa,
+            ciliumOptions,
+            ciliumPlatformOptions);
+        if (topology is null)
+            return null;
+
+        builder.Services.AddSingleton(TimeProvider.System);
+        if (topology.Role == "Worker" && PlatformPolicySourceClientTls.IsEnabled(builder.Configuration))
+        {
+            var projectsBaseAddress = EnvironmentHttpTransport.RequireTrustedHttpsBaseUri(
+                Required(builder.Configuration["ProjectsConfig:BaseAddress"], "ProjectsConfig:BaseAddress"),
+                "ProjectsConfig:BaseAddress");
+            builder.AddPlatformPolicySourceClient(projectsBaseAddress);
+        }
+
+        if (topology.Role != "Reader")
+        {
+            if (overrideDataSource is not null)
+            {
+                builder.Services.AddSingleton(overrideDataSource);
+            }
+            else
+            {
+                var runtime = EnvironmentPostgresDataSource.ReadRuntimeConnection(builder.Configuration);
+                builder.Services.AddSingleton<TokenCredential>(_ =>
+                    EnvironmentPostgresDataSource.CreateCredential(runtime));
+                builder.Services.AddSingleton<NpgsqlDataSource>(services =>
+                    EnvironmentPostgresDataSource.Create(
+                        runtime.ConnectionString,
+                        services.GetRequiredService<TokenCredential>()));
+            }
+            builder.Services.AddDbContext<EnvironmentDbContext>((services, options) =>
+            {
+                options.UseNpgsql(
+                    services.GetRequiredService<NpgsqlDataSource>(),
+                    npgsql => npgsql.MigrationsHistoryTable(
+                        "__ef_migrations_history",
+                        EnvironmentDbContext.Schema));
+            });
+        }
+
+        var app = builder.Build();
+        if (topology.Role != "Reader")
+        {
+            var dataSource = app.Services.GetRequiredService<NpgsqlDataSource>();
+            var dbOptions = app.Services.GetRequiredService<DbContextOptions<EnvironmentDbContext>>();
+            await EnvironmentMigrator.VerifyMigrationsAppliedAsync(dataSource, dbOptions).ConfigureAwait(false);
+            if (topology.Role == "Worker")
+                await EnvironmentMigrator.VerifyPlatformPolicyWorkerAuthorityAsync(dataSource).ConfigureAwait(false);
+            else
+                await EnvironmentMigrator.VerifyPlatformPolicyWriterAuthorityAsync(dataSource).ConfigureAwait(false);
+        }
+
+        app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
+        app.MapGet("/health/ready", async (CancellationToken cancellationToken) =>
+        {
+            if (topology.Role == "Reader")
+                return Results.Ok(new { status = "ready" });
+            try
+            {
+                var dataSource = app.Services.GetRequiredService<NpgsqlDataSource>();
+                var dbOptions = app.Services.GetRequiredService<DbContextOptions<EnvironmentDbContext>>();
+                await EnvironmentMigrator.VerifyMigrationsAppliedAsync(
+                    dataSource,
+                    dbOptions,
+                    cancellationToken).ConfigureAwait(false);
+                if (topology.Role == "Worker")
+                    await EnvironmentMigrator.VerifyPlatformPolicyWorkerAuthorityAsync(dataSource, cancellationToken).ConfigureAwait(false);
+                else
+                    await EnvironmentMigrator.VerifyPlatformPolicyWriterAuthorityAsync(dataSource, cancellationToken).ConfigureAwait(false);
+                return Results.Ok(new { status = "ready" });
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
+        });
+        PlatformPolicyPeerComposition.Map(app, topology);
+        return app;
+    }
+
     /// <summary>Reads Cilium settings and restores literal label keys split by the JSON configuration provider.</summary>
     public static CiliumEgressProviderOptions ReadCiliumOptions(IConfiguration configuration)
     {

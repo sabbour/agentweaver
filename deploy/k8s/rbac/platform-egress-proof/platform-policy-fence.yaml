@@ -214,12 +214,3 @@ spec:
         or admission guard mutation. The sole allowed policy update is the named platform egress
         object by the dedicated writer with UID and resourceVersion preconditions and only the
         guarded reserved render or the abort handoff annotation.
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: environment-platform-policy-sealed-epoch
-spec:
-  policyName: environment-platform-policy-sealed-epoch
-  validationActions:
-    - Deny

@@ -221,7 +221,7 @@ skipped, 13 Events versions, and 17 Environment versions. Roll out compatible
 Events & Sessions runtime and migration catalog versions together. The initializer
 compares that catalog with each migrator's compiled version list. The reviewed
 offline plan hash is
-`618af4d4515b6fbd807f88aeeaa581a9ecdfc70f35c7d93955f1385ffdb96636`.
+`ac1f6f403db47277c136eb8826b775e87f914ef99adbbce39934df6f3af68194`.
 It contains 165 tables, 14 row-lock columns, and 73 exact function signatures.
 The Projects & Config plan grants `SELECT, INSERT` and column-scoped
 `UPDATE (sequence, fence_generation, head_hash, updated_at)` on
