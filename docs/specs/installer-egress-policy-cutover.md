@@ -12,7 +12,10 @@ follow a separate process.
 
 The [installer](../../scripts/release/deploy-kustomize.mjs) defaults to
 `legacy`. The `--egress-mode canonical` preview omits `agenthost-model-egress`
-and keeps the DNS-only `agenthost-platform-egress` seed. It grants no access.
+and keeps the DNS-only `agenthost-platform-egress` seed. In canonical mode, it
+also excludes Pods with the `agentweaver.dev/buildtest-role` label from
+`NetworkPolicy/allow-dns-egress` while keeping DNS access for other Pods in
+`agentweaver`. It grants no access.
 Add `--canonical-preflight <approved-input.json>` to repeat read-only checks
 of Kubernetes and PostgreSQL freshness, the approved policy, and the rendered
 model hosts. Preflight reports the result without reserving the target.
