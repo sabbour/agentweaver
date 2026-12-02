@@ -25,6 +25,14 @@ if (args.Length == 1 && args[0] == "--plan")
         ["scripts/azure/lib/p1-postgres-plan.mjs", "--json"]));
     return 0;
 }
+if (args.Length >= 1 && args[0] == "--check-fresh")
+{
+    using var checkFreshCancellation = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+    return await P1PostgresFreshnessCheck.RunCommandAsync(
+        args,
+        AcquirePostgresAccessTokenAsync,
+        cancellationToken: checkFreshCancellation.Token);
+}
 var continuationMode = args.Length == 17 && args[0] == "--continue-after-projects-config" &&
     args[1] == "--source-sha" && args[3] == "--core-merge-sha" &&
     args[5] == "--plan-sha256" && args[7] == "--prior-source-sha" &&
@@ -49,7 +57,7 @@ var pendingMode = (args.Length == 12 || args.Length == 13) && args[0] == "--appl
 var readOnlyMode = inspectMode || (pendingMode && args.Length == 12);
 if (!freshMode && !continuationMode && !inspectMode && !repairProjectsConnectMode && !pendingMode)
     throw new ArgumentException(
-        "Use --plan; --inspect --source-sha SHA --plan-sha256 SHA256; --repair-projects-config-connect --source-sha SHA --plan-sha256 SHA256 --receipt PATH; --apply-pending-migrations --source-sha SHA --core-merge-sha SHA --plan-sha256 SHA256 --max-core-version N --max-events-version N (--dry-run | --receipt PATH); --initialize --source-sha SHA --core-merge-sha SHA --plan-sha256 SHA256 --receipt PATH; or the reviewed --continue-after-projects-config mode with its prior source, plan, and receipt hashes.");
+        "Use --plan; --check-fresh --source-sha SHA --plan-sha256 SHA256 [--approved-loopback | --approved-loopback-port PORT]; --inspect --source-sha SHA --plan-sha256 SHA256; --repair-projects-config-connect --source-sha SHA --plan-sha256 SHA256 --receipt PATH; --apply-pending-migrations --source-sha SHA --core-merge-sha SHA --plan-sha256 SHA256 --max-core-version N --max-events-version N (--dry-run | --receipt PATH); --initialize --source-sha SHA --core-merge-sha SHA --plan-sha256 SHA256 --receipt PATH; or the reviewed --continue-after-projects-config mode with its prior source, plan, and receipt hashes.");
 
 // Argument positions differ by mode. Inspection has no Core merge, so its plan hash sits at index 4.
 // Only writing modes get a receipt path; read-only runs leave receiptArgument null.
@@ -1108,4 +1116,11 @@ static async Task transactionCheckAsync(NpgsqlConnection connection, NpgsqlTrans
     }
     var mutationGuards = await InitializerChecks.ReadMutationGuardStatesAsync(connection, transaction, service, cancellationToken);
     InitializerChecks.AssertMutationDenialGuards(service, mutationGuards, ownerOid, runtimeOid);
+}
+
+static async Task<string> AcquirePostgresAccessTokenAsync(string tenantId, CancellationToken cancellationToken)
+{
+    var token = await new AzureCliCredential(new AzureCliCredentialOptions { TenantId = tenantId })
+        .GetTokenAsync(new TokenRequestContext(["https://ossrdbms-aad.database.windows.net/.default"]), cancellationToken);
+    return token.Token;
 }

@@ -26,6 +26,8 @@
              Link="P1PostgresInitializer\InitializerChecks.cs" />
     <Compile Include="..\..\tools\P1PostgresInitializer\P1PostgresContinuation.cs"
              Link="P1PostgresInitializer\P1PostgresContinuation.cs" />
+    <Compile Include="..\..\tools\P1PostgresInitializer\P1PostgresFreshnessCheck.cs"
+             Link="P1PostgresInitializer\P1PostgresFreshnessCheck.cs" />
     <None Include="..\..\tools\Agentweaver.FoundationProbe\schema\001_probe_effects.sql"
           Link="schema\001_probe_effects.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

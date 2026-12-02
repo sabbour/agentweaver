@@ -19,6 +19,12 @@ Environment, omits `agenthost-model-egress`, and keeps the DNS-only
 refuses `--egress-mode canonical --execute` before cluster or database writes.
 Keep that refusal until guarded activation and owner-bound policy writes exist.
 
+`tools/P1PostgresInitializer` provides `--check-fresh` as one read-only input
+to installer preflight. It checks the reviewed plan, `VerifyFull` TLS hostname,
+operator and database identity, and catalog freshness in explicit read-only
+transactions without proxy creation or catalog writes, while keeping workload
+starts closed.
+
 The [live Policy compiler](../../services/environment/Agentweaver.Environment/PlatformEgressAcsCompiler.cs)
 adds deploy-time hosts to Allowlist policies. That behavior is unchanged and
 does not check the fresh-install ceiling.

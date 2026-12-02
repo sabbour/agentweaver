@@ -295,7 +295,27 @@ Only casting authority can receive direct runtime EXECUTE.
 Restricted-role behavior and actual PostgreSQL catalog behavior still require
 separate database proof; source tests do not execute the initializer.
 For an initialized database, `--inspect` reads roles, schemas, migration
-history, and grants without writing. `--apply-pending-migrations` applies only
+history, and grants without writing. For a fresh target before installation,
+`--check-fresh` in `tools/P1PostgresInitializer` runs as one read-only input to
+installer preflight and keeps workload starts closed. It verifies the Azure
+subscription, resource group ownership tags, and exact PostgreSQL Flexible
+Server resource ID without creating a temporary proxy ConfigMap or Pod, then
+connects directly to the reviewed `VerifyFull` hostname on port 5432, or over
+an explicit approved loopback (`--approved-loopback` or
+`--approved-loopback-port <port>`) with GSS encryption disabled and
+`VerifyFull` hostname verification preserved. Inside explicit read-only
+transactions, it binds the database session role OID and `pgaadauth` operator
+identity to the verified source, checks the preflight boundary, and checks the
+catalog: it allows only `plpgsql`, PostgreSQL/Azure system roles (`pg_*`,
+`postgres`, `azuresu`, `azure_pg_admin`), the approved operator, and documented
+foundation prerequisite principals (`<target>-id-identity-broker`,
+`<target>-id-identity-broker-migration`, `foundation_probe_runtime`) and
+schemas (`identity_broker`, `foundation_probe`) when their full canonical
+schema, ownership, migration/probe tables, and Azure-verified principal
+mappings are present. It fails closed on partial foundation or P1 state
+(including role-only remnants, peer migration roles, unexpected extensions, or
+unexpected `public` relations, functions, types, or domains), denied reads, or
+unreachable targets. `--apply-pending-migrations` applies only
 missing Core and Events versions up to explicit maximum versions, then the
 exact plan grants. It fails closed if the source catalog extends past those
 maximums.
