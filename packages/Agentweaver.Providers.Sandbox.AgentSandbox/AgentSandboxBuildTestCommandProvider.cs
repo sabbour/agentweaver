@@ -848,27 +848,13 @@ public sealed partial class AgentSandboxProvider
     private ImmutableDictionary<string, string> BuildTestPodLabels(
         SandboxBuildTestProviderRequest request,
         BuildTestContext context,
-        ImmutableDictionary<string, string> selectorLabels)
-    {
-        var labels = ImmutableDictionary.CreateBuilder<string, string>(StringComparer.Ordinal);
-        foreach (var selector in selectorLabels)
-            labels.Add(selector.Key, selector.Value);
-        AddBuildTestLabel(labels, BuildTestManagedLabel, "true");
-        AddBuildTestLabel(labels, BuildTestOwnerLabel, context.Descriptor.OwnerFingerprint);
-        AddBuildTestLabel(
-            labels,
-            BuildTestLifecycleLabel,
-            context.Workspace.EnvironmentFence.LifecycleGeneration.ToString(CultureInfo.InvariantCulture));
-        AddBuildTestLabel(
-            labels,
-            BuildTestSandboxGenerationLabel,
-            request.ExpectedBinding.SandboxResource.Generation.ToString(CultureInfo.InvariantCulture));
-        AddBuildTestLabel(
-            labels,
-            BuildTestFencingGenerationLabel,
-            request.ExpectedBinding.ProviderFencingGeneration.ToString(CultureInfo.InvariantCulture));
-        return labels.ToImmutable();
-    }
+        ImmutableDictionary<string, string> selectorLabels) =>
+        AgentSandboxProvider.BuildBuildTestPodLabels(
+            context.Descriptor.OwnerFingerprint,
+            context.Workspace.EnvironmentFence.LifecycleGeneration,
+            request.ExpectedBinding.SandboxResource.Generation,
+            request.ExpectedBinding.ProviderFencingGeneration,
+            selectorLabels);
 
     /// <summary>Adds a required label unless an existing policy selector conflicts with its pinned value.</summary>
     private static void AddBuildTestLabel(

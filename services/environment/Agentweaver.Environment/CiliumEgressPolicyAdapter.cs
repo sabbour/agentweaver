@@ -445,8 +445,43 @@ public sealed class CiliumEgressPolicyAdapter(
     {
         var actual = await store.GetAsync(selector.Namespace, selector.PolicyName, cancellationToken)
             .ConfigureAwait(false);
+        return VerifyDocument(actual, selector, intent, generation);
+    }
+
+    internal CiliumPolicyObservation VerifyInventoryRecord(
+        KubernetesPlatformPolicyRecord? record,
+        EnvironmentEgressSelector selector,
+        CompiledEgressIntent intent,
+        long generation)
+    {
+        if (record is null ||
+            !string.Equals(record.Kind, "CiliumNetworkPolicy", StringComparison.Ordinal) ||
+            !string.Equals(record.Namespace, selector.Namespace, StringComparison.Ordinal) ||
+            !string.Equals(record.Name, selector.PolicyName, StringComparison.Ordinal))
+            return new(false, false, null, null, null, null, false);
+
+        CiliumNetworkPolicyDocument? doc;
+        try
+        {
+            doc = record.Content.Deserialize<CiliumNetworkPolicyDocument>(JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return new(true, false, null, null, record.ResourceVersion, null, false);
+        }
+        return VerifyDocument(doc, selector, intent, generation);
+    }
+
+    internal CiliumPolicyObservation VerifyDocument(
+        CiliumNetworkPolicyDocument? actual,
+        EnvironmentEgressSelector selector,
+        CompiledEgressIntent intent,
+        long generation)
+    {
         if (actual is null)
             return new(false, false, null, null, null, null, false);
+        if (actual.Metadata.Annotations is null || actual.Metadata.Labels is null)
+            return new(true, false, null, actual.Metadata.Generation, actual.Metadata.ResourceVersion, null, false);
 
         var expected = Render(selector, intent, generation);
         var actualGeneration = ReadIntentGeneration(actual);

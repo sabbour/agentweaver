@@ -55,7 +55,6 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
     {
         request = (request ?? throw new ArgumentNullException(nameof(request))).Validate();
         ValidateRequestOwner(request, projectId, runId, environmentId);
-        egressManager.EnsureWorkloadStartAllowed();
         var acceptedCommand = await ResolveAcceptedCommandAsync(request.Checkpoint, cancellationToken)
             .ConfigureAwait(false);
         var context = await RequirePreparedBindingAsync(
@@ -389,6 +388,58 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
             expectedBinding.NetworkPolicyGeneration,
             selector).Validate();
         return new(resource, null, collectorBinding);
+    }
+
+    private async Task VerifyBuildTestWorkloadPolicyAsync(
+        SandboxBuildTestExpectedBinding expectedBinding,
+        Guid operationId,
+        SandboxBuildTestOperationSnapshot operation,
+        string role,
+        CancellationToken cancellationToken)
+    {
+        if (!egressManager.IsCanonicalModeEnabled)
+            return;
+
+        var definition = CreatePolicyDefinition(operationId, expectedBinding, role);
+        var actual = await policyStore.GetAsync(
+            ciliumOptions.Namespace,
+            definition.Resource.Metadata.Name,
+            cancellationToken).ConfigureAwait(false);
+        if (actual is null)
+            throw new CiliumPolicyException(
+                "policy_generation_unverified",
+                $"The exact BuildTest deny-all Cilium policy '{definition.Resource.Metadata.Name}' is missing.");
+
+        var observedUid = role == SandboxBuildTestLimits.CommandPolicyRole
+            ? BindCommandPolicy(definition, actual).PolicyUid
+            : BindCollectorPolicy(definition, actual).PolicyUid;
+        var expectedUid = GetPolicyUid(operation, role);
+        if (!string.Equals(expectedUid, observedUid, StringComparison.Ordinal))
+            throw new EnvironmentLifecycleException(
+                "buildtest_policy_uid_changed",
+                "The BuildTest deny-all Cilium policy UID no longer matches its persisted binding.");
+
+        var buildTestPodLabels = AgentSandboxProvider.BuildBuildTestPodLabels(
+            expectedBinding.Fence.Owner,
+            expectedBinding.Fence.LifecycleGeneration,
+            expectedBinding.SandboxResource.Generation,
+            expectedBinding.ProviderFencingGeneration,
+            definition.Resource.Spec.EndpointSelector.MatchLabels);
+        await egressManager.VerifyBuildTestCanonicalAsync(
+            ciliumOptions.Namespace,
+            definition.Resource.Metadata.Name,
+            buildTestPodLabels,
+            inventoryDoc =>
+            {
+                var inventoryUid = role == SandboxBuildTestLimits.CommandPolicyRole
+                    ? BindCommandPolicy(definition, inventoryDoc).PolicyUid
+                    : BindCollectorPolicy(definition, inventoryDoc).PolicyUid;
+                if (!string.Equals(expectedUid, inventoryUid, StringComparison.Ordinal))
+                    throw new EnvironmentLifecycleException(
+                        "buildtest_policy_uid_changed",
+                        "The BuildTest deny-all Cilium policy UID in the inventory no longer matches its persisted binding.");
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     private static SandboxBuildTestCommandNetworkPolicyBinding BindCommandPolicy(
@@ -748,7 +799,12 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
                 cancellationToken).ConfigureAwait(false);
             if (IsTerminal(state.Operation.Status))
                 return state;
-            egressManager.EnsureWorkloadStartAllowed();
+            await VerifyBuildTestWorkloadPolicyAsync(
+                request.ExpectedBinding,
+                acceptedCommand.OperationId,
+                state.Operation,
+                SandboxBuildTestLimits.CommandPolicyRole,
+                cancellationToken).ConfigureAwait(false);
             state = await AddAttemptAsync(state, CommandPodCreateAttempt, cancellationToken).ConfigureAwait(false);
             try
             {
@@ -821,7 +877,12 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
                 cancellationToken).ConfigureAwait(false);
             if (IsTerminal(state.Operation.Status))
                 return state;
-            egressManager.EnsureWorkloadStartAllowed();
+            await VerifyBuildTestWorkloadPolicyAsync(
+                request.ExpectedBinding,
+                acceptedCommand.OperationId,
+                state.Operation,
+                SandboxBuildTestLimits.CollectorPolicyRole,
+                cancellationToken).ConfigureAwait(false);
             state = await AddAttemptAsync(state, CollectorPodCreateAttempt, cancellationToken).ConfigureAwait(false);
             try
             {
@@ -897,7 +958,12 @@ public sealed partial class EnvironmentSandboxBuildTestCommandManager(
             cancellationToken).ConfigureAwait(false);
         if (IsTerminal(state.Operation.Status))
             return state;
-        egressManager.EnsureWorkloadStartAllowed();
+        await VerifyBuildTestWorkloadPolicyAsync(
+            request.ExpectedBinding,
+            acceptedCommand.OperationId,
+            state.Operation,
+            role,
+            cancellationToken).ConfigureAwait(false);
         var prefix = role == SandboxBuildTestLimits.CommandPolicyRole
             ? "command-pod:release:"
             : "collector-pod:release:";
