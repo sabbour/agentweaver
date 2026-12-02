@@ -5,6 +5,54 @@ and admitted run needs. Environment compiles that intent into Cilium policy
 and verifies the saved generation. A matching policy object is necessary
 evidence for readiness, not proof that packets were filtered.
 
+## Offline Kata enforcement capture
+
+Release acceptance can replay evidence from a separately authorized, isolated
+Kata workload with
+`scripts/release/verify-kata-egress.mjs --expectation <expectation.json> --capture <capture.json>`.
+The command is read-only and local. It makes no Kubernetes request.
+
+The expectation comes from separately approved target configuration and
+readbacks. The capture maps native Kubernetes `Pod` readbacks at both window
+boundaries to the Pod name, UID, runtime class, labels, and Pod IP. A separate
+Kubernetes `Service` readback supplies the owner Service namespace, name, and
+UID. The application observation supplies HTTP or DNS result data and the
+local source address and source port. The Service UID is not taken from an
+HTTP response.
+
+The three policy-list queries map to complete policy records: API version,
+kind, namespace, name, UID, resource version, and canonical object content.
+The pinned `policyRecordsSha256` covers that complete deterministic record
+set, including each object UID, specification, and resource version. The
+digest is SHA-256 over the sorted canonical record array. Record order is
+`kind`, `namespace`, then `name`; object property order is sorted recursively.
+The expectation owner calculates and pins this digest independently from the
+captured objects. List resource versions remain required diagnostic readback
+data, but they do not enter the policy-record digest. No private Environment
+proof ledger or snapshot ID is required.
+
+The CLI accepts the verified capture with `--capture`, or a native source
+envelope with `--sources`. The source path maps `podReadbacks[0].pod` and
+`podReadbacks[1].pod` to the endpoint and workload fields, the
+`ownerServiceReadback.service.metadata` fields to the Service identity and UID,
+and `applicationObservations` and `ciliumFlows` to the probe and datapath
+fields. It rejects changed Pod runtime class or labels before verification.
+
+The command correlates approved HTTPS, DNS, and owner-Service successes with
+matching Cilium `FORWARDED` flows. It correlates unapproved and excluded
+timeouts with independently recorded `DROPPED` flows. It fails when a legacy
+or overlapping grant can allow one of the external probe destinations, when
+an identity, object, Pod endpoint, or connection changes during the window.
+Every flow must match the captured Pod IP, source port, protocol, destination,
+and probe interval. Redaction must retain those relationships and the exact
+UIDs and revisions.
+
+Operator capture custody and product policy authority are separate. The output
+reports an `offline-capture-replay` with
+`authorityBoundary: "operator-capture-only"`. Fixture captures are test data.
+Even a sanitized exact capture does not mark a live target verified, authorize
+canonical writes, or change Worker or Writer behavior.
+
 This page explains the egress mechanism, not a live network test. Cilium
 provides the Kubernetes policy API. Pod placement and runtime registration
 are separate from compiling egress.

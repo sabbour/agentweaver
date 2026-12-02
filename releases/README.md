@@ -171,6 +171,57 @@ Run the read-only API case as described in the
 explicitly approved non-production target for live tests. The tracker does not
 grant authorization or model-spend permission.
 
+### Replay a Kata egress capture
+
+Run the offline verifier from the repository root after the release owner has
+supplied two separately controlled files:
+
+```powershell
+node scripts\release\verify-kata-egress.mjs `
+  --expectation <pinned-expectation.json> `
+  --capture <bounded-capture.json>
+```
+
+Use `--sources <native-source.json>` instead of `--capture` when the operator
+has the raw bounded source envelope. `--sources` transforms two native
+Kubernetes Pod readbacks, one Service readback, the two policy inventory
+records, application observations, and Cilium flow records before verification.
+Do not pass both `--capture` and `--sources`.
+
+The expectation must pin the target, cluster identity, namespace, exact
+workload UID, candidate Cilium policy identity and revision, complete
+policy-record digest, window, and five probe destinations. Derive the
+expectation from separately approved configuration and readbacks. The capture
+must include native Kubernetes Pod endpoint readbacks at both window
+boundaries, an owner Service readback, complete policy inventories at both
+boundaries, application observations, and bounded Hubble Cilium flows. The
+Service UID comes from the Service readback, not the HTTP result.
+
+The verifier requires approved HTTPS, DNS, and owner-Service success. For
+unapproved and excluded traffic, it requires both a timeout and an exact
+Cilium policy drop. A timeout by itself fails. Each flow must match the exact
+Pod IP, source port, protocol, destination, and probe interval. The deterministic
+policy-record digest is SHA-256 of the UTF-8 JSON array of complete records,
+sorted by byte-order `kind\0namespace\0name`. Each record contains API version,
+kind, namespace, name, UID, resource version, and recursively key-sorted
+canonical object content. Calculate this independently from the raw policy
+objects, then pin it in the expectation. The three list resource versions are
+required diagnostic data but do not enter that digest. No Environment proof
+ledger or snapshot ID is required.
+
+The command accepts no execute, activation, signing, or target option. It reads
+only the two local files and makes no network or Kubernetes request. A successful
+result has `verificationScope: "offline-capture-replay"` and
+`authorityBoundary: "operator-capture-only"`. Retain the expectation and capture
+or source digest from the result with the acceptance record.
+
+`captureClass: "fixture-test-data"` identifies repository test data. It cannot
+support a live acceptance result. Use `captureClass: "sanitized-exact-capture"`
+only for an operator-provided exact capture with sensitive values removed
+without changing the target, UID, revision, connection, or destination
+relationships. The separate release-acceptance pull request records
+live-target approval and results.
+
 ## Deploy an exact v1 source commit
 
 Use this command for intermediate acceptance of a commit whose ten images are

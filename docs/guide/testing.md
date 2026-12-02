@@ -158,6 +158,26 @@ deploy to or activate a live cluster.
 The local database-free tests do not prove owner persistence or current
 authorization against PostgreSQL.
 
+## Test the offline Kata egress verifier
+
+Run the focused replay and negative cases from the repository root:
+
+```powershell
+node --test scripts\release\tests\verify-kata-egress.test.mjs
+```
+
+The suite invokes the actual Node command with
+`scripts/release/tests/fixtures/kata-egress/`. Those files are explicitly
+marked `fixture-test-data`. The suite checks exact target and workload
+bindings, policy revision and inventory stability, approved HTTPS and DNS
+success, owner-Service readback, Pod endpoint readback, selector
+normalization, source-connection correlation, port ranges, independent Cilium
+allow and drop correlation, legacy and overlapping grants, object drift,
+diagnostic list-version changes, missing evidence, contradictions, and
+execution refusal. It also transforms source-shaped Kubernetes, application,
+and Hubble records before offline replay. It does not collect from a cluster or
+establish a live acceptance result.
+
 ## Test BYOK credential publication
 
 Run the legacy shutdown, Broker transport, and PostgreSQL guard tests after
