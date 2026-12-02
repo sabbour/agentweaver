@@ -11,6 +11,7 @@
     <InternalsVisibleTo Include="Agentweaver.Identity.Broker.Tests" />
     <InternalsVisibleTo Include="Agentweaver.Projects.Config.Tests" />
     <PackageReference Include="Azure.Identity" Version="1.17.1" Aliases="AzureIdentity" />
+    <PackageReference Include="Azure.Monitor.Query.Logs" Version="1.0.0" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.12" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.12">

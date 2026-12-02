@@ -193,18 +193,22 @@ token. `az acr login` stores Docker credentials in the configured credential
 store; remove them with `docker logout <acr-login-server>` when finished.
 
 ```powershell
-npm run azure:deploy-from-commit -- <full-lowercase-40-character-commit-sha> --execute
+npm run azure:deploy-from-commit -- <full-lowercase-40-character-commit-sha> --log-analytics-workspace-id <monitorWorkspaceId> --execute
 ```
 
 Pass `--agenthost-egress-audit <mode>` to select `off`, `allowed`, or `denied`.
 The default is `allowed`; `--projects-config-only` defaults to `off` to avoid
 unrelated monitoring changes. Enabled modes require audit support in the
-selected source commit.
+selected source commit. The customer ID is already returned as
+`monitorWorkspaceId` by the reviewed foundation deployment receipt; this input
+reaches the Kustomize Environment runtime config without another Azure
+resource read. Use `off` only for an explicit audit-disable deployment, or
+`--projects-config-only`, which preserves the live audit settings.
 
 For ACR, use:
 
 ```powershell
-npm run azure:deploy-from-commit -- <full-lowercase-40-character-commit-sha> --registry <acr-login-server> --execute
+npm run azure:deploy-from-commit -- <full-lowercase-40-character-commit-sha> --registry <acr-login-server> --log-analytics-workspace-id <monitorWorkspaceId> --execute
 ```
 
 The command fetches the current `origin/v1` and stops unless the selected
@@ -264,13 +268,17 @@ az aks get-credentials --resource-group agentweaver --name agentweaver-aks `
   --subscription <approved-subscription>
 kubelogin convert-kubeconfig --login azurecli
 kubectl config current-context
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --execute
 ```
 
 Confirm the Azure subscription, tenant, and Kubernetes context are the
 approved target before executing. The local Azure CLI identity must already
 have the required AKS and namespace permissions; the deployment does not
 grant access or provision Azure resources.
+The workspace option is required only when the selected manifest includes
+`agentweaver.environment` and audit mode is `allowed` or `denied`. A partial
+manifest that omits Environment preserves its live audit settings and does not
+need the option.
 
 For a first install, run certificate-only routing and the
 [Broker ConfigMap-only stage](../scripts/azure/README.md#bootstrap-the-first-install-broker-configmap)

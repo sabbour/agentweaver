@@ -145,6 +145,8 @@ Model options:
 
 Audit option:
   --agenthost-egress-audit <mode>      off, allowed, or denied. Default allowed.
+  --log-analytics-workspace-id <guid>  Workspace customer ID from monitorWorkspaceId. Required
+                                       when audit mode is allowed or denied.
 
 Target option:
   --resource-group <name>              Registered install target. Default agentweaver. The selected
@@ -165,6 +167,8 @@ export const DEPLOY_KUSTOMIZE_TARGET_OPTION = true;
 export const DEPLOY_KUSTOMIZE_CONTEXT_OPTION = true;
 export const DEPLOY_KUSTOMIZE_AUDIT_OPTION = true;
 export const DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD = true;
+export const DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION = true;
+const GUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 function fail(message) {
   throw new Error(`Kustomize deployment: ${message}`);
@@ -182,6 +186,7 @@ export function parseDeployKustomizeArgs(argv) {
   let resourceGroup;
   let agentHostEgressAudit = 'allowed';
   let hasAgentHostEgressAudit = false;
+  let logAnalyticsWorkspaceId;
   let egressMode = 'legacy';
   let hasEgressMode = false;
   const removeModelBindings = [];
@@ -207,6 +212,15 @@ export function parseDeployKustomizeArgs(argv) {
       agentHostEgressAudit = argv[++index];
       if (!['off', 'allowed', 'denied'].includes(agentHostEgressAudit)) {
         fail('--agenthost-egress-audit must be off, allowed, or denied.');
+      }
+    }
+    else if (arg === '--log-analytics-workspace-id') {
+      if (logAnalyticsWorkspaceId !== undefined) {
+        fail('--log-analytics-workspace-id may be specified only once.');
+      }
+      logAnalyticsWorkspaceId = argv[++index];
+      if (!GUID.test(logAnalyticsWorkspaceId ?? '')) {
+        fail('--log-analytics-workspace-id must be a Log Analytics workspace customer ID.');
       }
     }
     else if (arg === '--model-bindings') {
@@ -270,6 +284,7 @@ export function parseDeployKustomizeArgs(argv) {
     ...(removeModelBindings.length ? { removeModelBindings } : {}),
     ...(resourceGroup === undefined || resourceGroup === 'agentweaver' ? {} : { resourceGroup }),
     ...(hasAgentHostEgressAudit ? { agentHostEgressAudit } : {}),
+    ...(logAnalyticsWorkspaceId === undefined ? {} : { logAnalyticsWorkspaceId }),
     ...(egressMode === 'canonical' ? { egressMode, execute } : {}),
   };
   return imageManifest === undefined
@@ -715,6 +730,39 @@ function agentHostEgressCollector(auditMode) {
       aggregation: { additionalFields: ['source.labels', 'IP.destination', 'destination_names'] },
     },
   };
+}
+
+function stampEnvironmentEgressAudit(
+  resources, auditMode, workspaceId, updateEnvironment, liveEnvironmentConfig) {
+  const runtime = resources.find(resource =>
+    resource.kind === 'ConfigMap' && resource.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
+  const enabled = 'Environment__EgressAudit__ContainerNetworkLogs__Enabled';
+  const resourceId = 'Environment__EgressAudit__ContainerNetworkLogs__ClusterResourceId';
+  const workspace = 'Environment__EgressAudit__ContainerNetworkLogs__WorkspaceId';
+  const auditKeys = [enabled, resourceId, workspace];
+  if (!runtime?.data) fail(`ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} is missing runtime data.`);
+  if (!updateEnvironment) {
+    for (const key of auditKeys) {
+      if (typeof liveEnvironmentConfig?.data?.[key] === 'string') {
+        runtime.data[key] = liveEnvironmentConfig.data[key];
+      } else {
+        delete runtime.data[key];
+      }
+    }
+    return;
+  }
+  if (!runtime.data[resourceId]) {
+    fail(`ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} must name the AgentHost egress audit cluster.`);
+  }
+  runtime.data[enabled] = auditMode === 'off' ? 'false' : 'true';
+  if (auditMode === 'off') {
+    delete runtime.data[workspace];
+    return;
+  }
+  if (!GUID.test(workspaceId ?? '')) {
+    fail('--log-analytics-workspace-id is required when AgentHost egress audit is enabled.');
+  }
+  runtime.data[workspace] = workspaceId;
 }
 
 async function reconcileAgentHostEgressCollector(exec, context, root, auditMode, log,
@@ -2768,6 +2816,11 @@ export async function deployKustomize(options, overrides = {}) {
       seedPolicy: canonical.seedPolicy,
     };
   }
+  if (requestedImages.has('agentweaver.environment') &&
+      auditMode !== 'off' &&
+      !GUID.test(options.logAnalyticsWorkspaceId ?? '')) {
+    fail('--log-analytics-workspace-id is required when the Environment image egress audit is enabled.');
+  }
   const digests = new Map();
   const registries = new Map();
   for (const [repository, reference] of requestedImages) {
@@ -2890,6 +2943,12 @@ export async function deployKustomize(options, overrides = {}) {
     const liveProjectsConfig = readExistingNamedRuntimeConfigMap(
       exec, context, root, PROJECTS_CONFIG_RUNTIME_CONFIG);
     const liveEnvironmentConfig = existingRuntimeMaps.get(ENVIRONMENT_RUNTIME_CONFIG);
+    stampEnvironmentEgressAudit(
+      resources,
+      auditMode,
+      options.logAnalyticsWorkspaceId,
+      requestedImages.has('agentweaver.environment'),
+      liveEnvironmentConfig);
     requireLiveProviderHostRequestPreserved(
       liveProjectsConfig,
       liveEnvironmentConfig,

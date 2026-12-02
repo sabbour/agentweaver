@@ -563,7 +563,8 @@ distinct flows in two runs and observe their records in `ContainerNetworkLogs`.
 Verify that each flow appears only in its own run in the Web view and
 `agentweaver run egress`, and that a caller without access receives no records.
 Interrupt a failed write and confirm that replay from the saved cursor
-retains the flow once. Keep current retention behavior. This live acceptance
-needs the proposed `ContainerNetworkLogs` ingestion worker and durable source
-cursor; the current source checks cover owner mapping, stored-flow isolation,
-deduplication, and failed-write retry without proving live Log Analytics data.
+retains the flow once. Keep current retention behavior. The source now has a workspace-scoped
+`ContainerNetworkLogs` ingestion worker, a stable initial boundary, bounded
+pages, and an atomic durable scan cursor.
+Live two-run ingestion remains separate from source checks for owner mapping,
+stored-flow isolation, deduplication, and failed-write retry.

@@ -73,6 +73,13 @@ spec:
         - ports:
             - port: "443"
               protocol: TCP
+    # Environment reads ContainerNetworkLogs through the supported Log Analytics query endpoint.
+    - toFQDNs:
+        - matchName: api.loganalytics.io
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
 ---
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy

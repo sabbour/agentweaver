@@ -2,6 +2,7 @@
   "replace": [
     ["6ad4aaa13923a30001c83518.eastus2euap.aksapp.io", "6af2d5d83827af00019b70e2.westus2.aksapp.io"],
     ["agentweaver-pg.postgres.database.azure.com", "awwus2np01-pg.postgres.database.azure.com"],
+    ["/subscriptions/90ab3701-83f0-4ba1-a90a-f2e68683adab/resourceGroups/agentweaver/providers/Microsoft.ContainerService/managedClusters/agentweaver-aks", "/subscriptions/90ab3701-83f0-4ba1-a90a-f2e68683adab/resourceGroups/awwus2np01/providers/Microsoft.ContainerService/managedClusters/awwus2np01-aks"],
     ["agentweaver-pg.privatelink.postgres.database.azure.com", "awwus2np01-pg.privatelink.postgres.database.azure.com"],
     ["agentweaver-kv-v1.vault.azure.net", "awwus2np01-kv1.vault.azure.net"],
     ["agentweaver-byok-kv-v1.vault.azure.net", "awwus2np01-kv1.vault.azure.net"],

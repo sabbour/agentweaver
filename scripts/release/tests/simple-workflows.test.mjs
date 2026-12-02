@@ -33,7 +33,13 @@ import { applyTargetValues, targetValuePairs } from '../target-values.mjs';
 import { run } from '../../azure/lib/exec.mjs';
 
 const deployKustomize = (options, overrides = {}) =>
-  realDeployKustomize({ agentHostEgressAudit: 'off', ...options }, {
+  realDeployKustomize({
+    agentHostEgressAudit: 'off',
+    ...(options.agentHostEgressAudit && options.agentHostEgressAudit !== 'off'
+      ? { logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+      : {}),
+    ...options,
+  }, {
     verifyImageCapability: async () => {},
     deleteMaintenanceLease: overrides.deleteMaintenanceLease ?? overrides.exec?.deleteMaintenanceLease ?? (async () => {}),
     ...overrides,
@@ -3166,6 +3172,17 @@ test('image manifest arguments select exactly one input and require execution', 
   assert.deepEqual(parseDeployKustomizeArgs([
     '--image-tag', selectedTag, '--agenthost-egress-audit', 'denied', '--execute',
   ]), { imageTag: selectedTag, agentHostEgressAudit: 'denied' });
+  assert.deepEqual(parseDeployKustomizeArgs([
+    '--image-tag', selectedTag,
+    '--log-analytics-workspace-id', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    '--execute',
+  ]), {
+    imageTag: selectedTag,
+    logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+  });
+  assert.throws(() => parseDeployKustomizeArgs([
+    '--image-tag', selectedTag, '--log-analytics-workspace-id', 'not-a-guid', '--execute',
+  ]), /workspace customer ID/);
   assert.throws(() => parseDeployKustomizeArgs([
     '--image-tag', selectedTag, '--agenthost-egress-audit', 'all', '--execute',
   ]), /must be off, allowed, or denied/);
@@ -4638,14 +4655,20 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
       labels: { 'agentweaver.dev/managed-by': 'agentweaver' },
     },
   };
-  const run = async (mode, options = {}) => {
+  const run = async (mode, options = {}, deploymentOptions = {}) => {
     const calls = [];
     const exec = fakeExec(calls, {
       networkLogApiAvailable: true,
       ...(mode === 'off' ? {} : auditReadiness),
       ...options,
     });
-    await deployKustomize({ imageTag: selectedTag, agentHostEgressAudit: mode }, {
+    await deployKustomize({
+      ...(deploymentOptions.imageManifest
+        ? { imageManifest: deploymentOptions.imageManifest }
+        : { imageTag: selectedTag }),
+      agentHostEgressAudit: mode,
+      ...deploymentOptions,
+    }, {
       root: directory, exec, log() {},
       deleteCollector: async ({ context, root, uid, resourceVersion }) => {
         const result = exec('kubectl', ['delete', 'containernetworklogs.acn.azure.com',
@@ -4658,7 +4681,10 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
   };
   try {
     const defaultCalls = [];
-    await realDeployKustomize({ imageTag: selectedTag }, {
+    await realDeployKustomize({
+      imageTag: selectedTag,
+      logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    }, {
       root: directory,
       exec: fakeExec(defaultCalls, {
         networkLogApiAvailable: true,
@@ -4670,8 +4696,33 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     });
     assert.ok(defaultCalls.some(call =>
       call.args[0] === 'create' && parse(call.options.input).kind === 'ContainerNetworkLog'));
+    const missingWorkspaceCalls = [];
+    await assert.rejects(
+      realDeployKustomize({ imageTag: selectedTag }, {
+        root: directory,
+        exec: fakeExec(missingWorkspaceCalls, {
+          networkLogApiAvailable: true,
+          ...auditReadiness,
+        }),
+        log() {},
+        verifyImageCapability: async () => {},
+        deleteMaintenanceLease: async () => {},
+      }),
+      /log-analytics-workspace-id is required/);
+    assert.equal(missingWorkspaceCalls.length, 0);
 
     const allowedCalls = await run('allowed');
+    const enabledEnvironment = allowedCalls
+      .filter(call => call.args[0] === 'create' && parse(call.options.input).metadata?.name ===
+        'environment-runtime-config')
+      .map(call => parse(call.options.input))
+      .at(-1);
+    assert.equal(
+      enabledEnvironment.data.Environment__EgressAudit__ContainerNetworkLogs__Enabled,
+      'true');
+    assert.equal(
+      enabledEnvironment.data.Environment__EgressAudit__ContainerNetworkLogs__WorkspaceId,
+      'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
     const allowed = allowedCalls.find(call => call.args[0] === 'create' &&
       parse(call.options.input).kind === 'ContainerNetworkLog');
     const allowedCollector = parse(allowed.options.input);
@@ -4709,6 +4760,33 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     assert.deepEqual(patch.find(operation => operation.path === '/spec').value.includefilters[0].verdict,
       ['dropped']);
 
+    const partialManifestPath = path.join(directory, 'audit-gateway-only.json');
+    writeFileSync(partialManifestPath, JSON.stringify({
+      images: { 'agentweaver.gateway': selectedTag },
+    }));
+    const liveEnvironment = structuredClone(environmentRuntimeConfig);
+    liveEnvironment.metadata.uid = 'uid-environment-runtime-config';
+    liveEnvironment.metadata.resourceVersion = '1';
+    liveEnvironment.data.Environment__EgressAudit__ContainerNetworkLogs__Enabled = 'true';
+    liveEnvironment.data.Environment__EgressAudit__ContainerNetworkLogs__WorkspaceId =
+      'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const partialState = {
+      runtimeConfig: structuredClone(runtimeConfig),
+      deployments: {},
+      configMaps: { 'environment-runtime-config': liveEnvironment },
+    };
+    const partialCalls = await run(
+      'allowed',
+      { ...auditReadiness, state: partialState },
+      { imageManifest: partialManifestPath, logAnalyticsWorkspaceId: undefined });
+    assert.equal(
+      partialCalls.some(call =>
+        call.command === 'kubectl' &&
+        ['create', 'delete'].includes(call.args[0]) &&
+        call.options?.input &&
+        parse(call.options.input).metadata?.name === 'environment-runtime-config'),
+      false);
+
     const absentCalls = await run('off');
     assert.equal(absentCalls.some(call => call.args[0] === 'delete' &&
       call.args[1] === 'containernetworklogs.acn.azure.com'), false);
@@ -4717,7 +4795,6 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     assert.ok(offCalls.some(call => call.args[0] === 'delete' &&
       call.args[1] === 'containernetworklogs.acn.azure.com' &&
       call.args[2] === 'agentweaver-agenthost-egress'));
-
     const unownedOffCalls = await run('off', { networkLogResource: {
       ...ownedCollector, metadata: { name: ownedCollector.metadata.name, labels: {} },
     } });

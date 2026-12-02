@@ -231,7 +231,7 @@ stops for deployment source that does not have the binding.
    [Deploy Agentweaver to Azure](./deploy-to-azure.md). For example:
 
    ```powershell
-   npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --model-bindings <path-outside-repository>\model-bindings.json --execute
+   npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --model-bindings <path-outside-repository>\model-bindings.json --execute
    ```
 
    To deploy an exact source commit, give the same option to
@@ -360,7 +360,7 @@ To remove the binding:
 2. Deploy without `--model-bindings`. Name the binding to remove:
 
    ```powershell
-   npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --remove-model-binding <reference> --execute
+   npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --remove-model-binding <reference> --execute
    ```
 
    The deploy stops if the reference is not a live BYOK binding, if the

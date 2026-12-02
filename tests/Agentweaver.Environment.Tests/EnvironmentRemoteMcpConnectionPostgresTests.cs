@@ -133,6 +133,7 @@ public sealed class EnvironmentRemoteMcpConnectionPostgresTests(EnvironmentPostg
             GRANT SELECT, INSERT ON environment.sandbox_owner_mappings TO {RuntimeRole};
             GRANT SELECT, INSERT ON environment.sandbox_egress_flows_attributed TO {RuntimeRole};
             GRANT SELECT, INSERT ON environment.sandbox_egress_flows_unattributed TO {RuntimeRole};
+            GRANT SELECT, INSERT, UPDATE ON environment.sandbox_egress_ingestion_cursors TO {RuntimeRole};
             """);
 
         try

@@ -193,7 +193,7 @@ These later steps also accept `--resource-group <target>`:
   `render` or `activate`). See
   [Configure the optional GitHub providers](#configure-the-optional-github-providers).
 - `npm run db:maintenance:projects-config -- --resource-group <target>`.
-- `npm run azure:deploy-from-commit -- <sha> --resource-group <target>`.
+- `npm run azure:deploy-from-commit -- <sha> --resource-group <target> --log-analytics-workspace-id <monitorWorkspaceId>`.
 
 Service deployment uses `deploy/k8s/targets/<target>.json`. This file lists
 the exact text replacements (host names, client IDs, and the first
@@ -244,7 +244,11 @@ the forwarding setting. AKS-only plans show the selected mode and the later
 to `npm run azure:deploy-from-commit`. Normal exact-source deployments default
 to `allowed` and pass the mode to the Kustomize helper from that commit; the
 `--projects-config-only` stage defaults to `off`. Enabled modes require audit
-support in the selected source commit. Kustomize stops before Kubernetes
+support in the selected source commit. Pass
+`--log-analytics-workspace-id` with the customer ID already returned as
+`monitorWorkspaceId` by the foundation deployment receipt. The command uses
+that existing input; it does not discover another Azure workspace or grant
+another role. Kustomize stops before Kubernetes
 writes unless
 DaemonSet `ama-logs` is fully ready and has a ready, DaemonSet-owned pod on
 every sandbox node.

@@ -41,11 +41,31 @@ and existing AKS installs default to `allowed`; explicit `off` and `denied`
 modes remain available. See the
 [deployment settings](https://github.com/sabbour/agentweaver/blob/v1/deploy/k8s/README.md#agenthost-egress-audit).
 
-Importing those logs into Environment is proposed. A future ingestion worker
-must set the flow's `WorkloadRef` from the `agentweaver.dev/sandbox-owner` label
-and advance its durable source cursor only after Environment commits the flow.
+The Environment background importer uses the install workspace customer ID with
+the supported Azure Monitor Logs client and the existing workload identity. The
+workspace query filters `_ResourceId` to the exact selected AKS cluster. It reads
+the confirmed `TimeGenerated`, `UUID`, `TrafficDirection`, `Verdict`,
+`EgressFlowCount`, `IP`, `Layer4`, and `AdditionalFlowData` fields. The importer
+sets `WorkloadRef` from the collector's `source.labels` entry. A destination
+name is optional, so an address-only Kata record remains valid.
+
+Environment first saves one 24-hour initial query boundary and a fixed scan end.
+That state remains unchanged if the first batch fails, so advancing wall time
+does not move the lower boundary past an unread row. Each query returns at most
+100 source rows and orders by `TimeGenerated` and `UUID`. The continuation
+cursor can skip unmatched rows without dropping a later match. Each PostgreSQL
+transaction inserts that bounded flow batch and advances the continuation in
+the same commit. A failure leaves the previous continuation in place.
+
+After a scan ends, the next scan starts at `scan end - 24 hours`. This fixed
+overlap catches late Log Analytics rows, while the page continuation prevents
+the query from returning to page one. Stable source-row IDs remove replay
+duplicates. Unknown and missing owner fingerprints stay unattributed and do
+not appear in run results.
+
 The current [run egress read](#read-stored-run-egress) returns stored attributed
-flows with `coverage: "Unavailable"`, even when the collector is enabled.
+flows with `coverage: "Unavailable"`. Collector and importer configuration do
+not prove that a particular deployment has ingested live flow records.
 
 ## Platform egress snapshot compiler
 

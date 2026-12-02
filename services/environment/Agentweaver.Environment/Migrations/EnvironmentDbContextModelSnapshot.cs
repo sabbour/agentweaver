@@ -95,6 +95,47 @@ namespace Agentweaver.Environment.Migrations
                         });
                 });
 
+            modelBuilder.Entity("Agentweaver.Environment.EnvironmentEgressIngestionCursorRow", b =>
+                {
+                    b.Property<string>("SourceId")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)")
+                        .HasColumnName("source_id");
+
+                    b.Property<string>("PageRecordId")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("page_record_id");
+
+                    b.Property<DateTimeOffset>("InitialBoundary")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("initial_boundary");
+
+                    b.Property<DateTimeOffset?>("PageTimeGenerated")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("page_time_generated");
+
+                    b.Property<bool>("ScanActive")
+                        .HasColumnType("boolean")
+                        .HasColumnName("scan_active");
+
+                    b.Property<DateTimeOffset>("ScanEnd")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("scan_end");
+
+                    b.Property<DateTimeOffset>("ScanStart")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("scan_start");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("SourceId");
+
+                    b.ToTable("sandbox_egress_ingestion_cursors", "environment");
+                });
+
             modelBuilder.Entity("Agentweaver.Environment.EnvironmentLifecycleOperationRow", b =>
                 {
                     b.Property<Guid>("OperationId")

@@ -71,7 +71,7 @@ const GROUPS = {
   },
   environment: {
     SELECT: '__ef_migrations_history platform_policy_enrolled_targets platform_policy_coordination',
-    'SELECT,INSERT,UPDATE': 'owners owner_effects workspace_volume_cleanup sandbox_leases sandbox_provider_attempts sandbox_late_resource_cleanups remote_mcp_connections p1_creation_links platform_policy_freezes platform_policy_target_generations platform_policy_abort_handoffs',
+    'SELECT,INSERT,UPDATE': 'owners owner_effects workspace_volume_cleanup sandbox_leases sandbox_provider_attempts sandbox_late_resource_cleanups remote_mcp_connections p1_creation_links platform_policy_freezes platform_policy_target_generations platform_policy_abort_handoffs sandbox_egress_ingestion_cursors',
     'SELECT,INSERT,UPDATE,DELETE': 'platform_policy_active_claims',
     'SELECT,INSERT': 'lifecycle_operations remote_mcp_connection_configurations remote_mcp_catalog_snapshots remote_mcp_connection_idempotency provider_lifecycle_reports runtime_bootstrap_profile_replacements sandbox_owner_mappings sandbox_egress_flows_attributed sandbox_egress_flows_unattributed provider_host_request_receipts platform_policy_apply_reservations platform_policy_proof_holds platform_policy_proof_receipts',
   },
@@ -1534,7 +1534,7 @@ export function buildP1PostgresPlan(targetName = 'agentweaver') {
     // 053 adds native-approval suspension state; 054 binds work-plan generation to exact workflow and task revisions.
     coreVersions: [...Array.from({ length: 16 }, (_, index) => index + 1), 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54],
     // Bind each owner migration catalog into the reviewed plan hash.
-    environmentVersions: Array.from({ length: 21 }, (_, index) => index + 1),
+    environmentVersions: Array.from({ length: 22 }, (_, index) => index + 1),
     eventsVersions: Array.from({ length: 13 }, (_, index) => index + 1),
     executionRequirements: [
       'Exact reviewed source and actual Core merge are present in the current base.',

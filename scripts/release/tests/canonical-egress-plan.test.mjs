@@ -84,6 +84,19 @@ test('parseDeployKustomizeArgs accepts canonical mode without --execute and reje
     parseDeployKustomizeArgs(['--image-tag', selectedTag, '--egress-mode', 'canonical', '--execute']),
     { imageTag: selectedTag, egressMode: 'canonical', execute: true },
   );
+  assert.deepEqual(
+    parseDeployKustomizeArgs([
+      '--image-tag', selectedTag,
+      '--egress-mode', 'canonical',
+      '--log-analytics-workspace-id', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    ]),
+    {
+      imageTag: selectedTag,
+      egressMode: 'canonical',
+      execute: false,
+      logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    },
+  );
   assert.throws(
     () => parseDeployKustomizeArgs(['--image-tag', selectedTag, '--egress-mode', 'invalid']),
     /--egress-mode must be legacy or canonical/,

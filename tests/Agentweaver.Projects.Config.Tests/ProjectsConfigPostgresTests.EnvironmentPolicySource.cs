@@ -109,6 +109,8 @@ public sealed partial class ProjectsConfigPostgresTests
                 $"GRANT SELECT, INSERT ON environment.sandbox_egress_flows_attributed TO \"{runtimeRole}\"");
             await ExecuteOwnerSqlAsync(
                 $"GRANT SELECT, INSERT ON environment.sandbox_egress_flows_unattributed TO \"{runtimeRole}\"");
+            await ExecuteOwnerSqlAsync(
+                $"GRANT SELECT, INSERT, UPDATE ON environment.sandbox_egress_ingestion_cursors TO \"{runtimeRole}\"");
 
             var runtimeConnectionString = new NpgsqlConnectionStringBuilder(fixture.ConnectionString)
             {
