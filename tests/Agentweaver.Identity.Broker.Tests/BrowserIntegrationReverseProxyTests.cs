@@ -102,6 +102,57 @@ public sealed class BrowserIntegrationReverseProxyTests
     }
 
     [Fact]
+    public async Task SimultaneousDynamicListenersRewriteRedirectsToTheirOwnPorts()
+    {
+        await using var first = await BrowserIntegrationReverseProxy.StartAsync(0);
+        await using var second = await BrowserIntegrationReverseProxy.StartAsync(0);
+        using var firstUnconfigured = CreateBridgeClient(first.BrokerAuthority);
+        using var secondUnconfigured = CreateBridgeClient(second.BrokerAuthority);
+
+        using var firstUnavailable = await firstUnconfigured.GetAsync("/");
+        using var secondUnavailable = await secondUnconfigured.GetAsync("/");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, firstUnavailable.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, secondUnavailable.StatusCode);
+        Assert.NotEqual(first.BrokerAuthority, second.BrokerAuthority);
+
+        var firstUpstreams = PublishRedirectFederation(first, "first");
+        var secondUpstreams = PublishRedirectFederation(second, "second");
+
+        using var firstClient = CreateBridgeClient(first.BrokerAuthority);
+        using var secondClient = CreateBridgeClient(second.BrokerAuthority);
+        var responses = await Task.WhenAll(
+            firstClient.GetAsync("/connect/authorize"),
+            secondClient.GetAsync("/connect/authorize"));
+
+        try
+        {
+            Assert.All(responses, response => Assert.Equal(HttpStatusCode.OK, response.StatusCode));
+            Assert.Equal("first", await responses[0].Content.ReadAsStringAsync());
+            Assert.Equal("second", await responses[1].Content.ReadAsStringAsync());
+            Assert.Contains(
+                $"GET {first.IdentityProviderAuthority}/connect/authorize",
+                first.RequestTrace);
+            Assert.Contains(
+                $"GET {first.BrokerAuthority}/signin-oidc",
+                first.RequestTrace);
+            Assert.Contains(
+                $"GET {second.IdentityProviderAuthority}/connect/authorize",
+                second.RequestTrace);
+            Assert.Contains(
+                $"GET {second.BrokerAuthority}/signin-oidc",
+                second.RequestTrace);
+        }
+        finally
+        {
+            foreach (var response in responses)
+                response.Dispose();
+            foreach (var upstream in firstUpstreams.Concat(secondUpstreams))
+                upstream.Dispose();
+        }
+    }
+
+    [Fact]
     public async Task BrowserCanReachHttpsBridgeAndLoadWebClient()
     {
         using var broker = CreateClient("broker");
@@ -213,6 +264,31 @@ public sealed class BrowserIntegrationReverseProxyTests
             }
         };
         return new HttpClient(handler) { BaseAddress = new Uri(authority) };
+    }
+
+    private static HttpClient[] PublishRedirectFederation(
+        BrowserIntegrationReverseProxy proxy,
+        string callbackBody)
+    {
+        var broker = new HttpClient(new BrowserResponseHandler(request =>
+            request.RequestUri?.AbsolutePath == "/connect/authorize"
+                ? Redirect("https://fake-idp.test/connect/authorize")
+                : new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(callbackBody)
+                }))
+        {
+            BaseAddress = new Uri(proxy.BrokerAuthority)
+        };
+        var identityProvider = new HttpClient(new BrowserResponseHandler(_ =>
+            Redirect("https://broker.test/signin-oidc")))
+        {
+            BaseAddress = new Uri(proxy.IdentityProviderAuthority)
+        };
+        var gateway = CreateClient("gateway");
+        var webClient = CreateClient("web");
+        proxy.PublishRouting(broker, gateway, webClient, identityProvider);
+        return [broker, gateway, webClient, identityProvider];
     }
 
     private static string FindRepositoryRoot()

@@ -24,40 +24,23 @@ internal sealed class BrowserIntegrationReverseProxy : IAsyncDisposable
 
     private readonly WebApplication _application;
     private readonly X509Certificate2 _certificate;
-    private readonly HttpClient _broker;
-    private readonly HttpClient _gateway;
-    private readonly HttpClient _webClient;
-    private readonly HttpClient? _webCallback;
-    private readonly int _port;
     private readonly ConcurrentQueue<string> _requestTrace = new();
-    private HttpClient? _identityProvider;
+    private BrowserIntegrationRoutingSnapshot? _routing;
+    private int _port;
 
     private BrowserIntegrationReverseProxy(
         WebApplication application,
-        X509Certificate2 certificate,
-        HttpClient broker,
-        HttpClient gateway,
-        HttpClient webClient,
-        HttpClient? webCallback,
-        int port)
+        X509Certificate2 certificate)
     {
         _application = application;
         _certificate = certificate;
-        _broker = broker;
-        _gateway = gateway;
-        _webClient = webClient;
-        _webCallback = webCallback;
-        _port = port;
-        BrokerAuthority = $"https://{BrokerHost}:{port}";
-        IdentityProviderAuthority = $"https://{IdentityProviderHost}:{port}";
-        WebAuthority = $"https://{WebHost}:{port}";
     }
 
-    public string BrokerAuthority { get; }
+    public string BrokerAuthority => $"https://{BrokerHost}:{_port}";
 
-    public string IdentityProviderAuthority { get; }
+    public string IdentityProviderAuthority => $"https://{IdentityProviderHost}:{_port}";
 
-    public string WebAuthority { get; }
+    public string WebAuthority => $"https://{WebHost}:{_port}";
 
     public string HostResolverRules =>
         $"MAP {BrokerHost} 127.0.0.1 , MAP {IdentityProviderHost} 127.0.0.1 , MAP {WebHost} 127.0.0.1";
@@ -72,6 +55,13 @@ internal sealed class BrowserIntegrationReverseProxy : IAsyncDisposable
         HttpClient gateway,
         HttpClient webClient,
         HttpClient? webCallback = null)
+    {
+        var proxy = await StartAsync(port);
+        proxy.PublishRouting(broker, gateway, webClient, null, webCallback);
+        return proxy;
+    }
+
+    public static async Task<BrowserIntegrationReverseProxy> StartAsync(int port)
     {
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest(
@@ -109,20 +99,17 @@ internal sealed class BrowserIntegrationReverseProxy : IAsyncDisposable
                     options.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13);
             }));
         var application = builder.Build();
-        var proxy = new BrowserIntegrationReverseProxy(
-            application,
-            certificate,
-            broker,
-            gateway,
-            webClient,
-            webCallback,
-            port);
+        var proxy = new BrowserIntegrationReverseProxy(application, certificate);
         application.Run(proxy.ForwardAsync);
         try
         {
             await application.StartAsync();
             var addresses = application.Services.GetRequiredService<IServer>()
                 .Features.Get<IServerAddressesFeature>()?.Addresses;
+            var address = addresses?.Select(value => new Uri(value)).SingleOrDefault();
+            if (address is null)
+                throw new InvalidOperationException("The browser HTTPS proxy did not publish a listener address.");
+            proxy._port = address.Port;
             proxy._requestTrace.Enqueue(
                 $"Listening: {(addresses is { Count: > 0 } ? string.Join(", ", addresses) : "<none>")}");
             return proxy;
@@ -135,18 +122,47 @@ internal sealed class BrowserIntegrationReverseProxy : IAsyncDisposable
         }
     }
 
-    public void UseIdentityProvider(HttpClient identityProvider) =>
-        _identityProvider = identityProvider;
+    public void PublishRouting(
+        HttpClient broker,
+        HttpClient gateway,
+        HttpClient webClient,
+        HttpClient? identityProvider,
+        HttpClient? webCallback = null) =>
+        Volatile.Write(
+            ref _routing,
+            new BrowserIntegrationRoutingSnapshot(
+                _port,
+                broker,
+                gateway,
+                webClient,
+                identityProvider,
+                webCallback));
+
+    public void UseIdentityProvider(HttpClient identityProvider)
+    {
+        var routing = Volatile.Read(ref _routing)
+            ?? throw new InvalidOperationException("The browser HTTPS proxy is not configured.");
+        Volatile.Write(
+            ref _routing,
+            routing with { IdentityProvider = identityProvider });
+    }
 
     private async Task ForwardAsync(HttpContext context)
     {
+        var routing = Volatile.Read(ref _routing);
+        if (routing is null)
+        {
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            return;
+        }
+
         var host = context.Request.Host.Host;
         var path = context.Request.Path.Value ?? string.Empty;
         _requestTrace.Enqueue($"{context.Request.Method} https://{context.Request.Host}{path}{context.Request.QueryString}");
         HttpClient? destination;
         var brokerRequest = false;
 
-        var webCallbackRequest = _webCallback is not null &&
+        var webCallbackRequest = routing.WebCallback is not null &&
             string.Equals(host, WebHost, StringComparison.OrdinalIgnoreCase) &&
             (string.Equals(path, "/auth/callback", StringComparison.Ordinal) ||
              string.Equals(path, "/env-config.js", StringComparison.Ordinal) ||
@@ -155,37 +171,37 @@ internal sealed class BrowserIntegrationReverseProxy : IAsyncDisposable
         {
             if (string.Equals(path, "/auth/callback", StringComparison.Ordinal))
                 _requestTrace.Enqueue($"Web callback Origin: {context.Request.Headers.Origin}");
-            destination = _webCallback;
+            destination = routing.WebCallback;
         }
         else if (string.Equals(host, IdentityProviderHost, StringComparison.OrdinalIgnoreCase))
         {
-            destination = _identityProvider;
+            destination = routing.IdentityProvider;
         }
         else if (string.Equals(host, BrokerHost, StringComparison.OrdinalIgnoreCase))
         {
             if (path.StartsWith("/api/v1", StringComparison.Ordinal))
-                destination = _gateway;
+                destination = routing.Gateway;
             else if (path.StartsWith("/connect/", StringComparison.Ordinal) ||
                      path.StartsWith("/signin-", StringComparison.Ordinal))
             {
-                destination = _broker;
+                destination = routing.Broker;
                 brokerRequest = true;
             }
             else if (path.StartsWith("/auth/github/repo-app", StringComparison.Ordinal))
             {
-                destination = _broker;
+                destination = routing.Broker;
                 brokerRequest = true;
             }
             else
             {
-                destination = _webClient;
+                destination = routing.WebClient;
             }
         }
         else if (string.Equals(host, WebHost, StringComparison.OrdinalIgnoreCase))
         {
             destination = path.StartsWith("/api/v1", StringComparison.Ordinal)
-                ? _gateway
-                : _webClient;
+                ? routing.Gateway
+                : routing.WebClient;
         }
         else
         {
@@ -257,7 +273,7 @@ internal sealed class BrowserIntegrationReverseProxy : IAsyncDisposable
         foreach (var header in response.Headers)
         {
             var values = header.Key.Equals("Location", StringComparison.OrdinalIgnoreCase)
-                ? header.Value.Select(RewriteLocation).ToArray()
+                ? header.Value.Select(value => RewriteLocation(value, routing.Port)).ToArray()
                 : header.Value.ToArray();
             context.Response.Headers.Append(header.Key, values);
         }
@@ -271,7 +287,7 @@ internal sealed class BrowserIntegrationReverseProxy : IAsyncDisposable
         await context.Response.Body.WriteAsync(body, context.RequestAborted);
     }
 
-    private string RewriteLocation(string value)
+    private static string RewriteLocation(string value, int port)
     {
         if (!Uri.TryCreate(value, UriKind.Absolute, out var location) ||
             !location.IsDefaultPort ||
@@ -281,7 +297,7 @@ internal sealed class BrowserIntegrationReverseProxy : IAsyncDisposable
             return value;
 
         // The test issuer stays host-only; this port routes browser redirects to the local HTTPS bridge.
-        return new UriBuilder(location) { Port = _port }.Uri.AbsoluteUri;
+        return new UriBuilder(location) { Port = port }.Uri.AbsoluteUri;
     }
 
     private static async Task<byte[]> ReadRequestBodyAsync(
@@ -306,4 +322,12 @@ internal sealed class BrowserIntegrationReverseProxy : IAsyncDisposable
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
+
+    private sealed record BrowserIntegrationRoutingSnapshot(
+        int Port,
+        HttpClient Broker,
+        HttpClient Gateway,
+        HttpClient WebClient,
+        HttpClient? IdentityProvider,
+        HttpClient? WebCallback);
 }
