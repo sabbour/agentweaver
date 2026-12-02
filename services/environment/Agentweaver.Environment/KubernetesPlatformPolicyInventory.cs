@@ -63,12 +63,29 @@ public sealed record KubernetesPlatformPolicyCapture(
     string CeilingVersion,
     string CeilingHash);
 
-public sealed class KubernetesPlatformPolicyInventoryReader(HttpClient httpClient)
+internal interface IKubernetesPolicyInventorySource
+{
+    Task<ImmutableArray<KubernetesPlatformPolicyRecord>> ListAllPoliciesAsync(
+        string @namespace,
+        CancellationToken cancellationToken);
+}
+
+public sealed class KubernetesPlatformPolicyInventoryReader(HttpClient httpClient) : IKubernetesPolicyInventorySource
 {
     internal Uri? BaseAddress => httpClient.BaseAddress;
     internal const int MaxPagesPerCollection = 16;
     internal const int MaxObjects = 2_048;
     internal const int MaxBytes = 8 * 1024 * 1024;
+
+    public async Task<ImmutableArray<KubernetesPlatformPolicyRecord>> ListAllPoliciesAsync(
+        string @namespace,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(@namespace))
+            throw Failure("policy_inventory_unavailable", "A target namespace is required.");
+        var (_, _, _, policies) = await ReadPolicyListsAsync(@namespace, cancellationToken).ConfigureAwait(false);
+        return policies;
+    }
 
     public async Task<KubernetesPlatformPolicyInventory> CaptureAsync(
         string physicalTarget,
@@ -85,27 +102,8 @@ public sealed class KubernetesPlatformPolicyInventoryReader(HttpClient httpClien
         if (!string.Equals(namespaceUid, capture.NamespaceUid, StringComparison.Ordinal))
             throw Failure("policy_fence_unavailable", "The target namespace UID does not match the frozen target.");
 
-        var network = await ListAsync(
-            $"apis/networking.k8s.io/v1/namespaces/{Uri.EscapeDataString(capture.Namespace)}/networkpolicies",
-            "NetworkPolicy",
-            cancellationToken).ConfigureAwait(false);
-        var cilium = await ListAsync(
-            $"apis/cilium.io/v2/namespaces/{Uri.EscapeDataString(capture.Namespace)}/ciliumnetworkpolicies",
-            "CiliumNetworkPolicy",
-            cancellationToken).ConfigureAwait(false);
-        var clusterwide = await ListAsync(
-            "apis/cilium.io/v2/ciliumclusterwidenetworkpolicies",
-            "CiliumClusterwideNetworkPolicy",
-            cancellationToken).ConfigureAwait(false);
-
-        var policies = network.Objects.Concat(cilium.Objects).Concat(clusterwide.Objects)
-            .OrderBy(policy => policy.Kind, StringComparer.Ordinal)
-            .ThenBy(policy => policy.Namespace, StringComparer.Ordinal)
-            .ThenBy(policy => policy.Name, StringComparer.Ordinal)
-            .ToImmutableArray();
-        if (policies.Length > MaxObjects)
-            throw Failure("policy_inventory_unavailable", "The policy inventory exceeds the supported object bound.");
-        EnsureUnique(policies);
+        var (network, cilium, clusterwide, policies) =
+            await ReadPolicyListsAsync(capture.Namespace, cancellationToken).ConfigureAwait(false);
 
         var snapshotId = HashSnapshot(
             physicalTarget,
@@ -121,6 +119,38 @@ public sealed class KubernetesPlatformPolicyInventoryReader(HttpClient httpClien
             clusterwide.ResourceVersion,
             policies,
             snapshotId);
+    }
+
+    private async Task<(
+        ListCapture Network,
+        ListCapture Cilium,
+        ListCapture Clusterwide,
+        ImmutableArray<KubernetesPlatformPolicyRecord> Policies)> ReadPolicyListsAsync(
+        string @namespace,
+        CancellationToken cancellationToken)
+    {
+        var network = await ListAsync(
+            $"apis/networking.k8s.io/v1/namespaces/{Uri.EscapeDataString(@namespace)}/networkpolicies",
+            "NetworkPolicy",
+            cancellationToken).ConfigureAwait(false);
+        var cilium = await ListAsync(
+            $"apis/cilium.io/v2/namespaces/{Uri.EscapeDataString(@namespace)}/ciliumnetworkpolicies",
+            "CiliumNetworkPolicy",
+            cancellationToken).ConfigureAwait(false);
+        var clusterwide = await ListAsync(
+            "apis/cilium.io/v2/ciliumclusterwidenetworkpolicies",
+            "CiliumClusterwideNetworkPolicy",
+            cancellationToken).ConfigureAwait(false);
+
+        var policies = network.Objects.Concat(cilium.Objects).Concat(clusterwide.Objects)
+            .OrderBy(policy => policy.Kind, StringComparer.Ordinal)
+            .ThenBy(policy => policy.Namespace, StringComparer.Ordinal)
+            .ThenBy(policy => policy.Name, StringComparer.Ordinal)
+            .ToImmutableArray();
+        if (policies.Length > MaxObjects)
+            throw Failure("policy_inventory_unavailable", "The policy inventory exceeds the supported object bound.");
+        EnsureUnique(policies);
+        return (network, cilium, clusterwide, policies);
     }
 
     public async Task<string> GetNamespaceUidAsync(

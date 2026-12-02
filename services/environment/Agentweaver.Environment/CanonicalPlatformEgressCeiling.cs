@@ -22,14 +22,6 @@ internal sealed record CanonicalPlatformEgressCeilingOptions(
 
     public static CanonicalPlatformEgressCeilingOptions Disabled { get; } = new(false, null);
 
-    internal void EnsureWorkloadStartAllowed()
-    {
-        if (Enabled)
-            throw new CiliumPolicyException(
-                "canonical_egress_activation_required",
-                "Canonical egress workload starts remain closed until guarded activation and live verification are implemented.");
-    }
-
     internal static CanonicalPlatformEgressCeilingOptions Read(IConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(configuration);
@@ -191,15 +183,113 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
         IPlatformPolicySourceReader? policySource,
         CancellationToken cancellationToken)
     {
+        var (effectiveIntent, _) = await EvaluateWithCeilingAsync(
+            intent, firstStartOwner, ceilingOptions, platformOptions, policySource, cancellationToken)
+            .ConfigureAwait(false);
+        return effectiveIntent;
+    }
+
+    public static async Task VerifyPinnedApprovalAsync(
+        CanonicalPlatformEgressCeilingOptions ceilingOptions,
+        CiliumPlatformEgressOptions? platformOptions,
+        IPlatformPolicySourceReader? policySource,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(ceilingOptions);
+        if (!ceilingOptions.Enabled)
+            return;
+        _ = await ReadAndValidatePinnedCandidateAsync(
+            ceilingOptions, platformOptions, policySource, cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task<(CompiledEgressIntent Intent, SystemOnlyPolicyCeiling? SystemCeiling)> EvaluateWithCeilingAsync(
+        CompiledEgressIntent intent,
+        RuntimeOwnerContext? firstStartOwner,
+        CanonicalPlatformEgressCeilingOptions ceilingOptions,
+        CiliumPlatformEgressOptions? platformOptions,
+        IPlatformPolicySourceReader? policySource,
+        CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(ceilingOptions);
         if (!ceilingOptions.Enabled)
-            return intent;
+            return (intent, null);
 
         PlatformEgressDestination? projectedDestination = null;
         if (firstStartOwner is not null)
             projectedDestination = ProjectWorkloadModelDestination(firstStartOwner);
 
+        var (candidate, deployHosts) = await ReadAndValidatePinnedCandidateAsync(
+            ceilingOptions, platformOptions, policySource, cancellationToken).ConfigureAwait(false);
+
+        var approvedSet = candidate.ApprovedDestinations.ToHashSet();
+        var effectiveModelCeiling = deployHosts.ToHashSet();
+        var effectiveIntent = firstStartOwner is null
+            ? intent
+            : ProjectFirstStartIntent(intent, projectedDestination, approvedSet, effectiveModelCeiling);
+
+        var hasNonSystemGrant = false;
+        foreach (var rule in intent.Rules)
+        {
+            switch (rule.Purpose)
+            {
+                case NetworkEgressPurpose.DnsResolver:
+                    if (rule.DestinationKind != NetworkEgressDestinationKind.KubernetesService ||
+                        !string.Equals(rule.Destination, "kube-system/kube-dns", StringComparison.Ordinal) ||
+                        rule.Port != 53 ||
+                        rule.Protocol is not (EgressProtocol.Tcp or EgressProtocol.Udp))
+                        throw new CanonicalPlatformEgressCeilingException(
+                            "unsupported_egress_rule_for_ceiling",
+                            "DNS resolver rules must target kube-system/kube-dns on port 53.");
+                    break;
+
+                case NetworkEgressPurpose.ControlPlane:
+                    if (rule.DestinationKind != NetworkEgressDestinationKind.KubernetesService)
+                        throw new CanonicalPlatformEgressCeilingException(
+                            "unsupported_egress_rule_for_ceiling",
+                            "Control-plane egress rules under the canonical ceiling must target Kubernetes services.");
+                    break;
+
+                case NetworkEgressPurpose.ModelEndpoint:
+                    if (rule.DestinationKind != NetworkEgressDestinationKind.Fqdn ||
+                        rule.Port != PlatformEgressHostValidator.HttpsPort ||
+                        rule.Protocol != EgressProtocol.Tcp ||
+                        rule.Destination.Contains('*', StringComparison.Ordinal) ||
+                        PlatformEgressHostValidator.Validate(rule.Destination, rule.Port) is not null)
+                        throw new CanonicalPlatformEgressCeilingException(
+                            "unsupported_egress_rule_for_ceiling",
+                            $"Model egress rule '{rule.Destination}:{rule.Port}' cannot be represented safely as an exact TCP/443 host.");
+
+                    if (!effectiveModelCeiling.Contains(new PlatformEgressDestination(rule.Destination, rule.Port)))
+                        throw new CanonicalPlatformEgressCeilingException(
+                            "model_destination_outside_ceiling",
+                            $"Model egress destination '{rule.Destination}:{rule.Port}' is outside the approved policy and deployment ceiling.");
+                    hasNonSystemGrant = true;
+                    break;
+
+                default:
+                    throw new CanonicalPlatformEgressCeilingException(
+                        "unsupported_egress_rule_for_ceiling",
+                        $"Egress purpose '{rule.Purpose}' is not permitted under the canonical fresh-install ceiling.");
+            }
+        }
+
+        if (hasNonSystemGrant)
+            throw new CanonicalPlatformEgressCeilingException(
+                "canonical_non_system_grant_unverified",
+                "Canonical non-System egress grant writes are refused until scoped private-range protection and guarded activation are verified.");
+
+        var systemCeiling = SystemOnlyPolicyCeiling.Create(candidate.SystemDestinations);
+        return (effectiveIntent, systemCeiling);
+    }
+
+    private static async Task<(PlatformEgressCompilationCandidate Candidate, ImmutableArray<PlatformEgressDestination> DeployHosts)>
+        ReadAndValidatePinnedCandidateAsync(
+            CanonicalPlatformEgressCeilingOptions ceilingOptions,
+            CiliumPlatformEgressOptions? platformOptions,
+            IPlatformPolicySourceReader? policySource,
+            CancellationToken cancellationToken)
+    {
         if (ceilingOptions.Pin is not { } pin || platformOptions is null || policySource is null)
             throw new CanonicalPlatformEgressCeilingException(
                 "platform_policy_ceiling_unconfigured",
@@ -288,63 +378,7 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
                     $"Configured deployment model host '{host.Host}:{host.Port}' is outside the approved Platform Policy ceiling.");
         }
 
-        var effectiveModelCeiling = deployHosts.ToHashSet();
-        var effectiveIntent = firstStartOwner is null
-            ? intent
-            : ProjectFirstStartIntent(intent, projectedDestination, approvedSet, effectiveModelCeiling);
-
-        var hasNonSystemGrant = false;
-        foreach (var rule in intent.Rules)
-        {
-            switch (rule.Purpose)
-            {
-                case NetworkEgressPurpose.DnsResolver:
-                    if (rule.DestinationKind != NetworkEgressDestinationKind.KubernetesService ||
-                        !string.Equals(rule.Destination, "kube-system/kube-dns", StringComparison.Ordinal) ||
-                        rule.Port != 53 ||
-                        rule.Protocol is not (EgressProtocol.Tcp or EgressProtocol.Udp))
-                        throw new CanonicalPlatformEgressCeilingException(
-                            "unsupported_egress_rule_for_ceiling",
-                            "DNS resolver rules must target kube-system/kube-dns on port 53.");
-                    break;
-
-                case NetworkEgressPurpose.ControlPlane:
-                    if (rule.DestinationKind != NetworkEgressDestinationKind.KubernetesService)
-                        throw new CanonicalPlatformEgressCeilingException(
-                            "unsupported_egress_rule_for_ceiling",
-                            "Control-plane egress rules under the canonical ceiling must target Kubernetes services.");
-                    break;
-
-                case NetworkEgressPurpose.ModelEndpoint:
-                    if (rule.DestinationKind != NetworkEgressDestinationKind.Fqdn ||
-                        rule.Port != PlatformEgressHostValidator.HttpsPort ||
-                        rule.Protocol != EgressProtocol.Tcp ||
-                        rule.Destination.Contains('*', StringComparison.Ordinal) ||
-                        PlatformEgressHostValidator.Validate(rule.Destination, rule.Port) is not null)
-                        throw new CanonicalPlatformEgressCeilingException(
-                            "unsupported_egress_rule_for_ceiling",
-                            $"Model egress rule '{rule.Destination}:{rule.Port}' cannot be represented safely as an exact TCP/443 host.");
-
-                    if (!effectiveModelCeiling.Contains(new PlatformEgressDestination(rule.Destination, rule.Port)))
-                        throw new CanonicalPlatformEgressCeilingException(
-                            "model_destination_outside_ceiling",
-                            $"Model egress destination '{rule.Destination}:{rule.Port}' is outside the approved policy and deployment ceiling.");
-                    hasNonSystemGrant = true;
-                    break;
-
-                default:
-                    throw new CanonicalPlatformEgressCeilingException(
-                        "unsupported_egress_rule_for_ceiling",
-                        $"Egress purpose '{rule.Purpose}' is not permitted under the canonical fresh-install ceiling.");
-            }
-        }
-
-        if (hasNonSystemGrant)
-            throw new CanonicalPlatformEgressCeilingException(
-                "canonical_non_system_grant_unverified",
-                "Canonical non-System egress grant writes are refused until scoped private-range protection and guarded activation are verified.");
-
-        return effectiveIntent;
+        return (candidate, deployHosts);
     }
 
     internal static CompiledEgressIntent ProjectFirstStartIntent(

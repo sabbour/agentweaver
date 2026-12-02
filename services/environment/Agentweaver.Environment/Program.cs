@@ -282,6 +282,14 @@ builder.Services.AddHttpClient<KubernetesCiliumPolicyResourceStore>(client =>
     KubernetesServiceAccountHandler.Create(
         serviceAccountToken,
         services.GetRequiredService<byte[]>()));
+builder.Services.AddHttpClient<KubernetesPlatformPolicyInventoryReader>(client =>
+{
+    client.BaseAddress = kubernetesBaseAddress;
+    client.Timeout = TimeSpan.FromSeconds(20);
+}).ConfigurePrimaryHttpMessageHandler(services =>
+    KubernetesServiceAccountHandler.Create(
+        serviceAccountToken,
+        services.GetRequiredService<byte[]>()));
 builder.Services.AddScoped<ICiliumPolicyResourceStore>(services =>
     services.GetRequiredService<KubernetesCiliumPolicyResourceStore>());
 builder.Services.AddSingleton(ciliumOptions);
@@ -295,7 +303,8 @@ builder.Services.AddScoped(services => new EnvironmentEgressManager(
     services.GetRequiredService<IEnvironmentLifecycleStore>(),
     services.GetRequiredService<CiliumPlatformEgressOptions>(),
     services.GetRequiredService<CanonicalPlatformEgressCeilingOptions>(),
-    services.GetService<ICanonicalPlatformPolicySourceReader>()));
+    services.GetService<ICanonicalPlatformPolicySourceReader>(),
+    services.GetRequiredService<KubernetesPlatformPolicyInventoryReader>()));
 builder.Services.AddSingleton(sandboxOptions);
 builder.Services.AddHttpClient<KubernetesAgentSandboxClient>(client =>
 {

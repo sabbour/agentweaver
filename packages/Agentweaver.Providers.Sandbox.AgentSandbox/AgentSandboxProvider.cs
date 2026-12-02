@@ -1189,16 +1189,10 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
         ImmutableDictionary<string, string> resourceLabels,
         AgentSandboxOptions options)
     {
-        var podLabels = request.EgressSelectorLabels.ToBuilder();
-        foreach (var label in resourceLabels)
-            podLabels[label.Key] = label.Value;
-        if (options.AgentHost is not null)
-        {
-            podLabels["app.kubernetes.io/name"] = "agenthost";
-            podLabels["agentweaver.io/service"] = "agenthost";
-            podLabels["agentweaver.io/workload"] = "agenthost";
-            podLabels["agentweaver.io/identity-client"] = "true";
-        }
+        var podLabels = BuildSandboxPodLabels(
+            request.EgressSelectorLabels,
+            resourceLabels,
+            includeAgentHostLabels: options.AgentHost is not null);
 
         var template = JsonSerializer.SerializeToElement(new
         {
@@ -1222,7 +1216,7 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
                 service = options.AgentHost is not null,
                 podTemplate = new
                 {
-                    metadata = new { labels = podLabels.ToImmutable() },
+                    metadata = new { labels = podLabels },
                     spec = new
                     {
                         automountServiceAccountToken = false,
@@ -2404,6 +2398,107 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
             planned.ResourceId,
             $"aw-template-{suffix}",
             $"aw-pool-{suffix}");
+    }
+
+    /// <summary>Builds the exact Pod labels used for SandboxTemplate creation and applicable-policy checks.</summary>
+    public static ImmutableDictionary<string, string> BuildSandboxPodLabels(
+        EnvironmentOwnerIdentity owner,
+        long lifecycleGeneration,
+        long resourceGeneration,
+        long fencingGeneration,
+        Guid operationId,
+        IReadOnlyDictionary<string, string> egressSelectorLabels,
+        bool includeAgentHostLabels) =>
+        BuildSandboxPodLabels(
+            egressSelectorLabels,
+            BuildResourceLabels(
+                GetOwnerFingerprint(owner),
+                lifecycleGeneration,
+                resourceGeneration,
+                fencingGeneration,
+                operationId),
+            includeAgentHostLabels);
+
+    /// <summary>Builds base Sandbox Pod labels when a lease has not yet assigned resource/operation generations.</summary>
+    public static ImmutableDictionary<string, string> BuildSandboxBasePodLabels(
+        EnvironmentOwnerIdentity owner,
+        long lifecycleGeneration,
+        IReadOnlyDictionary<string, string> egressSelectorLabels,
+        bool includeAgentHostLabels)
+    {
+        var baseLabels = ImmutableDictionary.CreateRange(
+            StringComparer.Ordinal,
+            new[]
+            {
+                new KeyValuePair<string, string>(ManagedLabel, "true"),
+                new KeyValuePair<string, string>(OwnerLabel, GetOwnerFingerprint(owner)),
+                new KeyValuePair<string, string>(
+                    LifecycleGenerationLabel,
+                    lifecycleGeneration.ToString(CultureInfo.InvariantCulture)),
+            });
+        return BuildSandboxPodLabels(egressSelectorLabels, baseLabels, includeAgentHostLabels);
+    }
+
+    private static ImmutableDictionary<string, string> BuildSandboxPodLabels(
+        IReadOnlyDictionary<string, string> egressSelectorLabels,
+        IReadOnlyDictionary<string, string> resourceLabels,
+        bool includeAgentHostLabels)
+    {
+        var podLabels = ImmutableDictionary.CreateBuilder<string, string>(StringComparer.Ordinal);
+        foreach (var label in egressSelectorLabels)
+            podLabels[label.Key] = label.Value;
+        foreach (var label in resourceLabels)
+            podLabels[label.Key] = label.Value;
+        if (includeAgentHostLabels)
+        {
+            podLabels["app.kubernetes.io/name"] = "agenthost";
+            podLabels["agentweaver.io/service"] = "agenthost";
+            podLabels["agentweaver.io/workload"] = "agenthost";
+            podLabels["agentweaver.io/identity-client"] = "true";
+        }
+        return podLabels.ToImmutable();
+    }
+
+    /// <summary>Builds the exact Pod labels used for BuildTest Pod creation and applicable-policy checks.</summary>
+    public static ImmutableDictionary<string, string> BuildBuildTestPodLabels(
+        EnvironmentOwnerIdentity owner,
+        long lifecycleGeneration,
+        long sandboxResourceGeneration,
+        long fencingGeneration,
+        IReadOnlyDictionary<string, string> selectorLabels) =>
+        BuildBuildTestPodLabels(
+            GetOwnerFingerprint(owner),
+            lifecycleGeneration,
+            sandboxResourceGeneration,
+            fencingGeneration,
+            selectorLabels);
+
+    /// <summary>Builds the exact Pod labels used for BuildTest Pod creation from a precomputed owner fingerprint.</summary>
+    public static ImmutableDictionary<string, string> BuildBuildTestPodLabels(
+        string ownerFingerprint,
+        long lifecycleGeneration,
+        long sandboxResourceGeneration,
+        long fencingGeneration,
+        IReadOnlyDictionary<string, string> selectorLabels)
+    {
+        var labels = ImmutableDictionary.CreateBuilder<string, string>(StringComparer.Ordinal);
+        foreach (var selector in selectorLabels)
+            labels.Add(selector.Key, selector.Value);
+        AddBuildTestLabel(labels, "agentweaver.dev/managed-buildtest", "true");
+        AddBuildTestLabel(labels, "agentweaver.dev/buildtest-owner", ownerFingerprint);
+        AddBuildTestLabel(
+            labels,
+            "agentweaver.dev/buildtest-lifecycle",
+            lifecycleGeneration.ToString(CultureInfo.InvariantCulture));
+        AddBuildTestLabel(
+            labels,
+            "agentweaver.dev/buildtest-sandbox-generation",
+            sandboxResourceGeneration.ToString(CultureInfo.InvariantCulture));
+        AddBuildTestLabel(
+            labels,
+            "agentweaver.dev/buildtest-fencing-generation",
+            fencingGeneration.ToString(CultureInfo.InvariantCulture));
+        return labels.ToImmutable();
     }
 
     /// <summary>Hashes the complete owner identity before storing it as a Kubernetes label.</summary>

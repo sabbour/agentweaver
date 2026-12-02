@@ -467,19 +467,13 @@ public sealed class CanonicalPlatformEgressCeilingTests
     }
 
     [Fact]
-    public async Task ActualWorkloadStartIsDeniedInCanonicalMode()
+    public async Task CanonicalWorkloadStartRejectsUnsafePoliciesAndAllowsCleanInventory()
     {
         var artifact = CreateFiniteArtifact("Allowlist", ["host-a.openai.azure.com"]);
-        var source = new SequencePolicySourceReader([SuccessResult(artifact)]);
+        var fence = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-1", EnvironmentId), 1);
         var ciliumStore = new EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore();
-        var lifecycleStore = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore();
-        var projects = new MultiRunProjectsClient(new Dictionary<string, EffectiveNetworkPolicySelection>
-        {
-            ["run-1"] = CreateRunSelection("run-1", [ModelRule("host-a.openai.azure.com"), DnsTcp(), DnsUdp()]),
-        });
-        var egressManager = CreateManager(
-            projects, ciliumStore, lifecycleStore, source, artifact, ["host-a.openai.azure.com"]);
-
+        var lifecycleStore = new VolumeLifecycleStore(fence);
         var sandboxOptions = new AgentSandboxOptions(
             AgentSandboxOptions.CurrentOptionsSchemaVersion,
             "sandbox-options-1",
@@ -495,118 +489,202 @@ public sealed class CanonicalPlatformEgressCeilingTests
             1,
             1,
             new(30, 30, 30, 30, 30, 120));
-        var sandboxManager = new EnvironmentSandboxManager(
+        var storageOptions = new Agentweaver.Providers.Storage.AzureFiles.AzureFilesCsiOptions(
+            1, "storage-1", "agentweaver", "managed-csi", 10, 30, 250);
+        var storageRegistration = Agentweaver.Providers.Storage.AzureFiles.AzureFilesCsiProviderMetadata.CreateRegistration(storageOptions);
+        var sbxRegistration = AgentSandboxProviderMetadata.CreateRegistration(sandboxOptions);
+        var systemOnlySelection = CreateRunSelection("run-1", [DnsTcp(), DnsUdp()]);
+        systemOnlySelection = systemOnlySelection with
+        {
+            Providers =
+            [
+                .. systemOnlySelection.Providers,
+                new EffectiveProviderSelection(
+                    ProviderCardinality.Exclusive,
+                    ProviderSeam.Storage,
+                    [
+                        new EffectiveProviderCandidate(
+                            ProviderSeam.Storage,
+                            storageRegistration.Descriptor.Id,
+                            storageRegistration.Descriptor.AdapterVersion.ToString(),
+                            storageRegistration.OptionsSchemaVersion,
+                            storageRegistration.OptionsRevision,
+                            storageRegistration.Descriptor.Hosting,
+                            storageRegistration.Descriptor.AdvertisedCapabilities.ToImmutableArray(),
+                            [],
+                            null),
+                    ]),
+                new EffectiveProviderSelection(
+                    ProviderCardinality.Exclusive,
+                    ProviderSeam.Sandbox,
+                    [
+                        new EffectiveProviderCandidate(
+                            ProviderSeam.Sandbox,
+                            sbxRegistration.Descriptor.Id,
+                            sbxRegistration.Descriptor.AdapterVersion.ToString(),
+                            sbxRegistration.OptionsSchemaVersion,
+                            sbxRegistration.OptionsRevision,
+                            sbxRegistration.Descriptor.Hosting,
+                            sbxRegistration.Descriptor.AdvertisedCapabilities.ToImmutableArray(),
+                            [],
+                            null),
+                    ]),
+            ],
+        };
+        var projects = new MultiRunProjectsClient(
+            new Dictionary<string, EffectiveNetworkPolicySelection>
+            {
+                ["run-1"] = systemOnlySelection,
+            },
+            boundProjectId: ProjectId,
+            boundRunId: "run-1");
+
+        // Seed verified network policy generation 1 (System-only).
+        var cleanManager = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader([SuccessResult(artifact)]),
+            artifact, ["host-a.openai.azure.com"],
+            CreateCleanInventory(
+                ciliumStore,
+                CreateExtraCiliumAllowRecord(
+                    CiliumPlatformEgressProvider.PolicyName,
+                    new Dictionary<string, string> { ["agentweaver.io/workload"] = "agenthost" },
+                    "api.githubcopilot.com")));
+        var applyResult = await cleanManager.ApplyAndVerifyAsync(
+            Caller(), new ApplyEnvironmentEgressRequest(fence, 1, 0, "k-apply-clean"), CancellationToken.None);
+        Assert.True(applyResult.ReadyForDispatch);
+
+        var selection = await cleanManager.GetAuthorizedRunEnvironmentSelectionAsync(
+            Caller(), fence.Owner, CancellationToken.None);
+
+        // 1. Clean canonical inventory + matching pinned approval succeeds on VerifyNetworkForSandboxAsync.
+        var cleanObs = await cleanManager.VerifyNetworkForSandboxAsync(
+            Caller(), fence, selection, 1, CancellationToken.None);
+        Assert.True(cleanObs.ObjectVerified);
+
+        // 1b. Policy selecting on Sandbox provider ownership labels (managed-sandbox, sandbox-owner, sandbox-lifecycle) is caught.
+        var ownerFingerprint = AgentSandboxProvider.GetOwnerFingerprint(fence.Owner);
+        var ownerLabelOverlapManager = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader([SuccessResult(artifact)]),
+            artifact, ["host-a.openai.azure.com"],
+            CreateCleanInventory(
+                ciliumStore,
+                CreateExtraCiliumAllowRecord(
+                    "rogue-sandbox-owner-egress",
+                    new Dictionary<string, string>
+                    {
+                        ["agentweaver.dev/managed-sandbox"] = "true",
+                        ["agentweaver.dev/sandbox-owner"] = ownerFingerprint,
+                        ["agentweaver.dev/sandbox-lifecycle"] = "1",
+                    },
+                    "evil.example.com")));
+        var ownerOverlapEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            ownerLabelOverlapManager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, selection, 1, CancellationToken.None));
+        Assert.Equal("unexpected_overlapping_egress_policy", ownerOverlapEx.Code);
+
+        // 1c. Widened own workload policy in listed inventory (even after cilium.VerifyAsync passes) is rejected.
+        var ownSelector = EnvironmentEgressSelector.Create(
+            fence.Owner.EnvironmentId, selection.TenantId, fence.Owner.ProjectId, fence.Owner.RunId,
+            EnvironmentEgressManagerTests.Options().Namespace);
+        var widenedOwnInventory = new CustomInventorySource([
+            CreateDefaultDenyAllRecord(),
+            CreateAllowDnsRecord(excludeBuildTest: true),
+            CreateExtraCiliumAllowRecord(
+                ownSelector.PolicyName,
+                ownSelector.MatchLabels,
+                "evil.example.com"),
+        ]);
+        var widenedOwnManager = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader([SuccessResult(artifact)]),
+            artifact, ["host-a.openai.azure.com"],
+            widenedOwnInventory);
+        var widenedOwnEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            widenedOwnManager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, selection, 1, CancellationToken.None));
+        Assert.Equal("policy_generation_unverified", widenedOwnEx.Code);
+
+        // 2. Missing inventory reader fails closed (policy_inventory_unavailable).
+        var noInventoryManager = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader([SuccessResult(artifact)]),
+            artifact, ["host-a.openai.azure.com"]);
+        var noInvEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            noInventoryManager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, selection, 1, CancellationToken.None));
+        Assert.Equal("policy_inventory_unavailable", noInvEx.Code);
+
+        // 3. Unexpected overlapping CiliumNetworkPolicy (e.g. agenthost-model-egress) is rejected.
+        var overlappingManager = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader([SuccessResult(artifact)]),
+            artifact, ["host-a.openai.azure.com"],
+            CreateCleanInventory(
+                ciliumStore,
+                CreateExtraCiliumAllowRecord(
+                    "agenthost-model-egress",
+                    new Dictionary<string, string> { ["agentweaver.io/workload"] = "agenthost" },
+                    "host-a.openai.azure.com")));
+        var overlapEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            overlappingManager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, selection, 1, CancellationToken.None));
+        Assert.Equal("unexpected_overlapping_egress_policy", overlapEx.Code);
+
+        // 4. Shared agenthost-platform-egress granting a host outside SystemOnlyPolicyCeiling is rejected.
+        var widenedSharedManager = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader([SuccessResult(artifact)]),
+            artifact, ["host-a.openai.azure.com"],
+            CreateCleanInventory(
+                ciliumStore,
+                CreateExtraCiliumAllowRecord(
+                    CiliumPlatformEgressProvider.PolicyName,
+                    new Dictionary<string, string> { ["agentweaver.io/workload"] = "agenthost" },
+                    "host-a.openai.azure.com")));
+        var widenedEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            widenedSharedManager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, selection, 1, CancellationToken.None));
+        Assert.Equal("unexpected_overlapping_egress_policy", widenedEx.Code);
+
+        // 5. Pinned approval drift fails closed before Sandbox ProvisionAsync or ReconcileAsync starts.
+        var driftedManager = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader([SuccessResult(artifact, PolicyRevision + 1)]),
+            artifact, ["host-a.openai.azure.com"],
+            CreateCleanInventory(ciliumStore));
+        var driftedSandboxManager = new EnvironmentSandboxManager(
             projects,
-            lifecycleStore: null!,
-            leaseStore: null!,
-            sandboxProvider: null!,
+            lifecycleStore,
+            new SingleLeaseStore(null),
+            new EmptyListOwnedSandboxProvider(),
             sandboxOptions,
             kubernetesClient: null!,
-            ciliumOptions: null!,
-            egressManager);
-
+            ciliumOptions: EnvironmentEgressManagerTests.Options(),
+            CreateManager(
+                projects, ciliumStore, lifecycleStore,
+                new SequencePolicySourceReader([SuccessResult(artifact, PolicyRevision + 1)]),
+                artifact, ["host-a.openai.azure.com"],
+                CreateCleanInventory(ciliumStore)));
         var request = new SandboxProvisionApiRequest(
             "vol-1", 1, 0, "/workspace", false, 1, "k-start");
-        var ex = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
-            sandboxManager.ProvisionAsync(Caller(), ProjectId, "run-1", EnvironmentId, request, CancellationToken.None));
-        Assert.Equal("canonical_egress_activation_required", ex.Code);
-        Assert.Equal(0, source.ReadCount);
+        var driftEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            driftedSandboxManager.ProvisionAsync(Caller(), ProjectId, "run-1", EnvironmentId, request, CancellationToken.None));
+        Assert.Equal("platform_policy_pin_mismatch", driftEx.Code);
 
-        // Sandbox recovery provisioning (ReconcileAsync -> ResumeProvisioningAsync) is also closed.
-        var fence = new EnvironmentGenerationFence(
-            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-1", EnvironmentId), 1);
-        var recoveryLifecycle = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(fence);
-        var recoveryEgress = CreateManager(
-            projects, ciliumStore, recoveryLifecycle, source, artifact, ["host-a.openai.azure.com"]);
-        using var emptyJson = JsonDocument.Parse("{}");
-        var provisioningLease = new SandboxLeaseSnapshot(
-            fence,
-            1,
-            1,
-            1,
-            Guid.NewGuid(),
-            SandboxLeaseState.Provisioning,
-            new SandboxLeaseProvisionIntent(
-                "agent-sandbox", "1.0.0", 1, "options-1",
-                emptyJson.RootElement.Clone(), emptyJson.RootElement.Clone(), emptyJson.RootElement.Clone()),
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            true,
-            DateTimeOffset.UtcNow)
-        {
-            ProviderRequestFingerprint = "fp-1",
-            LeaseRevision = 1,
-            CreatedAt = DateTimeOffset.UtcNow.AddSeconds(-5),
-        };
-        var recoverySandboxManager = new EnvironmentSandboxManager(
-            projects,
-            recoveryLifecycle,
-            new SingleLeaseStore(provisioningLease),
-            new EmptyListOwnedSandboxProvider(),
-            sandboxOptions,
-            kubernetesClient: null!,
-            ciliumOptions: null!,
-            recoveryEgress);
-
-        var recoveryEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
-            recoverySandboxManager.ReconcileAsync(
-                Caller(), ProjectId, "run-1", EnvironmentId, null, CancellationToken.None));
-        Assert.Equal("canonical_egress_activation_required", recoveryEx.Code);
-
-        // Observe remains unblocked in canonical mode.
+        // 6. Observe remains unblocked in canonical mode.
         var inspectManager = new EnvironmentSandboxManager(
             projects,
-            recoveryLifecycle,
+            lifecycleStore,
             new SingleLeaseStore(null),
             new EmptyListOwnedSandboxProvider(),
             sandboxOptions,
             kubernetesClient: null!,
             ciliumOptions: null!,
-            recoveryEgress);
+            cleanManager);
         Assert.Null(await inspectManager.InspectAsync(
             Caller(), ProjectId, "run-1", EnvironmentId, 1, CancellationToken.None));
-
-        // BuildTest ExecuteAsync is closed while GetAsync (observe) remains unblocked.
-        var buildTestManager = new EnvironmentSandboxBuildTestCommandManager(
-            recoveryEgress,
-            recoveryLifecycle,
-            new SingleLeaseStore(null),
-            new EmptyBuildTestCommandStore(),
-            new NoOpBuildTestVerifier(),
-            new NoOpBuildTestProvider(),
-            ciliumStore,
-            TimeProvider.System,
-            EnvironmentEgressManagerTests.Options());
-        var btGetEx = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
-            buildTestManager.GetAsync(
-                Caller(), ProjectId, "run-1", EnvironmentId, Guid.NewGuid(), CancellationToken.None));
-        Assert.NotEqual("canonical_egress_activation_required", btGetEx.Code);
-
-        var btCheckpoint = new SandboxBuildTestCheckpointReference(
-            ProjectId, "run-1", "session-1", "checkpoint-1", "plan-1", "test", 1, 2, 3, new string('A', 64));
-        var btRequest = new SandboxBuildTestApiRequest(
-            btCheckpoint,
-            new SandboxBuildTestExpectedBinding(
-                fence,
-                Guid.NewGuid(),
-                new ProviderResourceRef(ProviderSeam.Sandbox, "agent-sandbox", "sbx-1", 1),
-                1,
-                new WorkspaceVolumeReference(ProjectId, "vol-1", 1),
-                0,
-                1)
-            {
-                SandboxProviderBinding = new SandboxProviderBindingSnapshot(
-                    "agent-sandbox", "1.0.0", 1, "options-1",
-                    emptyJson.RootElement.Clone(), emptyJson.RootElement.Clone())
-            });
-        var btEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
-            buildTestManager.ExecuteAsync(
-                Caller(), ProjectId, "run-1", EnvironmentId, btRequest, CancellationToken.None));
-        Assert.Equal("canonical_egress_activation_required", btEx.Code);
     }
 
     [Fact]
@@ -696,7 +774,7 @@ public sealed class CanonicalPlatformEgressCeilingTests
     }
 
     [Fact]
-    public async Task BuildTestReconcileBlocksPodCreationAndGateReleaseInCanonicalModeWhileObservationSucceeds()
+    public async Task BuildTestAllowsCleanCanonicalStartAndRejectsOverlappingOrDriftedPolicies()
     {
         var artifact = CreateFiniteArtifact("Allowlist", ["host-a.openai.azure.com"]);
         var source = new SequencePolicySourceReader([SuccessResult(artifact)]);
@@ -732,7 +810,10 @@ public sealed class CanonicalPlatformEgressCeilingTests
             ["run-1"] = btSelection,
         });
         var egressManager = CreateManager(
-            projects, ciliumStore, lifecycleStore, source, artifact, ["host-a.openai.azure.com"]);
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader(Enumerable.Repeat(SuccessResult(artifact), 64).ToArray()),
+            artifact, ["host-a.openai.azure.com"],
+            CreateCleanInventory(ciliumStore));
 
         // Seed verified network policy generation 1 (System-only).
         var netApplied = await egressManager.ApplyAndVerifyAsync(
@@ -887,15 +968,99 @@ public sealed class CanonicalPlatformEgressCeilingTests
             TimeProvider.System,
             EnvironmentEgressManagerTests.Options());
 
-        // Case A: ReconcileAsync on Reserved operation must block before CreateGatedAsync / CreateOutputCollectorGatedAsync / ReleaseSchedulingGateAsync.
-        var reconcileEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
-            manager.ReconcileAsync(Caller(), ProjectId, "run-1", EnvironmentId, opId, btRequest, CancellationToken.None));
-        Assert.Equal("canonical_egress_activation_required", reconcileEx.Code);
+        // Case A: Missing DoesNotExist exclusion on allow-dns-egress blocks BuildTest before pod creation or gate release.
+        var leakyDnsManager = CreateManager(
+            projects, ciliumStore, lifecycleStore, source, artifact, ["host-a.openai.azure.com"],
+            new FakeKubernetesPolicyInventorySource(ciliumStore, [
+                CreateDefaultDenyAllRecord(),
+                CreateAllowDnsRecord(excludeBuildTest: false),
+            ]));
+        var leakyBuildTestManager = new EnvironmentSandboxBuildTestCommandManager(
+            leakyDnsManager,
+            lifecycleStore,
+            new SingleLeaseStore(lease),
+            store,
+            verifier,
+            provider,
+            ciliumStore,
+            TimeProvider.System,
+            EnvironmentEgressManagerTests.Options());
+        var leakyEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            leakyBuildTestManager.ReconcileAsync(Caller(), ProjectId, "run-1", EnvironmentId, opId, btRequest, CancellationToken.None));
+        Assert.Equal("unexpected_overlapping_egress_policy", leakyEx.Code);
         Assert.Equal(0, provider.CreateGatedCalls);
         Assert.Equal(0, provider.CreateCollectorCalls);
         Assert.Equal(0, provider.ReleaseGateCalls);
 
-        // Case B: ReconcileAsync on an already-started Running operation (pods exist and gates already released) still observes and completes.
+        // Case B: Clean canonical inventory allows ReconcileAsync on Reserved operation to create command pod and release gate.
+        var cleanRes = await manager.ReconcileAsync(
+            Caller(), ProjectId, "run-1", EnvironmentId, opId, btRequest, CancellationToken.None);
+        Assert.Equal(SandboxBuildTestOperationStatus.Completed, cleanRes.Operation.Status);
+        Assert.Equal(1, provider.CreateGatedCalls);
+        Assert.Equal(1, provider.ReleaseGateCalls);
+
+        // Case B2: Policy selecting on buildtest-owner label blocks BuildTest before pod creation.
+        var btOwnerFingerprint = AgentSandboxProvider.GetOwnerFingerprint(fence.Owner);
+        var btOwnerOverlapStore = new InMemoryBuildTestCommandStore(new EnvironmentSandboxBuildTestCommandState(
+            acceptedCommand, reservedOp, []));
+        var btOwnerOverlapProvider = new RecordingBuildTestProvider();
+        var btOwnerOverlapEgress = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader(Enumerable.Repeat(SuccessResult(artifact), 64).ToArray()),
+            artifact, ["host-a.openai.azure.com"],
+            CreateCleanInventory(
+                ciliumStore,
+                CreateExtraCiliumAllowRecord(
+                    "rogue-bt-owner-egress",
+                    new Dictionary<string, string> { ["agentweaver.dev/buildtest-owner"] = btOwnerFingerprint },
+                    "evil.example.com")));
+        var btOwnerOverlapManager = new EnvironmentSandboxBuildTestCommandManager(
+            btOwnerOverlapEgress, lifecycleStore, new SingleLeaseStore(lease),
+            btOwnerOverlapStore, verifier, btOwnerOverlapProvider, ciliumStore, TimeProvider.System,
+            EnvironmentEgressManagerTests.Options());
+        var btOwnerOverlapEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            btOwnerOverlapManager.ReconcileAsync(Caller(), ProjectId, "run-1", EnvironmentId, opId, btRequest, CancellationToken.None));
+        Assert.Equal("unexpected_overlapping_egress_policy", btOwnerOverlapEx.Code);
+        Assert.Equal(0, btOwnerOverlapProvider.CreateGatedCalls);
+        Assert.Equal(0, btOwnerOverlapProvider.ReleaseGateCalls);
+
+        // Case B3: Widened BuildTest own policy in listed inventory is rejected before pod creation.
+        var btOwnName = AgentSandboxBuildTestPolicyNames.Command(opId);
+        var widenedBtInventory = new CustomInventorySource([
+            CreateDefaultDenyAllRecord(),
+            CreateAllowDnsRecord(excludeBuildTest: true),
+            .. ciliumStore.Resources.Values
+                .Where(d => !string.Equals(d.Metadata.Name, btOwnName, StringComparison.Ordinal))
+                .Select(d => CreateRecordFromJson(
+                    d.ApiVersion, d.Kind, d.Metadata.Namespace, d.Metadata.Name,
+                    JsonSerializer.Serialize(d, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+                    {
+                        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+                    }))),
+            CreateExtraCiliumAllowRecord(
+                btOwnName,
+                new Dictionary<string, string> { [SandboxBuildTestLimits.PolicyOperationLabel] = opId.ToString("N") },
+                "evil.example.com"),
+        ]);
+        var widenedBtStore = new InMemoryBuildTestCommandStore(new EnvironmentSandboxBuildTestCommandState(
+            acceptedCommand, reservedOp, []));
+        var widenedBtProvider = new RecordingBuildTestProvider();
+        var widenedBtEgress = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader(Enumerable.Repeat(SuccessResult(artifact), 64).ToArray()),
+            artifact, ["host-a.openai.azure.com"],
+            widenedBtInventory);
+        var widenedBtManager = new EnvironmentSandboxBuildTestCommandManager(
+            widenedBtEgress, lifecycleStore, new SingleLeaseStore(lease),
+            widenedBtStore, verifier, widenedBtProvider, ciliumStore, TimeProvider.System,
+            EnvironmentEgressManagerTests.Options());
+        var widenedBtEx = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+            widenedBtManager.ReconcileAsync(Caller(), ProjectId, "run-1", EnvironmentId, opId, btRequest, CancellationToken.None));
+        Assert.Equal("buildtest_policy_mismatch", widenedBtEx.Code);
+        Assert.Equal(0, widenedBtProvider.CreateGatedCalls);
+        Assert.Equal(0, widenedBtProvider.ReleaseGateCalls);
+
+        // Case C: ReconcileAsync on an already-started Running operation still observes and completes.
         var baseSnapshot = SandboxBuildTestCommandContractTests.CreateSnapshot(fixture);
         var cmdPod = baseSnapshot.Pod!;
         provider.ExistingCommandPod = cmdPod;
@@ -920,9 +1085,82 @@ public sealed class CanonicalPlatformEgressCeilingTests
             Caller(), ProjectId, "run-1", EnvironmentId, opId, btRequest, CancellationToken.None);
         Assert.Equal(SandboxBuildTestOperationStatus.Completed, observedResult.Operation.Status);
         Assert.True(provider.ObserveCalls > 0);
-        Assert.Equal(0, provider.CreateGatedCalls);
+        Assert.Equal(1, provider.CreateGatedCalls);
         Assert.Equal(0, provider.CreateCollectorCalls);
-        Assert.Equal(0, provider.ReleaseGateCalls);
+        Assert.Equal(1, provider.ReleaseGateCalls);
+
+        // Case D: BuildTest with output collector creates and releases both pods on clean inventory, and blocks collector pod on overlapping collector policy.
+        var collectorOpId = Guid.NewGuid();
+        var collectorFixture = SandboxBuildTestCommandContractTests.CreateFixture(expectedBinding, collectorOpId);
+        var collectorCommand = collectorFixture.Command;
+        var collectorBtRequest = new SandboxBuildTestApiRequest(collectorCommand.Checkpoint, expectedBinding);
+        var collectorReserved = SandboxBuildTestCommandContractTests.CreateSnapshot(collectorFixture) with
+        {
+            ImmutableHash = collectorCommand.ImmutableHash,
+            RequestFingerprint = collectorBtRequest.ComputeRequestFingerprint(collectorCommand),
+            Status = SandboxBuildTestOperationStatus.Reserved,
+            ExpectedCommandPolicy = SandboxBuildTestCommandContractTests.CreateSnapshot(collectorFixture).ExpectedCommandPolicy with { PolicyUid = "pending" },
+            CollectorPolicy = SandboxBuildTestCommandContractTests.CreateSnapshot(collectorFixture).CollectorPolicy! with { PolicyUid = "pending" },
+            CurrentBinding = null,
+            Pod = null,
+            CollectorPod = null,
+            Output = null,
+        };
+        var collectorProvider = new RecordingBuildTestProvider();
+        var collectorVerifier = new FixedBuildTestVerifier(collectorCommand);
+
+        // D1: Overlapping policy targeting collector role blocks collector pod creation after command pod succeeds.
+        var collectorOverlapStore = new InMemoryBuildTestCommandStore(new EnvironmentSandboxBuildTestCommandState(
+            collectorCommand, collectorReserved, []));
+        var collectorOverlapEgress = CreateManager(
+            projects, ciliumStore, lifecycleStore,
+            new SequencePolicySourceReader(Enumerable.Repeat(SuccessResult(artifact), 64).ToArray()),
+            artifact, ["host-a.openai.azure.com"],
+            CreateCleanInventory(
+                ciliumStore,
+                CreateExtraCiliumAllowRecord(
+                    "rogue-collector-egress",
+                    new Dictionary<string, string> { ["agentweaver.dev/buildtest-role"] = SandboxBuildTestLimits.CollectorPolicyRole },
+                    "evil.example.com")));
+        var collectorOverlapManager = new EnvironmentSandboxBuildTestCommandManager(
+            collectorOverlapEgress,
+            lifecycleStore,
+            new SingleLeaseStore(lease),
+            collectorOverlapStore,
+            collectorVerifier,
+            collectorProvider,
+            ciliumStore,
+            TimeProvider.System,
+            EnvironmentEgressManagerTests.Options());
+        var colOverlapEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            collectorOverlapManager.ReconcileAsync(
+                Caller(), ProjectId, "run-1", EnvironmentId, collectorOpId, collectorBtRequest, CancellationToken.None));
+        Assert.Equal("unexpected_overlapping_egress_policy", colOverlapEx.Code);
+        Assert.Equal(1, collectorProvider.CreateGatedCalls);
+        Assert.Equal(0, collectorProvider.CreateCollectorCalls);
+        Assert.Equal(1, collectorProvider.ReleaseGateCalls);
+
+        // D2: Clean inventory allows collector pod creation and gate release.
+        var cleanCollectorProvider = new RecordingBuildTestProvider();
+        var cleanCollectorStore = new InMemoryBuildTestCommandStore(new EnvironmentSandboxBuildTestCommandState(
+            collectorCommand, collectorReserved, []));
+        var cleanCollectorManager = new EnvironmentSandboxBuildTestCommandManager(
+            egressManager,
+            lifecycleStore,
+            new SingleLeaseStore(lease),
+            cleanCollectorStore,
+            collectorVerifier,
+            cleanCollectorProvider,
+            ciliumStore,
+            TimeProvider.System,
+            EnvironmentEgressManagerTests.Options());
+        var collectorRes = await cleanCollectorManager.ReconcileAsync(
+            Caller(), ProjectId, "run-1", EnvironmentId, collectorOpId, collectorBtRequest, CancellationToken.None);
+        Assert.NotNull(collectorRes.Operation.Pod);
+        Assert.NotNull(collectorRes.Operation.CollectorPod);
+        Assert.Equal(1, cleanCollectorProvider.CreateGatedCalls);
+        Assert.Equal(1, cleanCollectorProvider.CreateCollectorCalls);
+        Assert.Equal(2, cleanCollectorProvider.ReleaseGateCalls);
     }
 
     [Fact]
@@ -1418,7 +1656,6 @@ public sealed class CanonicalPlatformEgressCeilingTests
         Assert.True(sysResult.ReadyForDispatch);
         Assert.Null(sysResult.FailureCode);
         Assert.Equal(1, ciliumStore.CreateCount);
-        Assert.Throws<CiliumPolicyException>(() => sysManager.EnsureWorkloadStartAllowed());
     }
 
     [Fact]
@@ -1572,7 +1809,8 @@ public sealed class CanonicalPlatformEgressCeilingTests
         var source = new SequencePolicySourceReader([SuccessResult(artifact)]);
         var manager = CreateManager(
             projects, ciliumStore, lifecycle, source, artifact,
-            deployHosts: ["host-a.openai.azure.com"]);
+            deployHosts: ["host-a.openai.azure.com"],
+            inventorySource: CreateCleanInventory(ciliumStore));
 
         var applyResult = await (isChild
             ? manager.ApplyChildFirstStartAndVerifyAsync(
@@ -1580,7 +1818,6 @@ public sealed class CanonicalPlatformEgressCeilingTests
             : manager.ApplyCoordinatorFirstStartAndVerifyAsync(
                 Caller(), owner, new ApplyEnvironmentEgressRequest(fence, 1, 0, "k-apply-readback"), CancellationToken.None));
         Assert.True(applyResult.ReadyForDispatch, applyResult.FailureMessage);
-        Assert.Throws<CiliumPolicyException>(() => manager.EnsureWorkloadStartAllowed());
 
         var selection = await manager.GetAuthorizedRunEnvironmentSelectionAsync(
             Caller(), fence.Owner, CancellationToken.None);
@@ -1614,7 +1851,8 @@ public sealed class CanonicalPlatformEgressCeilingTests
         ]);
         var driftingManager = CreateManager(
             projects, ciliumStore, lifecycle, driftingSource, artifact,
-            deployHosts: ["host-a.openai.azure.com"]);
+            deployHosts: ["host-a.openai.azure.com"],
+            inventorySource: CreateCleanInventory(ciliumStore));
         var driftEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
             driftingManager.VerifyNetworkForSandboxAsync(
                 Caller(), fence, selection, 1, CancellationToken.None,
@@ -1631,7 +1869,8 @@ public sealed class CanonicalPlatformEgressCeilingTests
             boundRunId: "run-readback");
         var modelManager = CreateManager(
             modelProjects, ciliumStore, lifecycle, new SequencePolicySourceReader([SuccessResult(artifact)]), artifact,
-            deployHosts: ["host-a.openai.azure.com"]);
+            deployHosts: ["host-a.openai.azure.com"],
+            inventorySource: CreateCleanInventory(ciliumStore));
         var modelAuthSelection = await modelManager.GetAuthorizedRunEnvironmentSelectionAsync(
             Caller(), fence.Owner, CancellationToken.None);
         var modelEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
@@ -1762,7 +2001,8 @@ public sealed class CanonicalPlatformEgressCeilingTests
         IEnvironmentLifecycleStore lifecycleStore,
         IPlatformPolicySourceReader source,
         NativeAcsArtifact pinnedArtifact,
-        string[] deployHosts)
+        string[] deployHosts,
+        IKubernetesPolicyInventorySource? inventorySource = null)
     {
         var options = EnvironmentEgressManagerTests.Options();
         var platformOptions = new CiliumPlatformEgressOptions(
@@ -1782,7 +2022,8 @@ public sealed class CanonicalPlatformEgressCeilingTests
             lifecycleStore,
             platformOptions,
             ceiling,
-            source);
+            source,
+            inventorySource);
     }
 
     [Fact]
@@ -2143,7 +2384,12 @@ public sealed class CanonicalPlatformEgressCeilingTests
         public Task<SandboxBuildTestPodReference> CreateGatedAsync(SandboxBuildTestProviderRequest request, CancellationToken cancellationToken)
         {
             CreateGatedCalls++;
-            throw new InvalidOperationException("CreateGatedAsync must not be called in closed canonical mode.");
+            ExistingCommandPod ??= new SandboxBuildTestPodReference(
+                "agentweaver",
+                "bt-cmd-1",
+                "command-uid",
+                "1");
+            return Task.FromResult(ExistingCommandPod);
         }
 
         public Task<SandboxBuildTestPodReference?> GetOutputCollectorAsync(SandboxBuildTestProviderRequest request, CancellationToken cancellationToken) =>
@@ -2152,13 +2398,23 @@ public sealed class CanonicalPlatformEgressCeilingTests
         public Task<SandboxBuildTestPodReference> CreateOutputCollectorGatedAsync(SandboxBuildTestProviderRequest request, SandboxBuildTestOutputCollectorRequest collectorRequest, CancellationToken cancellationToken)
         {
             CreateCollectorCalls++;
-            throw new InvalidOperationException("CreateOutputCollectorGatedAsync must not be called in closed canonical mode.");
+            ExistingCollectorPod ??= new SandboxBuildTestPodReference(
+                "agentweaver",
+                "bt-col-1",
+                "uid-bt-col",
+                "1");
+            return Task.FromResult(ExistingCollectorPod);
         }
 
         public Task<SandboxBuildTestPodReference> ReleaseSchedulingGateAsync(SandboxBuildTestProviderRequest request, SandboxBuildTestPodReference pod, CancellationToken cancellationToken)
         {
             ReleaseGateCalls++;
-            throw new InvalidOperationException("ReleaseSchedulingGateAsync must not be called in closed canonical mode.");
+            var released = pod with { ResourceVersion = "2" };
+            if (ExistingCommandPod?.Uid == pod.Uid)
+                ExistingCommandPod = released;
+            if (ExistingCollectorPod?.Uid == pod.Uid)
+                ExistingCollectorPod = released;
+            return Task.FromResult(released);
         }
 
         public Task<SandboxBuildTestPodObservation> ObserveAsync(SandboxBuildTestProviderRequest request, SandboxBuildTestPodReference pod, int maxOutputBytes, CancellationToken cancellationToken)
@@ -2166,13 +2422,23 @@ public sealed class CanonicalPlatformEgressCeilingTests
             ObserveCalls++;
             var now = DateTimeOffset.UtcNow;
             var emptyHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData([])).ToLowerInvariant();
+            var terminal = string.Equals(pod.Uid, "uid-bt-col", StringComparison.Ordinal)
+                ? new SandboxBuildTestTerminalEvidence(
+                    pod.Uid,
+                    SandboxBuildTestLimits.OutputCollectorContainerName,
+                    SandboxBuildTestTerminationKind.Exited,
+                    0,
+                    DateTimeOffset.UnixEpoch,
+                    DateTimeOffset.UnixEpoch.AddSeconds(1),
+                    null)
+                : SandboxBuildTestCommandContractTests.CommandTerminal(0);
             return Task.FromResult(new SandboxBuildTestPodObservation(
                 pod,
                 SandboxBuildTestPodState.Succeeded,
-                SandboxBuildTestCommandContractTests.CommandTerminal(0),
+                terminal,
                 new SandboxBuildTestOutputCapture(
                     pod.Uid,
-                    "buildtest-command",
+                    terminal.ContainerName,
                     ImmutableArray<byte>.Empty,
                     0,
                     emptyHash,
@@ -2262,5 +2528,161 @@ public sealed class CanonicalPlatformEgressCeilingTests
         public Task<SandboxBuildTestPodObservation> ObserveAsync(SandboxBuildTestProviderRequest request, SandboxBuildTestPodReference pod, int maxOutputBytes, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task StopAsync(SandboxBuildTestProviderRequest request, SandboxBuildTestPodReference pod, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task DeleteAsync(SandboxBuildTestProviderRequest request, SandboxBuildTestPodReference pod, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private static FakeKubernetesPolicyInventorySource CreateCleanInventory(
+        EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore ciliumStore,
+        params KubernetesPlatformPolicyRecord[] extras) =>
+        new(ciliumStore, [
+            CreateDefaultDenyAllRecord(),
+            CreateAllowDnsRecord(excludeBuildTest: true),
+            .. extras,
+        ]);
+
+    private static KubernetesPlatformPolicyRecord CreateDefaultDenyAllRecord() =>
+        CreateRecordFromJson(
+            "networking.k8s.io/v1",
+            "NetworkPolicy",
+            "agentweaver",
+            "default-deny-all",
+            """
+            {
+              "apiVersion": "networking.k8s.io/v1",
+              "kind": "NetworkPolicy",
+              "metadata": { "name": "default-deny-all", "namespace": "agentweaver", "uid": "uid-default-deny", "resourceVersion": "1" },
+              "spec": { "podSelector": {}, "policyTypes": ["Ingress", "Egress"], "ingress": [], "egress": [] }
+            }
+            """);
+
+    private static KubernetesPlatformPolicyRecord CreateAllowDnsRecord(bool excludeBuildTest)
+    {
+        var selectorJson = excludeBuildTest
+            ? """{ "matchExpressions": [{ "key": "agentweaver.dev/buildtest-role", "operator": "DoesNotExist" }] }"""
+            : "{}";
+        return CreateRecordFromJson(
+            "networking.k8s.io/v1",
+            "NetworkPolicy",
+            "agentweaver",
+            "allow-dns-egress",
+            $$"""
+            {
+              "apiVersion": "networking.k8s.io/v1",
+              "kind": "NetworkPolicy",
+              "metadata": { "name": "allow-dns-egress", "namespace": "agentweaver", "uid": "uid-allow-dns", "resourceVersion": "1" },
+              "spec": {
+                "podSelector": {{selectorJson}},
+                "policyTypes": ["Egress"],
+                "egress": [{
+                  "to": [{
+                    "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                    "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } }
+                  }],
+                  "ports": [
+                    { "protocol": "UDP", "port": 53 },
+                    { "protocol": "TCP", "port": 53 }
+                  ]
+                }]
+              }
+            }
+            """);
+    }
+
+    private static KubernetesPlatformPolicyRecord CreateExtraCiliumAllowRecord(
+        string name,
+        IReadOnlyDictionary<string, string> matchLabels,
+        string fqdn,
+        string kind = "CiliumNetworkPolicy",
+        string @namespace = "agentweaver")
+    {
+        var labelsJson = JsonSerializer.Serialize(matchLabels);
+        var nsLine = string.IsNullOrEmpty(@namespace) ? string.Empty : $"\"namespace\": \"{ @namespace }\",";
+        return CreateRecordFromJson(
+            "cilium.io/v2",
+            kind,
+            @namespace,
+            name,
+            $$"""
+            {
+              "apiVersion": "cilium.io/v2",
+              "kind": "{{kind}}",
+              "metadata": { "name": "{{name}}", {{nsLine}} "uid": "uid-{{name}}", "resourceVersion": "1" },
+              "spec": {
+                "endpointSelector": { "matchLabels": {{labelsJson}} },
+                "egress": [{
+                  "toFQDNs": [{ "matchName": "{{fqdn}}" }],
+                  "toPorts": [{ "ports": [{ "port": "443", "protocol": "TCP" }] }]
+                }]
+              }
+            }
+            """);
+    }
+
+    private static KubernetesPlatformPolicyRecord CreateRecordFromJson(
+        string apiVersion,
+        string kind,
+        string @namespace,
+        string name,
+        string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return new KubernetesPlatformPolicyRecord(
+            apiVersion,
+            kind,
+            @namespace,
+            name,
+            $"uid-{name}",
+            "1",
+            doc.RootElement.GetRawText(),
+            doc.RootElement.Clone());
+    }
+
+    private sealed class CustomInventorySource(
+        IReadOnlyList<KubernetesPlatformPolicyRecord> policies) : IKubernetesPolicyInventorySource
+    {
+        public Task<ImmutableArray<KubernetesPlatformPolicyRecord>> ListAllPoliciesAsync(
+            string @namespace,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(policies
+                .OrderBy(p => p.Kind, StringComparer.Ordinal)
+                .ThenBy(p => p.Namespace, StringComparer.Ordinal)
+                .ThenBy(p => p.Name, StringComparer.Ordinal)
+                .ToImmutableArray());
+    }
+
+    private sealed class FakeKubernetesPolicyInventorySource(
+        EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore ciliumStore,
+        IReadOnlyList<KubernetesPlatformPolicyRecord> staticPolicies) : IKubernetesPolicyInventorySource
+    {
+        private static readonly JsonSerializerOptions PolicyJsonOptions = new(JsonSerializerDefaults.Web)
+        {
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+        };
+
+        public Task<ImmutableArray<KubernetesPlatformPolicyRecord>> ListAllPoliciesAsync(
+            string @namespace,
+            CancellationToken cancellationToken)
+        {
+            var list = new List<KubernetesPlatformPolicyRecord>(staticPolicies);
+            foreach (var doc in ciliumStore.Resources.Values)
+            {
+                if (!string.Equals(doc.Metadata.Namespace, @namespace, StringComparison.Ordinal))
+                    continue;
+                var element = JsonSerializer.SerializeToElement(doc, PolicyJsonOptions);
+                list.Add(new KubernetesPlatformPolicyRecord(
+                    doc.ApiVersion,
+                    doc.Kind,
+                    doc.Metadata.Namespace,
+                    doc.Metadata.Name,
+                    doc.Metadata.Uid ?? $"uid-{doc.Metadata.Name}",
+                    doc.Metadata.ResourceVersion ?? "1",
+                    element.GetRawText(),
+                    element));
+            }
+            return Task.FromResult(list
+                .OrderBy(p => p.Kind, StringComparer.Ordinal)
+                .ThenBy(p => p.Namespace, StringComparer.Ordinal)
+                .ThenBy(p => p.Name, StringComparer.Ordinal)
+                .ToImmutableArray());
+        }
     }
 }

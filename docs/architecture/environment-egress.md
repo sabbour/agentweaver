@@ -245,10 +245,17 @@ that owner context, verify the projected `CompiledEgressIntent` on Cilium
 readback, and recheck that the post-readback projected intent hash matches the
 observed policy object. Replacement, resume, BuildTest, `EnvironmentRuntimePlacementReader`,
 and public placement reads keep existing unprojected behavior because those
-routes do not carry a first-start `RuntimeOwnerContext`. Workload starts, Sandbox
-recovery provisioning, and BuildTest pod creation and scheduling-gate release
-remain closed in `"canonical"` mode (`canonical_egress_activation_required`),
-while observe and cleanup paths remain unblocked.
+routes do not carry a first-start `RuntimeOwnerContext`. Before normal Sandbox
+provisioning, Sandbox recovery provisioning, and BuildTest command and
+output-collector pod creation and scheduling-gate release in `"canonical"` mode,
+Environment verifies the current pinned Platform Policy approval, the applied
+workload policy generation and owner binding, and the complete applicable
+Kubernetes policy inventory (`NetworkPolicy`, `CiliumNetworkPolicy`, and
+`CiliumClusterwideNetworkPolicy`). Unexpected overlapping egress grants,
+shared `agenthost-platform-egress` rules outside the System-only ceiling, or
+any egress grant matching a BuildTest workload keep workload starts closed
+without falling back to legacy grants, while observe and cleanup paths remain
+unblocked.
 
 ```mermaid
 sequenceDiagram

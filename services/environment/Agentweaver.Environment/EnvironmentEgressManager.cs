@@ -2,9 +2,11 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Agentweaver.Abstractions;
 using Agentweaver.Identity;
 using Agentweaver.Providers;
+using Agentweaver.Providers.Sandbox.AgentSandbox;
 
 namespace Agentweaver.Environment;
 
@@ -41,6 +43,7 @@ public sealed class EnvironmentEgressManager
     private readonly IEnvironmentLifecycleStore lifecycleStore;
     private readonly CiliumPlatformEgressOptions? platformOptions;
     private readonly IPlatformPolicySourceReader? policySource;
+    private readonly IKubernetesPolicyInventorySource? inventorySource;
     private readonly CanonicalPlatformEgressCeilingOptions _canonicalCeiling;
 
     public EnvironmentEgressManager(
@@ -48,7 +51,7 @@ public sealed class EnvironmentEgressManager
         CiliumEgressPolicyAdapter cilium,
         CiliumEgressProviderOptions providerOptions,
         IEnvironmentLifecycleStore lifecycleStore)
-        : this(projects, cilium, providerOptions, lifecycleStore, null, null, null)
+        : this(projects, cilium, providerOptions, lifecycleStore, null, null, null, null)
     {
     }
 
@@ -59,7 +62,8 @@ public sealed class EnvironmentEgressManager
         IEnvironmentLifecycleStore lifecycleStore,
         CiliumPlatformEgressOptions? platformOptions,
         CanonicalPlatformEgressCeilingOptions? canonicalCeilingOptions,
-        IPlatformPolicySourceReader? policySource)
+        IPlatformPolicySourceReader? policySource,
+        IKubernetesPolicyInventorySource? inventorySource = null)
     {
         this.projects = projects;
         this.cilium = cilium;
@@ -67,12 +71,11 @@ public sealed class EnvironmentEgressManager
         this.lifecycleStore = lifecycleStore;
         this.platformOptions = platformOptions;
         this.policySource = policySource;
+        this.inventorySource = inventorySource;
         _canonicalCeiling = ValidateCanonicalCeiling(canonicalCeilingOptions, platformOptions, policySource);
     }
 
     internal bool IsCanonicalModeEnabled => _canonicalCeiling.Enabled;
-
-    internal void EnsureWorkloadStartAllowed() => _canonicalCeiling.EnsureWorkloadStartAllowed();
 
     private static CanonicalPlatformEgressCeilingOptions ValidateCanonicalCeiling(
         CanonicalPlatformEgressCeilingOptions? options,
@@ -91,6 +94,14 @@ public sealed class EnvironmentEgressManager
         CancellationToken cancellationToken,
         RuntimeOwnerContext? firstStartOwner = null) =>
         CanonicalPlatformEgressCeilingEvaluator.EvaluateAsync(
+            intent, firstStartOwner, _canonicalCeiling, platformOptions, policySource, cancellationToken);
+
+    private Task<(CompiledEgressIntent Intent, SystemOnlyPolicyCeiling? SystemCeiling)>
+        EnforceCanonicalCeilingWithSystemCeilingAsync(
+            CompiledEgressIntent intent,
+            CancellationToken cancellationToken,
+            RuntimeOwnerContext? firstStartOwner = null) =>
+        CanonicalPlatformEgressCeilingEvaluator.EvaluateWithCeilingAsync(
             intent, firstStartOwner, _canonicalCeiling, platformOptions, policySource, cancellationToken);
     /// <summary>
     /// Reserves, applies, and verifies a policy generation; known provider and authority failures return a not-ready result.
@@ -1362,7 +1373,8 @@ public sealed class EnvironmentEgressManager
         bool runBoundRead = false,
         bool ownerLockAlreadyHeld = false,
         RuntimeOwnerContext? firstStartOwner = null,
-        bool isChild = false)
+        bool isChild = false,
+        IReadOnlyDictionary<string, string>? sandboxPodLabels = null)
     {
         ArgumentNullException.ThrowIfNull(caller);
         ArgumentNullException.ThrowIfNull(fence);
@@ -1402,9 +1414,10 @@ public sealed class EnvironmentEgressManager
                 fence, $"{selector.Namespace}/{selector.PolicyName}", policyGeneration,
                 cancellationToken).ConfigureAwait(false);
         CompiledEgressIntent effectiveIntent;
+        SystemOnlyPolicyCeiling? systemCeiling;
         try
         {
-            effectiveIntent = await EnforceCanonicalCeilingAsync(
+            (effectiveIntent, systemCeiling) = await EnforceCanonicalCeilingWithSystemCeilingAsync(
                 intent, cancellationToken, firstStartOwner).ConfigureAwait(false);
         }
         catch (CanonicalPlatformEgressCeilingException exception)
@@ -1417,6 +1430,43 @@ public sealed class EnvironmentEgressManager
             throw new CiliumPolicyException(
                 "policy_generation_unverified",
                 "The exact Cilium policy generation is not present; Sandbox readiness is withheld.");
+        if (_canonicalCeiling.Enabled)
+        {
+            var policies = await ReadApplicablePolicyInventoryAsync(
+                selector.Namespace, cancellationToken).ConfigureAwait(false);
+            var ownPolicyRecord = policies.FirstOrDefault(policy =>
+                string.Equals(policy.Kind, "CiliumNetworkPolicy", StringComparison.Ordinal) &&
+                string.Equals(policy.Namespace, selector.Namespace, StringComparison.Ordinal) &&
+                string.Equals(policy.Name, selector.PolicyName, StringComparison.Ordinal));
+            var inventoryObservation = cilium.VerifyInventoryRecord(
+                ownPolicyRecord, selector, effectiveIntent, policyGeneration);
+            if (!inventoryObservation.ObjectVerified)
+                throw new CiliumPolicyException(
+                    "policy_generation_unverified",
+                    "The exact Cilium policy generation in the inventory no longer matches the expected intent; Sandbox readiness is withheld.");
+            var resolvedPodLabels = sandboxPodLabels ?? AgentSandboxProvider.BuildSandboxBasePodLabels(
+                fence.Owner,
+                fence.LifecycleGeneration,
+                selector.MatchLabels,
+                includeAgentHostLabels: true);
+            try
+            {
+                SystemOnlyPolicySetEvaluator.VerifySandboxApplicablePolicies(
+                    policies,
+                    selector.Namespace,
+                    selector.PolicyName,
+                    resolvedPodLabels,
+                    systemCeiling!);
+            }
+            catch (PlatformPolicyProofException exception)
+            {
+                throw new CiliumPolicyException(
+                    exception.Code == "policy_inventory_unavailable"
+                        ? "policy_inventory_unavailable"
+                        : "unexpected_overlapping_egress_policy",
+                    exception.Message);
+            }
+        }
         await lifecycleStore.RequireActiveAsync(fence, cancellationToken).ConfigureAwait(false);
         if (runBoundRead)
             await EnsureRunEnvironmentPlacementReadAuthorizationUnchangedAsync(
@@ -1443,6 +1493,111 @@ public sealed class EnvironmentEgressManager
                 "policy_generation_unverified",
                 "The exact Cilium policy generation no longer matches the current egress intent; Sandbox readiness is withheld.");
         return observation;
+    }
+
+    internal async Task VerifyBuildTestCanonicalAsync(
+        string @namespace,
+        string expectedPolicyName,
+        IReadOnlyDictionary<string, string> buildTestPodLabels,
+        Action<CiliumNetworkPolicyDocument> validateOwnPolicy,
+        CancellationToken cancellationToken)
+    {
+        if (!_canonicalCeiling.Enabled)
+            return;
+
+        try
+        {
+            await CanonicalPlatformEgressCeilingEvaluator.VerifyPinnedApprovalAsync(
+                _canonicalCeiling, platformOptions, policySource, cancellationToken).ConfigureAwait(false);
+        }
+        catch (CanonicalPlatformEgressCeilingException exception)
+        {
+            throw new CiliumPolicyException(exception.Code, exception.Message);
+        }
+
+        var policies = await ReadApplicablePolicyInventoryAsync(@namespace, cancellationToken).ConfigureAwait(false);
+        var ownRecord = policies.FirstOrDefault(policy =>
+            string.Equals(policy.Kind, "CiliumNetworkPolicy", StringComparison.Ordinal) &&
+            string.Equals(policy.Namespace, @namespace, StringComparison.Ordinal) &&
+            string.Equals(policy.Name, expectedPolicyName, StringComparison.Ordinal));
+        if (ownRecord is null)
+            throw new CiliumPolicyException(
+                "policy_generation_unverified",
+                $"The exact BuildTest deny-all Cilium policy '{expectedPolicyName}' is missing from the inventory.");
+        CiliumNetworkPolicyDocument? ownDoc;
+        try
+        {
+            ownDoc = ownRecord.Content.Deserialize<CiliumNetworkPolicyDocument>(
+                KubernetesCiliumPolicyResourceStore.WireJsonOptions);
+        }
+        catch (JsonException)
+        {
+            throw new CiliumPolicyException(
+                "policy_generation_unverified",
+                $"The BuildTest deny-all Cilium policy '{expectedPolicyName}' in the inventory is malformed.");
+        }
+        if (ownDoc is null)
+            throw new CiliumPolicyException(
+                "policy_generation_unverified",
+                $"The BuildTest deny-all Cilium policy '{expectedPolicyName}' in the inventory is empty.");
+        validateOwnPolicy(ownDoc);
+
+        try
+        {
+            SystemOnlyPolicySetEvaluator.VerifyBuildTestApplicablePolicies(
+                policies,
+                @namespace,
+                expectedPolicyName,
+                buildTestPodLabels);
+        }
+        catch (PlatformPolicyProofException exception)
+        {
+            throw new CiliumPolicyException(
+                exception.Code == "policy_inventory_unavailable"
+                    ? "policy_inventory_unavailable"
+                    : "unexpected_overlapping_egress_policy",
+                exception.Message);
+        }
+
+        try
+        {
+            await CanonicalPlatformEgressCeilingEvaluator.VerifyPinnedApprovalAsync(
+                _canonicalCeiling, platformOptions, policySource, cancellationToken).ConfigureAwait(false);
+        }
+        catch (CanonicalPlatformEgressCeilingException exception)
+        {
+            throw new CiliumPolicyException(exception.Code, exception.Message);
+        }
+    }
+
+    private async Task<ImmutableArray<KubernetesPlatformPolicyRecord>> ReadApplicablePolicyInventoryAsync(
+        string @namespace,
+        CancellationToken cancellationToken)
+    {
+        if (inventorySource is null)
+            throw new CiliumPolicyException(
+                "policy_inventory_unavailable",
+                "The complete Kubernetes policy inventory reader is not configured.");
+        try
+        {
+            return await inventorySource.ListAllPoliciesAsync(@namespace, cancellationToken).ConfigureAwait(false);
+        }
+        catch (PlatformPolicyProofException exception)
+        {
+            throw new CiliumPolicyException("policy_inventory_unavailable", exception.Message);
+        }
+        catch (HttpRequestException exception)
+        {
+            throw new CiliumPolicyException(
+                "policy_inventory_unavailable",
+                $"Kubernetes policy inventory access failed: {exception.Message}");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new CiliumPolicyException(
+                "policy_inventory_unavailable",
+                "Kubernetes policy inventory read timed out.");
+        }
     }
 
     private async Task<ProjectAuthorizationContextResponse> GetAuthorizedProjectContextAsync(

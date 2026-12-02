@@ -273,7 +273,6 @@ public sealed class EnvironmentSandboxManager(
         ArgumentNullException.ThrowIfNull(request);
         request = request.Validate();
         sandboxOptions.Validate();
-        egressManager.EnsureWorkloadStartAllowed();
         var context = firstStartContext ?? await AuthorizeAsync(
                 caller,
                 projectId,
@@ -496,7 +495,15 @@ public sealed class EnvironmentSandboxManager(
                 cancellationToken,
                 runBoundRead: context.RequiresRunBoundReadSelection,
                 firstStartOwner: context.FirstStartOwner,
-                isChild: context.IsChildFirstStart).ConfigureAwait(false);
+                isChild: context.IsChildFirstStart,
+                sandboxPodLabels: AgentSandboxProvider.BuildSandboxPodLabels(
+                    context.Fence.Owner,
+                    context.Fence.LifecycleGeneration,
+                    lease.ResourceGeneration,
+                    lease.ProviderFencingGeneration,
+                    lease.OperationId,
+                    selector.MatchLabels,
+                    includeAgentHostLabels: sandboxOptions.AgentHost is not null)).ConfigureAwait(false);
             var latestWorkspace = await ReadWorkspaceAsync(
                 context.Fence, context.Selection.RunSelection, request, cancellationToken).ConfigureAwait(false);
             if (!SameWorkspace(workspace, latestWorkspace) ||
@@ -513,6 +520,26 @@ public sealed class EnvironmentSandboxManager(
             await CheckP1BindingAsync(cancellationToken).ConfigureAwait(false);
             await VerifyWorkspaceClusterIdentityAsync(latestWorkspace, cancellationToken).ConfigureAwait(false);
             await CheckP1BindingAsync(cancellationToken).ConfigureAwait(false);
+            if (egressManager.IsCanonicalModeEnabled)
+            {
+                await egressManager.VerifyNetworkForSandboxAsync(
+                    caller,
+                    context.Fence,
+                    context.Selection,
+                    request.NetworkPolicyGeneration,
+                    cancellationToken,
+                    runBoundRead: context.RequiresRunBoundReadSelection,
+                    firstStartOwner: context.FirstStartOwner,
+                    isChild: context.IsChildFirstStart,
+                    sandboxPodLabels: AgentSandboxProvider.BuildSandboxPodLabels(
+                        context.Fence.Owner,
+                        context.Fence.LifecycleGeneration,
+                        lease.ResourceGeneration,
+                        lease.ProviderFencingGeneration,
+                        lease.OperationId,
+                        selector.MatchLabels,
+                        includeAgentHostLabels: sandboxOptions.AgentHost is not null)).ConfigureAwait(false);
+            }
             await (egressAuditStore ?? throw new InvalidOperationException(
                 "The Environment egress audit store is not configured."))
                 .RegisterOwnerAsync(context.Fence.Owner, cancellationToken).ConfigureAwait(false);
@@ -1717,7 +1744,6 @@ public sealed class EnvironmentSandboxManager(
         SandboxLeaseSnapshot lease,
         CancellationToken cancellationToken)
     {
-        egressManager.EnsureWorkloadStartAllowed();
         lease = await RequireCurrentLeaseAsync(context.Fence, lease, cancellationToken).ConfigureAwait(false);
         var recovery = ReadProviderRecoveryIntent(lease);
         if (!JsonNode.DeepEquals(
@@ -1748,13 +1774,22 @@ public sealed class EnvironmentSandboxManager(
             recovery.Workspace).Validate();
         var currentContext = await EnsureUnchangedAsync(caller, context, cancellationToken).ConfigureAwait(false);
         await lifecycleStore.RequireActiveAsync(context.Fence, cancellationToken).ConfigureAwait(false);
+        var resumePodLabels = AgentSandboxProvider.BuildSandboxPodLabels(
+            context.Fence.Owner,
+            context.Fence.LifecycleGeneration,
+            lease.ResourceGeneration,
+            lease.ProviderFencingGeneration,
+            lease.OperationId,
+            recovery.EgressSelectorLabels,
+            includeAgentHostLabels: sandboxOptions.AgentHost is not null);
         _ = await egressManager.VerifyNetworkForSandboxAsync(
             caller,
             context.Fence,
             currentContext.Selection,
             recovery.Request.NetworkPolicyGeneration,
             cancellationToken,
-            runBoundRead: currentContext.RequiresRunBoundReadSelection).ConfigureAwait(false);
+            runBoundRead: currentContext.RequiresRunBoundReadSelection,
+            sandboxPodLabels: resumePodLabels).ConfigureAwait(false);
         await EnsureSandboxWorkspaceAttachedAsync(
             context,
             recovery,
@@ -1768,7 +1803,8 @@ public sealed class EnvironmentSandboxManager(
             currentContext.Selection,
             recovery.Request.NetworkPolicyGeneration,
             cancellationToken,
-            runBoundRead: currentContext.RequiresRunBoundReadSelection).ConfigureAwait(false);
+            runBoundRead: currentContext.RequiresRunBoundReadSelection,
+            sandboxPodLabels: resumePodLabels).ConfigureAwait(false);
         lease = await RequireCurrentLeaseAsync(context.Fence, lease, cancellationToken).ConfigureAwait(false);
 
         SandboxProvisionedResource provisioned;

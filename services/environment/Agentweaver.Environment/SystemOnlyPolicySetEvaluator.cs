@@ -122,7 +122,7 @@ public static class SystemOnlyPolicySetEvaluator
                         egressRules.Length == 0)
                         hasKubernetesWitness = true;
                     foreach (var rule in egressRules)
-                        AddKubernetesRule(rule, inventory, source, allows);
+                        AddKubernetesRule(rule, inventory.Namespace, source, allows);
                     break;
                 }
                 case "CiliumNetworkPolicy":
@@ -197,7 +197,7 @@ public static class SystemOnlyPolicySetEvaluator
 
     private static void AddKubernetesRule(
         JsonElement rule,
-        KubernetesPlatformPolicyInventory inventory,
+        string @namespace,
         SourceSelector source,
         List<AllowedTraffic> allows)
     {
@@ -212,7 +212,7 @@ public static class SystemOnlyPolicySetEvaluator
             EnsureOnly(peer, "Kubernetes peer", "namespaceSelector", "podSelector", "ipBlock");
             if (peer.TryGetProperty("ipBlock", out _))
                 throw Exceeds("A Kubernetes IP block is outside the System-only packet ceiling.");
-            var targetNamespace = inventory.Namespace;
+            var targetNamespace = @namespace;
             if (peer.TryGetProperty("namespaceSelector", out var namespaceSelector))
             {
                 targetNamespace = ReadExactNamespace(RequiredObject(namespaceSelector, "matchLabels"));
@@ -559,6 +559,280 @@ public static class SystemOnlyPolicySetEvaluator
     private static bool SourceCovers(SourceSelector denied, SourceSelector allow) =>
         denied.Coverage == SourceSelectorCoverage.FullPopulation ||
         (denied.Coverage == SourceSelectorCoverage.Subset && denied.CanonicalKey == allow.CanonicalKey);
+
+    internal static void VerifySandboxApplicablePolicies(
+        ImmutableArray<KubernetesPlatformPolicyRecord> policies,
+        string @namespace,
+        string expectedWorkloadPolicyName,
+        IReadOnlyDictionary<string, string> sandboxPodLabels,
+        SystemOnlyPolicyCeiling ceiling)
+    {
+        ArgumentNullException.ThrowIfNull(sandboxPodLabels);
+        ArgumentNullException.ThrowIfNull(ceiling);
+        var hasDefaultDeny = false;
+        var sawExpectedWorkloadPolicy = false;
+        var dummySource = new SourceSelector(SourceSelectorCoverage.FullPopulation, "FULL");
+
+        foreach (var policy in policies)
+        {
+            switch (policy.Kind)
+            {
+                case "NetworkPolicy":
+                {
+                    if (policy.Namespace != @namespace)
+                        continue;
+                    EnsureRoot(policy.Content, "NetworkPolicy");
+                    var spec = RequiredObject(policy.Content, "spec");
+                    var selector = RequiredObject(spec, "podSelector");
+                    if (!MatchesPodLabels(selector, @namespace, sandboxPodLabels, isKubernetesNetworkPolicy: true))
+                        continue;
+                    var types = policyTypes(spec);
+                    if (!types.Contains("Egress", StringComparer.Ordinal))
+                        continue;
+                    var egressRules = RequiredArrayOrEmpty(spec, "egress");
+                    if (egressRules.Length == 0)
+                    {
+                        if (IsEmptyPodSelector(selector))
+                            hasDefaultDeny = true;
+                        continue;
+                    }
+                    if (!string.Equals(policy.Name, "allow-dns-egress", StringComparison.Ordinal))
+                        throw Exceeds($"Applicable NetworkPolicy '{policy.Name}' grants unexpected overlapping egress.");
+                    var allows = new List<AllowedTraffic>();
+                    foreach (var rule in egressRules)
+                        AddKubernetesRule(rule, @namespace, dummySource, allows);
+                    foreach (var allow in allows)
+                    {
+                        if (allow.Kind != TrafficKind.Endpoint ||
+                            allow.Endpoint is not { Namespace: "kube-system", LabelKey: "k8s-app", LabelValue: "kube-dns", Port: 53 } ||
+                            allow.Protocol is not ("TCP" or "UDP"))
+                            throw Exceeds($"Applicable NetworkPolicy '{policy.Name}' grants unexpected overlapping egress.");
+                    }
+                    break;
+                }
+                case "CiliumNetworkPolicy":
+                case "CiliumClusterwideNetworkPolicy":
+                {
+                    if (policy.Kind == "CiliumNetworkPolicy" && policy.Namespace != @namespace)
+                        throw Unsupported("A CiliumNetworkPolicy does not match the target namespace.");
+                    if (policy.Kind == "CiliumClusterwideNetworkPolicy" && !string.IsNullOrEmpty(policy.Namespace))
+                        throw Unsupported("A CiliumClusterwideNetworkPolicy must not have a namespace.");
+                    EnsureRoot(policy.Content, policy.Kind);
+                    foreach (var candidate in ReadCiliumSpecs(policy.Content))
+                    {
+                        var selector = CiliumSourceSelector(candidate);
+                        if (!MatchesPodLabels(selector, @namespace, sandboxPodLabels, isKubernetesNetworkPolicy: false))
+                            continue;
+                        var egressRules = RequiredArrayOrEmpty(candidate, "egress");
+                        var defaultEgressDeny = ReadCiliumDefaultEgressDeny(candidate);
+                        if (policy.Kind == "CiliumNetworkPolicy" &&
+                            string.Equals(policy.Name, expectedWorkloadPolicyName, StringComparison.Ordinal))
+                        {
+                            sawExpectedWorkloadPolicy = true;
+                            if (defaultEgressDeny)
+                                hasDefaultDeny = true;
+                            continue;
+                        }
+                        if (policy.Kind == "CiliumNetworkPolicy" &&
+                            string.Equals(policy.Name, CiliumPlatformEgressProvider.PolicyName, StringComparison.Ordinal))
+                        {
+                            var allows = new List<AllowedTraffic>();
+                            var denies = new List<AllowedTraffic>();
+                            foreach (var rule in egressRules)
+                                AddCiliumRule(rule, dummySource, allows);
+                            foreach (var rule in RequiredArrayOrEmpty(candidate, "egressDeny"))
+                                AddCiliumRule(rule, dummySource, denies, isDeny: true);
+                            foreach (var denied in denies)
+                                RemoveSameTraffic(allows, denied);
+                            foreach (var allow in allows)
+                            {
+                                if (!IsWithinCeiling(allow, ceiling))
+                                    throw Exceeds($"Shared platform policy '{policy.Name}' grants {allow.Describe()} outside the System-only ceiling.");
+                            }
+                            continue;
+                        }
+                        if (egressRules.Length > 0)
+                            throw Exceeds($"Applicable {policy.Kind} '{policy.Name}' grants unexpected overlapping egress.");
+                    }
+                    break;
+                }
+                default:
+                    throw Unsupported("A policy has an unknown kind.");
+            }
+        }
+
+        if (!sawExpectedWorkloadPolicy || !hasDefaultDeny)
+            throw Exceeds("The applicable policy inventory does not establish default-deny egress for the Sandbox workload.");
+    }
+
+    internal static void VerifyBuildTestApplicablePolicies(
+        ImmutableArray<KubernetesPlatformPolicyRecord> policies,
+        string @namespace,
+        string expectedBuildTestPolicyName,
+        IReadOnlyDictionary<string, string> buildTestPodLabels)
+    {
+        ArgumentNullException.ThrowIfNull(buildTestPodLabels);
+        var hasDefaultDeny = false;
+        var sawExpectedBuildTestPolicy = false;
+
+        foreach (var policy in policies)
+        {
+            switch (policy.Kind)
+            {
+                case "NetworkPolicy":
+                {
+                    if (policy.Namespace != @namespace)
+                        continue;
+                    EnsureRoot(policy.Content, "NetworkPolicy");
+                    var spec = RequiredObject(policy.Content, "spec");
+                    var selector = RequiredObject(spec, "podSelector");
+                    if (!MatchesPodLabels(selector, @namespace, buildTestPodLabels, isKubernetesNetworkPolicy: true))
+                        continue;
+                    var types = policyTypes(spec);
+                    if (!types.Contains("Egress", StringComparer.Ordinal))
+                        continue;
+                    var egressRules = RequiredArrayOrEmpty(spec, "egress");
+                    if (egressRules.Length > 0)
+                        throw Exceeds($"Applicable NetworkPolicy '{policy.Name}' grants egress to a deny-only BuildTest workload.");
+                    if (IsEmptyPodSelector(selector))
+                        hasDefaultDeny = true;
+                    break;
+                }
+                case "CiliumNetworkPolicy":
+                case "CiliumClusterwideNetworkPolicy":
+                {
+                    if (policy.Kind == "CiliumNetworkPolicy" && policy.Namespace != @namespace)
+                        throw Unsupported("A CiliumNetworkPolicy does not match the target namespace.");
+                    if (policy.Kind == "CiliumClusterwideNetworkPolicy" && !string.IsNullOrEmpty(policy.Namespace))
+                        throw Unsupported("A CiliumClusterwideNetworkPolicy must not have a namespace.");
+                    EnsureRoot(policy.Content, policy.Kind);
+                    foreach (var candidate in ReadCiliumSpecs(policy.Content))
+                    {
+                        var selector = CiliumSourceSelector(candidate);
+                        if (!MatchesPodLabels(selector, @namespace, buildTestPodLabels, isKubernetesNetworkPolicy: false))
+                            continue;
+                        var egressRules = RequiredArrayOrEmpty(candidate, "egress");
+                        if (egressRules.Length > 0)
+                            throw Exceeds($"Applicable {policy.Kind} '{policy.Name}' grants egress to a deny-only BuildTest workload.");
+                        if (policy.Kind == "CiliumNetworkPolicy" &&
+                            string.Equals(policy.Name, expectedBuildTestPolicyName, StringComparison.Ordinal) &&
+                            candidate.TryGetProperty("enableDefaultDeny", out var defaultDeny))
+                        {
+                            EnsureOnly(defaultDeny, "Cilium enableDefaultDeny", "egress", "ingress");
+                            if (defaultDeny.TryGetProperty("ingress", out var ingressDeny))
+                                _ = ReadBoolean(ingressDeny, "enableDefaultDeny.ingress");
+                            if (defaultDeny.TryGetProperty("egress", out var egressDeny) &&
+                                ReadBoolean(egressDeny, "enableDefaultDeny.egress"))
+                            {
+                                sawExpectedBuildTestPolicy = true;
+                                hasDefaultDeny = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+                default:
+                    throw Unsupported("A policy has an unknown kind.");
+            }
+        }
+
+        if (!sawExpectedBuildTestPolicy || !hasDefaultDeny)
+            throw Exceeds("The applicable policy inventory does not establish deny-only default-deny egress for the BuildTest workload.");
+    }
+
+    private static bool ReadCiliumDefaultEgressDeny(JsonElement candidate)
+    {
+        var defaults = CiliumDefaultEgressDeny(candidate);
+        if (candidate.TryGetProperty("enableDefaultDeny", out var defaultDeny))
+        {
+            EnsureOnly(defaultDeny, "Cilium enableDefaultDeny", "egress", "ingress");
+            if (defaultDeny.TryGetProperty("ingress", out var ingressDeny))
+                _ = ReadBoolean(ingressDeny, "enableDefaultDeny.ingress");
+            if (defaultDeny.TryGetProperty("egress", out var egressDeny))
+                defaults = ReadBoolean(egressDeny, "enableDefaultDeny.egress");
+        }
+        return defaults;
+    }
+
+    private static bool MatchesPodLabels(
+        JsonElement selector,
+        string @namespace,
+        IReadOnlyDictionary<string, string> podLabels,
+        bool isKubernetesNetworkPolicy)
+    {
+        EnsureOnly(selector, "pod selector", "matchLabels", "matchExpressions");
+        var matches = true;
+        if (selector.TryGetProperty("matchLabels", out var labels))
+        {
+            if (labels.ValueKind != JsonValueKind.Object)
+                throw Unsupported("A selector matchLabels value is malformed.");
+            foreach (var label in labels.EnumerateObject())
+            {
+                var value = RequiredStringLabel(label.Value, label.Name);
+                if (!isKubernetesNetworkPolicy &&
+                    label.Name is "k8s:io.kubernetes.pod.namespace" or "io.kubernetes.pod.namespace")
+                {
+                    if (!string.Equals(value, @namespace, StringComparison.Ordinal))
+                        matches = false;
+                }
+                else
+                {
+                    var key = !isKubernetesNetworkPolicy && label.Name.StartsWith("k8s:", StringComparison.Ordinal)
+                        ? label.Name[4..]
+                        : label.Name;
+                    if (!podLabels.TryGetValue(key, out var actual) ||
+                        !string.Equals(actual, value, StringComparison.Ordinal))
+                        matches = false;
+                }
+            }
+        }
+
+        if (selector.TryGetProperty("matchExpressions", out var expressions))
+        {
+            if (expressions.ValueKind != JsonValueKind.Array)
+                throw Unsupported("A selector matchExpressions value is malformed.");
+            foreach (var expression in expressions.EnumerateArray())
+            {
+                EnsureOnly(expression, "selector expression", "key", "operator", "values");
+                var key = RequiredString(expression, "key");
+                var operation = RequiredString(expression, "operator");
+                var values = expression.TryGetProperty("values", out var list)
+                    ? ReadStringArray(list)
+                    : ImmutableArray<string>.Empty;
+                if (operation is not ("In" or "NotIn" or "Exists" or "DoesNotExist"))
+                    throw Unsupported($"The selector operator '{operation}' is unsupported.");
+
+                bool hasKey;
+                string? actual;
+                if (!isKubernetesNetworkPolicy &&
+                    key is "k8s:io.kubernetes.pod.namespace" or "io.kubernetes.pod.namespace")
+                {
+                    hasKey = true;
+                    actual = @namespace;
+                }
+                else
+                {
+                    var lookupKey = !isKubernetesNetworkPolicy && key.StartsWith("k8s:", StringComparison.Ordinal)
+                        ? key[4..]
+                        : key;
+                    hasKey = podLabels.TryGetValue(lookupKey, out actual);
+                }
+
+                var exprMatch = operation switch
+                {
+                    "In" => hasKey && values.Contains(actual!, StringComparer.Ordinal),
+                    "NotIn" => !hasKey || !values.Contains(actual!, StringComparer.Ordinal),
+                    "Exists" => hasKey,
+                    "DoesNotExist" => !hasKey,
+                    _ => false,
+                };
+                if (!exprMatch)
+                    matches = false;
+            }
+        }
+
+        return matches;
+    }
 
     private static bool CiliumDefaultEgressDeny(JsonElement spec) =>
         spec.TryGetProperty("egress", out var egress) &&
