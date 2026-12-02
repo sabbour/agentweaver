@@ -170,13 +170,22 @@ that binds the head observation to `Environment:PlatformEgress:Pin` (`PolicyId`,
 deploy-host merging, rejects any `Environment:NetworkPolicy:Cilium:DeployTimeModelHosts`
 entry outside the approved destinations, and validates that each run's
 `ModelEndpoint` rules match an exact TCP/443 host in both the approved policy
-and the deployment configuration. Because scoped private-range protection and
-guarded activation are not yet verified in this slice, canonical non-System
-(`ModelEndpoint`) grant writes are refused fail-closed before reservation
-(`canonical_non_system_grant_unverified`). System-only checks run before
-reservation, at the provider write boundary, and before authoritative completion
-(`Completed` or `Reconciled`) or verification receipts; head drift after
-provider I/O records `ReconciliationRequired` without accepting a stale grant.
+and the deployment configuration. In the authenticated first-start path
+(`ApplyCoordinatorFirstStartAndVerifyAsync` and
+`ApplyChildFirstStartAndVerifyAsync`), Environment also verifies the workload's
+`RuntimeOwnerContext` model route, `RuntimeModelBindingPin`,
+`ModelProviderBindingRevision`, and `PlatformEgressHostValidator` host/port
+rules before reservation: `HostedCopilot` routes project no model destination,
+and `Byok` routes require an exact TCP/443 host that is in the pinned policy,
+the deployment ceiling, and the admitted run intent. Because scoped
+private-range protection and guarded activation are not yet verified in this
+slice, canonical non-System (`ModelEndpoint`) grant writes are refused
+fail-closed before reservation (`canonical_non_system_grant_unverified`), and
+apply/readback retains the original compiled run intent. System-only checks run
+before reservation, at the provider write boundary, and before authoritative
+completion (`Completed` or `Reconciled`) or verification receipts; head drift
+after provider I/O records `ReconciliationRequired` without accepting a stale
+grant.
 Authorized revocations (`RevokeAsync` and `ReconcileAsync` for `Revoke`) do not
 depend on the policy head; unresolved `Apply` reservations fail pre-mutation in
 canonical mode when the head is unavailable or drifted. Workload starts, Sandbox

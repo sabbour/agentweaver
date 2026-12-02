@@ -800,6 +800,288 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         }
     }
 
+    [Fact]
+    public async Task CanonicalByokFirstStartWithHttpDeserializedOwnerAndRateCardAdmissionReachesClosedGuardWithoutWrites()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var selectionBase = EnvironmentEgressManagerTests.Selection();
+        var storageSelectionOptions = new AzureFilesCsiOptions(
+            1, "storage-options-1", "agentweaver", "azure-files", 1, 60, 100);
+        var sandboxOptions = new AgentSandboxOptions(
+            AgentSandboxOptions.CurrentOptionsSchemaVersion,
+            "sandbox-options-1",
+            "agentweaver",
+            AzureFilesCsiProviderMetadata.ProviderId,
+            "ghcr.io/agentweaver/agenthost@sha256:" + new string('a', 64),
+            "linux/amd64",
+            1,
+            "kata-vm",
+            "kata-qemu",
+            "500m",
+            "512Mi",
+            1,
+            1,
+            new(30, 90, 30, 30, 30, 180));
+        var modelRule = new NetworkEgressRule(
+            NetworkEgressPurpose.ModelEndpoint,
+            NetworkEgressDestinationKind.Fqdn,
+            "host-a.openai.azure.com",
+            443,
+            EgressProtocol.Tcp);
+        var dnsTcp = new NetworkEgressRule(
+            NetworkEgressPurpose.DnsResolver, NetworkEgressDestinationKind.KubernetesService,
+            "kube-system/kube-dns", 53, EgressProtocol.Tcp);
+        var dnsUdp = new NetworkEgressRule(
+            NetworkEgressPurpose.DnsResolver, NetworkEgressDestinationKind.KubernetesService,
+            "kube-system/kube-dns", 53, EgressProtocol.Udp);
+        ImmutableArray<NetworkEgressRule> rules = [modelRule, dnsTcp, dnsUdp];
+        var selection = selectionBase with
+        {
+            ProjectId = "project-" + id,
+            RunId = "run-" + id,
+            EgressBaseline = rules,
+            ProjectEgressNarrowing = null,
+            RequiredEgress = rules,
+            EgressAllowlist = rules,
+            Providers = selectionBase.Providers
+                .Add(Exclusive(AgentSandboxProviderMetadata.CreateRegistration(sandboxOptions)))
+                .Add(Exclusive(AzureFilesCsiProviderMetadata.CreateRegistration(storageSelectionOptions)))
+        };
+
+        var card = new CostRateCard(
+            "rc-1",
+            "v1",
+            SdkMeterSources.ByokTokens,
+            "USD",
+            1_000_000_000m,
+            ImmutableDictionary<string, decimal>.Empty.Add("gpt-5", 1.5m));
+        var provenance = new ManualRuntimeRateCardReadProvenance(
+            "https://pricing.example.com/rates",
+            new DateOnly(2026, 12, 1));
+        var rateCardResponse = new RuntimeRateCardReadResponse(
+            RuntimeRateCardReadContract.CurrentSchemaVersion, card, provenance);
+        var rateCardPin = RuntimeRateCardReadContract.CreatePin(rateCardResponse);
+        var credentialRef = new SecretRef("kv-secret", "ver-1");
+        var credentialIdentity = new ModelCredentialIdentity(
+            Guid.Parse("11111111-1111-1111-1111-111111111111"),
+            ModelProviderBindingScope.Platform,
+            null,
+            "provider-a");
+        var providerBinding = new ModelProviderBindingRevision(
+            ModelProviderBindingRevision.CurrentContractVersion,
+            "provider-a",
+            ModelProviderBindingScope.Platform,
+            null,
+            "OpenAI Direct",
+            "openai",
+            "https://host-a.openai.azure.com",
+            "gpt-5",
+            "responses",
+            null,
+            ["high"],
+            128000,
+            1,
+            credentialRef.Version,
+            rateCardPin.RateCardId,
+            rateCardPin.RateCardVersion,
+            new string('c', 64))
+        {
+            CredentialIdentity = credentialIdentity,
+            CredentialReference = credentialRef,
+            RateCardPin = rateCardPin,
+        };
+        var modelPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(providerBinding, "high");
+        var costBinding = new CostBinding(
+            SdkMeterSources.ByokTokens,
+            "events.runtime-rate-card",
+            "1.0.0",
+            1,
+            providerBinding.ConfigurationHash,
+            rateCardPin.RateCardId,
+            providerBinding.ProviderRevision,
+            ImmutableHashSet.Create(StringComparer.Ordinal, "cost.usage.price"),
+            card)
+        {
+            RuntimeRateCardPin = rateCardPin,
+            RuntimeByokIdentity = RuntimeByokCostBindingIdentity.From(modelPin, providerBinding),
+        };
+        var rateCardAdmission = new RuntimeRateCardAdmission(modelPin, providerBinding, costBinding);
+
+        var owner = new RuntimeOwnerContext(
+            1,
+            "https://identity.example",
+            "actor-" + id,
+            "tenant-" + id,
+            selection.ProjectId,
+            selection.RunId,
+            "root-session-" + id,
+            RuntimeActionContract.CoordinatorRootStepId,
+            "provider-a",
+            "first-turn",
+            selection.ProjectRevision,
+            selection.ProjectConfigurationRevision,
+            selection.PlatformRuntimeRevision,
+            selection.ContextRevision,
+            new string('a', 64),
+            1,
+            0,
+            1,
+            1)
+        {
+            ModelSourceMode = ModelSourceMode.Byok,
+            ModelCredentialReference = credentialRef,
+            ModelCredentialIdentity = credentialIdentity,
+            ModelBindingPin = modelPin,
+            ProviderBindingRevision = providerBinding,
+            RuntimeRateCardAdmission = rateCardAdmission,
+        };
+
+        var artifact = Agentweaver.Policy.Acs.NativeAcsFiniteNetworkProfile.CreateArtifact(JsonSerializer.Serialize(new
+        {
+            agentweaver = new
+            {
+                platform_egress = new
+                {
+                    profile = Agentweaver.Policy.Acs.NativeAcsFiniteNetworkProfile.ProfileId,
+                    mode = "Allowlist",
+                    approved = new[] { new { host = "host-a.openai.azure.com", port = 443 } },
+                    system = new
+                    {
+                        catalog = "hosted-copilot-v1",
+                        destinations = new[]
+                        {
+                            new { host = "api.business.githubcopilot.com", port = 443 },
+                            new { host = "api.enterprise.githubcopilot.com", port = 443 },
+                            new { host = "api.github.com", port = 443 },
+                            new { host = "api.githubcopilot.com", port = 443 },
+                            new { host = "api.individual.githubcopilot.com", port = 443 },
+                        },
+                    },
+                },
+            },
+        }));
+        var policySource = new StaticCanonicalPolicySourceReader(new PlatformPolicySourceObservation(
+            "projects-config:platform:default:platform-default",
+            "3",
+            "platform-default",
+            3,
+            artifact.ContentSha256,
+            DateTimeOffset.UtcNow,
+            artifact,
+            "pending",
+            null));
+
+        var projects = new ProjectsClient(
+            Authorization(owner, true,
+                ProjectAuthorizationPermission.ReadRunSelection,
+                ProjectAuthorizationPermission.WriteProjects),
+            selection);
+        var store = database.CreateStore();
+        var networkOptions = EnvironmentEgressManagerTests.Options();
+        var network = new EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore();
+        var egress = new EnvironmentEgressManager(
+            projects,
+            new CiliumEgressPolicyAdapter(network, networkOptions),
+            networkOptions,
+            store,
+            new CiliumPlatformEgressOptions(
+                "agentweaver",
+                ExactHostVerifiedForKata: true,
+                AdditionalExcludedRanges: [],
+                DeployTimeModelHosts: [new PlatformEgressDestination("host-a.openai.azure.com", 443)]),
+            new CanonicalPlatformEgressCeilingOptions(
+                Enabled: true,
+                Pin: new CanonicalPlatformEgressPin("platform-default", 3, artifact.ContentSha256)),
+            policySource);
+
+        var ownerHandler = new TamperableOwnerContextHandler(owner);
+        using var ownerHttp = new HttpClient(ownerHandler);
+        var ownerContexts = new EnvironmentRuntimeOwnerContextClient(
+            ownerHttp,
+            new(new("https://orchestrator.test/"), new("https://broker.test/")));
+        var lifecycle = new EnvironmentLifecycleManager(
+            egress,
+            new EnvironmentLifecycleProducer(store),
+            runtimeOwnerContext: ownerContexts);
+        var storage = new RecordingStorageProvider(storageSelectionOptions);
+        var workspaceVolumes = new WorkspaceVolumeService(store, storage);
+        var sandbox = new RecordingSandboxProvider(sandboxOptions);
+        using var kubernetesHttp = new HttpClient(new NoKubernetesRequestsHandler())
+        {
+            BaseAddress = new Uri("https://kubernetes.test/")
+        };
+        var kubernetes = new KubernetesAgentSandboxClient(kubernetesHttp, KubernetesTestCaCertificate.Primary);
+        using var runtimeHealthHttp = new HttpClient(new RuntimeHealthHandler());
+        var sandboxLeases = new EnvironmentSandboxLeaseStore(database.DataSource, TimeProvider.System);
+        var sandboxes = new EnvironmentSandboxManager(
+            projects, store, sandboxLeases,
+            sandbox, sandboxOptions, kubernetes, networkOptions, egress,
+            timeProvider: TimeProvider.System,
+            egressAuditStore: new EnvironmentEgressAuditStore(database.DataSource));
+        var profiles = new EnvironmentRuntimeBootstrapProfileRegistry(
+            [], "runtime-profile", new("https://orchestrator.test/"));
+        var manager = new EnvironmentRuntimeRunStartManager(
+            lifecycle, store, egress, workspaceVolumes, sandboxes, ownerContexts, profiles,
+            storageSelectionOptions with { MaximumCapacityGiB = 1 }, new(runtimeHealthHttp), TimeProvider.System);
+
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        var actor = new RuntimeActorAuthorization(credential, owner.TenantId);
+        try
+        {
+            // Exact HTTP-deserialized BYOK owner passes SameOwnerContext and projection, reaching the closed guard.
+            var closed = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                manager.ProvisionAsync(new(1, owner, null, Guid.NewGuid()), actor, CancellationToken.None));
+            Assert.Equal("canonical_non_system_grant_unverified", closed.Code);
+            Assert.Empty(network.Resources);
+            Assert.Equal(0, network.CreateCount);
+            Assert.Equal(0, storage.ProvisionCalls);
+            Assert.Equal(0, sandbox.ProvisionCalls);
+
+            // Tampered HTTP-returned owner (e.g. altered ProviderBindingRevision.BaseUrl) is rejected by SameOwnerContext.
+            ownerHandler.ReturnedOwner = owner with
+            {
+                ProviderBindingRevision = providerBinding with { BaseUrl = "https://tampered.openai.azure.com" },
+            };
+            var tampered = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                manager.ProvisionAsync(new(1, owner, null, Guid.NewGuid()), actor, CancellationToken.None));
+            Assert.Equal("runtime_start_owner_context_stale", tampered.Code);
+            Assert.Empty(network.Resources);
+            Assert.Equal(0, network.CreateCount);
+            Assert.Equal(0, storage.ProvisionCalls);
+            Assert.Equal(0, sandbox.ProvisionCalls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    private sealed class StaticCanonicalPolicySourceReader(PlatformPolicySourceObservation observation)
+        : IPlatformPolicySourceReader
+    {
+        public Task<PlatformPolicySourceReadResult> ReadAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PlatformPolicySourceReadResult(observation, null));
+    }
+
+    private sealed class TamperableOwnerContextHandler(RuntimeOwnerContext initialOwner) : HttpMessageHandler
+    {
+        public RuntimeOwnerContext ReturnedOwner { get; set; } = initialOwner;
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = JsonContent.Create(ReturnedOwner, options: JsonOptions),
+            };
+            response.Headers.CacheControl = new() { NoStore = true, NoCache = true };
+            return Task.FromResult(response);
+        }
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly JsonSerializerOptions RecoveryJsonOptions = new(JsonSerializerDefaults.Web)
     {

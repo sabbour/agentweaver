@@ -1,6 +1,8 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using Agentweaver.Abstractions;
+using Agentweaver.AgentRuntime;
+using Agentweaver.Identity;
 
 namespace Agentweaver.Environment;
 
@@ -146,8 +148,23 @@ internal sealed class CanonicalPlatformEgressCeilingException(
 
 internal static class CanonicalPlatformEgressCeilingEvaluator
 {
+    public static Task EvaluateAsync(
+        CompiledEgressIntent intent,
+        CanonicalPlatformEgressCeilingOptions ceilingOptions,
+        CiliumPlatformEgressOptions? platformOptions,
+        IPlatformPolicySourceReader? policySource,
+        CancellationToken cancellationToken) =>
+        EvaluateAsync(
+            intent,
+            firstStartOwner: null,
+            ceilingOptions,
+            platformOptions,
+            policySource,
+            cancellationToken);
+
     public static async Task EvaluateAsync(
         CompiledEgressIntent intent,
+        RuntimeOwnerContext? firstStartOwner,
         CanonicalPlatformEgressCeilingOptions ceilingOptions,
         CiliumPlatformEgressOptions? platformOptions,
         IPlatformPolicySourceReader? policySource,
@@ -157,6 +174,10 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
         ArgumentNullException.ThrowIfNull(ceilingOptions);
         if (!ceilingOptions.Enabled)
             return;
+
+        PlatformEgressDestination? projectedDestination = null;
+        if (firstStartOwner is not null)
+            projectedDestination = ProjectWorkloadModelDestination(firstStartOwner);
 
         if (ceilingOptions.Pin is not { } pin || platformOptions is null || policySource is null)
             throw new CanonicalPlatformEgressCeilingException(
@@ -236,6 +257,25 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
         }
 
         var effectiveModelCeiling = deployHosts.ToHashSet();
+        if (projectedDestination is { } directDestination)
+        {
+            if (!approvedSet.Contains(directDestination) || !effectiveModelCeiling.Contains(directDestination))
+                throw new CanonicalPlatformEgressCeilingException(
+                    "model_destination_outside_ceiling",
+                    $"Workload model egress destination '{directDestination.Host}:{directDestination.Port}' is outside the approved policy and deployment ceiling.");
+
+            var expectedRule = new NetworkEgressRule(
+                NetworkEgressPurpose.ModelEndpoint,
+                NetworkEgressDestinationKind.Fqdn,
+                directDestination.Host,
+                directDestination.Port,
+                EgressProtocol.Tcp);
+            if (!intent.Rules.Contains(expectedRule))
+                throw new CanonicalPlatformEgressCeilingException(
+                    "workload_model_destination_not_admitted",
+                    $"Workload model egress destination '{directDestination.Host}:{directDestination.Port}' is not in the admitted run intent.");
+        }
+
         var hasNonSystemGrant = false;
         foreach (var rule in intent.Rules)
         {
@@ -286,5 +326,194 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
             throw new CanonicalPlatformEgressCeilingException(
                 "canonical_non_system_grant_unverified",
                 "Canonical non-System egress grant writes are refused until scoped private-range protection and guarded activation are verified.");
+    }
+
+    internal static PlatformEgressDestination? ProjectWorkloadModelDestination(RuntimeOwnerContext owner)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        try
+        {
+            RuntimeContractValidation.ValidateIdentifier(owner.ModelSelectionReference);
+        }
+        catch (RuntimeAuthorizationException)
+        {
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_route_invalid",
+                "The authenticated owner context has an invalid model selection reference.");
+        }
+
+        if (!ModelReasoningEfforts.IsSupported(owner.ReasoningEffort))
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_route_invalid",
+                "The authenticated owner context has an unsupported reasoning effort.");
+
+        if (owner.ModelSourceMode is null)
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_source_mode_missing",
+                "The authenticated owner context is missing a model source mode.");
+
+        if (!Enum.IsDefined(owner.ModelSourceMode.Value))
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_route_invalid",
+                "The authenticated owner context has an invalid model source mode.");
+
+        if (owner.ModelSourceMode.Value == ModelSourceMode.HostedCopilot)
+        {
+            if (owner.ProviderBindingRevision is not null ||
+                owner.ModelCredentialReference is not null ||
+                owner.ModelCredentialIdentity is not null ||
+                owner.RuntimeRateCardAdmission is not null)
+                throw new CanonicalPlatformEgressCeilingException(
+                    "workload_model_route_mismatch",
+                    "Hosted model routes must not carry direct BYOK provider or credential bindings.");
+
+            if (owner.ModelConnectionId is { } connectionId)
+            {
+                if (connectionId == Guid.Empty ||
+                    owner.ModelConnectionScope is not (ProjectAuthorityResourceType.Project or
+                        ProjectAuthorityResourceType.Platform))
+                    throw new CanonicalPlatformEgressCeilingException(
+                        "workload_model_route_invalid",
+                        "The authenticated owner context has an invalid hosted model connection.");
+            }
+            else if (owner.ModelConnectionScope is not null)
+            {
+                throw new CanonicalPlatformEgressCeilingException(
+                    "workload_model_route_invalid",
+                    "The authenticated owner context has a model connection scope without a connection identifier.");
+            }
+
+            if (owner.ModelBindingPin is { } hostedPin)
+            {
+                try
+                {
+                    RuntimeModelBindingsResolver.ValidatePin(hostedPin);
+                }
+                catch (RuntimeAuthorizationException)
+                {
+                    throw new CanonicalPlatformEgressCeilingException(
+                        "workload_model_pin_invalid",
+                        "The authenticated owner context has a malformed model binding pin.");
+                }
+
+                if (hostedPin.SourceMode != ModelSourceMode.HostedCopilot ||
+                    !string.Equals(hostedPin.ModelSelectionReference, owner.ModelSelectionReference, StringComparison.Ordinal) ||
+                    !string.Equals(hostedPin.ReasoningEffort, owner.ReasoningEffort, StringComparison.Ordinal))
+                    throw new CanonicalPlatformEgressCeilingException(
+                        "workload_model_pin_mismatch",
+                        "The authenticated owner context model binding pin does not match the hosted workload route.");
+            }
+
+            return null;
+        }
+
+        if (owner.ModelConnectionId is not null || owner.ModelConnectionScope is not null)
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_route_mismatch",
+                "Direct BYOK model routes must not carry a hosted model connection.");
+
+        if (owner.ProviderBindingRevision is not { } providerBinding)
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_binding_missing",
+                "Direct BYOK model routes require an owner-verified provider binding revision.");
+
+        try
+        {
+            RuntimeModelBindingsResolver.ValidateProviderBinding(providerBinding);
+        }
+        catch (RuntimeAuthorizationException)
+        {
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_binding_invalid",
+                "The authenticated owner context carries an invalid provider binding revision.");
+        }
+
+        if (!string.Equals(providerBinding.ProviderId, owner.ModelSelectionReference, StringComparison.Ordinal) ||
+            !providerBinding.ReasoningEfforts.Contains(owner.ReasoningEffort, StringComparer.Ordinal) ||
+            (providerBinding.Scope == ModelProviderBindingScope.Project &&
+                !string.Equals(providerBinding.ProjectId, owner.ProjectId, StringComparison.Ordinal)) ||
+            owner.ModelCredentialReference != providerBinding.CredentialReference ||
+            owner.ModelCredentialIdentity != providerBinding.CredentialIdentity)
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_binding_mismatch",
+                "The authenticated owner context provider binding does not match the workload route or project.");
+
+        if (owner.ModelBindingPin is not { } byokPin)
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_pin_missing",
+                "Direct BYOK model routes require an immutable model binding pin.");
+
+        try
+        {
+            RuntimeModelBindingsResolver.ValidatePin(byokPin);
+        }
+        catch (RuntimeAuthorizationException)
+        {
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_pin_invalid",
+                "The authenticated owner context has a malformed model binding pin.");
+        }
+
+        if (byokPin != RuntimeModelBindingsResolver.Pin(providerBinding, owner.ReasoningEffort))
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_pin_mismatch",
+                "The authenticated owner context model binding pin does not match the provider binding revision.");
+
+        if (owner.RuntimeRateCardAdmission is { } rateCardAdmission)
+        {
+            if (rateCardAdmission.CostBinding is not { } costBinding ||
+                !RuntimeModelBindingsResolver.ProviderBindingsEqual(
+                    rateCardAdmission.ProviderBindingRevision, providerBinding) ||
+                rateCardAdmission.ModelBindingPin != byokPin ||
+                costBinding.RuntimeByokIdentity !=
+                    RuntimeByokCostBindingIdentity.From(byokPin, providerBinding) ||
+                costBinding.MeterSource != SdkMeterSources.ByokTokens ||
+                providerBinding.RateCardPin is not { } providerRateCardPin ||
+                costBinding.RuntimeRateCardPin is not { } admittedRateCardPin ||
+                costBinding.RateCard is null ||
+                admittedRateCardPin.Provenance is null ||
+                !string.Equals(admittedRateCardPin.RateCardId, providerRateCardPin.RateCardId, StringComparison.Ordinal) ||
+                !string.Equals(admittedRateCardPin.RateCardVersion, providerRateCardPin.RateCardVersion, StringComparison.Ordinal) ||
+                !string.Equals(admittedRateCardPin.ContentHash, providerRateCardPin.ContentHash, StringComparison.Ordinal))
+                throw new CanonicalPlatformEgressCeilingException(
+                    "workload_model_binding_mismatch",
+                    "The authenticated owner context rate-card admission does not match the provider binding revision.");
+
+            bool matchesPin;
+            try
+            {
+                matchesPin = RuntimeRateCardReadContract.MatchesPin(
+                    new(RuntimeRateCardReadContract.CurrentSchemaVersion,
+                        costBinding.RateCard, admittedRateCardPin.Provenance),
+                    providerRateCardPin);
+            }
+            catch (ArgumentException)
+            {
+                matchesPin = false;
+            }
+
+            if (!matchesPin)
+                throw new CanonicalPlatformEgressCeilingException(
+                    "workload_model_binding_mismatch",
+                    "The authenticated owner context rate-card admission does not match the provider binding revision.");
+        }
+
+        if (!Uri.TryCreate(providerBinding.BaseUrl, UriKind.Absolute, out var baseUri) ||
+            !string.Equals(baseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            baseUri.Port != PlatformEgressHostValidator.HttpsPort ||
+            !string.IsNullOrEmpty(baseUri.UserInfo) ||
+            !string.IsNullOrEmpty(baseUri.Query) ||
+            !string.IsNullOrEmpty(baseUri.Fragment))
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_destination_invalid",
+                "The direct BYOK provider endpoint must use HTTPS on port 443.");
+
+        var host = baseUri.IdnHost.ToLowerInvariant();
+        if (PlatformEgressHostValidator.Validate(host, PlatformEgressHostValidator.HttpsPort) is not null)
+            throw new CanonicalPlatformEgressCeilingException(
+                "workload_model_destination_invalid",
+                "The direct BYOK provider endpoint host is not a valid egress destination.");
+
+        return new PlatformEgressDestination(host, PlatformEgressHostValidator.HttpsPort);
     }
 }
