@@ -638,25 +638,26 @@ exact Environment tenant/project/run and immutable admitted selection.
 
 The consumer uses current `WriteProjects` on the target project for
 Apply/Verify/Revoke/Reconcile. It does not use `ReadProjects` as mutation authority;
-`ReadProjects` remains metadata inspect/describe authority only. Apply and
-Verify/Reconcile also require the separate positive `ReadRunSelection` grant to retrieve
+`ReadProjects` remains metadata inspect/describe authority only. Apply,
+Verify, and Apply reconciliation also require the separate positive `ReadRunSelection` grant to retrieve
 the admitted run selection. That grant is not implied by `WriteProjects`; the
 Projects selection endpoint independently enforces its existing Orchestrator
 scope/role. If the caller has project write authority but lacks run-selection
-access, the operation fails explicitly before Kubernetes access. Revoke needs
-only `WriteProjects` and the Environment owner identity; it does not need to
-read or compile the run selection.
+access, the operation fails explicitly before Kubernetes access. Revoke and
+Revoke reconciliation need only `WriteProjects` and the Environment owner
+identity; they do not read or compile the run selection.
 
 `ProjectsConfig:BaseAddress` must be an absolute HTTPS URI without user info,
 query, or fragment. The authenticated Projects and Kubernetes clients disable
 automatic redirects and reject every 3xx response, so credentials are not
 forwarded to a redirect target.
 
-Every operation fetches fresh context before effects. Apply/Verify/Reconcile
-recheck it after selection retrieval and after Kubernetes readback, before
-pinning or recording reconciliation; Revoke rechecks after the tombstone
-readback. A changed membership, binding, or effective grant rejects the
-callback and cannot mark the Environment ready.
+Every operation fetches fresh context before effects. Apply, Verify, and Apply
+reconciliation recheck it after selection retrieval and after Kubernetes
+readback, before pinning or recording reconciliation; Revoke and Revoke
+reconciliation recheck it after the tombstone readback. A changed membership,
+binding, or effective grant rejects the callback and cannot mark the
+Environment ready.
 
 `EnvironmentOwnerIdentity` carries the tenant, project, run, and environment
 IDs needed to bind policy operations to the current Projects context and
@@ -675,10 +676,10 @@ effects reserve before provider work, then complete only against the current
 owner fence. A stale callback remains unresolved and blocks further effects
 until the active owner verifies the exact current provider object and records
 that observation through `/api/network-egress/reconcile`. Reconciliation
-requires current target-project write authority, the separately admitted run
-selection, an active owner fence, matching operation/resource identity, and
-exact generation/hash/revocation readback. It cannot revive an unknown,
-released, stale, or foreign owner.
+requires current target-project write authority, an active owner fence,
+matching operation/resource identity, and exact generation/hash/revocation
+readback; Apply reconciliation also requires the separately admitted run
+selection. It cannot revive an unknown, released, stale, or foreign owner.
 
 Verify also requires the owner's latest verified policy generation to match
 the requested generation, with no reserved or unresolved network effect. A
