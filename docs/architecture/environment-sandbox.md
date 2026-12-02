@@ -16,17 +16,17 @@ source contracts, not a live Kubernetes or AgentHost test. The
 [runtime deep dive](../deep-dive/environment-sandbox.md) connects the lifecycle,
 placement and recovery views.
 
-The sequence below describes the implemented first-start and cleanup path when
-canonical egress is not enabled. Canonical mode has an exact pinned-policy
-evaluator, but workload operations return `canonical_egress_activation_required`
-before Sandbox provisioning, recovery provisioning, or BuildTest pod creation.
-The AgentHost startup path stays closed in canonical mode.
+The sequence below describes the implemented first-start and cleanup path. In
+canonical mode, Environment reads the approved, exactly pinned Platform Policy
+and verifies the owner-scoped intent, exact Cilium policy generation, and
+applicable policy inventory before it provisions a workload. These checks use
+policy objects; they do not observe packets in the datapath before startup.
 
 <figure class="aw-diagram" tabindex="0">
   <a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'">
-    <img :src="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'" alt="In the implemented non-canonical first-start path, Orchestrator records the root start or committed child spawn before Environment provisions a retained workspace and Sandbox. Environment checks current authority and generation fences. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Child dispatch waits for exact readiness. Canonical mode stops before placement. Terminal cleanup processes children before the root and releases only the owned resource while retaining workspace data." />
+    <img :src="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'" alt="Orchestrator records the root start or committed child spawn before Environment provisions a retained workspace and Sandbox. Environment checks current authority and generation fences. Canonical first-start also verifies the approved pinned Platform Policy, owner-scoped intent, exact Cilium policy generation, and applicable policy inventory before placement; these policy-object checks do not observe pre-start packets. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Child dispatch waits for exact readiness. Terminal cleanup processes children before the root and releases only the owned resource while retaining workspace data." />
   </a>
-  <figcaption>Implemented non-canonical startup and terminal cleanup. Canonical policy mode stops before placement. A ready lease requires exact Workspace and network observations. Retirement releases Sandbox placement, not the Environment or its Workspace data.</figcaption>
+  <figcaption>Implemented startup and terminal cleanup. Canonical mode verifies the approved policy, owner-scoped intent, exact Cilium generation, and policy inventory before placement. A ready lease requires exact Workspace and network observations. Retirement releases Sandbox placement, not the Environment or its Workspace data.</figcaption>
 </figure>
 <p class="aw-diagram-links"><a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'">Open full-size PNG</a> · <a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.drawio'">Open editable draw.io source</a></p>
 
