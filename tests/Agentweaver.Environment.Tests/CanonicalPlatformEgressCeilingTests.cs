@@ -1545,6 +1545,109 @@ public sealed class CanonicalPlatformEgressCeilingTests
         Assert.Equal(0, authCilium.CreateCount);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VerifyNetworkForSandboxAsyncFirstStartVerifiesProjectedIntentAndRejectsOwnerOrCeilingDrift(bool isChild)
+    {
+        var artifact = CreateFiniteArtifact("Allowlist", ["host-a.openai.azure.com"]);
+        var systemOnlySelection = CreateRunSelection("run-readback", [DnsTcp(), DnsUdp()]);
+        var owner = CreateFirstStartOwner("run-readback", isChild ? "session-child" : "session-root", isChild) with
+        {
+            ModelSourceMode = ModelSourceMode.HostedCopilot,
+        };
+        var fence = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-readback", RuntimeRunStartKeys.EnvironmentId(owner)), 1);
+        var projects = new MultiRunProjectsClient(
+            new Dictionary<string, EffectiveNetworkPolicySelection> { ["run-readback"] = systemOnlySelection },
+            boundProjectId: ProjectId,
+            boundRunId: "run-readback");
+        var ciliumStore = new EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore();
+        var lifecycle = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(fence);
+        var source = new SequencePolicySourceReader([SuccessResult(artifact)]);
+        var manager = CreateManager(
+            projects, ciliumStore, lifecycle, source, artifact,
+            deployHosts: ["host-a.openai.azure.com"]);
+
+        var applyResult = await (isChild
+            ? manager.ApplyChildFirstStartAndVerifyAsync(
+                Caller(), owner, new ApplyEnvironmentEgressRequest(fence, 1, 0, "k-apply-readback"), CancellationToken.None)
+            : manager.ApplyCoordinatorFirstStartAndVerifyAsync(
+                Caller(), owner, new ApplyEnvironmentEgressRequest(fence, 1, 0, "k-apply-readback"), CancellationToken.None));
+        Assert.True(applyResult.ReadyForDispatch, applyResult.FailureMessage);
+        Assert.Throws<CiliumPolicyException>(() => manager.EnsureWorkloadStartAllowed());
+
+        var selection = await manager.GetAuthorizedRunEnvironmentSelectionAsync(
+            Caller(), fence.Owner, CancellationToken.None);
+
+        // 1. Exact first-start readback succeeds for matching owner and projected intent.
+        var observed = await manager.VerifyNetworkForSandboxAsync(
+            Caller(), fence, selection, 1, CancellationToken.None,
+            runBoundRead: true, firstStartOwner: owner, isChild: isChild);
+        Assert.True(observed.ObjectVerified);
+        Assert.Equal(1, observed.AppliedIntentGeneration);
+
+        // 2. Role/owner mismatch fails before Cilium readback.
+        var roleMismatchEx = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            manager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, selection, 1, CancellationToken.None,
+                runBoundRead: true, firstStartOwner: owner, isChild: !isChild));
+        Assert.Equal("runtime_start_owner_context_stale", roleMismatchEx.Code);
+
+        var staleOwnerEx = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            manager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, selection, 1, CancellationToken.None,
+                runBoundRead: true,
+                firstStartOwner: owner with { ContextRevision = "signed-selection-revision-2" },
+                isChild: isChild));
+        Assert.Equal("runtime_start_owner_context_stale", staleOwnerEx.Code);
+
+        // 3. Post-readback ceiling drift fails closed after Cilium VerifyAsync.
+        var driftingSource = new SequencePolicySourceReader([
+            SuccessResult(artifact, PolicyRevision),
+            SuccessResult(artifact, PolicyRevision + 1),
+        ]);
+        var driftingManager = CreateManager(
+            projects, ciliumStore, lifecycle, driftingSource, artifact,
+            deployHosts: ["host-a.openai.azure.com"]);
+        var driftEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            driftingManager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, selection, 1, CancellationToken.None,
+                runBoundRead: true, firstStartOwner: owner, isChild: isChild));
+        Assert.Equal("platform_policy_pin_mismatch", driftEx.Code);
+        Assert.Equal(2, driftingSource.ReadCount);
+
+        // 4. Non-System grants remain refused on readback while canonical_non_system_grant_unverified is active.
+        var modelSelection = CreateRunSelection(
+            "run-readback", [ModelRule("host-a.openai.azure.com"), DnsTcp(), DnsUdp()]);
+        var modelProjects = new MultiRunProjectsClient(
+            new Dictionary<string, EffectiveNetworkPolicySelection> { ["run-readback"] = modelSelection },
+            boundProjectId: ProjectId,
+            boundRunId: "run-readback");
+        var modelManager = CreateManager(
+            modelProjects, ciliumStore, lifecycle, new SequencePolicySourceReader([SuccessResult(artifact)]), artifact,
+            deployHosts: ["host-a.openai.azure.com"]);
+        var modelAuthSelection = await modelManager.GetAuthorizedRunEnvironmentSelectionAsync(
+            Caller(), fence.Owner, CancellationToken.None);
+        var modelEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            modelManager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, modelAuthSelection, 1, CancellationToken.None,
+                runBoundRead: true, firstStartOwner: owner, isChild: isChild));
+        Assert.Equal("canonical_non_system_grant_unverified", modelEx.Code);
+
+        // 5. Mismatched live Cilium policy fails readback verification.
+        var existingPolicy = Assert.Single(ciliumStore.Resources.Values);
+        ciliumStore.Update(existingPolicy with
+        {
+            Spec = existingPolicy.Spec with { EnableDefaultDeny = new CiliumDefaultDeny(Ingress: false, Egress: false) },
+        });
+        var unverifiedEx = await Assert.ThrowsAsync<CiliumPolicyException>(() =>
+            manager.VerifyNetworkForSandboxAsync(
+                Caller(), fence, selection, 1, CancellationToken.None,
+                runBoundRead: true, firstStartOwner: owner, isChild: isChild));
+        Assert.Equal("policy_generation_unverified", unverifiedEx.Code);
+    }
+
     private static RuntimeOwnerContext CreateFirstStartOwner(string runId, string sessionId, bool isChild) =>
         new(
             1,
