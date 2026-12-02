@@ -35,7 +35,12 @@ internal static class PlatformPolicySourceEndpoints
                 path,
                 PlatformPolicySourceTls.RoutePath,
                 StringComparison.Ordinal);
+            var isApprovedRoute = string.Equals(
+                path,
+                PlatformPolicySourceTls.ApprovedRoutePath,
+                StringComparison.Ordinal);
             var isPreparationRoute = !isHeadRoute &&
+                !isApprovedRoute &&
                 tls.IsPreparationReadEnabled &&
                 IsPreparationRoutePath(path);
             if (!policySourceArea)
@@ -45,7 +50,7 @@ internal static class PlatformPolicySourceEndpoints
             }
 
             context.Response.Headers.CacheControl = "no-store";
-            if (!isSourceListener || (!isHeadRoute && !isPreparationRoute))
+            if (!isSourceListener || (!isHeadRoute && !isApprovedRoute && !isPreparationRoute))
             {
                 await WriteErrorAsync(
                     context,
@@ -65,7 +70,7 @@ internal static class PlatformPolicySourceEndpoints
                 var certificate = context.Features.Get<ITlsConnectionFeature>()?.ClientCertificate;
                 if (!context.Request.IsHttps ||
                     protocol is not (SslProtocols.Tls12 or SslProtocols.Tls13) ||
-                    !await IsAuthorizedPeerAsync(tls, isPreparationRoute, certificate, deadline.Token)
+                    !await IsAuthorizedPeerAsync(tls, isPreparationRoute, isApprovedRoute, certificate, deadline.Token)
                         .ConfigureAwait(false))
                 {
                     await WriteErrorAsync(
@@ -101,6 +106,7 @@ internal static class PlatformPolicySourceEndpoints
                 if (!await IsAuthorizedPeerAsync(
                         tls,
                         isPreparationRoute,
+                        isApprovedRoute,
                         context.Features.Get<ITlsConnectionFeature>()?.ClientCertificate,
                         deadline.Token).ConfigureAwait(false))
                 {
@@ -146,11 +152,14 @@ internal static class PlatformPolicySourceEndpoints
     private static async Task<bool> IsAuthorizedPeerAsync(
         PlatformPolicySourceTlsIdentity tls,
         bool isPreparationRoute,
+        bool isApprovedRoute,
         System.Security.Cryptography.X509Certificates.X509Certificate2? certificate,
         CancellationToken cancellationToken)
     {
         if (isPreparationRoute)
             return await tls.IsPreparationWorkerPeerAsync(certificate, cancellationToken).ConfigureAwait(false);
+        if (isApprovedRoute)
+            return await tls.IsEnvironmentPeerAsync(certificate, cancellationToken).ConfigureAwait(false);
         return await tls.IsEnvironmentPeerAsync(certificate, cancellationToken).ConfigureAwait(false) ||
             await tls.IsHeadWorkerPeerAsync(certificate, cancellationToken).ConfigureAwait(false);
     }
@@ -159,6 +168,8 @@ internal static class PlatformPolicySourceEndpoints
     {
         endpoints.MapGet(PlatformPolicySourceTls.RoutePath, HandleGetAsync)
             .WithName("ReadPlatformPolicySource");
+        endpoints.MapGet(PlatformPolicySourceTls.ApprovedRoutePath, HandleGetApprovedAsync)
+            .WithName("ReadApprovedPlatformPolicySource");
         if (endpoints.ServiceProvider.GetService<PlatformPolicySourceTlsIdentity>()?.IsPreparationReadEnabled == true)
         {
             endpoints.MapGet(PlatformPolicySourceTls.PreparationRoutePattern, HandleGetPreparationAsync)
@@ -184,6 +195,27 @@ internal static class PlatformPolicySourceEndpoints
                 result.UpdatedAt,
                 result.Artifact,
                 new PlatformPolicyAdmission("pending", null));
+        });
+
+    private static Task HandleGetApprovedAsync(
+        HttpContext context,
+        NativeAcsPolicyStore policyStore) =>
+        ExecuteBoundedReadAsync(context, async cancellationToken =>
+        {
+            var result = await policyStore.ReadApprovedPlatformPolicySourceAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (result is null)
+                return null;
+            var policy = result.Policy;
+            return new PlatformPolicyApprovedSourceResponse(
+                policy.ScopeType,
+                policy.ScopeId,
+                policy.PolicyId,
+                policy.Revision,
+                policy.ContentSha256,
+                policy.UpdatedAt,
+                policy.Artifact,
+                new PlatformPolicyApprovedAdmission("approved", result.ReceiptId, result.SourceEpoch));
         });
 
     private static Task HandleGetPreparationAsync(
@@ -372,6 +404,21 @@ internal static class PlatformPolicySourceEndpoints
         PlatformPolicyAdmission Admission);
 
     private sealed record PlatformPolicyAdmission(string State, long? Checkpoint);
+
+    private sealed record PlatformPolicyApprovedSourceResponse(
+        NativeAcsPolicyScopeType ScopeType,
+        string ScopeId,
+        string PolicyId,
+        long Revision,
+        string ContentSha256,
+        DateTimeOffset UpdatedAt,
+        Agentweaver.Abstractions.NativeAcsArtifact Artifact,
+        PlatformPolicyApprovedAdmission Admission);
+
+    private sealed record PlatformPolicyApprovedAdmission(
+        string State,
+        string ReceiptId,
+        long Epoch);
 
     private sealed record PlatformPolicyPreparationResponse(
         Guid PreparationId,

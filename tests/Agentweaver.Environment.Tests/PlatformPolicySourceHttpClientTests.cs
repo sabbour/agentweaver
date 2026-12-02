@@ -63,6 +63,80 @@ public sealed class PlatformPolicySourceHttpClientTests
     }
 
     [Fact]
+    public async Task ReadsOnlyTheFixedApprovedSourceWithReceiptAndEpoch()
+    {
+        var artifact = CreateArtifact("Allowlist", ["approved.example.com"]);
+        var handler = new ResponseHandler(_ => JsonResponse(ApprovedObservationJson(artifact, receiptId: "receipt-77", epoch: 77)));
+        var client = Client(handler);
+
+        var read = await client.ReadApprovedAsync();
+
+        Assert.True(read.IsSuccess, read.FailureCode);
+        var observation = read.Observation!;
+        Assert.Equal($"projects-config:platform:default:{PolicyId}", observation.SourceId);
+        Assert.Equal("42", observation.SourceRevision);
+        Assert.Equal(42, observation.Revision);
+        Assert.Equal(artifact.ContentSha256, observation.ContentSha256);
+        Assert.Equal("approved", observation.AdmissionState);
+        Assert.Equal(77L, observation.AdmissionCheckpoint);
+        Assert.Equal("receipt-77", observation.ApprovalReceiptId);
+        Assert.NotNull(handler.Request);
+        Assert.Equal(HttpMethod.Get, handler.Request.Method);
+        Assert.Equal("/internal/policy-source/platform/approved/v1", handler.Request.RequestUri!.AbsolutePath);
+        Assert.Equal(string.Empty, handler.Request.RequestUri.Query);
+        Assert.Null(handler.Request.Authorization);
+        Assert.False(handler.Request.HasBody);
+    }
+
+    [Theory]
+    [InlineData("pending-envelope")]
+    [InlineData("empty-receipt")]
+    [InlineData("negative-epoch")]
+    [InlineData("extra-admission-member")]
+    [InlineData("missing-no-store")]
+    [InlineData("bad-hash")]
+    public async Task RejectsApprovedSourceWithInvalidAdmissionOrEnvelope(string caseName)
+    {
+        var artifact = CreateArtifact("PublicHttps", []);
+        var json = caseName switch
+        {
+            "pending-envelope" => ObservationJson(artifact, state: "pending", checkpoint: null),
+            "empty-receipt" => ApprovedObservationJson(artifact, receiptId: "", epoch: 1),
+            "negative-epoch" => ApprovedObservationJson(artifact, receiptId: "receipt-1", epoch: -1),
+            "extra-admission-member" => ApprovedObservationJson(artifact).Replace(
+                "\"epoch\":1",
+                "\"epoch\":1,\"extra\":true",
+                StringComparison.Ordinal),
+            "missing-no-store" => ApprovedObservationJson(artifact),
+            "bad-hash" => ApprovedObservationJson(artifact).Replace(
+                artifact.ContentSha256,
+                new string('0', 64),
+                StringComparison.Ordinal),
+            _ => throw new ArgumentOutOfRangeException(nameof(caseName)),
+        };
+        var client = Client(new ResponseHandler(_ => JsonResponse(json, noStore: caseName != "missing-no-store")));
+
+        var result = await client.ReadApprovedAsync();
+
+        Assert.False(result.IsSuccess);
+        Assert.Null(result.Observation);
+        Assert.Equal("policy_source_protocol_invalid", result.FailureCode);
+    }
+
+    [Fact]
+    public async Task PreservesNotApprovedErrorCodeFromApprovedRoute()
+    {
+        var client = Client(new ResponseHandler(_ =>
+            JsonResponse("{\"code\":\"native_acs_policy_not_approved\"}", HttpStatusCode.Conflict)));
+
+        var result = await client.ReadApprovedAsync();
+
+        Assert.False(result.IsSuccess);
+        Assert.Null(result.Observation);
+        Assert.Equal("native_acs_policy_not_approved", result.FailureCode);
+    }
+
+    [Fact]
     public async Task ReportsStableUnavailableCodeForConnectionFailures()
     {
         const string exceptionText = "private proxy connection detail";
@@ -270,6 +344,23 @@ public sealed class PlatformPolicySourceHttpClientTests
             updatedAt = DateTimeOffset.UtcNow,
             artifact,
             admission = new { state, checkpoint },
+        }, JsonOptions);
+
+    private static string ApprovedObservationJson(
+        NativeAcsArtifact artifact,
+        string state = "approved",
+        string receiptId = "receipt-1",
+        long epoch = 1) =>
+        JsonSerializer.Serialize(new
+        {
+            scopeType = "platform",
+            scopeId = "default",
+            policyId = PolicyId,
+            revision = 42L,
+            contentSha256 = artifact.ContentSha256,
+            updatedAt = DateTimeOffset.UtcNow,
+            artifact,
+            admission = new { state, receiptId, epoch },
         }, JsonOptions);
 
     private static HttpResponseMessage JsonResponse(

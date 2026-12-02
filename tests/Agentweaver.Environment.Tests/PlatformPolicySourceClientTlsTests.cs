@@ -310,6 +310,26 @@ public sealed class PlatformPolicySourceClientTlsTests
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
     }
 
+    private static string ApprovedObservationJson()
+    {
+        var artifact = new NativeAcsArtifact(
+            Encoding.UTF8.GetBytes("{}").ToImmutableArray(),
+            ImmutableArray<NativeAcsArtifactFile>.Empty,
+            "");
+        artifact = artifact with { ContentSha256 = NativeAcsArtifactHash.Compute(artifact) };
+        return JsonSerializer.Serialize(new
+        {
+            scopeType = "platform",
+            scopeId = "default",
+            policyId = "platform-policy-tls-test",
+            revision = 1L,
+            contentSha256 = artifact.ContentSha256,
+            updatedAt = DateTimeOffset.UtcNow,
+            artifact,
+            admission = new { state = "approved", receiptId = "receipt-1", epoch = 1L },
+        }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    }
+
     internal sealed class ControlledProjectsServer : IAsyncDisposable
     {
         private readonly WebApplication _app;
@@ -366,6 +386,12 @@ public sealed class PlatformPolicySourceClientTlsTests
                 Interlocked.Increment(ref state.RequestCount);
                 context.Response.Headers.CacheControl = "no-store";
                 return Results.Content(ObservationJson(), "application/json");
+            });
+            app.MapGet(PlatformPolicySourceClientTls.ApprovedRoutePath, (HttpContext context) =>
+            {
+                Interlocked.Increment(ref state.RequestCount);
+                context.Response.Headers.CacheControl = "no-store";
+                return Results.Content(ApprovedObservationJson(), "application/json");
             });
             await app.StartAsync();
             var address = Assert.Single(app.Services.GetRequiredService<IServer>()

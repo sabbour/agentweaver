@@ -548,10 +548,12 @@ prove deployed capacity.
 
 ### Private Environment Policy source read
 
-`GET /internal/policy-source/platform` and
+`GET /internal/policy-source/platform`,
+`GET /internal/policy-source/platform/approved/v1`, and
 `GET /internal/policy-source/platform/preparations/{preparationId}` share the
 existing Projects & Config HTTPS listener, normally port `8443`.
-`GET /internal/policy-source/platform` is mapped when
+`GET /internal/policy-source/platform` and
+`GET /internal/policy-source/platform/approved/v1` are mapped when
 `ProjectsConfig:PolicySource:Enabled` is `true`.
 `GET /internal/policy-source/platform/preparations/{preparationId}` is mapped
 only when `ProjectsConfig:PolicySource:Enabled` is `true` and
@@ -565,12 +567,22 @@ including protected errors. Failed TLS validation ends the handshake; a failed
 per-request check returns `403 policy_source_peer_denied`. Bearer tokens do not
 authenticate either route.
 
-- `GET /internal/policy-source/platform` requires the Environment certificate: a
-  current pinned leaf in `EnvironmentPins`, exact
-  `environment.agentweaver.svc.cluster.local` DNS SAN, client-authentication
+- `GET /internal/policy-source/platform` requires the Environment certificate
+  (or head-worker certificate): a
+  current pinned leaf in `EnvironmentPins` or `HeadWorkerPins`, exact
+  matching DNS SAN, client-authentication
   EKU, valid dates, the single pinned backend CA, and valid online revocation
   status. It returns the current Platform head, complete artifact, stored hash,
   revision, update time, and `admission: { state: "pending", checkpoint: null }`.
+- `GET /internal/policy-source/platform/approved/v1` requires the Environment
+  certificate in `EnvironmentPins` only (never head-worker or
+  preparation-worker certificates). In one read-only `RepeatableRead`
+  transaction, it reads the bounded Platform head and verifies a matching
+  `platform.policy.commit.v1` governance approval (`Approve` / `Approved`) for
+  the exact policy ID, revision, and SHA-256. It returns the artifact with
+  `admission: { state: "approved", receiptId, epoch }` from the verified
+  decision's `OwnerReceiptId` and `OwnerReceiptPosition`, or `409
+  native_acs_policy_not_approved` when unapproved.
 - `GET /internal/policy-source/platform/preparations/{preparationId}` requires
   the Policy worker certificate: a current pinned leaf in
   `PreparationWorkerPins`, exact

@@ -617,6 +617,210 @@ public sealed partial class ProjectsConfigPostgresTests
         Assert.Equal(stateBeforeReads, await CapturePolicyTableStateAsync());
     }
 
+    [Fact]
+    public async Task PrivateApprovedPlatformPolicySourceRequiresVerifiedApprovalAndPreservesPendingFeed()
+    {
+        await using var db = CreateDbContext();
+        var authorityStore = new ProjectsConfigPrivilegedAuthorityStore(CreateDbContextOptions(), TimeProvider.System);
+        var suffix = Guid.NewGuid().ToString("N");
+        var subject = "policy-source-approved-" + suffix;
+        var tenantId = "policy-source-approved-tenant-" + suffix;
+        var caller = await SeedCallerAsync(
+            db, authorityStore, subject, tenantId,
+            ["api.read", "projects.admin"], ProjectAuthorityResourceType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId, ProjectAuthorityRole.PlatformAdmin);
+
+        using var certificates = new PlatformPolicySourceTlsTests.PolicySourceCertificates();
+        await using var host = await StartRealPlatformPolicySourceHostAsync(certificates);
+        using var handler = new HttpClientHandler
+        {
+            ClientCertificateOptions = ClientCertificateOption.Manual,
+            ServerCertificateCustomValidationCallback = (_, peer, _, _) =>
+                peer is not null && peer.RawData.AsSpan().SequenceEqual(certificates.ServerCertificate.RawData),
+        };
+        handler.ClientCertificates.Add(certificates.EnvironmentClient);
+        using var client = new HttpClient(handler)
+        {
+            BaseAddress = new Uri(Assert.Single(host.Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!.Addresses)),
+        };
+
+        // 1. Missing head returns 404 native_acs_policy_not_found.
+        var emptyFixture = new ProjectsConfigPostgresFixture();
+        await emptyFixture.InitializeAsync();
+        try
+        {
+            using var emptyHost = await StartPlatformPolicySourceEndpointHostAsync(
+                emptyFixture.DataSource,
+                certificates.CreateIdentity(),
+                certificates.EnvironmentClient);
+            using var emptyClient = emptyHost.GetTestClient();
+            using var missingResponse = await emptyClient.GetAsync(PlatformPolicySourceTls.ApprovedRoutePath);
+            Assert.Equal(HttpStatusCode.NotFound, missingResponse.StatusCode);
+            Assert.True(missingResponse.Headers.CacheControl?.NoStore);
+            Assert.Equal("native_acs_policy_not_found", await ReadErrorCodeAsync(missingResponse));
+        }
+        finally
+        {
+            await emptyFixture.DisposeAsync();
+        }
+
+        // 2. Unapproved head fails closed on approved route while pending route stays intact.
+        var artifact = HistoryArtifact("approved policy source " + suffix);
+        var receipt = await WritePlatformPolicyAsync(
+            caller, artifact, "policy-source-approved-write-" + suffix, "policy-source-approved-corr-" + suffix);
+
+        using (var unapprovedResponse = await client.GetAsync(PlatformPolicySourceTls.ApprovedRoutePath))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, unapprovedResponse.StatusCode);
+            Assert.True(unapprovedResponse.Headers.CacheControl?.NoStore);
+            Assert.Equal("native_acs_policy_not_approved", await ReadErrorCodeAsync(unapprovedResponse));
+        }
+        using (var pendingResponse = await client.GetAsync(PlatformPolicySourceTls.RoutePath))
+        {
+            Assert.Equal(HttpStatusCode.OK, pendingResponse.StatusCode);
+            using var pendingDoc = JsonDocument.Parse(await pendingResponse.Content.ReadAsStringAsync());
+            Assert.Equal("pending", pendingDoc.RootElement.GetProperty("admission").GetProperty("state").GetString());
+            Assert.Equal(JsonValueKind.Null,
+                pendingDoc.RootElement.GetProperty("admission").GetProperty("checkpoint").ValueKind);
+        }
+
+        // 3. Governed Approve/Approved commit opens approved route with OwnerReceiptId and OwnerReceiptPosition.
+        var ownerReceiptId = Guid.NewGuid().ToString("N");
+        const long ownerEpoch = 77;
+        var decisionStore = new ProjectGovernanceDecisionStore(
+            new SimpleDbContextFactory(CreateDbContextOptions()), TimeProvider.System);
+        await using (var conn = await fixture.DataSource.OpenConnectionAsync())
+        await using (var tx = await conn.BeginTransactionAsync())
+        {
+            await decisionStore.AppendWithCurrentHeadInTransactionAsync(
+                conn,
+                tx,
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                "platform_policy",
+                receipt.PolicyId,
+                "approve-1-" + suffix,
+                new ProjectGovernanceDecisionInput(
+                    DecisionType: "platform.policy.commit.v1",
+                    Outcome: ProjectGovernanceOutcome.Approve,
+                    ApprovalState: ProjectGovernanceApprovalState.Approved,
+                    PolicyRevision: receipt.Revision,
+                    PolicyArtifactSha256: receipt.ContentSha256,
+                    SelectedRule: null,
+                    InterventionPoint: null,
+                    RequestId: null,
+                    ActionId: null,
+                    RunId: null,
+                    AgentId: null,
+                    RoleId: null,
+                    HumanEntraOid: null,
+                    TenantId: null,
+                    BrokerIssuer: caller.Issuer,
+                    BrokerSubject: caller.ActorId,
+                    EffectiveRoleRevisions: [],
+                    OwnerReceiptId: ownerReceiptId,
+                    OwnerReceiptPosition: ownerEpoch,
+                    CompilerGeneration: null,
+                    ApplicationGeneration: null,
+                    CorrelationId: "approved-source-" + suffix,
+                    DecidedAt: DateTimeOffset.UtcNow),
+                CancellationToken.None);
+            await tx.CommitAsync();
+        }
+
+        using (var approvedResponse = await client.GetAsync(PlatformPolicySourceTls.ApprovedRoutePath))
+        {
+            Assert.Equal(HttpStatusCode.OK, approvedResponse.StatusCode);
+            Assert.True(approvedResponse.Headers.CacheControl?.NoStore);
+            using var doc = JsonDocument.Parse(await approvedResponse.Content.ReadAsStringAsync());
+            var root = doc.RootElement;
+            Assert.Equal("platform", root.GetProperty("scopeType").GetString());
+            Assert.Equal(ProjectAuthorizationOwner.PlatformResourceId, root.GetProperty("scopeId").GetString());
+            Assert.Equal(receipt.PolicyId, root.GetProperty("policyId").GetString());
+            Assert.Equal(receipt.Revision, root.GetProperty("revision").GetInt64());
+            Assert.Equal(receipt.ContentSha256, root.GetProperty("contentSha256").GetString());
+            var admission = root.GetProperty("admission");
+            Assert.Equal("approved", admission.GetProperty("state").GetString());
+            Assert.Equal(ownerReceiptId, admission.GetProperty("receiptId").GetString());
+            Assert.Equal(ownerEpoch, admission.GetProperty("epoch").GetInt64());
+            Assert.NotEqual(receipt.Revision, admission.GetProperty("epoch").GetInt64());
+            AssertArtifactEquals(
+                artifact with { Files = [.. artifact.Files.OrderBy(f => f.RelativePath, StringComparer.Ordinal)] },
+                root.GetProperty("artifact"));
+        }
+
+        // Pending route wire format remains unchanged.
+        using (var pendingAfterApprove = await client.GetAsync(PlatformPolicySourceTls.RoutePath))
+        {
+            Assert.Equal(HttpStatusCode.OK, pendingAfterApprove.StatusCode);
+            using var pendingDoc = JsonDocument.Parse(await pendingAfterApprove.Content.ReadAsStringAsync());
+            Assert.Equal("pending", pendingDoc.RootElement.GetProperty("admission").GetProperty("state").GetString());
+            Assert.Equal(JsonValueKind.Null,
+                pendingDoc.RootElement.GetProperty("admission").GetProperty("checkpoint").ValueKind);
+        }
+
+        // 4. Governance decision missing OwnerReceiptId or OwnerReceiptPosition fails closed with no approved response.
+        var artifact2 = HistoryArtifact("approved policy source missing receipt " + suffix);
+        var receipt2 = await CreateNativeAcsStore().WriteAsync(
+            caller,
+            new NativeAcsPolicyWriteRequest(
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                receipt.PolicyId,
+                receipt.Revision,
+                artifact2,
+                "policy-source-missing-receipt-write-" + suffix,
+                "Write revision missing receipt",
+                "policy-source-missing-receipt-corr-" + suffix),
+            CancellationToken.None);
+        await using (var conn = await fixture.DataSource.OpenConnectionAsync())
+        await using (var tx = await conn.BeginTransactionAsync())
+        {
+            await decisionStore.AppendWithCurrentHeadInTransactionAsync(
+                conn,
+                tx,
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                "platform_policy",
+                receipt2.PolicyId,
+                "approve-2-" + suffix,
+                new ProjectGovernanceDecisionInput(
+                    DecisionType: "platform.policy.commit.v1",
+                    Outcome: ProjectGovernanceOutcome.Approve,
+                    ApprovalState: ProjectGovernanceApprovalState.Approved,
+                    PolicyRevision: receipt2.Revision,
+                    PolicyArtifactSha256: receipt2.ContentSha256,
+                    SelectedRule: null,
+                    InterventionPoint: null,
+                    RequestId: null,
+                    ActionId: null,
+                    RunId: null,
+                    AgentId: null,
+                    RoleId: null,
+                    HumanEntraOid: null,
+                    TenantId: null,
+                    BrokerIssuer: caller.Issuer,
+                    BrokerSubject: caller.ActorId,
+                    EffectiveRoleRevisions: [],
+                    OwnerReceiptId: null,
+                    OwnerReceiptPosition: null,
+                    CompilerGeneration: null,
+                    ApplicationGeneration: null,
+                    CorrelationId: "approved-source-missing-receipt-" + suffix,
+                    DecidedAt: DateTimeOffset.UtcNow),
+                CancellationToken.None);
+            await tx.CommitAsync();
+        }
+
+        using (var corruptResponse = await client.GetAsync(PlatformPolicySourceTls.ApprovedRoutePath))
+        {
+            Assert.Equal(HttpStatusCode.InternalServerError, corruptResponse.StatusCode);
+            Assert.True(corruptResponse.Headers.CacheControl?.NoStore);
+            Assert.Equal("native_acs_policy_corrupt", await ReadErrorCodeAsync(corruptResponse));
+        }
+    }
+
     private static async Task<string?> ReadErrorCodeAsync(HttpResponseMessage response)
     {
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());

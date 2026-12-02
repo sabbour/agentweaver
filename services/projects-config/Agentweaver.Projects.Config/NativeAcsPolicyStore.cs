@@ -787,6 +787,68 @@ internal sealed partial class NativeAcsPolicyStore(
         await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY", cancellationToken)
             .ConfigureAwait(false);
 
+        var result = await ReadBoundedPlatformPolicyHeadInTransactionAsync(db, cancellationToken)
+            .ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return result;
+    }
+
+    internal async Task<NativeAcsApprovedPolicyReadResult?> ReadApprovedPlatformPolicySourceAsync(
+        CancellationToken cancellationToken)
+    {
+        await using var db = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await db.Database
+            .BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken)
+            .ConfigureAwait(false);
+        await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY", cancellationToken)
+            .ConfigureAwait(false);
+
+        var headResult = await ReadBoundedPlatformPolicyHeadInTransactionAsync(db, cancellationToken)
+            .ConfigureAwait(false);
+        if (headResult is null)
+        {
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+
+        var connection = (NpgsqlConnection)db.Database.GetDbConnection();
+        var npgsqlTransaction = (NpgsqlTransaction)transaction.GetDbTransaction()!;
+        var approvedDecision = await FindVerifiedPlatformPolicyCommitApprovalInTransactionAsync(
+            connection,
+            npgsqlTransaction,
+            headResult.PolicyId,
+            headResult.Revision,
+            headResult.ContentSha256,
+            expectedSourceEpoch: null,
+            cancellationToken).ConfigureAwait(false);
+
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        if (approvedDecision is null)
+        {
+            throw ProjectConfigException.Conflict(
+                "native_acs_policy_not_approved",
+                "The current Platform Policy revision has no matching approved commit decision.");
+        }
+
+        if (string.IsNullOrWhiteSpace(approvedDecision.Decision.OwnerReceiptId) ||
+            approvedDecision.Decision.OwnerReceiptId.Length > 128 ||
+            approvedDecision.Decision.OwnerReceiptPosition is not { } sourceEpoch ||
+            sourceEpoch < 0)
+        {
+            throw Corrupt("The current Platform Policy approval decision is missing a valid receipt identity or epoch.");
+        }
+
+        return new NativeAcsApprovedPolicyReadResult(
+            headResult,
+            approvedDecision.Decision.OwnerReceiptId,
+            sourceEpoch);
+    }
+
+    private static async Task<NativeAcsPolicyReadResult?> ReadBoundedPlatformPolicyHeadInTransactionAsync(
+        ProjectsConfigDbContext db,
+        CancellationToken cancellationToken)
+    {
         var head = await db.NativeAcsPolicyHeads.AsNoTracking()
             .SingleOrDefaultAsync(item =>
                 item.ScopeType == NativeAcsPolicyScopeType.Platform &&
@@ -794,10 +856,7 @@ internal sealed partial class NativeAcsPolicyStore(
                 cancellationToken)
             .ConfigureAwait(false);
         if (head is null)
-        {
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return null;
-        }
 
         var revisionMetadata = await db.NativeAcsPolicyRevisions.AsNoTracking()
             .Where(item =>
@@ -880,7 +939,6 @@ internal sealed partial class NativeAcsPolicyStore(
             throw Corrupt("The current native ACS policy artifact failed its integrity check.");
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return new NativeAcsPolicyReadResult(
             head.ScopeType,
             head.ScopeId,
@@ -958,21 +1016,14 @@ internal sealed partial class NativeAcsPolicyStore(
         }
 
         var connection = (NpgsqlConnection)db.Database.GetDbConnection();
-        var npgsqlTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
-        var approvedDecision = await ProjectGovernanceDecisionStore.FindVerifiedStreamMatchInTransactionAsync(
+        var npgsqlTransaction = (NpgsqlTransaction)transaction.GetDbTransaction()!;
+        var approvedDecision = await FindVerifiedPlatformPolicyCommitApprovalInTransactionAsync(
             connection,
             npgsqlTransaction,
-            NativeAcsPolicyScopeType.Platform,
-            ProjectAuthorizationOwner.PlatformResourceId,
-            PlatformPolicyPreparationResourceType,
             headResult.PolicyId,
-            item =>
-                string.Equals(item.Decision.DecisionType, PlatformPolicyCommitDecisionType, StringComparison.Ordinal) &&
-                item.Decision.Outcome == ProjectGovernanceOutcome.Approve &&
-                item.Decision.ApprovalState == ProjectGovernanceApprovalState.Approved &&
-                item.Decision.PolicyRevision == headResult.Revision &&
-                string.Equals(item.Decision.PolicyArtifactSha256, headResult.ContentSha256, StringComparison.Ordinal) &&
-                item.Decision.OwnerReceiptPosition == request.SourceEpoch,
+            headResult.Revision,
+            headResult.ContentSha256,
+            request.SourceEpoch,
             cancellationToken).ConfigureAwait(false);
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -1046,6 +1097,36 @@ internal sealed partial class NativeAcsPolicyStore(
             networkPolicy.Mode.ToString(),
             requestedModelHosts);
     }
+
+    private static Task<ProjectGovernanceDecisionHistoryItem?> FindVerifiedPlatformPolicyCommitApprovalInTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string policyId,
+        long revision,
+        string contentSha256,
+        long? expectedSourceEpoch,
+        CancellationToken cancellationToken) =>
+        ProjectGovernanceDecisionStore.FindVerifiedStreamMatchInTransactionAsync(
+            connection,
+            transaction,
+            NativeAcsPolicyScopeType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            PlatformPolicyPreparationResourceType,
+            policyId,
+            item => IsVerifiedPlatformPolicyCommitApproval(item, revision, contentSha256, expectedSourceEpoch),
+            cancellationToken);
+
+    private static bool IsVerifiedPlatformPolicyCommitApproval(
+        ProjectGovernanceDecisionHistoryItem item,
+        long revision,
+        string contentSha256,
+        long? expectedSourceEpoch) =>
+        string.Equals(item.Decision.DecisionType, PlatformPolicyCommitDecisionType, StringComparison.Ordinal) &&
+        item.Decision.Outcome == ProjectGovernanceOutcome.Approve &&
+        item.Decision.ApprovalState == ProjectGovernanceApprovalState.Approved &&
+        item.Decision.PolicyRevision == revision &&
+        string.Equals(item.Decision.PolicyArtifactSha256, contentSha256, StringComparison.Ordinal) &&
+        (expectedSourceEpoch is null || item.Decision.OwnerReceiptPosition == expectedSourceEpoch.Value);
 
     internal async Task<NativeAcsPlatformPolicyPreparationReadResult?> ReadPlatformPolicyPreparationAsync(
         Guid preparationId,

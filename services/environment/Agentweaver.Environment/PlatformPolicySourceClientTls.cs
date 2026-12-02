@@ -16,6 +16,7 @@ internal static class PlatformPolicySourceClientTls
     internal const string SourceSectionName = "Environment:PlatformEgress:Source";
     internal const string TlsSectionName = SourceSectionName + ":Tls";
     internal const string RoutePath = "/internal/policy-source/platform";
+    internal const string ApprovedRoutePath = "/internal/policy-source/platform/approved/v1";
     internal const string EnvironmentDnsName = "environment.agentweaver.svc.cluster.local";
     internal const string HeadWorkerDnsName = "environment-platform-policy-worker.agentweaver.svc.cluster.local";
     internal const string DefaultBackendCaPath = "/var/run/service-backend-ca/ca.crt";

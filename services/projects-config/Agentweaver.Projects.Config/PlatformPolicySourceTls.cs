@@ -20,6 +20,7 @@ internal static class PlatformPolicySourceTls
     internal const string SectionName = "ProjectsConfig:PolicySource";
     internal const string EndpointUrlKey = "Kestrel:Endpoints:EnvironmentPolicySource:Url";
     internal const string RoutePath = "/internal/policy-source/platform";
+    internal const string ApprovedRoutePath = "/internal/policy-source/platform/approved/v1";
     internal const string PreparationRoutePrefix = "/internal/policy-source/platform/preparations/";
     internal const string PreparationRoutePattern = "/internal/policy-source/platform/preparations/{preparationId}";
     internal const string BackendCaFile = "/var/run/service-backend-ca/ca.crt";

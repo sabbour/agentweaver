@@ -414,6 +414,59 @@ public sealed class PlatformPolicySourceGuardTests
         }
     }
 
+    [Fact]
+    public async Task ApprovedRouteAllowsOnlyEnvironmentPeerAndRejectsHeadAndPreparationWorkers()
+    {
+        using var certificates = new PlatformPolicySourceTlsTests.PolicySourceCertificates();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        var values = certificates.Configuration(includePreparationWorkerPins: true, includeHeadWorkerPins: true);
+        values["urls"] = $"https://127.0.0.1:{port}";
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+        builder.Configuration.Sources.Clear();
+        builder.Configuration.AddInMemoryCollection(values);
+        BrokerRunBindingTlsIdentity.Configure(builder, true, applyHttpsDefaults: false);
+        PlatformPolicySourceTls.Configure(builder, certificates.CaPath);
+        await using var app = builder.Build();
+        app.UsePlatformPolicySourceGuard(port);
+        app.MapGet(PlatformPolicySourceTls.RoutePath, () => Results.Text("head"));
+        app.MapGet(PlatformPolicySourceTls.ApprovedRoutePath, () => Results.Text("approved"));
+        await app.StartAsync();
+        try
+        {
+            var approvedUrl = values["urls"] + PlatformPolicySourceTls.ApprovedRoutePath;
+            using var envClient = CreateClient(certificates.EnvironmentClient, certificates.ServerCertificate);
+            using var headWorkerClient = CreateClient(certificates.HeadWorkerClient, certificates.ServerCertificate);
+            using var prepWorkerClient = CreateClient(certificates.PreparationWorkerClient, certificates.ServerCertificate);
+            using var agentHostClient = CreateClient(certificates.AgentHostClient, certificates.ServerCertificate);
+
+            using var envResponse = await envClient.GetAsync(approvedUrl);
+            Assert.Equal(HttpStatusCode.OK, envResponse.StatusCode);
+            Assert.True(envResponse.Headers.CacheControl?.NoStore);
+            Assert.Equal("approved", await envResponse.Content.ReadAsStringAsync());
+
+            foreach (var deniedClient in new[] { headWorkerClient, prepWorkerClient, agentHostClient })
+            {
+                using var denied = await deniedClient.GetAsync(approvedUrl);
+                Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+                Assert.True(denied.Headers.CacheControl?.NoStore);
+                Assert.Equal("{\"code\":\"policy_source_peer_denied\"}", await denied.Content.ReadAsStringAsync());
+            }
+
+            using var authRequest = new HttpRequestMessage(HttpMethod.Get, approvedUrl);
+            authRequest.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "token");
+            using var authResponse = await envClient.SendAsync(authRequest);
+            Assert.Equal(HttpStatusCode.BadRequest, authResponse.StatusCode);
+            Assert.Equal("{\"code\":\"policy_source_request_invalid\"}", await authResponse.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+
     private static HttpClient CreateClient(X509Certificate2 clientCertificate, X509Certificate2 serverCertificate)
     {
         var handler = new HttpClientHandler

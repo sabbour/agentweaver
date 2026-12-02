@@ -56,6 +56,11 @@ public sealed record NativeAcsPolicyReadResult(
     NativeAcsArtifact Artifact,
     DateTimeOffset UpdatedAt);
 
+public sealed record NativeAcsApprovedPolicyReadResult(
+    NativeAcsPolicyReadResult Policy,
+    string ReceiptId,
+    long SourceEpoch);
+
 public sealed record NativeAcsPlatformPolicyExpectedHead(
     string PolicyId,
     long Revision,
