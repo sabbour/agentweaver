@@ -159,6 +159,35 @@ test('provider setup uses explicit input, mode, output, and revision options', a
     execute: true,
   }), error => error.error === 'identity_broker_provider_input_invalid' &&
     error.details.field === '--execute');
+  await assert.rejects(setupIdentityBrokerProviders({
+    ...config,
+    identityBrokerProviderMode: 'migrate',
+  }), error => error.error === 'identity_broker_provider_input_invalid' &&
+    error.details.field === '--identity-broker-provider-config');
+  await assert.rejects(setupIdentityBrokerProviders({
+    identityBrokerProviderMode: 'migrate',
+    identityBrokerProviderOutput: 'provider-plan.json',
+  }), error => error.error === 'identity_broker_provider_input_invalid' &&
+    error.details.field === '--identity-broker-provider-output');
+  await assert.rejects(setupIdentityBrokerProviders({
+    identityBrokerProviderMode: 'migrate',
+  }), error => error.error === 'identity_broker_provider_input_invalid' &&
+    error.details.field === '--identity-broker-expected-source-config-map');
+  await assert.rejects(setupIdentityBrokerProviders({
+    ...config,
+    expectedSourceConfigMap: 'identity-broker-runtime-config-v3-0123456789abcdef',
+  }), error => error.error === 'identity_broker_provider_input_invalid' &&
+    error.details.field === '--identity-broker-expected-source-config-map');
+  await assert.rejects(setupIdentityBrokerProviders({
+    identityBrokerProviderMode: 'migrate',
+    expectedSourceConfigMap: 'identity-broker-runtime-config-v3-0123456789abcdef',
+  }), error => error.error === 'identity_broker_provider_input_invalid' &&
+    error.details.field === '--identity-broker-expected-source-fingerprint');
+  await assert.rejects(setupIdentityBrokerProviders({
+    ...config,
+    expectedSourceFingerprint: 'a'.repeat(64),
+  }), error => error.error === 'identity_broker_provider_input_invalid' &&
+    error.details.field === '--identity-broker-expected-source-fingerprint');
 });
 
 test('Probe PostgreSQL bootstrap is independently default-off and never runs in a plan', async () => {

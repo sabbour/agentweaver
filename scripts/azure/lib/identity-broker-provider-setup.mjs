@@ -12,6 +12,11 @@ import { installTarget } from './targets.mjs';
 
 const NAMESPACE = 'agentweaver';
 const BASE_CONFIG_MAP = 'identity-broker-runtime-config-v4';
+const PRIOR_BASE_CONFIG_MAP = 'identity-broker-runtime-config-v3';
+const PRIOR_BASE_OMITTED_KEYS = [
+  'IdentityBroker__SecretRedemption__ByokVaultHost',
+  'IdentityBroker__SecretRedemption__ByokVaultUri',
+];
 const PROVIDER_SETUP_ANNOTATION = 'agentweaver.io/provider-setup-fingerprint';
 const SECRET_ENV_NAME = 'IdentityBroker__GitHubRepoApp__OAuthClientSecret';
 const PROVIDER_ENV_PREFIXES = [
@@ -279,6 +284,14 @@ function sourceBase(source) {
   return data;
 }
 
+function priorBaseData(baseData) {
+  const data = { ...baseData };
+  for (const key of PRIOR_BASE_OMITTED_KEYS) {
+    delete data[key];
+  }
+  return data;
+}
+
 function providerEnvironment(values, secretKeyRef) {
   const env = Object.entries(values).map(([name, value]) => ({ name, value }));
   if (secretKeyRef) {
@@ -298,9 +311,9 @@ function providerFingerprint(configMapName, configMapData, secretKeyRef) {
   });
 }
 
-function providerConfigMapName(data) {
+function providerConfigMapName(data, baseName = BASE_CONFIG_MAP) {
   // The map is immutable, so new data gets a new name and activation switches the Deployment reference.
-  return `${BASE_CONFIG_MAP}-${configMapHash(data).slice(0, 16)}`;
+  return `${baseName}-${configMapHash(data).slice(0, 16)}`;
 }
 
 function renderPlan(input, repoRoot = process.cwd(), source = sourceFiles(repoRoot)) {
@@ -532,7 +545,7 @@ function inputFromProviderMap(data, secretKeyRef) {
   return input;
 }
 
-function assertProviderMap(map, name, baseData) {
+function assertProviderMap(map, name, baseData, baseName = BASE_CONFIG_MAP) {
   if (!map || map.kind !== 'ConfigMap' || map.apiVersion !== 'v1' ||
       map.metadata?.namespace !== NAMESPACE || map.metadata?.name !== name ||
       map.immutable !== true || !map.metadata?.uid ||
@@ -549,7 +562,7 @@ function assertProviderMap(map, name, baseData) {
     if (!Object.hasOwn(baseData, key) &&
         !PROVIDER_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) conflict(`ConfigMap.data.${key}`);
   }
-  const expectedName = providerConfigMapName(map.data);
+  const expectedName = providerConfigMapName(map.data, baseName);
   if (name !== expectedName) conflict('ConfigMap.metadata.name');
 }
 
@@ -623,12 +636,12 @@ function normalizeForSourceComparison(live, source, currentMapName, providerEnv)
   return { actual, baseline, actualParts, baselineParts };
 }
 
-function readProviderSetupState(deployment, activeMap, source, baseData) {
+function readProviderSetupState(deployment, activeMap, source, baseData, baseConfigMap = BASE_CONFIG_MAP) {
   const parts = deploymentParts(deployment);
   const entries = providerEntries(parts.container);
   const marker = deployment.spec?.template?.metadata?.annotations?.[PROVIDER_SETUP_ANNOTATION];
   const activeName = parts.configRefs[0].configMapRef.name;
-  if (activeName === BASE_CONFIG_MAP) {
+  if (baseConfigMap === BASE_CONFIG_MAP && activeName === BASE_CONFIG_MAP) {
     if (marker) conflict(`Deployment.metadata.annotations.${PROVIDER_SETUP_ANNOTATION}`);
     if (activeMap?.metadata?.name !== BASE_CONFIG_MAP) conflict('Deployment.envFrom.configMapRef');
     const secret = entries.find(entry => entry.name === SECRET_ENV_NAME);
@@ -641,13 +654,14 @@ function readProviderSetupState(deployment, activeMap, source, baseData) {
     return { activeName, entries, secretKeyRef, managed: false };
   }
 
-  if (!new RegExp(`^${BASE_CONFIG_MAP}-[a-f0-9]{16}$`).test(activeName) || !marker || !activeMap) {
+  if (!new RegExp(`^${baseConfigMap}-[a-f0-9]{16}$`).test(activeName) || !marker || !activeMap) {
     conflict('Deployment.envFrom.configMapRef');
   }
-  assertProviderMap(activeMap, activeName, baseData);
+  assertProviderMap(activeMap, activeName, baseData, baseConfigMap);
   const secretKeyRef = exactProviderEnv(entries, activeMap.data);
+  const input = inputFromProviderMap(activeMap.data, secretKeyRef);
   let settings;
-  try { settings = validateProviderInput(inputFromProviderMap(activeMap.data, secretKeyRef), source); } catch {
+  try { settings = validateProviderInput(input, source); } catch {
     conflict('ConfigMap.data.IdentityBroker');
   }
   const expectedData = { ...baseData, ...settings.values };
@@ -655,7 +669,7 @@ function readProviderSetupState(deployment, activeMap, source, baseData) {
   if (providerFingerprint(activeName, activeMap.data, secretKeyRef) !== marker) {
     conflict(`Deployment.metadata.annotations.${PROVIDER_SETUP_ANNOTATION}`);
   }
-  return { activeName, entries, secretKeyRef, managed: true };
+  return { activeName, entries, secretKeyRef, managed: true, input };
 }
 
 function sourceDataAndDeployment(repoRoot, execKubectl, source, pairs) {
@@ -706,20 +720,28 @@ function sameProviderEntries(left, right) {
   return sameEntries(left.map(normalizeSecretKeyRefOrder), right.map(normalizeSecretKeyRefOrder));
 }
 
-function resultFromReadback(deployment, configMap, expectedMapName, expectedEnv, expectedFingerprint, baseData) {
+function resultFromReadback(
+  deployment, configMap, expectedMapName, expectedEnv, expectedFingerprint, baseData, expectedRollout = {},
+) {
   const parts = deploymentParts(deployment, 'Deployment readback');
   if (parts.configRefs[0].configMapRef.name !== expectedMapName ||
       !sameProviderEntries(providerEntries(parts.container), expectedEnv) ||
-      deployment.spec?.template?.metadata?.annotations?.[PROVIDER_SETUP_ANNOTATION] !== expectedFingerprint) {
+      deployment.spec?.template?.metadata?.annotations?.[PROVIDER_SETUP_ANNOTATION] !== expectedFingerprint ||
+      expectedRollout.uid !== undefined && deployment.metadata?.uid !== expectedRollout.uid ||
+      expectedRollout.generation !== undefined &&
+        deployment.metadata?.generation !== expectedRollout.generation) {
     conflict('Deployment readback');
   }
   const replicas = deployment.spec?.replicas ?? 1;
   const generation = deployment.metadata.generation;
   if (!Number.isSafeInteger(generation) || !Number.isSafeInteger(replicas) ||
       deployment.status?.observedGeneration < generation ||
-      deployment.status?.updatedReplicas !== replicas ||
-      deployment.status?.readyReplicas !== replicas ||
-      deployment.status?.availableReplicas !== replicas) {
+      (replicas > 0
+        ? (deployment.status?.replicas !== replicas ||
+           deployment.status?.updatedReplicas !== replicas ||
+           deployment.status?.readyReplicas !== replicas ||
+           deployment.status?.availableReplicas !== replicas)
+        : (deployment.status?.replicas ?? 0) !== 0)) {
     conflict('Deployment rollout readback');
   }
   assertProviderMap(configMap, expectedMapName, baseData);
@@ -748,9 +770,13 @@ function currentRolloutReadback(deployment, activeMapName, activeMap) {
   const observedGeneration = deployment.status?.observedGeneration;
   const readyReplicas = deployment.status?.readyReplicas;
   if (!Number.isSafeInteger(generation) || !Number.isSafeInteger(replicas) ||
-      !Number.isSafeInteger(observedGeneration) || observedGeneration < generation || (replicas > 0 &&
-      (deployment.status?.updatedReplicas !== replicas || readyReplicas !== replicas ||
-        deployment.status?.availableReplicas !== replicas))) {
+      !Number.isSafeInteger(observedGeneration) || observedGeneration < generation ||
+      (replicas > 0
+        ? (deployment.status?.replicas !== replicas ||
+           deployment.status?.updatedReplicas !== replicas ||
+           readyReplicas !== replicas ||
+           deployment.status?.availableReplicas !== replicas)
+        : (deployment.status?.replicas ?? 0) !== 0)) {
     throw activationError('existing_rollout_not_ready', {
       activeConfigMap: activeMapName,
       configMapUid: activeMap?.metadata?.uid,
@@ -962,6 +988,10 @@ function activateInCluster(plan, base, { execKubectl }, config) {
     if (updated.metadata?.generation <= current.deployment.metadata.generation) {
       throw activationError('deployment_generation_not_advanced', names);
     }
+    const patchedRollout = {
+      uid: updated.metadata?.uid,
+      generation: updated.metadata?.generation,
+    };
     phase = 'waiting_for_rollout';
     const rollout = execKubectl([...base, 'rollout', 'status', 'deployment/identity-broker',
       '--timeout=180s', '--namespace', NAMESPACE], { ...RESOURCE_OPTIONS, timeout: 190_000 });
@@ -973,7 +1003,7 @@ function activateInCluster(plan, base, { execKubectl }, config) {
     const ready = resultFromReadback(updated, mapReadback, desiredMap.metadata.name,
       plan.rendered.deployment.env,
       plan.rendered.deployment.podTemplateAnnotations[PROVIDER_SETUP_ANNOTATION],
-      sourceBase(plan.source));
+      sourceBase(plan.source), patchedRollout);
     return {
       changed: true,
       configMapCreated: mapCreated,
@@ -1026,6 +1056,277 @@ export async function activateIdentityBrokerProviderSetup(input, config, depende
       subscriptionId: plan.target.subscriptionId,
       clusterName: `${plan.target.resourceGroup}-aks`,
     }, base => activateInCluster(
+      plan,
+      base,
+      { execKubectl },
+      config,
+    ), {
+      execAz,
+      execKubectl,
+      requiredPermissions: [['get', 'configmaps', NAMESPACE], ['get', 'deployments', NAMESPACE]],
+      permissionContext: 'Identity Broker provider setup',
+    });
+  } catch (error) {
+    if (error instanceof IdentityBrokerProviderSetupError) throw error;
+    throw activationError('preflight',
+      { configMap: BASE_CONFIG_MAP, deployment: 'identity-broker' }, safePreflightCause(error));
+  }
+}
+
+function migrationPlan(config, dependencies) {
+  if (config.identityBrokerProviderConfig !== undefined) invalid('--identity-broker-provider-config');
+  if (config.identityBrokerProviderOutput !== undefined) invalid('--identity-broker-provider-output');
+  if (typeof config.expectedSourceConfigMap !== 'string' ||
+      !/^identity-broker-runtime-config-v3-[a-f0-9]{16}$/.test(config.expectedSourceConfigMap)) {
+    invalid('--identity-broker-expected-source-config-map');
+  }
+  if (typeof config.expectedSourceFingerprint !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(config.expectedSourceFingerprint)) {
+    invalid('--identity-broker-expected-source-fingerprint');
+  }
+  const repoRoot = config.repoRoot ?? process.cwd();
+  const pairs = targetPairs(repoRoot, config.resourceGroup);
+  const source = sourceFiles(repoRoot, pairs);
+  const target = assertTarget(config, source);
+  const sourceObjects = sourceDataAndDeployment(repoRoot, dependencies.execKubectl, source, pairs);
+  if (config.expectedConfigResourceVersion === undefined ||
+      config.expectedDeploymentResourceVersion === undefined) invalid(REVISION_FLAG_FIELDS.config);
+  return {
+    repoRoot,
+    source,
+    target,
+    sourceObjects,
+    expectedSourceConfigMap: config.expectedSourceConfigMap,
+    expectedSourceFingerprint: config.expectedSourceFingerprint,
+  };
+}
+
+function migrateInCluster(plan, base, { execKubectl }, config) {
+  const names = { configMap: BASE_CONFIG_MAP, deployment: 'identity-broker' };
+  let phase = 'preflight';
+  let mapCreated = false;
+  let deploymentUpdated = false;
+  let writeAttempted = false;
+  function read(resource, name, optional = false) {
+    return readWithKubectl(execKubectl, base, resource, name, { optional });
+  }
+  function readState() {
+    return {
+      baseMap: read('configmaps', BASE_CONFIG_MAP),
+      deployment: read('deployments', 'identity-broker'),
+    };
+  }
+  const resourceVersionConflict = (resource, expectedFlag) => {
+    throw new IdentityBrokerProviderSetupError('identity_broker_provider_revision_conflict', {
+      field: expectedFlag,
+      resource,
+    });
+  };
+
+  try {
+    const current = readState();
+    if (current.baseMap.metadata?.resourceVersion !== config.expectedConfigResourceVersion) {
+      resourceVersionConflict(`ConfigMap/${BASE_CONFIG_MAP}`, REVISION_FLAG_FIELDS.config);
+    }
+    if (current.deployment.metadata?.resourceVersion !== config.expectedDeploymentResourceVersion) {
+      resourceVersionConflict('Deployment/identity-broker', REVISION_FLAG_FIELDS.deployment);
+    }
+    assertBaseConfigMap(current.baseMap, plan.source);
+    const parts = deploymentParts(current.deployment);
+    const activeName = parts.configRefs[0].configMapRef.name;
+    const v4Base = sourceBase(plan.source);
+    const v3Base = priorBaseData(v4Base);
+    const expectedSourceName = plan.expectedSourceConfigMap;
+
+    if (activeName.startsWith(`${BASE_CONFIG_MAP}-`)) {
+      const priorMap = read('configmaps', expectedSourceName, true);
+      if (!priorMap) conflict(`ConfigMap/${expectedSourceName}`);
+      assertProviderMap(priorMap, expectedSourceName, v3Base, PRIOR_BASE_CONFIG_MAP);
+      const activeMap = read('configmaps', activeName, true);
+      const currentState = readProviderSetupState(current.deployment, activeMap, plan.source, v4Base);
+      if (providerFingerprint(expectedSourceName, priorMap.data, currentState.secretKeyRef) !==
+          plan.expectedSourceFingerprint) {
+        conflict(`Deployment.metadata.annotations.${PROVIDER_SETUP_ANNOTATION}`);
+      }
+      const expectedPlan = renderPlan(
+        inputFromProviderMap(priorMap.data, currentState.secretKeyRef), plan.repoRoot, plan.source);
+      if (activeName !== expectedPlan.configMap.metadata.name ||
+          current.deployment.spec?.template?.metadata?.annotations?.[PROVIDER_SETUP_ANNOTATION] !==
+            expectedPlan.deployment.podTemplateAnnotations[PROVIDER_SETUP_ANNOTATION]) {
+        conflict('Deployment.envFrom.configMapRef');
+      }
+      assertDeploymentSource(current.deployment, plan.sourceObjects.deployment,
+        activeName, currentState.entries);
+      const readback = currentRolloutReadback(current.deployment, activeName, activeMap);
+      return {
+        changed: false,
+        namespace: NAMESPACE,
+        configMap: activeName,
+        configMapUid: activeMap.metadata.uid,
+        deployment: 'identity-broker',
+        generation: readback.generation,
+        replicas: readback.replicas,
+      };
+    }
+
+    if (activeName !== expectedSourceName) {
+      conflict('Deployment.envFrom.configMapRef');
+    }
+
+    const activeMap = read('configmaps', expectedSourceName, true);
+    const currentState = readProviderSetupState(
+      current.deployment, activeMap, plan.source, v3Base, PRIOR_BASE_CONFIG_MAP);
+    if (current.deployment.spec?.template?.metadata?.annotations?.[PROVIDER_SETUP_ANNOTATION] !==
+        plan.expectedSourceFingerprint) {
+      conflict(`Deployment.metadata.annotations.${PROVIDER_SETUP_ANNOTATION}`);
+    }
+    assertDeploymentSource(current.deployment, plan.sourceObjects.deployment,
+      activeName, currentState.entries);
+    currentRolloutReadback(current.deployment, activeName, activeMap);
+
+    const rendered = renderPlan(currentState.input, plan.repoRoot, plan.source);
+    const desiredMap = rendered.configMap;
+    names.configMap = desiredMap.metadata.name;
+    const existingDesiredMap = read('configmaps', desiredMap.metadata.name, true);
+    if (existingDesiredMap) {
+      assertProviderMap(existingDesiredMap, desiredMap.metadata.name, v4Base);
+      if (configMapHash(existingDesiredMap.data) !== configMapHash(desiredMap.data)) {
+        conflict('ConfigMap.data');
+      }
+    }
+
+    const newMapExists = Boolean(existingDesiredMap);
+    const writePermissions = [
+      ...(!newMapExists ? [['create', 'configmaps', NAMESPACE]] : []),
+      ['patch', 'deployments', NAMESPACE],
+      ['watch', 'deployments', NAMESPACE],
+    ];
+    assertP0KubernetesPermissions(base, execKubectl, writePermissions, 'Identity Broker provider setup');
+
+    if (!newMapExists) {
+      phase = 'creating_configmap';
+      writeAttempted = true;
+      const created = execKubectl([...base, 'create', '-f', '-', '-o', 'name',
+        '--namespace', NAMESPACE], {
+        ...RESOURCE_OPTIONS,
+        input: JSON.stringify(desiredMap),
+      });
+      if (created.status !== 0) {
+        const afterCreate = read('configmaps', desiredMap.metadata.name, true);
+        if (!afterCreate) throw activationError('configmap_create_failed', names);
+        assertProviderMap(afterCreate, desiredMap.metadata.name, v4Base);
+      } else {
+        mapCreated = true;
+      }
+      const mapReadback = read('configmaps', desiredMap.metadata.name);
+      assertProviderMap(mapReadback, desiredMap.metadata.name, v4Base);
+      if (configMapHash(mapReadback.data) !== configMapHash(desiredMap.data)) {
+        conflict('ConfigMap.data');
+      }
+      names.configMapUid = mapReadback.metadata.uid;
+      phase = 'configmap_created';
+    } else {
+      names.configMapUid = existingDesiredMap.metadata.uid;
+    }
+
+    const mapRefIndex = parts.container.envFrom.findIndex(item =>
+      item?.configMapRef?.name === activeName);
+    if (mapRefIndex < 0) conflict('Deployment.envFrom.configMapRef');
+    const oldAnnotations = current.deployment.spec?.template?.metadata?.annotations;
+    const nextAnnotations = {
+      ...(isRecord(oldAnnotations) ? oldAnnotations : {}),
+      ...rendered.deployment.podTemplateAnnotations,
+    };
+    const patch = [
+      { op: 'test', path: '/metadata/uid', value: current.deployment.metadata.uid },
+      { op: 'test', path: '/metadata/resourceVersion', value: current.deployment.metadata.resourceVersion },
+      { op: 'test', path: `/spec/template/spec/containers/${parts.containerIndex}/envFrom/${mapRefIndex}/configMapRef/name`,
+        value: activeName },
+      { op: 'replace', path: `/spec/template/spec/containers/${parts.containerIndex}/envFrom/${mapRefIndex}/configMapRef/name`,
+        value: desiredMap.metadata.name },
+    ];
+    addOrReplace(patch, '/spec/template/metadata/annotations', nextAnnotations, isRecord(oldAnnotations));
+    phase = 'activating_deployment';
+    writeAttempted = true;
+    const patched = execKubectl([...base, 'patch', 'deployment', 'identity-broker', '--type=json',
+      '--patch', JSON.stringify(patch), '-o', 'json', '--namespace', NAMESPACE], {
+      ...RESOURCE_OPTIONS,
+      projectJson: value => value,
+      preserveProjectedJson: true,
+    });
+    if (patched.status !== 0) throw activationError('deployment_patch_failed', names);
+    deploymentUpdated = true;
+    let updated = parseResource(patched, 'Deployment/identity-broker');
+    if (updated.metadata?.generation <= current.deployment.metadata.generation) {
+      throw activationError('deployment_generation_not_advanced', names);
+    }
+    const patchedRollout = {
+      uid: updated.metadata?.uid,
+      generation: updated.metadata?.generation,
+    };
+    phase = 'waiting_for_rollout';
+    const rollout = execKubectl([...base, 'rollout', 'status', 'deployment/identity-broker',
+      '--timeout=180s', '--namespace', NAMESPACE], { ...RESOURCE_OPTIONS, timeout: 190_000 });
+    if (rollout.status !== 0) throw activationError('rollout_failed', names);
+    phase = 'reading_back';
+    updated = read('deployments', 'identity-broker');
+    const mapReadback = read('configmaps', desiredMap.metadata.name);
+    assertProviderMap(mapReadback, desiredMap.metadata.name, v4Base);
+    const ready = resultFromReadback(updated, mapReadback, desiredMap.metadata.name,
+      currentState.entries,
+      rendered.deployment.podTemplateAnnotations[PROVIDER_SETUP_ANNOTATION],
+      v4Base, patchedRollout);
+    return {
+      changed: true,
+      configMapCreated: mapCreated,
+      deploymentUpdated,
+      namespace: NAMESPACE,
+      configMap: desiredMap.metadata.name,
+      configMapUid: mapReadback.metadata.uid,
+      previousConfigMap: activeName,
+      deployment: 'identity-broker',
+      generation: ready.generation,
+      replicas: ready.replicas,
+    };
+  } catch (error) {
+    if (!writeAttempted) {
+      if (error instanceof IdentityBrokerProviderSetupError) throw error;
+      throw activationError('preflight', names, safePreflightCause(error));
+    }
+    let readback = {};
+    try {
+      const actual = readState();
+      const activeName = deploymentParts(actual.deployment).configRefs[0].configMapRef.name;
+      const map = read('configmaps', activeName, true);
+      readback = {
+        activeConfigMap: activeName,
+        configMapUid: map?.metadata?.uid,
+        configMapDataHash: map?.data ? configMapHash(map.data) : undefined,
+        deploymentResourceVersion: actual.deployment.metadata?.resourceVersion,
+        deploymentGeneration: actual.deployment.metadata?.generation,
+        observedGeneration: actual.deployment.status?.observedGeneration,
+        readyReplicas: actual.deployment.status?.readyReplicas,
+      };
+    } catch {
+      readback = { readback: 'unavailable' };
+    }
+    throw activationError(phase, { ...names, ...readback });
+  }
+}
+
+export async function migrateIdentityBrokerProviderSetup(config, dependencies = {}) {
+  const execAz = dependencies.execAz ?? runAz;
+  const execKubectl = dependencies.execKubectl ?? ((args, options) => run('kubectl', args, options));
+  const withKubeconfig = dependencies.withKubeconfig ?? withP0UserKubeconfig;
+  const guardTarget = dependencies.guardTarget ?? guardAzureTarget;
+  try {
+    const plan = migrationPlan(config, { execKubectl });
+    guardTarget(plan.target, execAz);
+    return withKubeconfig({
+      resourceGroup: plan.target.resourceGroup,
+      subscriptionId: plan.target.subscriptionId,
+      clusterName: `${plan.target.resourceGroup}-aks`,
+    }, base => migrateInCluster(
       plan,
       base,
       { execKubectl },

@@ -22,6 +22,7 @@ import {
   activateIdentityBrokerProviderSetup,
   buildIdentityBrokerProviderPlan,
   IdentityBrokerProviderSetupError,
+  migrateIdentityBrokerProviderSetup,
   providerSetupErrorLine,
   readIdentityBrokerProviderInput,
   writeIdentityBrokerProviderPlan,
@@ -747,7 +748,9 @@ export function cliConfig(values) {
     identityBrokerProviderMode: values['identity-broker-provider-mode'],
     identityBrokerProviderOutput: values['identity-broker-provider-output'],
     expectedConfigResourceVersion: values['expected-identity-broker-config-resource-version'],
-    expectedDeploymentResourceVersion: values['expected-identity-broker-deployment-resource-version'] };
+    expectedDeploymentResourceVersion: values['expected-identity-broker-deployment-resource-version'],
+    expectedSourceConfigMap: values['identity-broker-expected-source-config-map'],
+    expectedSourceFingerprint: values['identity-broker-expected-source-fingerprint'] };
 }
 
 /** Runs the offline plan or revision-fenced provider activation through the existing installer entry point. */
@@ -755,10 +758,9 @@ export async function setupIdentityBrokerProviders(config, dependencies = {}) {
   const invalid = field => {
     throw new IdentityBrokerProviderSetupError('identity_broker_provider_input_invalid', { field });
   };
-  if (!['render', 'activate'].includes(config.identityBrokerProviderMode)) {
+  if (!['render', 'activate', 'migrate'].includes(config.identityBrokerProviderMode)) {
     invalid('--identity-broker-provider-mode');
   }
-  if (!config.identityBrokerProviderConfig) invalid('--identity-broker-provider-config');
   if (config.execute) invalid('--execute');
   if (config.bootstrapIdentityPostgres || config.bootstrapRuntimeIdentities ||
       config.bootstrapIdentityRouting || config.identityRoutingOnly ||
@@ -770,6 +772,26 @@ export async function setupIdentityBrokerProviders(config, dependencies = {}) {
       config.verifyBrokerReadiness || config.registerBrokerCallback || config.confirmBrokerCallback) {
     invalid('--identity-broker-provider-mode');
   }
+  if (config.identityBrokerProviderMode === 'migrate') {
+    if (config.identityBrokerProviderConfig !== undefined) invalid('--identity-broker-provider-config');
+    if (config.identityBrokerProviderOutput !== undefined) invalid('--identity-broker-provider-output');
+    if (typeof config.expectedSourceConfigMap !== 'string' ||
+        !/^identity-broker-runtime-config-v3-[a-f0-9]{16}$/.test(config.expectedSourceConfigMap)) {
+      invalid('--identity-broker-expected-source-config-map');
+    }
+    if (typeof config.expectedSourceFingerprint !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(config.expectedSourceFingerprint)) {
+      invalid('--identity-broker-expected-source-fingerprint');
+    }
+    return migrateIdentityBrokerProviderSetup(config, dependencies);
+  }
+  if (config.expectedSourceConfigMap !== undefined) {
+    invalid('--identity-broker-expected-source-config-map');
+  }
+  if (config.expectedSourceFingerprint !== undefined) {
+    invalid('--identity-broker-expected-source-fingerprint');
+  }
+  if (!config.identityBrokerProviderConfig) invalid('--identity-broker-provider-config');
   const input = readIdentityBrokerProviderInput(config.identityBrokerProviderConfig);
   if (config.identityBrokerProviderMode === 'render') {
     if (!config.identityBrokerProviderOutput) invalid('--identity-broker-provider-output');
@@ -829,6 +851,8 @@ export const cliOptions = {
   'identity-broker-provider-output': { type: 'string' },
   'expected-identity-broker-config-resource-version': { type: 'string' },
   'expected-identity-broker-deployment-resource-version': { type: 'string' },
+  'identity-broker-expected-source-config-map': { type: 'string' },
+  'identity-broker-expected-source-fingerprint': { type: 'string' },
   execute: { type: 'boolean', default: false },
 };
 
@@ -839,7 +863,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     const config = cliConfig(values);
     providerSetup = Boolean(config.identityBrokerProviderConfig || config.identityBrokerProviderMode ||
       config.identityBrokerProviderOutput || config.expectedConfigResourceVersion !== undefined ||
-      config.expectedDeploymentResourceVersion !== undefined);
+      config.expectedDeploymentResourceVersion !== undefined ||
+      config.expectedSourceConfigMap !== undefined ||
+      config.expectedSourceFingerprint !== undefined);
     return providerSetup ? setupIdentityBrokerProviders(config) : deploy(config);
   }).then(result => {
     console.log(JSON.stringify(result, null, 2));

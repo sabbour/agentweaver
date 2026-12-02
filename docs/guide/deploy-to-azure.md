@@ -190,7 +190,7 @@ These later steps also accept `--resource-group <target>`:
 - `npm run db:maintenance -- --resource-group <target>` in every mode,
   including the full migration run.
 - Identity Broker provider setup (`deploy.mjs --identity-broker-provider-mode`
-  `render` or `activate`). See
+  `render`, `activate`, or `migrate`). See
   [Configure the optional GitHub providers](#configure-the-optional-github-providers).
 - `npm run db:maintenance:projects-config -- --resource-group <target>`.
 - `npm run azure:deploy-from-commit -- <sha> --resource-group <target> --log-analytics-workspace-id <monitorWorkspaceId>`.
@@ -1327,9 +1327,69 @@ Do not delete the old or unreferenced immutable map as recovery.
 
 Later, the normal Kustomize release preflight validates and preserves the
 active successor map, provider environment entries, SecretKeyRef, and
-fingerprint. It keeps the checked-in v3 ConfigMap drift guard and stops before
+fingerprint. It keeps the checked-in v4 ConfigMap drift guard and stops before
 workload writes if provider state is unknown or conflicts with source. It does
 not read Secret data. See the [release deployment reference](../reference/releases.md#kubernetes-workload-deployment).
+
+### Upgrade an active v3 provider map to v4
+
+When an existing cluster still points `Deployment/identity-broker` to a
+generated `identity-broker-runtime-config-v3-<hash>` ConfigMap and the
+approved source uses `identity-broker-runtime-config-v4`, upgrade the provider
+map before running the release deployment.
+
+1. Read the current resource versions, active `v3` ConfigMap name, and
+   non-secret provider fingerprint from the approved `<target>-aks` cluster
+   (`$ConfigResourceVersion` from `configmap identity-broker-runtime-config-v4`,
+   and `$DeploymentResourceVersion`, `$ExpectedSourceConfigMap`, and
+   `$ExpectedSourceFingerprint` from `deployment identity-broker`):
+
+   ```powershell
+   $ExpectedSourceConfigMap = kubectl get deployment identity-broker -n agentweaver -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].configMapRef.name}'
+   $ExpectedSourceFingerprint = kubectl get deployment identity-broker -n agentweaver -o jsonpath="{.spec.template.metadata.annotations['agentweaver\.io/provider-setup-fingerprint']}"
+   ```
+
+   Save `$ExpectedSourceConfigMap` and `$ExpectedSourceFingerprint` before
+   running `migrate`, and reuse those original values on any retry with fresh
+   resource versions.
+
+2. Run `migrate` without `--identity-broker-provider-config`,
+   `--identity-broker-provider-output`, or `--execute`:
+
+   ```powershell
+   node scripts\azure\deploy.mjs `
+     --identity-broker-provider-mode migrate `
+     --resource-group <target> `
+     --subscription $SubscriptionId `
+     --allowed-subscription $SubscriptionId `
+     --tenant $TenantId `
+     --allowed-tenant $TenantId `
+     --expected-identity-broker-config-resource-version $ConfigResourceVersion `
+     --expected-identity-broker-deployment-resource-version $DeploymentResourceVersion `
+     --identity-broker-expected-source-config-map $ExpectedSourceConfigMap `
+     --identity-broker-expected-source-fingerprint $ExpectedSourceFingerprint
+   ```
+
+`migrate` binds both first execution and replay to
+`--identity-broker-expected-source-config-map` and
+`--identity-broker-expected-source-fingerprint`. It validates the active v3
+ConfigMap name, hash, contents, provider entries, Secret reference,
+fingerprint, and ready rollout before writing. It creates or reuses the exact
+generated v4 ConfigMap from the approved source and target, updates only the
+ConfigMap reference and provider fingerprint on `Deployment/identity-broker`,
+preserves existing environment variables and the running image, and retains the
+v3 ConfigMap. If the expected v4 map and fingerprint derived from that v3
+predecessor and original Secret reference are already active and ready,
+`migrate` returns `changed: false`.
+
+If `migrate` stops before writing (`identity_broker_provider_source_conflict`,
+`identity_broker_provider_revision_conflict`, or `existing_rollout_not_ready`),
+the active v3 ConfigMap and Deployment are unchanged; fix the drift, stale
+resource version, or unready rollout before retrying. If `migrate` returns
+`identity_broker_provider_activation_partial` at a post-patch phase such as
+`waiting_for_rollout` or `reading_back`, inspect the reported active ConfigMap
+and live `Deployment/identity-broker` state before retrying `migrate` or
+performing a guarded restore to the retained v3 ConfigMap.
 
 See the [runtime configuration reference](../reference/runtime-configuration.md#identity-broker-settings)
 for the exact input fields and the [troubleshooting guide](./troubleshooting.md)
