@@ -148,7 +148,7 @@ internal sealed class CanonicalPlatformEgressCeilingException(
 
 internal static class CanonicalPlatformEgressCeilingEvaluator
 {
-    public static Task EvaluateAsync(
+    public static Task<CompiledEgressIntent> EvaluateAsync(
         CompiledEgressIntent intent,
         CanonicalPlatformEgressCeilingOptions ceilingOptions,
         CiliumPlatformEgressOptions? platformOptions,
@@ -162,7 +162,7 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
             policySource,
             cancellationToken);
 
-    public static async Task EvaluateAsync(
+    public static async Task<CompiledEgressIntent> EvaluateAsync(
         CompiledEgressIntent intent,
         RuntimeOwnerContext? firstStartOwner,
         CanonicalPlatformEgressCeilingOptions ceilingOptions,
@@ -173,7 +173,7 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(ceilingOptions);
         if (!ceilingOptions.Enabled)
-            return;
+            return intent;
 
         PlatformEgressDestination? projectedDestination = null;
         if (firstStartOwner is not null)
@@ -257,24 +257,9 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
         }
 
         var effectiveModelCeiling = deployHosts.ToHashSet();
-        if (projectedDestination is { } directDestination)
-        {
-            if (!approvedSet.Contains(directDestination) || !effectiveModelCeiling.Contains(directDestination))
-                throw new CanonicalPlatformEgressCeilingException(
-                    "model_destination_outside_ceiling",
-                    $"Workload model egress destination '{directDestination.Host}:{directDestination.Port}' is outside the approved policy and deployment ceiling.");
-
-            var expectedRule = new NetworkEgressRule(
-                NetworkEgressPurpose.ModelEndpoint,
-                NetworkEgressDestinationKind.Fqdn,
-                directDestination.Host,
-                directDestination.Port,
-                EgressProtocol.Tcp);
-            if (!intent.Rules.Contains(expectedRule))
-                throw new CanonicalPlatformEgressCeilingException(
-                    "workload_model_destination_not_admitted",
-                    $"Workload model egress destination '{directDestination.Host}:{directDestination.Port}' is not in the admitted run intent.");
-        }
+        var effectiveIntent = firstStartOwner is null
+            ? intent
+            : ProjectFirstStartIntent(intent, projectedDestination, approvedSet, effectiveModelCeiling);
 
         var hasNonSystemGrant = false;
         foreach (var rule in intent.Rules)
@@ -326,7 +311,80 @@ internal static class CanonicalPlatformEgressCeilingEvaluator
             throw new CanonicalPlatformEgressCeilingException(
                 "canonical_non_system_grant_unverified",
                 "Canonical non-System egress grant writes are refused until scoped private-range protection and guarded activation are verified.");
+
+        return effectiveIntent;
     }
+
+    internal static CompiledEgressIntent ProjectFirstStartIntent(
+        CompiledEgressIntent runIntent,
+        PlatformEgressDestination? projectedDestination,
+        IReadOnlySet<PlatformEgressDestination> approvedSet,
+        IReadOnlySet<PlatformEgressDestination> effectiveModelCeiling)
+    {
+        ArgumentNullException.ThrowIfNull(runIntent);
+        ArgumentNullException.ThrowIfNull(approvedSet);
+        ArgumentNullException.ThrowIfNull(effectiveModelCeiling);
+
+        NetworkEgressRule? expectedModelRule = null;
+        if (projectedDestination is { } directDestination)
+        {
+            if (!approvedSet.Contains(directDestination) || !effectiveModelCeiling.Contains(directDestination))
+                throw new CanonicalPlatformEgressCeilingException(
+                    "model_destination_outside_ceiling",
+                    $"Workload model egress destination '{directDestination.Host}:{directDestination.Port}' is outside the approved policy and deployment ceiling.");
+
+            expectedModelRule = new NetworkEgressRule(
+                NetworkEgressPurpose.ModelEndpoint,
+                NetworkEgressDestinationKind.Fqdn,
+                directDestination.Host,
+                directDestination.Port,
+                EgressProtocol.Tcp);
+            if (!runIntent.Rules.Contains(expectedModelRule))
+                throw new CanonicalPlatformEgressCeilingException(
+                    "workload_model_destination_not_admitted",
+                    $"Workload model egress destination '{directDestination.Host}:{directDestination.Port}' is not in the admitted run intent.");
+        }
+
+        var projectedRules = runIntent.Rules
+            .Where(rule => rule.Purpose != NetworkEgressPurpose.ModelEndpoint ||
+                (expectedModelRule is not null && rule == expectedModelRule))
+            .ToImmutableArray();
+
+        if (projectedRules.Any(rule => rule.Purpose == NetworkEgressPurpose.DnsResolver) &&
+            (!projectedRules.Contains(DnsRule(EgressProtocol.Tcp)) ||
+             !projectedRules.Contains(DnsRule(EgressProtocol.Udp))))
+            throw new CanonicalPlatformEgressCeilingException(
+                "incomplete_dns",
+                "DNS egress requires both TCP/53 and UDP/53 to kube-system/kube-dns.");
+
+        if (projectedRules.Any(rule => rule.DestinationKind == NetworkEgressDestinationKind.Fqdn) &&
+            (!projectedRules.Contains(DnsRule(EgressProtocol.Tcp)) ||
+             !projectedRules.Contains(DnsRule(EgressProtocol.Udp))))
+            throw new CanonicalPlatformEgressCeilingException(
+                "missing_dns_resolver",
+                "FQDN egress requires admitted TCP/53 and UDP/53 DNS resolver rules.");
+
+        var projectedGroups = projectedRules
+            .GroupBy(rule => rule.Purpose)
+            .OrderBy(group => group.Key)
+            .Select(group => new EgressPurposeGroup(group.Key, group.ToImmutableArray()))
+            .ToImmutableArray();
+
+        return runIntent with
+        {
+            Rules = projectedRules,
+            PurposeGroups = projectedGroups,
+            RequiresL7Mediation = projectedRules.Any(rule => rule.Purpose is
+                NetworkEgressPurpose.RemoteMcp or NetworkEgressPurpose.PublicHttps),
+        };
+    }
+
+    private static NetworkEgressRule DnsRule(EgressProtocol protocol) =>
+        new(NetworkEgressPurpose.DnsResolver,
+            NetworkEgressDestinationKind.KubernetesService,
+            "kube-system/kube-dns",
+            53,
+            protocol);
 
     internal static PlatformEgressDestination? ProjectWorkloadModelDestination(RuntimeOwnerContext owner)
     {

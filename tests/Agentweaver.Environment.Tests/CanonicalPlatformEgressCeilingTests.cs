@@ -1416,6 +1416,135 @@ public sealed class CanonicalPlatformEgressCeilingTests
         Assert.Throws<CiliumPolicyException>(() => sysManager.EnsureWorkloadStartAllowed());
     }
 
+    [Fact]
+    public async Task OwnerProjectionBuildsPerWorkloadRulesPreservesNonModelRulesAndRejectsIncompleteDnsAndAuthFailures()
+    {
+        var controlPlaneRule = new NetworkEgressRule(
+            NetworkEgressPurpose.ControlPlane,
+            NetworkEgressDestinationKind.KubernetesService,
+            "agentweaver/projects-config",
+            443,
+            EgressProtocol.Tcp);
+        var hostARule = ModelRule("host-a.openai.azure.com");
+        var hostBRule = ModelRule("host-b.openai.azure.com");
+        var mixedSelection = CreateRunSelection(
+            "run-proj",
+            [hostARule, hostBRule, controlPlaneRule, DnsTcp(), DnsUdp()]);
+        var compiled = EgressIntentCompiler.Compile(mixedSelection);
+        Assert.True(compiled.IsSuccess);
+        var runIntent = compiled.Intent!;
+
+        var approvedSet = new HashSet<PlatformEgressDestination>
+        {
+            new("host-a.openai.azure.com", 443),
+            new("host-b.openai.azure.com", 443),
+            new("host-c.openai.azure.com", 443),
+        };
+        var ceilingSet = new HashSet<PlatformEgressDestination>(approvedSet);
+
+        // 1. Disjoint children in one run project to their own exact host + preserved non-model rules.
+        var childAIntent = CanonicalPlatformEgressCeilingEvaluator.ProjectFirstStartIntent(
+            runIntent, new PlatformEgressDestination("host-a.openai.azure.com", 443), approvedSet, ceilingSet);
+        Assert.Contains(hostARule, childAIntent.Rules);
+        Assert.DoesNotContain(hostBRule, childAIntent.Rules);
+        Assert.Contains(controlPlaneRule, childAIntent.Rules);
+        Assert.Contains(DnsTcp(), childAIntent.Rules);
+        Assert.Contains(DnsUdp(), childAIntent.Rules);
+        Assert.False(childAIntent.RequiresL7Mediation);
+        Assert.Equal(
+            hostARule,
+            Assert.Single(childAIntent.PurposeGroups.Single(g => g.Purpose == NetworkEgressPurpose.ModelEndpoint).Rules));
+
+        var childBIntent = CanonicalPlatformEgressCeilingEvaluator.ProjectFirstStartIntent(
+            runIntent, new PlatformEgressDestination("host-b.openai.azure.com", 443), approvedSet, ceilingSet);
+        Assert.Contains(hostBRule, childBIntent.Rules);
+        Assert.DoesNotContain(hostARule, childBIntent.Rules);
+        Assert.Contains(controlPlaneRule, childBIntent.Rules);
+        Assert.Equal(
+            hostBRule,
+            Assert.Single(childBIntent.PurposeGroups.Single(g => g.Purpose == NetworkEgressPurpose.ModelEndpoint).Rules));
+
+        // 2. Brokered root projects with no ModelEndpoint rules while preserving non-model rules and rebuilding groups.
+        var brokeredIntent = CanonicalPlatformEgressCeilingEvaluator.ProjectFirstStartIntent(
+            runIntent, projectedDestination: null, approvedSet, ceilingSet);
+        Assert.DoesNotContain(brokeredIntent.Rules, r => r.Purpose == NetworkEgressPurpose.ModelEndpoint);
+        Assert.Contains(controlPlaneRule, brokeredIntent.Rules);
+        Assert.Contains(DnsTcp(), brokeredIntent.Rules);
+        Assert.Contains(DnsUdp(), brokeredIntent.Rules);
+        Assert.DoesNotContain(brokeredIntent.PurposeGroups, g => g.Purpose == NetworkEgressPurpose.ModelEndpoint);
+        Assert.False(brokeredIntent.RequiresL7Mediation);
+
+        // 3. Missing owner host fails closed.
+        var missingHostEx = Assert.Throws<CanonicalPlatformEgressCeilingException>(() =>
+            CanonicalPlatformEgressCeilingEvaluator.ProjectFirstStartIntent(
+                runIntent, new PlatformEgressDestination("host-c.openai.azure.com", 443), approvedSet, ceilingSet));
+        Assert.Equal("workload_model_destination_not_admitted", missingHostEx.Code);
+
+        // 4. Incomplete DNS is rejected by EgressIntentCompiler and by projection without adding DNS rules.
+        var incompleteDnsEx = Assert.Throws<CanonicalPlatformEgressCeilingException>(() =>
+            CanonicalPlatformEgressCeilingEvaluator.ProjectFirstStartIntent(
+                runIntent with { Rules = [hostARule, DnsTcp()] },
+                new PlatformEgressDestination("host-a.openai.azure.com", 443),
+                approvedSet,
+                ceilingSet));
+        Assert.Equal("incomplete_dns", incompleteDnsEx.Code);
+
+        var artifact = CreateFiniteArtifact("Allowlist", ["host-a.openai.azure.com"]);
+        var incompleteSelection = CreateRunSelection("run-incomplete-dns", [hostARule, DnsTcp()]);
+        var incompleteProjects = new MultiRunProjectsClient(
+            new Dictionary<string, EffectiveNetworkPolicySelection> { ["run-incomplete-dns"] = incompleteSelection },
+            boundProjectId: ProjectId,
+            boundRunId: "run-incomplete-dns");
+        var bindingA = CreateDirectProviderBinding("provider-a", "https://host-a.openai.azure.com");
+        var childIncomplete = CreateFirstStartOwner("run-incomplete-dns", "session-child-dns", isChild: true) with
+        {
+            ModelSelectionReference = "provider-a",
+            ModelSourceMode = ModelSourceMode.Byok,
+            ProviderBindingRevision = bindingA,
+            ModelCredentialReference = bindingA.CredentialReference,
+            ModelCredentialIdentity = bindingA.CredentialIdentity,
+            ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(bindingA, "high"),
+        };
+        var dnsFence = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-incomplete-dns", RuntimeRunStartKeys.EnvironmentId(childIncomplete)), 1);
+        var dnsLifecycle = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(dnsFence);
+        var dnsCilium = new EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore();
+        var dnsSource = new SequencePolicySourceReader([SuccessResult(artifact)]);
+        var dnsManager = CreateManager(
+            incompleteProjects, dnsCilium, dnsLifecycle, dnsSource, artifact, ["host-a.openai.azure.com"]);
+        var dnsResult = await dnsManager.ApplyChildFirstStartAndVerifyAsync(
+            Caller(), childIncomplete, new ApplyEnvironmentEgressRequest(dnsFence, 1, 0, "k-incomplete-dns"), CancellationToken.None);
+        Assert.False(dnsResult.ReadyForDispatch);
+        Assert.Equal("incomplete_dns", dnsResult.FailureCode);
+        Assert.Equal(0, dnsSource.ReadCount);
+        Assert.Null(dnsLifecycle.LastEffect);
+        Assert.Equal(0, dnsCilium.CreateCount);
+
+        // 5. Owner authentication failure fails closed with no policy source read, reservation, or Cilium write.
+        var authProjects = new MultiRunProjectsClient(
+            new Dictionary<string, EffectiveNetworkPolicySelection> { ["run-proj"] = mixedSelection },
+            boundProjectId: ProjectId,
+            boundRunId: "run-proj");
+        var staleOwner = CreateFirstStartOwner("run-proj", "session-stale", isChild: false) with
+        {
+            ContextRevision = "stale-context-revision",
+        };
+        var authFence = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-proj", RuntimeRunStartKeys.EnvironmentId(staleOwner)), 1);
+        var authLifecycle = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(authFence);
+        var authCilium = new EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore();
+        var authSource = new SequencePolicySourceReader([SuccessResult(artifact)]);
+        var authManager = CreateManager(
+            authProjects, authCilium, authLifecycle, authSource, artifact, ["host-a.openai.azure.com", "host-b.openai.azure.com"]);
+        var authEx = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            authManager.ApplyCoordinatorFirstStartAndVerifyAsync(
+                Caller(), staleOwner, new ApplyEnvironmentEgressRequest(authFence, 1, 0, "k-auth-stale"), CancellationToken.None));
+        Assert.Equal("runtime_start_owner_context_stale", authEx.Code);
+        Assert.Equal(0, authSource.ReadCount);
+        Assert.Null(authLifecycle.LastEffect);
+        Assert.Equal(0, authCilium.CreateCount);
+    }
+
     private static RuntimeOwnerContext CreateFirstStartOwner(string runId, string sessionId, bool isChild) =>
         new(
             1,

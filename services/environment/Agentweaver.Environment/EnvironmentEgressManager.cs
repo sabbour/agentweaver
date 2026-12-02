@@ -86,7 +86,7 @@ public sealed class EnvironmentEgressManager
         return resolved;
     }
 
-    private Task EnforceCanonicalCeilingAsync(
+    private Task<CompiledEgressIntent> EnforceCanonicalCeilingAsync(
         CompiledEgressIntent intent,
         CancellationToken cancellationToken,
         RuntimeOwnerContext? firstStartOwner = null) =>
@@ -141,7 +141,8 @@ public sealed class EnvironmentEgressManager
             var intent = Compile(selection);
             var network = ResolveNetworkProvider(selection, providerOptions, cilium, intent);
             TraceProviderResolution(trace, network.Resolution);
-            await EnforceCanonicalCeilingAsync(intent, cancellationToken, firstStartOwner).ConfigureAwait(false);
+            var effectiveIntent = await EnforceCanonicalCeilingAsync(intent, cancellationToken, firstStartOwner)
+                .ConfigureAwait(false);
             var selector = EnvironmentEgressSelector.Create(
                 request.Fence.Owner.EnvironmentId,
                 selection.TenantId,
@@ -195,23 +196,25 @@ public sealed class EnvironmentEgressManager
 
                 if (requireCurrent is not null)
                     await requireCurrent(cancellationToken).ConfigureAwait(false);
-                await EnforceCanonicalCeilingAsync(intent, cancellationToken, firstStartOwner).ConfigureAwait(false);
+                effectiveIntent = await EnforceCanonicalCeilingAsync(intent, cancellationToken, firstStartOwner)
+                    .ConfigureAwait(false);
                 providerCallStarted = true;
                 await cilium.ApplyAsync(
                     selector,
-                    intent,
+                    effectiveIntent,
                     request.PolicyGeneration,
                     request.ExpectedPreviousPolicyGeneration,
                     cancellationToken).ConfigureAwait(false);
                 observed = await cilium.VerifyAsync(
                     selector,
-                    intent,
+                    effectiveIntent,
                     request.PolicyGeneration,
                     cancellationToken).ConfigureAwait(false);
                 TracePolicyObservation(trace, observed);
                 try
                 {
-                    await EnforceCanonicalCeilingAsync(intent, cancellationToken, firstStartOwner).ConfigureAwait(false);
+                    effectiveIntent = await EnforceCanonicalCeilingAsync(intent, cancellationToken, firstStartOwner)
+                        .ConfigureAwait(false);
                 }
                 catch (CanonicalPlatformEgressCeilingException exception)
                 {
@@ -305,7 +308,7 @@ public sealed class EnvironmentEgressManager
                     network.Resolver,
                     network.Resolution,
                     selector,
-                    intent,
+                    effectiveIntent,
                     observed,
                     request.PolicyGeneration);
                 if (!pin.IsSuccess)
