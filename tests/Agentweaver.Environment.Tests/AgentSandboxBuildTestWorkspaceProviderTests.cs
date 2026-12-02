@@ -167,6 +167,73 @@ public sealed partial class AgentSandboxProviderTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task BuildTestRejectsSiblingSpecsFieldBeforePodCreateAndGateRelease(bool isCollector)
+    {
+        using var createFixture = await CreateBuildTestProviderFixtureAsync(false);
+        var command = createFixture.Request.AcceptedCommand;
+        var policyName = isCollector
+            ? AgentSandboxBuildTestPolicyNames.Collector(command.OperationId)
+            : AgentSandboxBuildTestPolicyNames.Command(command.OperationId);
+        var policyPath = "apis/cilium.io/v2/namespaces/agentweaver/ciliumnetworkpolicies/" + policyName;
+        var collectorRequest = new SandboxBuildTestOutputCollectorRequest(
+            command.OperationId, command.ImmutableHash,
+            createFixture.ApiRequest.ComputeRequestFingerprint(command), command.Checkpoint,
+            "/workspace/agentweaver/project", command.ExecutionOptions.MaximumFileOutputBytes,
+            command.Outputs);
+
+        if (isCollector)
+        {
+            var commandPod = await createFixture.Provider.CreateGatedAsync(createFixture.Request, CancellationToken.None);
+            await createFixture.Provider.ReleaseSchedulingGateAsync(createFixture.Request, commandPod, CancellationToken.None);
+            CompleteBuildTestCommand(createFixture, commandPod);
+        }
+
+        createFixture.Handler.GetResource(policyPath)["specs"] = new JsonArray(new JsonObject());
+        if (isCollector)
+        {
+            await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                createFixture.Provider.CreateOutputCollectorGatedAsync(
+                    createFixture.Request, collectorRequest, CancellationToken.None));
+            Assert.Null(await createFixture.Provider.GetOutputCollectorAsync(createFixture.Request, CancellationToken.None));
+        }
+        else
+        {
+            await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                createFixture.Provider.CreateGatedAsync(createFixture.Request, CancellationToken.None));
+            Assert.Null(await createFixture.Provider.GetAsync(createFixture.Request, CancellationToken.None));
+        }
+
+        using var gateFixture = await CreateBuildTestProviderFixtureAsync(false);
+        var gateCommand = gateFixture.Request.AcceptedCommand;
+        var gatePolicyName = isCollector
+            ? AgentSandboxBuildTestPolicyNames.Collector(gateCommand.OperationId)
+            : AgentSandboxBuildTestPolicyNames.Command(gateCommand.OperationId);
+        var gatePolicyPath = "apis/cilium.io/v2/namespaces/agentweaver/ciliumnetworkpolicies/" + gatePolicyName;
+        var gateCollectorRequest = new SandboxBuildTestOutputCollectorRequest(
+            gateCommand.OperationId, gateCommand.ImmutableHash,
+            gateFixture.ApiRequest.ComputeRequestFingerprint(gateCommand), gateCommand.Checkpoint,
+            "/workspace/agentweaver/project", gateCommand.ExecutionOptions.MaximumFileOutputBytes,
+            gateCommand.Outputs);
+
+        var gatedPod = await gateFixture.Provider.CreateGatedAsync(gateFixture.Request, CancellationToken.None);
+        if (isCollector)
+        {
+            await gateFixture.Provider.ReleaseSchedulingGateAsync(gateFixture.Request, gatedPod, CancellationToken.None);
+            CompleteBuildTestCommand(gateFixture, gatedPod);
+            gatedPod = await gateFixture.Provider.CreateOutputCollectorGatedAsync(
+                gateFixture.Request, gateCollectorRequest, CancellationToken.None);
+        }
+
+        gateFixture.Handler.GetResource(gatePolicyPath)["specs"] = new JsonArray(new JsonObject());
+        await Assert.ThrowsAsync<SandboxProviderException>(() =>
+            gateFixture.Provider.ReleaseSchedulingGateAsync(gateFixture.Request, gatedPod, CancellationToken.None));
+        var gates = gateFixture.Handler.GetPod(gatedPod)["spec"]!["schedulingGates"]!.AsArray();
+        Assert.Single(gates);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task BuildTestPodsKeepVersionOneBehaviorAndFenceVersionTwoPreparationAndReadOnlyCapture(bool versionTwo)
     {
         using var fixture = await CreateBuildTestProviderFixtureAsync(versionTwo);

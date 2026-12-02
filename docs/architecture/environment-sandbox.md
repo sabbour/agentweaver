@@ -848,6 +848,7 @@ It obtains the original mount request through the validated Sandbox recovery rec
 
 Before each effect, Environment rechecks the owner, accepted command, Sandbox lease, Workspace generation, and Cilium binding.
 The command Pod uses the exact writable Workspace PVC and an operation/role-scoped offline deny-all policy.
+Both manager and provider policy readback require the expected single `spec` and reject a sibling `specs` field before binding a policy or releasing a Pod scheduling gate.
 RuntimeClass admission can add its configured scheduling selectors to the Pod.
 The provider accepts only those exact entries plus `kubernetes.io/os=linux` and `kubernetes.io/arch=amd64`.
 Missing, malformed, duplicate, conflicting, or extra entries fail validation.
