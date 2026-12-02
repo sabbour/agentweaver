@@ -6871,6 +6871,18 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             $"The web client Vite process did not become ready.{Environment.NewLine}{string.Join(Environment.NewLine, logs)}");
     }
 
+    internal static void EnsureWebClientBuildArtifactsPresent()
+    {
+        var repositoryRoot = FindRepositoryRoot();
+        var distIndex = Path.Combine(repositoryRoot, "apps", "web", "dist", "index.html");
+        if (!File.Exists(distIndex))
+        {
+            throw new InvalidOperationException(
+                $"The web client build artifact is missing: {distIndex}. " +
+                "Run `npm ci --prefix apps/web` and `npm run build --prefix apps/web` from the repository root.");
+        }
+    }
+
     private static string FindRepositoryRoot()
     {
         foreach (var startingPath in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
