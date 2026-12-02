@@ -1532,8 +1532,11 @@ node --test scripts\acceptance\api\tests\runtime-provider-egress-journeys.test.m
 ```
 
 These tests check the exact input schemas, normal CLI command shapes, stdin
-credential boundary, Policy readback, provider-request matching, paired
-denial/no-send evidence, and dry-run behavior. The live project case depends on
+credential boundary, Policy readback, provider-request matching, and dry-run
+behavior. Synthetic evidence checks require one matching nonzero dispatch ID
+and exact attempt across the owner denial and complete zero-event no-send
+witness. The runner rejects incomplete history before approval or retry and
+still cleans up the denied disposable run. The live project case depends on
 the #2659 provider-host denial and enforcement contract.
 
 ## Test workflow generation through the Gateway
