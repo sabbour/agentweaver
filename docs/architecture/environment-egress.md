@@ -5,57 +5,29 @@ and admitted run needs. Environment compiles that intent into Cilium policy
 and verifies the saved generation. A matching policy object is necessary
 evidence for readiness, not proof that packets were filtered.
 
-## Offline Kata enforcement capture
+## Current source boundary
 
-Release acceptance can replay evidence from a separately authorized, isolated
-Kata workload with
-`scripts/release/verify-kata-egress.mjs --expectation <expectation.json> --capture <capture.json>`.
-The command is read-only and local. It makes no Kubernetes request.
+Agentweaver supports three distinct egress facts:
 
-The expectation comes from separately approved target configuration and
-readbacks. The capture maps native Kubernetes `Pod` readbacks at both window
-boundaries to the Pod name, UID, runtime class, labels, and Pod IP. A separate
-Kubernetes `Service` readback supplies the owner Service namespace, name, and
-UID. The application observation supplies HTTP or DNS result data and the
-local source address and source port. The Service UID is not taken from an
-HTTP response.
+1. Environment compiles the intersection of platform policy, project
+   narrowing, and admitted run needs, then reads and verifies the exact Cilium
+   policy object.
+2. With Azure network-log collection and the Environment importer enabled,
+   Environment reads bounded flow batches from the configured cluster and
+   workspace. It stores records with and without workload attribution.
+3. Canonical policy mode reads an approved, exactly pinned Platform Policy and
+   verifies the applicable network rules before it permits gated workload
+   starts.
 
-The three policy-list queries map to complete policy records: API version,
-kind, namespace, name, UID, resource version, and canonical object content.
-The pinned `policyRecordsSha256` covers that complete deterministic record
-set, including each object UID, specification, and resource version. The
-digest is SHA-256 over the sorted canonical record array. Record order is
-`kind`, `namespace`, then `name`; object property order is sorted recursively.
-The expectation owner calculates and pins this digest independently from the
-captured objects. List resource versions remain required diagnostic readback
-data, but they do not enter the policy-record digest. No private Environment
-proof ledger or snapshot ID is required.
+Policy-object readback confirms that Kubernetes stored the expected object.
+Packet enforcement requires a separate datapath observation. The stored egress
+read API reports `coverage: "Unavailable"` and returns the records collected so
+far.
 
-The CLI accepts the verified capture with `--capture`, or a native source
-envelope with `--sources`. The source path maps `podReadbacks[0].pod` and
-`podReadbacks[1].pod` to the endpoint and workload fields, the
-`ownerServiceReadback.service.metadata` fields to the Service identity and UID,
-and `applicationObservations` and `ciliumFlows` to the probe and datapath
-fields. It rejects changed Pod runtime class or labels before verification.
-
-The command correlates approved HTTPS, DNS, and owner-Service successes with
-matching Cilium `FORWARDED` flows. It correlates unapproved and excluded
-timeouts with independently recorded `DROPPED` flows. It fails when a legacy
-or overlapping grant can allow one of the external probe destinations, when
-an identity, object, Pod endpoint, or connection changes during the window.
-Every flow must match the captured Pod IP, source port, protocol, destination,
-and probe interval. Redaction must retain those relationships and the exact
-UIDs and revisions.
-
-Operator capture custody and product policy authority are separate. The output
-reports an `offline-capture-replay` with
-`authorityBoundary: "operator-capture-only"`. Fixture captures are test data.
-Even a sanitized exact capture does not mark a live target verified, authorize
-canonical writes, or change Worker or Writer behavior.
-
-This page explains the egress mechanism, not a live network test. Cilium
-provides the Kubernetes policy API. Pod placement and runtime registration
-are separate from compiling egress.
+The optional Platform Policy source client is off by default. Enabling it
+registers and validates the client without making a policy request at startup.
+Canonical-gated operations read the approved policy when they check the run's
+network permissions.
 
 ## Sandbox egress audit persistence
 
@@ -86,12 +58,15 @@ Audit records are append-only and have no automatic expiry.
 Deploy-time configuration enables the Azure Monitor `ContainerNetworkLog`
 collector and forwarding of AgentHost flow logs to Log Analytics. Normal new
 and existing AKS installs default to `allowed`; explicit `off` and `denied`
-modes remain available. See the
+modes remain available. Environment's importer is separately disabled by
+default and requires the selected AKS resource ID and Log Analytics workspace
+ID. See the
 [deployment settings](https://github.com/sabbour/agentweaver/blob/v1/deploy/k8s/README.md#agenthost-egress-audit).
 
-The Environment background importer uses the install workspace customer ID with
-the supported Azure Monitor Logs client and the existing workload identity. The
-workspace query filters `_ResourceId` to the exact selected AKS cluster. It reads
+When enabled, the Environment background importer uses the install workspace
+customer ID with the supported Azure Monitor Logs client and the existing
+workload identity. The workspace query filters `_ResourceId` to the exact
+selected AKS cluster. It reads
 the confirmed `TimeGenerated`, `UUID`, `TrafficDirection`, `Verdict`,
 `EgressFlowCount`, `IP`, `Layer4`, and `AdditionalFlowData` fields. The importer
 sets `WorkloadRef` from the collector's `source.labels` entry. A destination
@@ -255,7 +230,10 @@ Kubernetes policy inventory (`NetworkPolicy`, `CiliumNetworkPolicy`, and
 shared `agenthost-platform-egress` rules outside the System-only ceiling, or
 any egress grant matching a BuildTest workload keep workload starts closed
 without falling back to legacy grants, while observe and cleanup paths remain
-unblocked.
+unblocked. The canonical evaluator reads the approved policy only when a
+canonical-gated operation invokes it. The canonical mode is an evaluated and
+audited policy boundary that admits only starts whose required policy and
+network rules pass verification.
 
 ```mermaid
 sequenceDiagram
@@ -360,7 +338,8 @@ Operators verify live cluster grants (including wildcard and group-derived
 bindings) before relying on the seal, and point-in-time checks or snapshots do
 not prove continuous enforcement.
 
-The reader, writer, and isolated preparation worker run in three separate Pods
+When the optional proof bundle is explicitly installed, the reader, writer, and
+isolated preparation worker run in three separate Pods
 using role-specific early host startup (`Environment:PlatformPolicyProof:Role`
 set to `Reader`, `Writer`, or `Worker`) with only their health endpoints
 (`Kestrel:Endpoints:Https:Url` on port 8443) and private proof routes
@@ -395,6 +374,11 @@ commit operation `projects_config.commit_guarded_platform_policy`. Database
 triggers reject direct runtime writes to protected Platform Policy heads,
 revisions, audit, outbox, idempotency receipts, and initial or updated freeze
 `Committed` rows while preserving Project Policy writes and freeze aborts.
+
+The normal Environment Deployment runs the standard Environment role. The
+separate proof roles require the optional bundle; no parked initializer forms
+part of normal startup. The loopback CRL listener described below serves
+certificate-revocation data for the provider-host relay.
 
 When `ProjectsConfig:PlatformPolicyProof:Tls` is enabled, `PUT /api/policies/platform`
 with a `preparationId` triggers `POST /internal/egress/platform-policy/prove` on

@@ -1,8 +1,10 @@
-# Manage platform BYOK provider metadata
+# Manage platform BYOK providers
 
-Use the native CLI to create, read, update, price, recheck, disable, and switch
-platform BYOK providers. A credential upload uses the dedicated credential
-workflow; these commands never upload an API key. See the
+Use the native CLI to manage platform providers that use your own provider key.
+Bring your own key (BYOK) providers include model metadata, pricing, and a
+write-only credential. You can create, read, update, price, recheck, disable,
+and switch them. A credential upload uses the dedicated credential workflow.
+See the
 [model-provider API routes](../reference/api.md#model-provider-draft-and-available-metadata).
 For a Project's provider drafts, see
 [Manage project BYOK provider metadata](./manage-project-byok-provider-metadata.md).
@@ -50,10 +52,8 @@ malformed values shows **Pricing status unavailable**. Use **Edit** to correct
 the provider metadata and choose explicit pricing values before saving.
 
 After a save, the page reads the provider list again and shows the saved
-rate-card ID and version. A linked rate card does not by itself make a Draft
-ready, and the page does not treat the card as provider verification. The
-provider can become `Available` only through the existing provider and
-credential checks.
+rate-card ID and version. The provider becomes `Available` through the provider
+and credential checks.
 
 ## Add a provider draft
 
@@ -285,7 +285,7 @@ slot and Projects records the terminal revision, the exact replay returns
 
 If the removed provider is the active platform default, acceptance restores
 hosted Copilot for new runs in the same transaction. Project defaults and task
-overrides do not change. Runs accepted before removal retain their exact
+overrides retain their values. Runs accepted before removal retain their exact
 provider, key, and price pins.
 
 ## Import model bindings as drafts

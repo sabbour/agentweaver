@@ -16,11 +16,17 @@ source contracts, not a live Kubernetes or AgentHost test. The
 [runtime deep dive](../deep-dive/environment-sandbox.md) connects the lifecycle,
 placement and recovery views.
 
+The sequence below describes the implemented first-start and cleanup path when
+canonical egress is not enabled. Canonical mode has an exact pinned-policy
+evaluator, but workload operations return `canonical_egress_activation_required`
+before Sandbox provisioning, recovery provisioning, or BuildTest pod creation.
+The AgentHost startup path stays closed in canonical mode.
+
 <figure class="aw-diagram" tabindex="0">
   <a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'">
-    <img :src="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'" alt="The native .NET CLI discovers Environment operations from Gateway OpenAPI. The Gateway routes authorized requests to the fixed Environment owner, which checks current authority and generation fences. Orchestrator records the root start or committed child spawn before Environment provisions a retained workspace and Sandbox. It activates the Host through Environment. Child dispatch waits for exact readiness. Terminal cleanup checks native work, processes children before the root, and releases only the owned resource. Workspace data remains retained." />
+    <img :src="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'" alt="In the implemented non-canonical first-start path, Orchestrator records the root start or committed child spawn before Environment provisions a retained workspace and Sandbox. Environment checks current authority and generation fences. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Child dispatch waits for exact readiness. Canonical mode stops before placement. Terminal cleanup processes children before the root and releases only the owned resource while retaining workspace data." />
   </a>
-  <figcaption>Environment discovery, fenced recovery, root and child startup, AgentHost activation, and terminal Sandbox cleanup. The Gateway forwards to the fixed Environment owner. A ready lease requires exact Workspace and network observations. Retirement releases Sandbox placement, not the Environment or its Workspace data. Cleanup uses the current owner fence for authorization and retains the saved provider fence for resource identity.</figcaption>
+  <figcaption>Implemented non-canonical startup and terminal cleanup. Canonical policy mode stops before placement. A ready lease requires exact Workspace and network observations. Retirement releases Sandbox placement, not the Environment or its Workspace data.</figcaption>
 </figure>
 <p class="aw-diagram-links"><a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'">Open full-size PNG</a> · <a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.drawio'">Open editable draw.io source</a></p>
 

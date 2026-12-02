@@ -1,7 +1,8 @@
 # Project connections
 
-Use this page to manage GitHub Repo App, GitHub Copilot, Remote MCP, and BYOK
-provider metadata for a project. These settings use separate owner services.
+Use **Project settings > Connections** to manage GitHub repository access,
+GitHub Copilot, Remote Model Context Protocol (MCP) tools, and bring your own
+key (BYOK) providers for a project. Each connection uses its owning service.
 
 ## Prerequisites
 
@@ -103,9 +104,9 @@ a usable ID, and it checks that the same ID is still current before it creates
 the project. If the ID changes, review the updated account and select
 **Create project** again. **Blank project** does not need a GitHub connection.
 
-The saved `sourceControl.identityConnectionId` is a stable reference to the
-Identity connection. It does not prove access to a repository, clone it, or pin
-it to a run. Project creation does not create a repository-selection code.
+The saved `sourceControl.identityConnectionId` identifies the Identity
+connection. Repository discovery and run pinning are separate operations with
+their own authorization.
 
 For an existing project, use these steps to connect the account and set its
 binding manually:
@@ -121,9 +122,9 @@ binding manually:
    webhook secret reference and other configuration, then select **Save
    changes** at the current revision.
 
-**Expected result:** The Broker reports the connection state. A popup
-callback alone does not confirm a connected account. Select
-**Browse repositories** to load repository metadata. The response contains
+**Expected result:** The Broker reports the connection state after the app
+reloads it. Select **Browse repositories** to load repository metadata. The
+response contains
 installation and repository IDs as metadata, not provider tokens.
 
 The Repo App panel sends cookie-authenticated requests directly to the
@@ -144,9 +145,40 @@ same-origin link cookie, so the Gateway must share the web app's origin. The
 app checks the returned project scope and connection ID before it accepts the
 completion and status responses.
 
-**Expected result:** The panel displays the status returned by the owner.
-Authorization callback completion alone does not establish the final
-connection state.
+**Expected result:** The panel displays the status returned by the owner after
+the completion request.
+
+## Authorize a configured Remote MCP tool service
+
+Start with a Remote MCP connection configured for the project. Get the
+connection ID and configuration checksum from the project administrator.
+Open **Project settings > Connections > Remote MCP**. The panel lists the
+project's saved connections and shows their endpoint, state, and discovered
+tool count. Select a connection to load its current status. Use **Load more
+connections** to read the next page.
+
+To register credentials for a configured connection:
+
+1. Enter the **Remote MCP connection ID** and the configuration checksum from
+   the saved project connection setup.
+2. Open **Connection setup**.
+3. Enter the **Sign-in service address** and the requested tool permission
+   names.
+4. Select **Register connection**.
+5. Select **Authorize tool service** and complete sign-in in the tracked
+   browser window.
+6. Select **Load connection** to read the owner-reported result.
+
+For an existing connection, select it from the saved list. The panel fills
+the connection ID and configuration checksum, then loads its status.
+**Authorize tool service** and **Refresh connection** become available when
+the saved setup matches the Project's current configuration revision.
+**Disconnect tool service** removes the saved OAuth connection with the
+revisions returned in the current status.
+
+Agentweaver keeps provider credentials with the Identity service. The current
+web surface manages connection state and credentials. At this source revision,
+remote tool discovery and tool calls are unavailable from this web workflow.
 
 ## Pin a repository to an existing run
 
@@ -163,14 +195,15 @@ The browser exchanges the selected installation and repository IDs for a
 short-lived selection code. The Orchestrator validates that code against the
 accepted repository selection and returns the pin result for the root session.
 Changing today's project configuration does not rewrite a run's accepted
-connection. A `202` response means the owner accepted the pin request; it does
-not prove that a runtime loaded or used the repository.
+connection. A `202` response means the owner accepted the pin request.
+Repository loading and use occur later in the runtime workflow.
 
 ## Understand connection states and errors
 
-- A popup callback is a notification. The app reloads status from the owner.
+- A popup callback starts the owner's completion flow. The app reloads the
+  owner-reported status.
 - A blocked or closed popup, expired transaction, mismatched state, or failed
-  owner response leaves an error or unverified state.
+  owner response leaves an error state.
 - Leaving project settings or signing out cancels pending
   Repo App work and closes its tracked popup.
 - The owner-reported connection state and revision determine what the panel

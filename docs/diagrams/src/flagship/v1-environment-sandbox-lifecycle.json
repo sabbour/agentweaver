@@ -2,7 +2,7 @@
   "$schema": "../sequence-spec.schema.json",
   "kind": "sequence",
   "title": "Root and child AgentHost startup, readiness, and terminal cleanup",
-  "alt": "The native .NET CLI discovers Environment operations from Gateway OpenAPI. The Gateway forwards authorized requests to the fixed Environment owner, which checks current authority and generation fences. Orchestrator records the root start or committed child spawn and its stable operation IDs before Environment provisions the placement. Environment checks current authority, selection, and fences, then creates a retained workspace and Sandbox. Orchestrator registers the runtime, requests Broker bootstrap, and activates the Host through Environment. Readiness requires current registration, placement, and Host evidence before child dispatch. Ready status returns verified runtime, model selection, image, and Pod fields without requiring a P1 claim. A child blocked after bootstrap delivery failure remains a cleanup obligation until terminal cleanup confirms retirement. Terminal cleanup checks native quiescence and cleans children before the root. Environment releases only the exact owned resource and retains workspace data. Unknown or unresolved calls remain pending.",
+  "alt": "In the implemented non-canonical first-start path, Orchestrator records the root start or committed child spawn and stable operation IDs before Environment provisions placement. Environment checks current authority, selection, and fences, then creates a retained workspace and Sandbox. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Readiness requires current registration, placement, and Host evidence before child dispatch. Canonical mode stops before placement. Terminal cleanup processes children before the root, releases only the exact owned resource, and retains workspace data. Unknown or unresolved calls remain pending.",
   "autonumber": true,
   "participants": [
     {
@@ -42,7 +42,7 @@
     {
       "type": "note",
       "over": ["orchestrator", "environment"],
-      "label": "CLI discovers Environment recovery in Gateway OpenAPI; requests use its fixed owner. Root/child startup is durable; pending is not ready."
+      "label": "Non-canonical first-start path. Root/child startup is durable; pending is not ready. Canonical egress mode stops before Sandbox placement."
     },
     {
       "type": "message",

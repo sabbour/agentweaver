@@ -10,6 +10,11 @@ report a live rollout.
 A successful build does not prove that a cluster deployment or end-to-end
 product acceptance succeeded.
 
+The deployed shape is defined by the applied Bicep, Kustomize, runtime
+configuration, and identities. The default Kustomize set contains the product
+workloads. The optional policy-proof peers require their separate overlay; no
+parked initializer participates in normal startup.
+
 ## 2. Constraints
 
 Deployment requires an explicitly approved target, operator identity and exact
@@ -108,9 +113,12 @@ Environment schema version 14 adds the Sandbox owner mapping and attributed
 and unattributed egress-flow tables. The reviewed runtime-grant plan permits
 only `SELECT, INSERT` on those tables. The runtime cannot update, delete, or
 truncate audit rows. The migration and grant-plan change are source changes;
-the maintenance Job applies them during a later deployment. Installation
-can forward `ContainerNetworkLogs` and create the owned collector, but the
-application does not yet import those logs or expire audit records.
+the maintenance Job applies them during deployment. AKS installation can
+forward `ContainerNetworkLogs`. The Environment importer is implemented but
+disabled in the default runtime configuration. When enabled with the exact AKS
+resource ID and Log Analytics workspace ID, it imports bounded, paged flow
+batches. The run egress read path reports stored records with
+`coverage: "Unavailable"` to mark the page as stored-data coverage.
 
 ### Understand the Azure foundation
 

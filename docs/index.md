@@ -2,25 +2,24 @@
 
 # Agentweaver documentation
 
-Choose a guide by what you want to do. These pages describe the checked-in
-source. A source build or route definition does not show that a package
-was published or that a service is running in your environment.
+Choose a guide by what you want to do. These pages describe the behavior
+implemented in the Agentweaver 1.x source.
 
 <a id="get-started"></a>
 
-## Build the source
+## Get started
 
-Use [Quickstart: build and check the source](./guide/quickstart.md) to restore
-the locked dependencies, build the solution, and run local checks. The result
-is a source build, not an installed or deployed platform.
+To use Agentweaver in a browser, start with the
+[browser experience](./experience/README.md). To use the terminal, start with
+the [Agentweaver CLI](./guide/cli.md).
+
+To build Agentweaver from this repository, use
+[Quickstart: build and check the source](./guide/quickstart.md).
 
 ## Use the browser app
 
-If you have access to a configured Agentweaver web app, start with
-[the browser experience](./experience/README.md). It describes the checked-in
-web implementation and links to tasks for sign-in, projects, settings, runs,
-connections, Skills, Knowledge, and Platform Policies. It does not confirm that a web app or its
-owner services are deployed.
+Open [the browser experience](./experience/README.md) for sign-in, projects,
+settings, runs, connections, Skills, Knowledge, and Policies.
 
 <a id="concepts"></a>
 

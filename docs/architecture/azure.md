@@ -47,21 +47,11 @@ from the runtime map because the host validates them before `--migrate`.
 
 <figure class="aw-diagram" tabindex="0">
   <a :href="'/agentweaver/v1/diagrams/flagship/v1-azure-foundation.png'">
-    <img :src="'/agentweaver/v1/diagrams/flagship/v1-azure-foundation.png'" alt="Structural Azure topology and evidence map. AKS has a public API endpoint with Kubernetes RBAC, managed Entra, Azure RBAC, and local accounts disabled. ACNS observability defaults to off; enabled AgentHost audit forwards selected flow logs to the workspace. The Environment identity has Log Analytics Reader only on that workspace. The dedicated VNet has separate AKS-node, delegated PostgreSQL, and private-endpoint subnets; Key Vault and Blob private endpoints and the in-VNet AMPLS private endpoint attach to the private-endpoint subnet, while AMPLS remains global. Blob has private platform-artifacts and session-material containers. The Foundation Probe Job exercises exact-version Key Vault secret redemption, a Blob object-store round trip, and Entra-authenticated PostgreSQL effects. Workspace and App Insights are in eastus2. Bicep grants the probe identity Key Vault Secrets User at the vault, Storage Blob Data Contributor at the storage account, Log Analytics Reader at the workspace, and Monitoring Metrics Publisher at App Insights; the Events & Sessions identity receives Storage Blob Data Contributor only on session-material. The separate database migration Jobs use their migration identity; the Events & Sessions Job mirrors its runtime Sessions and Messaging settings because the host validates them before migration. Source image builds add the verified Linux-x64 ACS library and pinned OPA binary to Orchestrator, AgentHost, and Projects & Config, then probe each image before publication. No live deployment or complete foundation acceptance is claimed." />
+    <img :src="'/agentweaver/v1/diagrams/flagship/v1-azure-foundation.png'" alt="Structural Azure topology. AKS has a public API endpoint, Cilium networking, managed Microsoft Entra access, Azure Kubernetes Service authorization, and local accounts disabled. Normal installs enable ACNS observability and forward AgentHost flow logs to the selected workspace. Environment receives workspace-scoped Log Analytics Reader access. A dedicated virtual network separates AKS nodes, delegated PostgreSQL, and private endpoints. Key Vault, optional BYOK Key Vault, Blob Storage, and Azure Monitor use private endpoints. One managed wildcard HTTPS Gateway listener serves the exact-host routes. The diagram also shows source-defined workload identities, the Foundation Probe overlay, migration identities, and image assets." />
   </a>
-  <figcaption>Structural resource and evidence dependencies, including opt-in ACNS flow-log configuration and the Environment identity's workspace-scoped Reader role. The source image build also checks ACS and OPA assets in each Orchestrator, AgentHost, and Projects & Config image. Bicep and Kustomize definitions describe source configuration, not live readiness or complete foundation acceptance.</figcaption>
+  <figcaption>Azure resource, network, identity, and workload dependencies. This view describes the checked-in foundation and overlay structure. The applied environment defines deployed state.</figcaption>
 </figure>
 <p class="aw-diagram-links"><a :href="'/agentweaver/v1/diagrams/flagship/v1-azure-foundation.png'">Open full-size PNG</a> · <a :href="'/agentweaver/v1/diagrams/flagship/v1-azure-foundation.drawio'">Open editable draw.io source</a></p>
-
-The following sequence shows the verifier's time-ordered, read-only checks after the probe Job completes. It does not launch the Job or deploy resources. The PostgreSQL migration Jobs are separate; the Events & Sessions Job validates its provider settings before migration.
-
-<figure class="aw-diagram" tabindex="0">
-  <a :href="'/agentweaver/v1/diagrams/flagship/v1-azure-acceptance.png'">
-    <img :src="'/agentweaver/v1/diagrams/flagship/v1-azure-acceptance.png'" alt="After a Foundation Probe Job completes, the read-only verifier checks the source-bound registry manifest against the Job image, pod image, and pulled imageID before reading and validating the native receipt. It then queries Azure Monitor for fresh correlated evidence. Missing or mismatched evidence remains blocked. The PostgreSQL migration Jobs are separate from this probe; Events & Sessions validates provider settings before running migrations." />
-  </a>
-  <figcaption>Ordered acceptance evidence checks, not a deployment sequence. Only complete source-, target-, image-, identity-, receipt-, and telemetry-bound evidence sets <code>deployedAcceptance</code>; the result does not claim broader foundation readiness.</figcaption>
-</figure>
-<p class="aw-diagram-links"><a :href="'/agentweaver/v1/diagrams/flagship/v1-azure-acceptance.png'">Open full-size PNG</a> · <a :href="'/agentweaver/v1/diagrams/flagship/v1-azure-acceptance.drawio'">Open editable draw.io source</a></p>
 
 ## Region placement
 
@@ -370,7 +360,7 @@ never runs the handover. `npm run db:maintenance:setup`, run once by the
 PostgreSQL Entra administrator, creates both identities, runs the handover, and
 configures the GitHub environment.
 
-## Network and acceptance checks
+## Network and audit
 
 The canonical Identity PostgreSQL grant definition includes the four runtime
 grant tables. The existing runtime role can read and insert audit rows and can
@@ -380,7 +370,14 @@ all 14 exact tables and their migration-role ownership.
 Tests use disposable restricted PostgreSQL principals for this source definition.
 It creates no new Azure identity or live role grant and does not run the operator bootstrap.
 
-AKS exposes a public API endpoint protected by managed Entra authentication and Azure RBAC; local accounts are disabled. The cluster keeps Azure Linux nodes, Cilium networking, OIDC/workload identity, and ACNS security. ACNS observability and AgentHost flow-log forwarding default to enabled for the install workspace; explicit `off` and `denied` modes remain available. The source leaves `kubernetesVersion` empty. Runtime acceptance requires Kubernetes 1.29 or later; `ContainerNetworkLog` collection requires Cilium and AKS Kubernetes 1.36 or later.
+AKS exposes a public API endpoint protected by managed Entra authentication
+and Azure role-based access control. Local accounts are disabled. The cluster
+uses Azure Linux nodes, Cilium networking, OpenID Connect workload identity, and Advanced
+Container Networking Services (ACNS). Observability and AgentHost flow-log
+forwarding default to enabled; `off` and `denied` are also available. The
+template leaves `kubernetesVersion` empty. The runtime checks require
+Kubernetes 1.29 or later. `ContainerNetworkLog` collection requires Cilium
+and AKS Kubernetes 1.36 or later.
 
 The base NetworkPolicy denies traffic by default. The Foundation Probe overlay grants its own egress. The base does not provide telemetry exporter egress.
 
@@ -408,11 +405,10 @@ Kustomize overlay resolves both the DNS rule and PostgreSQL TCP 5432 rule to
 This source binding does not prove that the live policy is accepted or that the
 database is reachable.
 
-The Foundation Probe Job has a dedicated workload identity. It exercises Key
-Vault, Blob, PostgreSQL, and telemetry without redeeming through the Identity
-broker. A separate read-only consumer checks the completed Job and pod. It
-verifies the exact registry image and validates the native receipt. After the
-Job completes, the consumer queries Azure Monitor for matching stored
-telemetry. Configuration observations remain separate from runtime evidence.
+The Foundation Probe is a separate overlay with its own workload identity. It
+runs as a selected probe workload, outside the shared services and per-Sandbox
+AgentHost lifecycle.
 
-These definitions and diagrams are not deployment evidence. Live role grants, addon activation, DNS zones, certificates, controllers, routes, and HTTPS serving are not verified by this page. The consumer has only been validated with local fixtures; it has not run against Azure or AKS. See [Azure acceptance](../guide/azure-acceptance) for the evidence boundary and deployment approval requirements.
+These definitions describe source configuration. The applied environment
+determines live role grants, addon activation, DNS zones, certificates,
+controllers, routes, and HTTPS serving.

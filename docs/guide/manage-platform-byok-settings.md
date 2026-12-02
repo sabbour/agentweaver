@@ -1,7 +1,8 @@
 # Manage a platform BYOK provider in Platform Settings
 
-Use **Platform settings** to save a model provider, its prices, and its
-write-only key. Then choose the provider for new runs.
+Bring your own key (BYOK) lets Agentweaver call a model provider with a key
+that you manage. Use **Platform settings** to save the provider, its prices,
+and its write-only key. Then choose the provider for new runs.
 
 ## Before you begin
 
