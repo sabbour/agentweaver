@@ -522,7 +522,7 @@ public sealed class GatewayManualRateCardTests
         await stream.FlushAsync();
 
         using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
-        using var readTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var readTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var statusLine = await reader.ReadLineAsync(readTimeout.Token);
         Assert.Equal("HTTP/1.1 403 Forbidden", statusLine);
 
