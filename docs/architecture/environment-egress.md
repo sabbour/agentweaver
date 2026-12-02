@@ -237,7 +237,15 @@ after provider I/O records `ReconciliationRequired` without accepting a stale
 grant.
 Authorized revocations (`RevokeAsync` and `ReconcileAsync` for `Revoke`) do not
 depend on the policy head; unresolved `Apply` reservations fail pre-mutation in
-canonical mode when the head is unavailable or drifted. Workload starts, Sandbox
+canonical mode when the head is unavailable or drifted. For coordinator and child
+first-start, `EnvironmentRuntimeRunStartManager` and `EnvironmentSandboxManager`
+carry the authenticated `RuntimeOwnerContext` into
+`VerifyNetworkForSandboxAsync` and first-start runtime placement reads, validate
+that owner context, verify the projected `CompiledEgressIntent` on Cilium
+readback, and recheck that the post-readback projected intent hash matches the
+observed policy object. Replacement, resume, BuildTest, `EnvironmentRuntimePlacementReader`,
+and public placement reads keep existing unprojected behavior because those
+routes do not carry a first-start `RuntimeOwnerContext`. Workload starts, Sandbox
 recovery provisioning, and BuildTest pod creation and scheduling-gate release
 remain closed in `"canonical"` mode (`canonical_egress_activation_required`),
 while observe and cleanup paths remain unblocked.

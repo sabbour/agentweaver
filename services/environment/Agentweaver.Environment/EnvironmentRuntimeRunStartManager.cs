@@ -184,7 +184,9 @@ internal sealed class EnvironmentRuntimeRunStartManager(
         var placement = await sandboxes.GetCurrentRunBoundPlacementAsync(
                 caller, owner.ProjectId, owner.RunId, fence.Owner.EnvironmentId, cancellationToken,
                 includeRuntimeReadiness: true,
-                includeRuntimeEndpoint: true)
+                includeRuntimeEndpoint: true,
+                firstStartOwner: owner,
+                isChildFirstStart: isChild)
                 .ConfigureAwait(false)
                 ?? throw new RuntimeAuthorizationException("runtime_start_placement_unavailable");
         var readiness = placement.RuntimeReadiness;
@@ -201,7 +203,9 @@ internal sealed class EnvironmentRuntimeRunStartManager(
         var currentPlacement = await sandboxes.GetCurrentRunBoundPlacementAsync(
                 caller, owner.ProjectId, owner.RunId, fence.Owner.EnvironmentId, cancellationToken,
                 includeRuntimeReadiness: true,
-                includeRuntimeEndpoint: true).ConfigureAwait(false);
+                includeRuntimeEndpoint: true,
+                firstStartOwner: owner,
+                isChildFirstStart: isChild).ConfigureAwait(false);
         if (currentPlacement is null ||
                 !IsUsableFirstStartPlacement(
                     currentPlacement, owner, sandbox.Resource, egressResult.Binding.AppliedIntentGeneration,

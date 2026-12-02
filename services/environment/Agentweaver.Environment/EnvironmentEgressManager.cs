@@ -1360,7 +1360,9 @@ public sealed class EnvironmentEgressManager
         long policyGeneration,
         CancellationToken cancellationToken,
         bool runBoundRead = false,
-        bool ownerLockAlreadyHeld = false)
+        bool ownerLockAlreadyHeld = false,
+        RuntimeOwnerContext? firstStartOwner = null,
+        bool isChild = false)
     {
         ArgumentNullException.ThrowIfNull(caller);
         ArgumentNullException.ThrowIfNull(fence);
@@ -1372,6 +1374,8 @@ public sealed class EnvironmentEgressManager
             throw new ArgumentException("Sandbox Network verification scope is invalid.");
 
         await lifecycleStore.RequireActiveAsync(fence, cancellationToken).ConfigureAwait(false);
+        if (firstStartOwner is not null)
+            RequireFirstStartOwnerSelection(firstStartOwner, fence.Owner, selection, isChild);
         CompiledEgressIntent intent;
         try
         {
@@ -1397,16 +1401,18 @@ public sealed class EnvironmentEgressManager
             await lifecycleStore.RequireVerifiedNetworkPolicyGenerationAsync(
                 fence, $"{selector.Namespace}/{selector.PolicyName}", policyGeneration,
                 cancellationToken).ConfigureAwait(false);
+        CompiledEgressIntent effectiveIntent;
         try
         {
-            await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+            effectiveIntent = await EnforceCanonicalCeilingAsync(
+                intent, cancellationToken, firstStartOwner).ConfigureAwait(false);
         }
         catch (CanonicalPlatformEgressCeilingException exception)
         {
             throw new CiliumPolicyException(exception.Code, exception.Message);
         }
         var observation = await cilium.VerifyAsync(
-            selector, intent, policyGeneration, cancellationToken).ConfigureAwait(false);
+            selector, effectiveIntent, policyGeneration, cancellationToken).ConfigureAwait(false);
         if (!observation.ObjectVerified)
             throw new CiliumPolicyException(
                 "policy_generation_unverified",
@@ -1419,14 +1425,23 @@ public sealed class EnvironmentEgressManager
             await EnsureAuthorizationUnchangedAsync(
                 caller, fence.Owner, selection.Authorization, requireRunSelection: true,
                 cancellationToken).ConfigureAwait(false);
+        CompiledEgressIntent postReadbackIntent;
         try
         {
-            await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+            postReadbackIntent = await EnforceCanonicalCeilingAsync(
+                intent, cancellationToken, firstStartOwner).ConfigureAwait(false);
         }
         catch (CanonicalPlatformEgressCeilingException exception)
         {
             throw new CiliumPolicyException(exception.Code, exception.Message);
         }
+        if (!string.Equals(
+                EgressIntentCompiler.Hash(postReadbackIntent, selector),
+                observation.IntentHash,
+                StringComparison.Ordinal))
+            throw new CiliumPolicyException(
+                "policy_generation_unverified",
+                "The exact Cilium policy generation no longer matches the current egress intent; Sandbox readiness is withheld.");
         return observation;
     }
 

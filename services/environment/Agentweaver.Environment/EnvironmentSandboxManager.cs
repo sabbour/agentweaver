@@ -164,7 +164,8 @@ public sealed class EnvironmentSandboxManager(
         Func<CancellationToken, Task> requireCurrent,
         CancellationToken cancellationToken) =>
         await ProvisionCoordinatorRootAsync(
-            caller, expectedOwner, request, requireCurrent, cancellationToken).ConfigureAwait(false);
+            caller, expectedOwner, request, requireCurrent, cancellationToken,
+            firstStartOwner: expectedOwner, isChild: false).ConfigureAwait(false);
 
     internal async Task<EnvironmentSandboxResult> ProvisionChildFirstStartAsync(
         CurrentCallerRequest caller,
@@ -179,7 +180,8 @@ public sealed class EnvironmentSandboxManager(
             string.IsNullOrWhiteSpace(expectedOwner.WorkflowStepId))
             throw new RuntimeAuthorizationException("runtime_start_owner_context_stale");
         return await ProvisionCoordinatorRootAsync(
-            caller, expectedOwner, request, requireCurrent, cancellationToken).ConfigureAwait(false);
+            caller, expectedOwner, request, requireCurrent, cancellationToken,
+            firstStartOwner: expectedOwner, isChild: true).ConfigureAwait(false);
     }
 
     internal Task<EnvironmentSandboxResult> ProvisionCoordinatorReplacementAsync(
@@ -207,7 +209,9 @@ public sealed class EnvironmentSandboxManager(
         RuntimeOwnerContext expectedOwner,
         SandboxProvisionApiRequest request,
         Func<CancellationToken, Task> requireCurrent,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RuntimeOwnerContext? firstStartOwner = null,
+        bool isChild = false)
     {
         var owner = new EnvironmentOwnerIdentity(
             expectedOwner.TenantId, expectedOwner.ProjectId, expectedOwner.RunId,
@@ -231,7 +235,9 @@ public sealed class EnvironmentSandboxManager(
         var lifecycle = await lifecycleStore.GetAsync(owner, cancellationToken).ConfigureAwait(false)
             ?? throw new EnvironmentLifecycleException("environment_unknown", "The first-start Environment is not registered.");
         await lifecycleStore.RequireActiveAsync(lifecycle.Fence, cancellationToken).ConfigureAwait(false);
-        var context = new AuthorizedSandboxContext(lifecycle.Fence, selection, RequiresRunBoundReadSelection: true);
+        var context = new AuthorizedSandboxContext(
+            lifecycle.Fence, selection, RequiresRunBoundReadSelection: true,
+            FirstStartOwner: firstStartOwner, IsChildFirstStart: isChild);
         return await ProvisionCoreAsync(
             caller, owner.ProjectId, owner.RunId, owner.EnvironmentId, request, cancellationToken,
             requireCurrent: requireCurrent, firstStartContext: context).ConfigureAwait(false);
@@ -288,7 +294,9 @@ public sealed class EnvironmentSandboxManager(
             context.Selection,
             request.NetworkPolicyGeneration,
             cancellationToken,
-            runBoundRead: context.RequiresRunBoundReadSelection).ConfigureAwait(false);
+            runBoundRead: context.RequiresRunBoundReadSelection,
+            firstStartOwner: context.FirstStartOwner,
+            isChild: context.IsChildFirstStart).ConfigureAwait(false);
 
         P1InvocationBinding? p1Binding = null;
         if (request.P1Binding is { } p1Expectation)
@@ -486,7 +494,9 @@ public sealed class EnvironmentSandboxManager(
                 context.Selection,
                 request.NetworkPolicyGeneration,
                 cancellationToken,
-                runBoundRead: context.RequiresRunBoundReadSelection).ConfigureAwait(false);
+                runBoundRead: context.RequiresRunBoundReadSelection,
+                firstStartOwner: context.FirstStartOwner,
+                isChild: context.IsChildFirstStart).ConfigureAwait(false);
             var latestWorkspace = await ReadWorkspaceAsync(
                 context.Fence, context.Selection.RunSelection, request, cancellationToken).ConfigureAwait(false);
             if (!SameWorkspace(workspace, latestWorkspace) ||
@@ -696,12 +706,16 @@ public sealed class EnvironmentSandboxManager(
         string environmentId,
         CancellationToken cancellationToken,
         bool includeRuntimeReadiness = false,
-        bool includeRuntimeEndpoint = false) =>
+        bool includeRuntimeEndpoint = false,
+        RuntimeOwnerContext? firstStartOwner = null,
+        bool isChildFirstStart = false) =>
         GetCurrentPlacementCoreAsync(
             caller, projectId, runId, environmentId, runBoundRead: true,
             (projection, _) => Task.FromResult(projection), cancellationToken,
             includeRuntimeReadiness: includeRuntimeReadiness,
-            includeRuntimeEndpoint: includeRuntimeEndpoint);
+            includeRuntimeEndpoint: includeRuntimeEndpoint,
+            firstStartOwner: firstStartOwner,
+            isChildFirstStart: isChildFirstStart);
 
     /// <summary>
     /// Reads placement under either project-control or exact run-bound read authority, then rechecks that authority.
@@ -718,11 +732,15 @@ public sealed class EnvironmentSandboxManager(
         bool includeRuntimeReadiness = false,
         bool includeRuntimeWorkspace = false,
         bool includeRuntimeEndpoint = false,
-        Func<EnvironmentSandboxPlacementProjectionV1, bool>? requireEndpointWhen = null)
+        Func<EnvironmentSandboxPlacementProjectionV1, bool>? requireEndpointWhen = null,
+        RuntimeOwnerContext? firstStartOwner = null,
+        bool isChildFirstStart = false)
     {
         if ((includeRuntimeReadiness || includeRuntimeWorkspace || includeRuntimeEndpoint ||
                 requireEndpointWhen is not null) && !runBoundRead)
             throw new ArgumentException("Runtime evidence requires run-bound placement-read authority.");
+        if (firstStartOwner is not null && !runBoundRead)
+            throw new ArgumentException("First-start owner verification requires run-bound placement-read authority.");
         var authorization = runBoundRead
             ? await egressManager.GetAuthorizedRunEnvironmentPlacementReadAsync(
                 caller, projectId, runId, environmentId, cancellationToken).ConfigureAwait(false)
@@ -800,7 +818,8 @@ public sealed class EnvironmentSandboxManager(
                     authorization.Authorization, selection);
                 await egressManager.VerifyNetworkForSandboxAsync(
                     caller, lifecycle.Fence, selected, provision.NetworkPolicyGeneration,
-                    callbackCancellationToken, runBoundRead, ownerLockAlreadyHeld: runBoundRead)
+                    callbackCancellationToken, runBoundRead, ownerLockAlreadyHeld: runBoundRead,
+                    firstStartOwner: firstStartOwner, isChild: isChildFirstStart)
                     .ConfigureAwait(false);
                 var describe = CreateDescribeRequest(pinnedLease) with
                 {
@@ -810,7 +829,8 @@ public sealed class EnvironmentSandboxManager(
                     .ConfigureAwait(false)).ValidateFor(describe);
                 await egressManager.VerifyNetworkForSandboxAsync(
                     caller, lifecycle.Fence, selected, provision.NetworkPolicyGeneration,
-                    callbackCancellationToken, runBoundRead, ownerLockAlreadyHeld: runBoundRead)
+                    callbackCancellationToken, runBoundRead, ownerLockAlreadyHeld: runBoundRead,
+                    firstStartOwner: firstStartOwner, isChild: isChildFirstStart)
                     .ConfigureAwait(false);
                 if (observation.State is not (SandboxObservedState.Finished or SandboxObservedState.Absent))
                     observation = observation with { VerifiedNetworkGeneration = provision.NetworkPolicyGeneration };
@@ -2033,7 +2053,9 @@ public sealed class EnvironmentSandboxManager(
     {
         _ = await egressManager.VerifyNetworkForSandboxAsync(
             caller, context.Fence, context.Selection, networkPolicyGeneration, cancellationToken,
-            runBoundRead: context.RequiresRunBoundReadSelection)
+            runBoundRead: context.RequiresRunBoundReadSelection,
+            firstStartOwner: context.FirstStartOwner,
+            isChild: context.IsChildFirstStart)
             .ConfigureAwait(false);
         var describeRequest = CreateDescribeRequest(lease);
         var observation = (await sandboxProvider.DescribeAsync(
@@ -2049,7 +2071,9 @@ public sealed class EnvironmentSandboxManager(
                 "The Sandbox lease changed during provider observation.");
         _ = await egressManager.VerifyNetworkForSandboxAsync(
             caller, context.Fence, currentContext.Selection, networkPolicyGeneration, cancellationToken,
-            runBoundRead: currentContext.RequiresRunBoundReadSelection)
+            runBoundRead: currentContext.RequiresRunBoundReadSelection,
+            firstStartOwner: currentContext.FirstStartOwner,
+            isChild: currentContext.IsChildFirstStart)
             .ConfigureAwait(false);
         if (observation.State is not (SandboxObservedState.Finished or SandboxObservedState.Absent))
             observation = observation with { VerifiedNetworkGeneration = networkPolicyGeneration };
@@ -2433,7 +2457,7 @@ public sealed class EnvironmentSandboxManager(
             throw new ProjectsConfigApiException(
                 "authorization_changed",
                 "The run-bound ReadRunSelection authority or immutable run selection changed during P1 Sandbox creation.");
-        return new(context.Fence, latest, context.RequiresRunBoundReadSelection);
+        return context with { Selection = latest };
     }
 
     /// <summary>Reads the volume and requires a strict-consistency workspace specification for this Environment.</summary>
@@ -3007,7 +3031,7 @@ public sealed class EnvironmentSandboxManager(
             throw new ProjectsConfigApiException(
                 "authorization_changed",
                 "The current Projects authorization or immutable run selection changed during the Sandbox operation.");
-        return new(context.Fence, latest, context.RequiresRunBoundReadSelection);
+        return context with { Selection = latest };
     }
 
     private EnvironmentEgressSelector CreateEgressSelector(
@@ -3282,5 +3306,7 @@ public sealed class EnvironmentSandboxManager(
     private sealed record AuthorizedSandboxContext(
         EnvironmentGenerationFence Fence,
         EnvironmentEgressManager.AuthorizedSelection Selection,
-        bool RequiresRunBoundReadSelection = false);
+        bool RequiresRunBoundReadSelection = false,
+        RuntimeOwnerContext? FirstStartOwner = null,
+        bool IsChildFirstStart = false);
 }
