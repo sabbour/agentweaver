@@ -1547,7 +1547,8 @@ internal sealed record PostgresPlan(
     int[] EnvironmentVersions);
 /// <summary>Connection and Entra operator identity selected for a PostgreSQL initialization.</summary>
 internal sealed record TargetPlan(string ResourceGroup, string TenantId, string PostgresHost, string Database,
-    string OperatorName, string OperatorObjectId, string ConnectionHost, int ConnectionPort);
+    string OperatorName, string OperatorObjectId, string ConnectionHost, int ConnectionPort,
+    string? SubscriptionId = null);
 /// <summary>Exact schema, runtime principal, relation, and function contract for one service.</summary>
 internal sealed record CrossSchemaFunctionPlan(string Signature, string Owner, bool SecurityDefiner, string SearchPath,
     string[] Grantees);
