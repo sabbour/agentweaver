@@ -1,0 +1,77 @@
+{
+  "caseId": "runtime-platform-provider-egress",
+  "sourceCommit": "0000000000000000000000000000000000000000",
+  "targetCommit": "0000000000000000000000000000000000000000",
+  "apphostSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "approvedNonProduction": true,
+  "expectedActorId": "PLATFORM_ADMIN_ACTOR_ID",
+  "target": {
+    "gatewayUrl": "https://gateway.example.invalid",
+    "brokerIssuer": "https://identity.example.invalid/issuer-path",
+    "clientId": "agentweaver-cli",
+    "apiAudience": "https://gateway.example.invalid",
+    "tenantId": "TENANT_ID"
+  },
+  "provider": {
+    "name": "Agentweaver provider acceptance",
+    "type": "openai",
+    "baseUrl": "https://provider.example.invalid/v1",
+    "model": "ACCEPTANCE_MODEL",
+    "host": "provider.example.invalid",
+    "port": 443,
+    "rateCardId": "RATE_CARD_ID",
+    "rateCardVersion": "RATE_CARD_VERSION"
+  },
+  "policy": {
+    "expectedRevision": 1
+  },
+  "operationIds": {
+    "add": "11111111-1111-4111-8111-111111111101",
+    "key": "11111111-1111-4111-8111-111111111102",
+    "approval": "11111111-1111-4111-8111-111111111103",
+    "disable": "11111111-1111-4111-8111-111111111104",
+    "remove": "11111111-1111-4111-8111-111111111105"
+  },
+  "turn": {
+    "caseId": "task-model-completion",
+    "sourceCommit": "0000000000000000000000000000000000000000",
+    "targetCommit": "0000000000000000000000000000000000000000",
+    "apphostSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "approvedNonProduction": true,
+    "approvedDisposableRun": true,
+    "expectedActorId": "PLATFORM_ADMIN_ACTOR_ID",
+    "expectedDecisionStateVersion": 1,
+    "expectedSelection": {
+      "projectConfigurationRevision": 1,
+      "modelSelectionReference": "PLATFORM_PROVIDER_MODEL_REFERENCE",
+      "modelId": "ACCEPTANCE_MODEL",
+      "runLimits": {
+        "maxModelTurns": 1,
+        "maxToolCalls": 0,
+        "maxChildren": 1,
+        "maxConcurrentChildren": 1,
+        "maxWallTimeSeconds": 300,
+        "maxPromptTokens": 8192
+      }
+    },
+    "expectedTask": {
+      "taskId": "TASK_ID",
+      "taskRevision": 1,
+      "claimId": "00000000-0000-0000-0000-000000000001",
+      "workPlanId": "WORK_PLAN_ID",
+      "workflowId": "WORKFLOW_ID",
+      "definitionRevision": "1",
+      "associationId": "TASK_ASSOCIATION_ID"
+    },
+    "target": {
+      "gatewayUrl": "https://gateway.example.invalid",
+      "brokerIssuer": "https://identity.example.invalid/issuer-path",
+      "clientId": "agentweaver-cli",
+      "apiAudience": "https://gateway.example.invalid",
+      "tenantId": "TENANT_ID",
+      "projectId": "00000000-0000-0000-0000-000000000001",
+      "runId": "PLATFORM_RUN_ID",
+      "sessionId": "PLATFORM_ROOT_SESSION_ID"
+    }
+  }
+}

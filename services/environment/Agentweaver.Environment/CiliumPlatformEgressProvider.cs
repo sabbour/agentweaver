@@ -12,10 +12,40 @@ namespace Agentweaver.Environment;
 /// While false, the provider does not advertise <see cref="PlatformEgressCapabilities.ExactHost"/>.
 /// </param>
 /// <param name="AdditionalExcludedRanges">Cluster pod and service ranges in canonical CIDR form.</param>
+/// <param name="DeployTimeModelHosts">Optional deploy-time model hosts (HTTPS port 443) merged into Allowlist snapshots.</param>
 public sealed record CiliumPlatformEgressOptions(
     string Namespace,
     bool ExactHostVerifiedForKata,
-    ImmutableArray<string> AdditionalExcludedRanges);
+    ImmutableArray<string> AdditionalExcludedRanges,
+    ImmutableArray<PlatformEgressDestination> DeployTimeModelHosts = default)
+{
+    public ImmutableArray<PlatformEgressDestination> ValidatedDeployTimeModelHosts()
+    {
+        if (DeployTimeModelHosts.IsDefaultOrEmpty)
+            return [];
+
+        var seen = new HashSet<PlatformEgressDestination>();
+        var builder = ImmutableArray.CreateBuilder<PlatformEgressDestination>(DeployTimeModelHosts.Length);
+        foreach (var destination in DeployTimeModelHosts)
+        {
+            if (destination is null)
+                throw new ArgumentException("Deploy-time model host entries must not be null.", nameof(DeployTimeModelHosts));
+            var error = PlatformEgressHostValidator.Validate(destination.Host, destination.Port);
+            if (error is not null)
+                throw new ArgumentException(error.Message, nameof(DeployTimeModelHosts));
+            if (!seen.Add(destination))
+                throw new ArgumentException(
+                    $"Duplicate deploy-time model host '{destination.Host}:{destination.Port}'.",
+                    nameof(DeployTimeModelHosts));
+            builder.Add(destination);
+        }
+
+        return builder
+            .OrderBy(item => item.Host, StringComparer.Ordinal)
+            .ThenBy(item => item.Port)
+            .ToImmutableArray();
+    }
+}
 
 /// <summary>
 /// Applies the platform egress policy to <c>CiliumNetworkPolicy/agenthost-platform-egress</c>.
@@ -58,6 +88,7 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
         ArgumentNullException.ThrowIfNull(options);
         _store = store;
         _options = options;
+        _ = options.ValidatedDeployTimeModelHosts();
         _time = time;
         _reservationReader = reservationReader;
         var ranges = PlatformEgressExcludedRanges.Create(
@@ -87,6 +118,23 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
 
     public async Task<PlatformEgressStatus> ApplyAsync(
         PlatformEgressPolicy policy,
+        CancellationToken cancellationToken) =>
+        await ApplyCoreAsync(policy, sourceEpoch: null, expectedUid: null, expectedResourceVersion: null, cancellationToken)
+            .ConfigureAwait(false);
+
+    internal Task<PlatformEgressStatus> ApplyCommittedAsync(
+        PlatformEgressPolicy policy,
+        long sourceEpoch,
+        string expectedUid,
+        string expectedResourceVersion,
+        CancellationToken cancellationToken) =>
+        ApplyCoreAsync(policy, sourceEpoch, expectedUid, expectedResourceVersion, cancellationToken);
+
+    private async Task<PlatformEgressStatus> ApplyCoreAsync(
+        PlatformEgressPolicy policy,
+        long? sourceEpoch,
+        string? expectedUid,
+        string? expectedResourceVersion,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -96,10 +144,19 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
             .ConfigureAwait(false));
         if (current is null)
             return Failed("policy_object_missing");
+        if (string.IsNullOrWhiteSpace(current.Metadata.Uid))
+            return Failed("invalid_object_uid");
+        if (string.IsNullOrWhiteSpace(current.Metadata.ResourceVersion))
+            return Failed("invalid_resource_version");
+        if (expectedUid is not null && !string.Equals(current.Metadata.Uid, expectedUid, StringComparison.Ordinal))
+            return Failed("stale_object_uid");
+        if (expectedResourceVersion is not null &&
+            !string.Equals(current.Metadata.ResourceVersion, expectedResourceVersion, StringComparison.Ordinal))
+            return Failed("stale_resource_version");
         var currentGeneration = ReadGeneration(current);
         if (currentGeneration is null)
             return Failed("invalid_applied_generation");
-        var desired = Render(current, policy);
+        var desired = Render(current, policy, sourceEpoch);
         if (currentGeneration == policy.Generation)
             return CiliumEgressPolicyAdapter.SameSpec(current.Spec, desired.Spec) &&
                 Annotations(current).GetValueOrDefault(IntentHashAnnotation) == policy.IntentHash &&
@@ -108,23 +165,21 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
                 : Failed("generation_conflict");
         if (currentGeneration > policy.Generation)
             return Failed("stale_generation");
-        if (string.IsNullOrWhiteSpace(current.Metadata.Uid))
-            return Failed("invalid_object_uid");
-        if (string.IsNullOrWhiteSpace(current.Metadata.ResourceVersion))
-            return Failed("invalid_resource_version");
 
+        var targetUid = expectedUid ?? current.Metadata.Uid;
+        var targetResourceVersion = expectedResourceVersion ?? current.Metadata.ResourceVersion;
         try
         {
             desired = desired with
             {
                 Metadata = desired.Metadata with
                 {
-                    Uid = current.Metadata.Uid,
-                    ResourceVersion = current.Metadata.ResourceVersion,
+                    Uid = targetUid,
+                    ResourceVersion = targetResourceVersion,
                 },
             };
             var replaced = await _store.ReplaceAsync(
-                    desired, current.Metadata.Uid, current.Metadata.ResourceVersion, cancellationToken)
+                    desired, targetUid, targetResourceVersion, cancellationToken)
                 .ConfigureAwait(false);
             return Observe(Normalize(replaced)!);
         }
@@ -368,6 +423,9 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
     /// Reads the mode and hosts back from the spec, renders them again, and requires the same spec and
     /// the same intent hash as the annotations. Any difference is <c>readback_mismatch</c>.
     /// </summary>
+    internal PlatformEgressStatus ObserveDocument(CiliumNetworkPolicyDocument actual) =>
+        Observe(Normalize(actual)!);
+
     private PlatformEgressStatus Observe(CiliumNetworkPolicyDocument actual)
     {
         if (actual.Spec is { Egress.IsDefault: true })
@@ -485,7 +543,7 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
             ]);
 
     /// <summary>Returns 0 when the object has no generation annotation, and null when the annotation is invalid.</summary>
-    private static long? ReadGeneration(CiliumNetworkPolicyDocument policy)
+    internal static long? ReadGeneration(CiliumNetworkPolicyDocument policy)
     {
         if (!Annotations(policy).TryGetValue(GenerationAnnotation, out var value))
             return 0;
@@ -495,7 +553,7 @@ public sealed class CiliumPlatformEgressProvider : IPlatformEgressProvider
             : null;
     }
 
-    private static long? ReadSourceEpoch(CiliumNetworkPolicyDocument policy)
+    internal static long? ReadSourceEpoch(CiliumNetworkPolicyDocument policy)
     {
         if (!Annotations(policy).TryGetValue(SourceEpochAnnotation, out var value))
             return 0;

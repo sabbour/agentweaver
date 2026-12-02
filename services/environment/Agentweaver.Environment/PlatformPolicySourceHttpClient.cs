@@ -13,7 +13,12 @@ using Agentweaver.Abstractions;
 
 namespace Agentweaver.Environment;
 
-internal sealed class PlatformPolicySourceHttpClient
+internal interface IPlatformPolicySourceReader
+{
+    Task<PlatformPolicySourceReadResult> ReadAsync(CancellationToken cancellationToken = default);
+}
+
+internal sealed class PlatformPolicySourceHttpClient : IPlatformPolicySourceReader
 {
     private const int MaximumResponseBytes = 5_242_880;
     private const int MaximumErrorBytes = 4_096;
@@ -59,7 +64,7 @@ internal sealed class PlatformPolicySourceHttpClient
         _handlerFactory = handlerFactory;
     }
 
-    internal async Task<PlatformPolicySourceReadResult> ReadAsync(
+    public async Task<PlatformPolicySourceReadResult> ReadAsync(
         CancellationToken cancellationToken = default)
     {
         if (Interlocked.CompareExchange(ref _readActive, 1, 0) != 0)

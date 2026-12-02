@@ -17,6 +17,7 @@ internal static class PlatformPolicySourceClientTls
     internal const string TlsSectionName = SourceSectionName + ":Tls";
     internal const string RoutePath = "/internal/policy-source/platform";
     internal const string EnvironmentDnsName = "environment.agentweaver.svc.cluster.local";
+    internal const string HeadWorkerDnsName = "environment-platform-policy-worker.agentweaver.svc.cluster.local";
     internal const string DefaultBackendCaPath = "/var/run/service-backend-ca/ca.crt";
 
     internal static readonly string[] RemoteMcpProfileSections =
@@ -36,7 +37,8 @@ internal static class PlatformPolicySourceClientTls
     internal static PlatformPolicySourceClientTlsIdentity CreateIdentity(
         IConfiguration configuration,
         Uri projectsBaseAddress,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        string expectedClientDnsName = EnvironmentDnsName)
     {
         if (projectsBaseAddress.Scheme != Uri.UriSchemeHttps ||
             projectsBaseAddress.AbsolutePath != "/" ||
@@ -48,7 +50,7 @@ internal static class PlatformPolicySourceClientTls
 
         var options = ReadOptions(configuration.GetSection(TlsSectionName), timeProvider.GetUtcNow());
         var identity = new PlatformPolicySourceClientTlsIdentity(
-            options, configuration, timeProvider);
+            options, configuration, timeProvider, expectedClientDnsName);
         identity.ValidateConfiguration();
         return identity;
     }
@@ -151,7 +153,8 @@ internal interface IPlatformPolicySourceHandlerLifetime
 internal sealed class PlatformPolicySourceClientTlsIdentity(
     PlatformPolicySourceClientTlsOptions options,
     IConfiguration configuration,
-    TimeProvider timeProvider)
+    TimeProvider timeProvider,
+    string expectedClientDnsName = PlatformPolicySourceClientTls.EnvironmentDnsName)
 {
     private const string ClientAuthenticationOid = "1.3.6.1.5.5.7.3.2";
     private const string ServerAuthenticationOid = "1.3.6.1.5.5.7.3.1";
@@ -278,7 +281,7 @@ internal sealed class PlatformPolicySourceClientTlsIdentity(
             !IsCurrentlyValid(certificate, now) ||
             !CryptographicOperations.FixedTimeEquals(
                 SHA256.HashData(certificate.RawData), options.ClientCertificateSha256) ||
-            !HasExactEnvironmentSan(certificate))
+            !HasExactSan(certificate, expectedClientDnsName))
         {
             certificate.Dispose();
             throw new InvalidOperationException(
@@ -331,6 +334,20 @@ internal sealed class PlatformPolicySourceClientTlsIdentity(
                     SHA256.HashData(remoteIdentity.Certificate.RawData), clientDigest))
                 throw new InvalidOperationException(
                     "The Environment policy source client must use a certificate distinct from Remote MCP owner identities.");
+        }
+
+        foreach (var peerLocalPinKey in new[]
+        {
+            "Environment:PlatformPolicyProof:ReaderTls:LocalCertificateSha256",
+            "Environment:PlatformPolicyProof:WriterTls:LocalCertificateSha256",
+            "Environment:PlatformPolicyProof:ProjectsTls:LocalCertificateSha256",
+        })
+        {
+            var localPin = configuration[peerLocalPinKey];
+            if (!string.IsNullOrWhiteSpace(localPin) &&
+                string.Equals(Convert.ToHexString(clientDigest), localPin, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    "The policy source client must use a certificate distinct from Platform Policy peer identities.");
         }
 
         EnsureProjectsPinsActive(now);
@@ -409,7 +426,7 @@ internal sealed class PlatformPolicySourceClientTlsIdentity(
         now >= certificate.NotBefore.ToUniversalTime() &&
         now < certificate.NotAfter.ToUniversalTime();
 
-    private static bool HasExactEnvironmentSan(X509Certificate2 certificate)
+    private static bool HasExactSan(X509Certificate2 certificate, string expectedDnsName)
     {
         var extensions = certificate.Extensions
             .OfType<X509SubjectAlternativeNameExtension>()
@@ -433,7 +450,7 @@ internal sealed class PlatformPolicySourceClientTlsIdentity(
             reader.ThrowIfNotEmpty();
             return string.Equals(
                 dnsName,
-                PlatformPolicySourceClientTls.EnvironmentDnsName,
+                expectedDnsName,
                 StringComparison.OrdinalIgnoreCase);
         }
         catch (AsnContentException)

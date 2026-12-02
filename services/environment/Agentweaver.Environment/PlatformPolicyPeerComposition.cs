@@ -6,7 +6,7 @@ using Npgsql;
 
 namespace Agentweaver.Environment;
 
-internal sealed record PlatformPolicyPeerTopology(string Role);
+internal sealed record PlatformPolicyPeerTopology(string Role, bool ProjectsListenerEnabled = false);
 
 internal static class PlatformPolicyPeerComposition
 {
@@ -15,6 +15,8 @@ internal static class PlatformPolicyPeerComposition
     private const string WriterClient = "PlatformPolicyWriterPeer";
     private const string ReaderListener = "PlatformPolicyReaderPeer";
     private const string WriterListener = "PlatformPolicyWriterPeer";
+    internal const string ProjectsChannelKey = "PlatformPolicyProof";
+    internal const string ProjectsTlsSection = $"{Section}:ProjectsTls";
 
     public static PlatformPolicyPeerTopology? Configure(
         WebApplicationBuilder builder,
@@ -25,8 +27,15 @@ internal static class PlatformPolicyPeerComposition
         CiliumPlatformEgressOptions platformOptions)
     {
         var role = builder.Configuration[$"{Section}:Role"];
+        var hasProjectsTls = builder.Configuration.GetSection(ProjectsTlsSection).Exists();
+        var hasProjectsEndpoint = builder.Configuration.GetSection($"Kestrel:Endpoints:{ProjectsChannelKey}").Exists();
         if (string.IsNullOrWhiteSpace(role))
+        {
+            if (hasProjectsTls || hasProjectsEndpoint)
+                throw new InvalidOperationException(
+                    "Environment Platform Policy Worker proof endpoint and TLS configuration require Role=Worker.");
             return null;
+        }
         var proofOptions = platformOptions with
         {
             ExactHostVerifiedForKata =
@@ -34,6 +43,9 @@ internal static class PlatformPolicyPeerComposition
         };
         if (role == "Reader" || role == "Writer")
         {
+            if (hasProjectsTls || hasProjectsEndpoint)
+                throw new InvalidOperationException(
+                    "Environment Platform Policy Worker proof endpoint and TLS configuration are not allowed on Reader or Writer roles.");
             var expectedService = role == "Reader" ? "PlatformPolicyReader" : "PlatformPolicyWriter";
             var key = role == "Reader" ? ReaderListener : WriterListener;
             var profile = ReadProfile(
@@ -101,6 +113,18 @@ internal static class PlatformPolicyPeerComposition
         if (role != "Worker")
             throw new InvalidOperationException("Environment Platform Policy proof role is invalid.");
 
+        if (hasProjectsEndpoint && !hasProjectsTls)
+            throw new InvalidOperationException(
+                $"Kestrel:Endpoints:{ProjectsChannelKey} requires {ProjectsTlsSection} configuration.");
+
+        var projectsListenerEnabled = IssueSyncServiceTransport.AddChannel(
+            builder,
+            ProjectsChannelKey,
+            ProjectsTlsSection,
+            "PlatformPolicyWorker",
+            "Projects",
+            listener: true);
+
         AddWorkerClient(
             builder, ReaderClient, $"{Section}:ReaderTls", "PlatformPolicyReader");
         AddWorkerClient(
@@ -125,23 +149,39 @@ internal static class PlatformPolicyPeerComposition
             services.GetRequiredService<TimeProvider>()));
         builder.Services.AddSingleton(services =>
         {
-            var renderer = new CiliumPlatformEgressProvider(
+            var kubernetes = services.GetRequiredService<IHttpClientFactory>()
+                .CreateClient("PlatformPolicyWorkerKubernetes");
+            return new KubernetesSelfSubjectReviewClient(kubernetes, workerIdentity);
+        });
+        builder.Services.AddKeyedSingleton(ProjectsChannelKey, (services, _) =>
+            new CiliumPlatformEgressProvider(
                 RenderOnlyPolicyResourceStore.Instance,
                 providerOptions,
                 proofOptions,
-                services.GetRequiredService<TimeProvider>());
-            var kubernetes = services.GetRequiredService<IHttpClientFactory>()
-                .CreateClient("PlatformPolicyWorkerKubernetes");
-            return new PlatformPolicyProofCoordinator(
-                null!,
-                renderer,
-                services.GetRequiredService<PlatformPolicyProofStore>(),
-                services.GetRequiredService<TimeProvider>(),
-                services.GetRequiredService<IPlatformPolicyReaderPeer>(),
-                services.GetRequiredService<IPlatformPolicyWriterPeer>(),
-                new KubernetesSelfSubjectReviewClient(kubernetes, workerIdentity));
-        });
-        return new(role);
+                services.GetRequiredService<TimeProvider>()));
+        builder.Services.AddSingleton(services => new PlatformPolicyProofCoordinator(
+            null!,
+            services.GetRequiredKeyedService<CiliumPlatformEgressProvider>(ProjectsChannelKey),
+            services.GetRequiredService<PlatformPolicyProofStore>(),
+            services.GetRequiredService<TimeProvider>(),
+            services.GetRequiredService<IPlatformPolicyReaderPeer>(),
+            services.GetRequiredService<IPlatformPolicyWriterPeer>(),
+            services.GetRequiredService<KubernetesSelfSubjectReviewClient>()));
+        if (projectsListenerEnabled)
+        {
+            builder.Services.AddScoped<IPlatformPolicyProofOrchestrator>(services =>
+                new PlatformPolicyProofOrchestrator(
+                    proofOptions,
+                    services.GetRequiredService<IConfiguration>(),
+                    services.GetRequiredService<PlatformPolicyProofStore>(),
+                    services.GetRequiredService<PlatformPolicyProofCoordinator>(),
+                    services.GetRequiredService<IPlatformPolicyReaderPeer>(),
+                    services.GetRequiredService<IPlatformPolicyWriterPeer>(),
+                    services.GetRequiredKeyedService<CiliumPlatformEgressProvider>(ProjectsChannelKey),
+                    services.GetService<PlatformPolicySourceHttpClient>(),
+                    services.GetRequiredService<KubernetesSelfSubjectReviewClient>()));
+        }
+        return new(role, projectsListenerEnabled);
     }
 
     public static void Map(WebApplication app, PlatformPolicyPeerTopology topology)
@@ -157,6 +197,10 @@ internal static class PlatformPolicyPeerComposition
             app.MapPlatformPolicyWriterPeer(
                 app.Services.GetRequiredService<IPlatformPolicyWriterPeer>(),
                 context => IsWorkerPeer(context, WriterListener));
+        }
+        else if (topology.Role == "Worker" && topology.ProjectsListenerEnabled)
+        {
+            app.MapPlatformPolicyProofInternalEndpoints(enabled: true);
         }
     }
 

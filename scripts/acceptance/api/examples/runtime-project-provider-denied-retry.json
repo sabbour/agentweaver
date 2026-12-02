@@ -1,0 +1,121 @@
+{
+  "caseId": "runtime-project-provider-denied-retry",
+  "sourceCommit": "0000000000000000000000000000000000000000",
+  "targetCommit": "0000000000000000000000000000000000000000",
+  "apphostSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "approvedNonProduction": true,
+  "expectedActorId": "PROJECT_OWNER_ACTOR_ID",
+  "target": {
+    "gatewayUrl": "https://gateway.example.invalid",
+    "brokerIssuer": "https://identity.example.invalid/issuer-path",
+    "clientId": "agentweaver-cli",
+    "apiAudience": "https://gateway.example.invalid",
+    "tenantId": "TENANT_ID"
+  },
+  "provider": {
+    "providerId": "PROJECT_PROVIDER_ID",
+    "providerRevision": 3,
+    "projectId": "00000000-0000-0000-0000-000000000001",
+    "modelSelectionReference": "PROJECT_PROVIDER_MODEL_REFERENCE",
+    "type": "openai",
+    "baseUrl": "https://unapproved-provider.example.invalid/v1",
+    "model": "ACCEPTANCE_MODEL",
+    "host": "unapproved-provider.example.invalid",
+    "port": 443,
+    "requestId": "22222222-2222-4222-8222-222222222222"
+  },
+  "policy": {
+    "expectedRevision": 1
+  },
+  "operationIds": {
+    "approval": "22222222-2222-4222-8222-222222222223"
+  },
+  "denial": {
+    "stage": "nativeTurnBegin",
+    "reasonCode": "provider_host_not_approved"
+  },
+  "deniedTurn": {
+    "caseId": "task-model-completion",
+    "sourceCommit": "0000000000000000000000000000000000000000",
+    "targetCommit": "0000000000000000000000000000000000000000",
+    "apphostSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "approvedNonProduction": true,
+    "approvedDisposableRun": true,
+    "expectedActorId": "PROJECT_OWNER_ACTOR_ID",
+    "expectedDecisionStateVersion": 1,
+    "expectedSelection": {
+      "projectConfigurationRevision": 1,
+      "modelSelectionReference": "PROJECT_PROVIDER_MODEL_REFERENCE",
+      "modelId": "ACCEPTANCE_MODEL",
+      "runLimits": {
+        "maxModelTurns": 1,
+        "maxToolCalls": 0,
+        "maxChildren": 1,
+        "maxConcurrentChildren": 1,
+        "maxWallTimeSeconds": 300,
+        "maxPromptTokens": 8192
+      }
+    },
+    "expectedTask": {
+      "taskId": "DENIED_TASK_ID",
+      "taskRevision": 1,
+      "claimId": "00000000-0000-0000-0000-000000000002",
+      "workPlanId": "DENIED_WORK_PLAN_ID",
+      "workflowId": "WORKFLOW_ID",
+      "definitionRevision": "1",
+      "associationId": "DENIED_TASK_ASSOCIATION_ID"
+    },
+    "target": {
+      "gatewayUrl": "https://gateway.example.invalid",
+      "brokerIssuer": "https://identity.example.invalid/issuer-path",
+      "clientId": "agentweaver-cli",
+      "apiAudience": "https://gateway.example.invalid",
+      "tenantId": "TENANT_ID",
+      "projectId": "00000000-0000-0000-0000-000000000001",
+      "runId": "DENIED_RUN_ID",
+      "sessionId": "DENIED_ROOT_SESSION_ID"
+    }
+  },
+  "retryTurn": {
+    "caseId": "task-model-completion",
+    "sourceCommit": "0000000000000000000000000000000000000000",
+    "targetCommit": "0000000000000000000000000000000000000000",
+    "apphostSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "approvedNonProduction": true,
+    "approvedDisposableRun": true,
+    "expectedActorId": "PROJECT_OWNER_ACTOR_ID",
+    "expectedDecisionStateVersion": 1,
+    "expectedSelection": {
+      "projectConfigurationRevision": 1,
+      "modelSelectionReference": "PROJECT_PROVIDER_MODEL_REFERENCE",
+      "modelId": "ACCEPTANCE_MODEL",
+      "runLimits": {
+        "maxModelTurns": 1,
+        "maxToolCalls": 0,
+        "maxChildren": 1,
+        "maxConcurrentChildren": 1,
+        "maxWallTimeSeconds": 300,
+        "maxPromptTokens": 8192
+      }
+    },
+    "expectedTask": {
+      "taskId": "RETRY_TASK_ID",
+      "taskRevision": 1,
+      "claimId": "00000000-0000-0000-0000-000000000003",
+      "workPlanId": "RETRY_WORK_PLAN_ID",
+      "workflowId": "WORKFLOW_ID",
+      "definitionRevision": "1",
+      "associationId": "RETRY_TASK_ASSOCIATION_ID"
+    },
+    "target": {
+      "gatewayUrl": "https://gateway.example.invalid",
+      "brokerIssuer": "https://identity.example.invalid/issuer-path",
+      "clientId": "agentweaver-cli",
+      "apiAudience": "https://gateway.example.invalid",
+      "tenantId": "TENANT_ID",
+      "projectId": "00000000-0000-0000-0000-000000000001",
+      "runId": "RETRY_RUN_ID",
+      "sessionId": "RETRY_ROOT_SESSION_ID"
+    }
+  }
+}

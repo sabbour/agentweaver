@@ -222,6 +222,24 @@ triggers reject direct runtime writes to protected Platform Policy heads,
 revisions, audit, outbox, idempotency receipts, and initial or updated freeze
 `Committed` rows while preserving Project Policy writes and freeze aborts.
 
+When `ProjectsConfig:PlatformPolicyProof:Tls` is enabled, `PUT /api/policies/platform`
+with a `preparationId` triggers `POST /internal/egress/platform-policy/prove` on
+the dedicated Platform Policy Worker (`Environment:PlatformPolicyProof:ProjectsTls`
+and `Kestrel:Endpoints:PlatformPolicyProof:Url`) over its pinned mutual TLS channel
+before calling `projects_config.commit_guarded_platform_policy`. The Worker verifies
+its service-account identity and reads the committed Platform head over its
+head-only `PlatformPolicySourceHttpClient` identity (`404` means no first head;
+other errors fail closed), validates the artifact hash, compiles the System-only
+candidate, freezes the enrolled target via `FreezeEnrolledTargetAsync`, and runs
+`PlatformPolicyProofCoordinator.ProveAsync`. If proof fails or no target is enrolled,
+Projects & Config rejects the commit without advancing the Policy head. After the
+guarded commit succeeds (or on exact replay of the current committed head), Projects &
+Config triggers `POST /internal/egress/platform-policy/reconcile` on the Worker, which
+reads the committed Policy with any `Environment:NetworkPolicy:Cilium:DeployTimeModelHosts`
+into `Allowlist` mode, delegates the update to the dedicated Writer peer, and reports
+`Applied` or `Converged` only when independent readback matches `IntentHash` and
+`SourceHash`.
+
 ```mermaid
 sequenceDiagram
     participant E as Preparation worker

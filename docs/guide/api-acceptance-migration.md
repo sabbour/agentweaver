@@ -619,6 +619,86 @@ Gateway operation returns `blocked` (exit code `2`). Any identity, binding,
 pagination, matching, HTTP, parsing, or timeout error returns `failed` (exit
 code `1`) with a static allowlisted `errorCode`.
 
+## Prepare provider egress journeys
+
+The `runtime-provider-egress-journeys` runner prepares two command-line cases:
+
+- `runtime-platform-provider-egress` creates and prices a platform provider,
+  accepts one test key on standard input, approves and reads back the exact
+  host, activates the provider for one disposable priced turn, then restores
+  the prior Policy and removes the owned provider.
+- `runtime-project-provider-denied-retry` starts an accepted disposable run
+  with an `Available` project provider whose host is still pending. The case
+  requires an owner-backed denial and one complete empty native-send range,
+  approves the exact host, waits for `enforced` readback, retries the turn, and
+  restores the prior Policy.
+
+Both cases use the exact native apphost. They execute normal `agentweaver`
+provider, egress, Policy, `api`, and `rest` commands. The input contains no
+credential. The platform case reads one API key from standard input and never
+writes it to command records or evidence.
+
+### Prepare the case inputs
+
+1. Copy the matching example from `scripts/acceptance/api/examples/` to a local
+   file outside the repository:
+
+   - `runtime-platform-provider-egress.json`
+   - `runtime-project-provider-denied-retry.json`
+
+2. Set `sourceCommit`, `targetCommit`, `apphostSha256`, `target`, actor,
+   provider, Policy revision, operation IDs, and the accepted disposable run
+   fields for the approved non-production target. For the project case, create
+   the denied run and the retry run from the same exact provider reference.
+3. Set `AGENTWEAVER_CLI_PATH` to the absolute native apphost path. Validate the
+   local plan without sign-in or network access:
+
+   ```powershell
+   $env:AGENTWEAVER_CLI_PATH = (Resolve-Path .\artifacts\cli\win-x64\publish\agentweaver.exe).Path
+   node scripts\acceptance\api\runtime-provider-egress-journeys.mjs `
+     --input .\provider-case.json `
+     --output .\evidence\provider-case-001 `
+     --dry-run
+   ```
+
+   A successful dry run prints `validated-not-run`. It creates no evidence.
+
+4. When all live runtime dependencies are ready, pipe one test key directly
+   into the platform case. The runner accepts no key from its JSON input:
+
+   ```powershell
+   Read-Host "Provider test key" -MaskInput |
+     node scripts\acceptance\api\runtime-provider-egress-journeys.mjs `
+       --input .\platform-provider-case.json `
+       --output .\evidence\platform-provider-case-001
+   ```
+
+Run the project denied-retry case without a key:
+
+```powershell
+node scripts\acceptance\api\runtime-provider-egress-journeys.mjs `
+  --input .\project-provider-case.json `
+  --output .\evidence\project-provider-case-001
+```
+
+### Read the evidence and remaining dependencies
+
+`result.json` keeps the two journeys separate. It records the exact apphost,
+emitted operation set, provider revision, enforced request and Policy revision,
+bound approval audit, priced-turn result, denial receipt, native no-send receipt,
+and cleanup result.
+`commands.jsonl` records only command identity, timing, exit status, and
+timeout state. A journey fails when its functional checks or owned cleanup
+fail.
+
+The project case remains a runtime dependency on
+[#2659](https://github.com/sabbour/agentweaver/issues/2659): the deployed
+AgentHost must emit the exact provider-host denial and native no-send evidence,
+and the selected non-production target must expose the matching enforced
+Policy readback. The checked-in local tests validate schemas, command plans,
+key handling, policy readback, denial pairing, and dry-run behavior. They do
+not send a model request or prove deployed enforcement.
+
 ## Next step
 
 Use the [Testing guide](./testing.md) to choose other checks and understand

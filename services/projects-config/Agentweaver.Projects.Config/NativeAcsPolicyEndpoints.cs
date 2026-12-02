@@ -339,11 +339,31 @@ public static class NativeAcsPolicyEndpoints
                     request.PreparationId);
                 NativeAcsPolicyStore.ValidateWriteMetadata(writeRequest);
                 NativeAcsPolicyStore.EnsureWriteAuthorized(caller, writeRequest);
-                // A retry of a committed request gets its receipt even when validation or writes are unavailable.
+                // A retry of a committed request gets its receipt even when validation, writes, or proof client are unavailable.
                 var replay = await policyStore.FindReplayAsync(caller, writeRequest, cancellationToken)
                     .ConfigureAwait(false);
                 if (replay is not null)
+                {
+                    if (writeRequest.PreparationId is not null)
+                    {
+                        try
+                        {
+                            var replayProofClient = context.RequestServices.GetService<IPlatformPolicyProofClient>();
+                            await TryReconcileIfCurrentHeadAsync(
+                                replayProofClient, policyStore, replay, writeRequest.Artifact, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception)
+                        {
+                            // Replay receipt remains available even if proof client construction or reconcile fails.
+                        }
+                    }
                     return Results.Ok(replay);
+                }
                 if (writeRequest.PreparationId is { } preparationId)
                 {
                     if (!configuration.GetValue<bool>(HeadWritesEnabledSetting) ||
@@ -366,8 +386,56 @@ public static class NativeAcsPolicyEndpoints
                         if (commitValidationError is not null)
                             return commitValidationError;
                     }
+                    IPlatformPolicyProofClient? proofClient;
+                    try
+                    {
+                        proofClient = context.RequestServices.GetService<IPlatformPolicyProofClient>();
+                    }
+                    catch (Exception)
+                    {
+                        proofClient = null;
+                    }
+                    if (proofClient is null)
+                    {
+                        return Results.Problem(
+                            title: "policy_fence_unavailable",
+                            detail: "Environment Platform Policy proof client is not configured.",
+                            statusCode: StatusCodes.Status503ServiceUnavailable,
+                            extensions: new Dictionary<string, object?>
+                            {
+                                ["code"] = "policy_fence_unavailable",
+                            });
+                    }
+
+                    var preparation = await policyStore.ValidatePreparedCommitPreflightAsync(
+                        caller, writeRequest, preparationId, cancellationToken).ConfigureAwait(false);
+
+                    var proofResult = await proofClient.ProvePreparationAsync(
+                        new PlatformPolicyProofTriggerRequest(
+                            preparationId,
+                            preparation.PolicyId,
+                            preparation.NextRevision,
+                            writeRequest.Artifact,
+                            writeRequest.IdempotencyKey),
+                        cancellationToken).ConfigureAwait(false);
+                    if (proofResult.RegistryRevision <= 0)
+                    {
+                        return Results.Problem(
+                            title: "policy_fence_unavailable",
+                            detail: "Environment Platform Policy proof returned an invalid registry revision.",
+                            statusCode: StatusCodes.Status503ServiceUnavailable,
+                            extensions: new Dictionary<string, object?>
+                            {
+                                ["code"] = "policy_fence_unavailable",
+                            });
+                    }
+
                     var commitReceipt = await policyStore.WriteGuardedPlatformAsync(
-                        caller, writeRequest, preparationId, registryRevision: null, cancellationToken)
+                        caller, writeRequest, preparationId, proofResult.RegistryRevision, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    await TryReconcileIfCurrentHeadAsync(
+                        proofClient, policyStore, commitReceipt, writeRequest.Artifact, cancellationToken)
                         .ConfigureAwait(false);
                     return Results.Ok(commitReceipt);
                 }
@@ -1103,6 +1171,43 @@ public static class NativeAcsPolicyEndpoints
             detail: "The policy validation limit was reached. Retry after the limit window.",
             statusCode: StatusCodes.Status429TooManyRequests,
             extensions: new Dictionary<string, object?> { ["code"] = "native_acs_validation_rate_limited" });
+    }
+
+    private static async Task TryReconcileIfCurrentHeadAsync(
+        IPlatformPolicyProofClient? proofClient,
+        NativeAcsPolicyStore policyStore,
+        NativeAcsPolicyWriteReceipt receipt,
+        NativeAcsArtifact artifact,
+        CancellationToken cancellationToken)
+    {
+        if (proofClient is null)
+            return;
+        try
+        {
+            var currentHead = await policyStore.ReadPlatformHeadAsync(cancellationToken).ConfigureAwait(false);
+            if (currentHead is null ||
+                !string.Equals(currentHead.PolicyId, receipt.PolicyId, StringComparison.Ordinal) ||
+                currentHead.Revision != receipt.Revision ||
+                !string.Equals(currentHead.ContentSha256, receipt.ContentSha256, StringComparison.Ordinal))
+                return;
+
+            await proofClient.ReconcileCommittedAsync(
+                new PlatformPolicyReconcileTriggerRequest(
+                    receipt.PolicyId,
+                    receipt.Revision,
+                    receipt.ContentSha256,
+                    artifact,
+                    $"projects-config:platform:default:{receipt.PolicyId}:r{receipt.Revision}"),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // Policy is committed in PostgreSQL; effective network readback can be retried.
+        }
     }
 
     private static void EnsureNoQuery(HttpContext context, bool rejectEmptyQuery = false)

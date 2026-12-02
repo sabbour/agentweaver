@@ -1503,6 +1503,19 @@ to read one project repository file through the `agentweaver workspace`
 commands. It opens browser approvals, so it needs `--interactive` and a person
 who approves each review.
 
+Use the [provider egress journeys](./api-acceptance-migration.md#prepare-provider-egress-journeys)
+to prepare one approved platform-provider turn and one project-provider
+denial/no-send then approved retry. Run their fixture and command-plan tests:
+
+```powershell
+node --test scripts\acceptance\api\tests\runtime-provider-egress-journeys.test.mjs
+```
+
+These tests check the exact input schemas, normal CLI command shapes, stdin
+credential boundary, Policy readback, provider-request matching, paired
+denial/no-send evidence, and dry-run behavior. The live project case depends on
+the #2659 provider-host denial and enforcement contract.
+
 ## Test workflow generation through the Gateway
 
 The workflow-generation case exercises the public POST, status, and result

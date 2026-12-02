@@ -280,6 +280,41 @@ denial receipt.
 
 This result does not prove the exact spend of other model turns.
 
+### Join an exact Policy approval
+
+Use `policy-approved-model-turn.json` for the Policy evidence from
+[#2657](https://github.com/sabbour/agentweaver/issues/2657). Copy the checked-in
+example and replace its values with the exact approval receipt and request
+binding. The record includes:
+
+- the candidate source commit, target commit, and native apphost hash;
+- the tenant, actor, project, run, root session, accepted selection, and
+  execution fence;
+- the coordinator receipt fields; and
+- the owner `turnId`, action `operationId`, request `inputHash`, and exact
+  `dispatchId`.
+
+Keep the original `numeric-hard-credit-no-send` evidence directory unchanged.
+Run the offline join with the original case input:
+
+```powershell
+node scripts\acceptance\api\numeric-policy-approval-join.mjs `
+  --numeric-input $caseInput `
+  --numeric-evidence $evidence `
+  --policy-evidence C:\path\to\policy-approved-model-turn.json `
+  --output C:\path\to\new-policy-approval-join
+```
+
+The join first requires a passed hard-credit no-send result. It then matches
+the candidate, identity, project, run, root session, selection, fence,
+approval operation, request, subject, state version, and dispatch. The same
+approval identity must appear on the exact denial and no-send observations.
+Finally, it recomputes the owner receipt subject from the exact `turnId`,
+`operationId`, and `inputHash`.
+The join result is `passed` only when every value matches. A missing or
+different receipt returns `blocked`. The command performs no model call and
+uses the two evidence directories as read-only inputs.
+
 For all three cases, each result that is not a pass is `blocked`, and the
 script exits with code `2`. Read the `reason` field to see the failed check.
 An unavailable or unknown section is never treated as proof that nothing was

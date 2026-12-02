@@ -448,6 +448,10 @@ describe('Platform Policies served route', () => {
       (token, revision, tenant, signal) =>
         controlledClient.readPlatformPolicyRevision(token, revision, tenant, signal),
     );
+    vi.spyOn(gatewayClient, 'listPlatformEgressDestinations').mockImplementation(
+      (token, tenant, cursor, signal) =>
+        controlledClient.listPlatformEgressDestinations(token, tenant, cursor, signal),
+    );
     vi.spyOn(gatewayClient, 'validatePlatformPolicyArtifact').mockImplementation(
       (token, tenant, artifact, signal) =>
         controlledClient.validatePlatformPolicyArtifact(token, tenant, artifact, signal),

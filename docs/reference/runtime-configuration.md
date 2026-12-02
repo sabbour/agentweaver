@@ -1027,6 +1027,12 @@ are not stored in the two runtime ConfigMaps:
 | `Environment:Sandbox:AgentSandbox:AgentHost:ConfigurationMapName`, `TlsSecretName` | Optional AgentHost profile. When present, both values are required Kubernetes DNS subdomains; use `agenthost-runtime-v1` and the operator-owned `agenthost-tls` Secret. |
 | `Environment:NetworkPolicy:Cilium:AdapterVersion` | Required parseable version with no default. Match the adapter version in the provider registration. |
 | `Environment:NetworkPolicy:Cilium:OptionsRevision` | Required nonempty, non-whitespace revision with no default. Match the catalog registration. |
+| `Environment:NetworkPolicy:Cilium:ExactHostVerifiedForKata` | Optional boolean, default `false`. Set to `true` only after exact-host enforcement is verified for Kata pods on the target; when `false`, `Allowlist` reconciliation fails closed with `capability_unavailable`. |
+| `Environment:NetworkPolicy:Cilium:AdditionalExcludedRanges` | Optional array of canonical CIDR ranges excluded from `PublicHttps` egress. |
+| `Environment:NetworkPolicy:Cilium:DeployTimeModelHosts` | Optional array of exact HTTPS hostnames (port 443) merged into `Allowlist` snapshots during post-commit reconciliation; excluded from pre-commit System-only proof. |
+| `Environment:PlatformPolicyProof:Attestation`, `AttestationFilePath` | Cluster-to-guard attestation JSON or absolute file path used when Environment freezes the enrolled target during `POST /internal/egress/platform-policy/prove`. |
+| `Environment:PlatformPolicyProof:ProjectsTls`, `Kestrel:Endpoints:PlatformPolicyProof:Url` | Dedicated mutual TLS profile and HTTPS listener for Projects & Config calls to `POST /internal/egress/platform-policy/prove` and `/reconcile`. Allowed only when `Environment:PlatformPolicyProof:Role` is `Worker`. |
+| `ProjectsConfig:PlatformPolicyProof:Tls` | Optional mutual TLS client profile (`RuntimeServiceTlsOptions`) used by Projects & Config to reach the Environment Worker proof and reconcile routes; separate from `ProjectsConfig:ProviderHostRequest:Tls`. |
 | `Environment:Storage:AzureFiles:OptionsRevision` | Required 1-128 character token using ASCII letters, digits, `.`, `_`, `-`, or `:`. Match the catalog registration. |
 
 `Environment:RuntimeBootstrap:DefaultSourceProfileId` is an optional global
