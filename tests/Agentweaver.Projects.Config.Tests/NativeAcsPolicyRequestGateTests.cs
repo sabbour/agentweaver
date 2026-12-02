@@ -62,6 +62,7 @@ public sealed class NativeAcsPolicyRequestGateTests
             (Name: "ListProjectGovernanceDecisions", Method: "GET"),
             (Name: "ListProjectNativeAcsPolicies", Method: "GET"),
             (Name: "ListProjectNativeAcsPolicyRevisions", Method: "GET"),
+            (Name: "PreflightPlatformNativeAcsPolicy", Method: "POST"),
             (Name: "ReadPlatformNativeAcsPolicy", Method: "GET"),
             (Name: "ReadPlatformNativeAcsPolicyRevision", Method: "GET"),
             (Name: "ReadProjectNativeAcsPolicy", Method: "GET"),
