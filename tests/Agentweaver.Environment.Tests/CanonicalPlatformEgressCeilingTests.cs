@@ -954,6 +954,571 @@ public sealed class CanonicalPlatformEgressCeilingTests
         Assert.Equal(0, source.ReadCount);
     }
 
+    [Fact]
+    public async Task FirstStartWorkloadRouteRejectsMissingMalformedAndMismatchedOwnerBindingsBeforeReservation()
+    {
+        var artifact = CreateFiniteArtifact("Allowlist", ["host-a.openai.azure.com", "host-b.openai.azure.com"]);
+        var source = new SequencePolicySourceReader([SuccessResult(artifact)]);
+        var ciliumStore = new EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore();
+        var selection = CreateRunSelection("run-1", [ModelRule("host-a.openai.azure.com"), DnsTcp(), DnsUdp()]);
+        var projects = new MultiRunProjectsClient(
+            new Dictionary<string, EffectiveNetworkPolicySelection> { ["run-1"] = selection },
+            boundProjectId: ProjectId,
+            boundRunId: "run-1");
+
+        var validByokBinding = CreateDirectProviderBinding("provider-a", "https://host-a.openai.azure.com");
+        var validByokPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(validByokBinding, "high");
+        var rootBase = CreateFirstStartOwner("run-1", "session-root", isChild: false);
+        var childBase = CreateFirstStartOwner("run-1", "session-child", isChild: true);
+
+        async Task AssertRejectedBeforeReservationAsync(
+            RuntimeOwnerContext owner,
+            bool isChild,
+            string expectedCode,
+            bool expectNoSourceRead = true)
+        {
+            var envId = RuntimeRunStartKeys.EnvironmentId(owner);
+            var fence = new EnvironmentGenerationFence(
+                new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-1", envId), 1);
+            var lifecycleStore = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(fence);
+            var localSource = new SequencePolicySourceReader([SuccessResult(artifact)]);
+            var localCilium = new EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore();
+            var manager = CreateManager(
+                projects,
+                localCilium,
+                lifecycleStore,
+                localSource,
+                artifact,
+                deployHosts: ["host-a.openai.azure.com"]);
+            var request = new ApplyEnvironmentEgressRequest(fence, 1, 0, $"k-{expectedCode}-{(isChild ? "child" : "root")}");
+
+            var result = await (isChild
+                ? manager.ApplyChildFirstStartAndVerifyAsync(Caller(), owner, request, CancellationToken.None)
+                : manager.ApplyCoordinatorFirstStartAndVerifyAsync(Caller(), owner, request, CancellationToken.None));
+
+            Assert.False(result.ReadyForDispatch);
+            Assert.Equal(expectedCode, result.FailureCode);
+            Assert.Null(lifecycleStore.LastEffect);
+            Assert.Equal(0, localCilium.CreateCount);
+            if (expectNoSourceRead)
+                Assert.Equal(0, localSource.ReadCount);
+        }
+
+        // 1. Missing ModelSourceMode on root and child.
+        await AssertRejectedBeforeReservationAsync(
+            rootBase with { ModelSourceMode = null }, isChild: false, "workload_model_source_mode_missing");
+        await AssertRejectedBeforeReservationAsync(
+            childBase with { ModelSourceMode = null }, isChild: true, "workload_model_source_mode_missing");
+
+        // 2. Direct BYOK missing ProviderBindingRevision (must not infer from DeployTimeModelHosts).
+        await AssertRejectedBeforeReservationAsync(
+            rootBase with
+            {
+                ModelSelectionReference = "provider-a",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ModelBindingPin = validByokPin,
+                ProviderBindingRevision = null,
+            },
+            isChild: false,
+            "workload_model_binding_missing");
+
+        // 3. Direct BYOK missing ModelBindingPin.
+        await AssertRejectedBeforeReservationAsync(
+            childBase with
+            {
+                ModelSelectionReference = "provider-a",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = validByokBinding,
+                ModelCredentialReference = validByokBinding.CredentialReference,
+                ModelCredentialIdentity = validByokBinding.CredentialIdentity,
+                ModelBindingPin = null,
+            },
+            isChild: true,
+            "workload_model_pin_missing");
+
+        // 4. Direct BYOK mismatched ModelBindingPin.
+        await AssertRejectedBeforeReservationAsync(
+            rootBase with
+            {
+                ModelSelectionReference = "provider-a",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = validByokBinding,
+                ModelCredentialReference = validByokBinding.CredentialReference,
+                ModelCredentialIdentity = validByokBinding.CredentialIdentity,
+                ModelBindingPin = validByokPin with { ConfigurationHash = new string('f', 64) },
+            },
+            isChild: false,
+            "workload_model_pin_mismatch");
+
+        // 5. Direct BYOK mismatched ProviderBindingRevision (ProviderId != ModelSelectionReference).
+        await AssertRejectedBeforeReservationAsync(
+            childBase with
+            {
+                ModelSelectionReference = "other-provider",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = validByokBinding,
+                ModelCredentialReference = validByokBinding.CredentialReference,
+                ModelCredentialIdentity = validByokBinding.CredentialIdentity,
+                ModelBindingPin = validByokPin,
+            },
+            isChild: true,
+            "workload_model_binding_mismatch");
+
+        // 6. Direct BYOK malformed BaseUrl port (non-443) and protected/reserved host.
+        var badPortBinding = CreateDirectProviderBinding("provider-a", "https://host-a.openai.azure.com:8443");
+        await AssertRejectedBeforeReservationAsync(
+            rootBase with
+            {
+                ModelSelectionReference = "provider-a",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = badPortBinding,
+                ModelCredentialReference = badPortBinding.CredentialReference,
+                ModelCredentialIdentity = badPortBinding.CredentialIdentity,
+                ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(badPortBinding, "high"),
+            },
+            isChild: false,
+            "workload_model_destination_invalid");
+
+        var protectedHostBinding = CreateDirectProviderBinding("provider-a", "https://myvault.vault.azure.net");
+        await AssertRejectedBeforeReservationAsync(
+            childBase with
+            {
+                ModelSelectionReference = "provider-a",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = protectedHostBinding,
+                ModelCredentialReference = protectedHostBinding.CredentialReference,
+                ModelCredentialIdentity = protectedHostBinding.CredentialIdentity,
+                ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(protectedHostBinding, "high"),
+            },
+            isChild: true,
+            "workload_model_destination_invalid");
+
+        // 7. Hosted route carrying BYOK binding, and BYOK route carrying hosted connection.
+        await AssertRejectedBeforeReservationAsync(
+            rootBase with
+            {
+                ModelSourceMode = ModelSourceMode.HostedCopilot,
+                ProviderBindingRevision = validByokBinding,
+            },
+            isChild: false,
+            "workload_model_route_mismatch");
+        await AssertRejectedBeforeReservationAsync(
+            childBase with
+            {
+                ModelSelectionReference = "provider-a",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ModelConnectionId = Guid.NewGuid(),
+                ModelConnectionScope = ProjectAuthorityResourceType.Platform,
+            },
+            isChild: true,
+            "workload_model_route_mismatch");
+
+        // 8. Valid direct BYOK route outside DeployTimeModelHosts -> rejected before reservation.
+        var hostBBinding = CreateDirectProviderBinding("provider-b", "https://host-b.openai.azure.com");
+        await AssertRejectedBeforeReservationAsync(
+            childBase with
+            {
+                ModelSelectionReference = "provider-b",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = hostBBinding,
+                ModelCredentialReference = hostBBinding.CredentialReference,
+                ModelCredentialIdentity = hostBBinding.CredentialIdentity,
+                ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(hostBBinding, "high"),
+            },
+            isChild: true,
+            "model_destination_outside_ceiling",
+            expectNoSourceRead: false);
+
+        // 9. Valid direct BYOK route inside policy + deploy ceiling, but missing from admitted run intent.
+        var envB = RuntimeRunStartKeys.EnvironmentId(childBase with
+        {
+            ModelSelectionReference = "provider-b",
+            ModelSourceMode = ModelSourceMode.Byok,
+            ProviderBindingRevision = hostBBinding,
+            ModelCredentialReference = hostBBinding.CredentialReference,
+            ModelCredentialIdentity = hostBBinding.CredentialIdentity,
+            ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(hostBBinding, "high"),
+        });
+        var fenceB = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-1", envB), 1);
+        var lifecycleB = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(fenceB);
+        var managerWithHostB = CreateManager(
+            projects,
+            ciliumStore,
+            lifecycleB,
+            source,
+            artifact,
+            deployHosts: ["host-a.openai.azure.com", "host-b.openai.azure.com"]);
+        var missingFromIntent = await managerWithHostB.ApplyChildFirstStartAndVerifyAsync(
+            Caller(),
+            childBase with
+            {
+                ModelSelectionReference = "provider-b",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = hostBBinding,
+                ModelCredentialReference = hostBBinding.CredentialReference,
+                ModelCredentialIdentity = hostBBinding.CredentialIdentity,
+                ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(hostBBinding, "high"),
+            },
+            new ApplyEnvironmentEgressRequest(fenceB, 1, 0, "k-missing-intent"),
+            CancellationToken.None);
+        Assert.False(missingFromIntent.ReadyForDispatch);
+        Assert.Equal("workload_model_destination_not_admitted", missingFromIntent.FailureCode);
+        Assert.Null(lifecycleB.LastEffect);
+        Assert.Equal(0, ciliumStore.CreateCount);
+
+        // 10. Rate-card admission guards: valid admission passes projection; null CostBinding or invalid pin/rate-card input fails closed.
+        var validRateCardAdmission = CreateValidRateCardAdmission(validByokBinding, validByokPin);
+        var validRcOwner = rootBase with
+        {
+            ModelSelectionReference = "provider-a",
+            ModelSourceMode = ModelSourceMode.Byok,
+            ProviderBindingRevision = validByokBinding,
+            ModelCredentialReference = validByokBinding.CredentialReference,
+            ModelCredentialIdentity = validByokBinding.CredentialIdentity,
+            ModelBindingPin = validByokPin,
+            RuntimeRateCardAdmission = validRateCardAdmission,
+        };
+        var validRcFence = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-1", RuntimeRunStartKeys.EnvironmentId(validRcOwner)), 1);
+        var validRcLifecycle = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(validRcFence);
+        var validRcManager = CreateManager(
+            projects,
+            ciliumStore,
+            validRcLifecycle,
+            source,
+            artifact,
+            deployHosts: ["host-a.openai.azure.com", "host-b.openai.azure.com"]);
+        var withValidRateCard = await validRcManager.ApplyCoordinatorFirstStartAndVerifyAsync(
+            Caller(),
+            validRcOwner,
+            new ApplyEnvironmentEgressRequest(validRcFence, 1, 0, "k-valid-rc"),
+            CancellationToken.None);
+        Assert.False(withValidRateCard.ReadyForDispatch);
+        Assert.Equal("canonical_non_system_grant_unverified", withValidRateCard.FailureCode);
+
+        await AssertRejectedBeforeReservationAsync(
+            rootBase with
+            {
+                ModelSelectionReference = "provider-a",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = validByokBinding,
+                ModelCredentialReference = validByokBinding.CredentialReference,
+                ModelCredentialIdentity = validByokBinding.CredentialIdentity,
+                ModelBindingPin = validByokPin,
+                RuntimeRateCardAdmission = validRateCardAdmission with { CostBinding = null! },
+            },
+            isChild: false,
+            "workload_model_binding_mismatch");
+
+        await AssertRejectedBeforeReservationAsync(
+            rootBase with
+            {
+                ModelSelectionReference = "provider-a",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = validByokBinding,
+                ModelCredentialReference = validByokBinding.CredentialReference,
+                ModelCredentialIdentity = validByokBinding.CredentialIdentity,
+                ModelBindingPin = validByokPin,
+                RuntimeRateCardAdmission = validRateCardAdmission with
+                {
+                    CostBinding = validRateCardAdmission.CostBinding with
+                    {
+                        RateCard = validRateCardAdmission.CostBinding.RateCard! with { Unit = "EUR" },
+                    },
+                },
+            },
+            isChild: false,
+            "workload_model_binding_mismatch");
+
+        // 11. Cross-project BYOK binding and hosted pin mismatch fail closed before reservation.
+        var crossProjectBinding = CreateDirectProviderBinding(
+            "provider-a", "https://host-a.openai.azure.com", ModelProviderBindingScope.Project, "other-project");
+        await AssertRejectedBeforeReservationAsync(
+            childBase with
+            {
+                ModelSelectionReference = "provider-a",
+                ModelSourceMode = ModelSourceMode.Byok,
+                ProviderBindingRevision = crossProjectBinding,
+                ModelCredentialReference = crossProjectBinding.CredentialReference,
+                ModelCredentialIdentity = crossProjectBinding.CredentialIdentity,
+                ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(crossProjectBinding, "high"),
+            },
+            isChild: true,
+            "workload_model_binding_mismatch");
+
+        await AssertRejectedBeforeReservationAsync(
+            rootBase with
+            {
+                ModelSourceMode = ModelSourceMode.HostedCopilot,
+                ModelBindingPin = validByokPin,
+            },
+            isChild: false,
+            "workload_model_pin_mismatch");
+
+        // 12. Direct BYOK host outside pinned policy even when admitted in intent and in deployHosts.
+        var hostCBinding = CreateDirectProviderBinding("provider-c", "https://host-c.openai.azure.com");
+        var hostCOwner = childBase with
+        {
+            ModelSelectionReference = "provider-c",
+            ModelSourceMode = ModelSourceMode.Byok,
+            ProviderBindingRevision = hostCBinding,
+            ModelCredentialReference = hostCBinding.CredentialReference,
+            ModelCredentialIdentity = hostCBinding.CredentialIdentity,
+            ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(hostCBinding, "high"),
+        };
+        var hostCProjects = new MultiRunProjectsClient(
+            new Dictionary<string, EffectiveNetworkPolicySelection>
+            {
+                ["run-1"] = CreateRunSelection("run-1", [ModelRule("host-c.openai.azure.com"), DnsTcp(), DnsUdp()]),
+            },
+            boundProjectId: ProjectId,
+            boundRunId: "run-1");
+        var fenceC = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-1", RuntimeRunStartKeys.EnvironmentId(hostCOwner)), 1);
+        var lifecycleC = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(fenceC);
+        var managerOutsidePolicy = CreateManager(
+            hostCProjects,
+            ciliumStore,
+            lifecycleC,
+            source,
+            artifact,
+            deployHosts: ["host-c.openai.azure.com"]);
+        var outsidePolicy = await managerOutsidePolicy.ApplyChildFirstStartAndVerifyAsync(
+            Caller(),
+            hostCOwner,
+            new ApplyEnvironmentEgressRequest(fenceC, 1, 0, "k-outside-policy"),
+            CancellationToken.None);
+        Assert.False(outsidePolicy.ReadyForDispatch);
+        Assert.Equal("deploy_model_host_outside_policy", outsidePolicy.FailureCode);
+        Assert.Null(lifecycleC.LastEffect);
+    }
+
+    [Fact]
+    public async Task FirstStartMixedRoutesAndDisjointChildrenWriteNoModelPolicyAndKeepSystemOnlyBehavior()
+    {
+        var artifact = CreateFiniteArtifact(
+            "Allowlist",
+            ["host-a.openai.azure.com", "host-b.openai.azure.com", "host-c.openai.azure.com"]);
+        var source = new SequencePolicySourceReader([SuccessResult(artifact)]);
+        var ciliumStore = new EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore();
+        var mixedSelection = CreateRunSelection(
+            "run-mixed",
+            [ModelRule("host-a.openai.azure.com"), ModelRule("host-b.openai.azure.com"), DnsTcp(), DnsUdp()]);
+        var systemOnlySelection = CreateRunSelection(
+            "run-sys-only",
+            [DnsTcp(), DnsUdp()]);
+        var projects = new MultiRunProjectsClient(
+            new Dictionary<string, EffectiveNetworkPolicySelection>
+            {
+                ["run-mixed"] = mixedSelection,
+                ["run-sys-only"] = systemOnlySelection,
+            },
+            boundProjectId: ProjectId,
+            boundRunId: "run-mixed");
+
+        // Mixed run: hosted root + disjoint direct BYOK children.
+        var hostedRoot = CreateFirstStartOwner("run-mixed", "session-root", isChild: false) with
+        {
+            ModelSourceMode = ModelSourceMode.HostedCopilot,
+            ModelConnectionId = Guid.NewGuid(),
+            ModelConnectionScope = ProjectAuthorityResourceType.Platform,
+        };
+        var rootFence = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-mixed", RuntimeRunStartKeys.EnvironmentId(hostedRoot)), 1);
+        var rootLifecycle = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(rootFence);
+        var mixedManager = CreateManager(
+            projects,
+            ciliumStore,
+            rootLifecycle,
+            source,
+            artifact,
+            deployHosts: ["host-a.openai.azure.com", "host-b.openai.azure.com", "host-c.openai.azure.com"]);
+
+        // Hosted root in mixed run must NOT write even System-only policy due to original intent guard.
+        var rootResult = await mixedManager.ApplyCoordinatorFirstStartAndVerifyAsync(
+            Caller(),
+            hostedRoot,
+            new ApplyEnvironmentEgressRequest(rootFence, 1, 0, "k-mixed-root"),
+            CancellationToken.None);
+        Assert.False(rootResult.ReadyForDispatch);
+        Assert.Equal("canonical_non_system_grant_unverified", rootResult.FailureCode);
+        Assert.Null(rootLifecycle.LastEffect);
+        Assert.Equal(0, ciliumStore.CreateCount);
+
+        // Disjoint direct child A and child B both validate against the admitted union and still refuse model writes.
+        var bindingA = CreateDirectProviderBinding("provider-a", "https://host-a.openai.azure.com");
+        var childA = CreateFirstStartOwner("run-mixed", "session-child-a", isChild: true) with
+        {
+            ModelSelectionReference = "provider-a",
+            ModelSourceMode = ModelSourceMode.Byok,
+            ProviderBindingRevision = bindingA,
+            ModelCredentialReference = bindingA.CredentialReference,
+            ModelCredentialIdentity = bindingA.CredentialIdentity,
+            ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(bindingA, "high"),
+        };
+        var fenceA = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-mixed", RuntimeRunStartKeys.EnvironmentId(childA)), 1);
+        var lifecycleA = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(fenceA);
+        var managerA = CreateManager(
+            projects, ciliumStore, lifecycleA, source, artifact,
+            deployHosts: ["host-a.openai.azure.com", "host-b.openai.azure.com", "host-c.openai.azure.com"]);
+        var resA = await managerA.ApplyChildFirstStartAndVerifyAsync(
+            Caller(), childA, new ApplyEnvironmentEgressRequest(fenceA, 1, 0, "k-child-a"), CancellationToken.None);
+        Assert.False(resA.ReadyForDispatch);
+        Assert.Equal("canonical_non_system_grant_unverified", resA.FailureCode);
+        Assert.Null(lifecycleA.LastEffect);
+        Assert.Equal(0, ciliumStore.CreateCount);
+
+        var bindingB = CreateDirectProviderBinding("provider-b", "https://host-b.openai.azure.com");
+        var childB = CreateFirstStartOwner("run-mixed", "session-child-b", isChild: true) with
+        {
+            ModelSelectionReference = "provider-b",
+            ModelSourceMode = ModelSourceMode.Byok,
+            ProviderBindingRevision = bindingB,
+            ModelCredentialReference = bindingB.CredentialReference,
+            ModelCredentialIdentity = bindingB.CredentialIdentity,
+            ModelBindingPin = AgentRuntime.RuntimeModelBindingsResolver.Pin(bindingB, "high"),
+        };
+        var fenceB = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-mixed", RuntimeRunStartKeys.EnvironmentId(childB)), 1);
+        var lifecycleB = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(fenceB);
+        var managerB = CreateManager(
+            projects, ciliumStore, lifecycleB, source, artifact,
+            deployHosts: ["host-a.openai.azure.com", "host-b.openai.azure.com", "host-c.openai.azure.com"]);
+        var resB = await managerB.ApplyChildFirstStartAndVerifyAsync(
+            Caller(), childB, new ApplyEnvironmentEgressRequest(fenceB, 1, 0, "k-child-b"), CancellationToken.None);
+        Assert.False(resB.ReadyForDispatch);
+        Assert.Equal("canonical_non_system_grant_unverified", resB.FailureCode);
+        Assert.Null(lifecycleB.LastEffect);
+        Assert.Equal(0, ciliumStore.CreateCount);
+
+        // Exact valid System-only run with HostedCopilot root succeeds while workload starts remain closed.
+        var sysProjects = new MultiRunProjectsClient(
+            new Dictionary<string, EffectiveNetworkPolicySelection> { ["run-sys-only"] = systemOnlySelection },
+            boundProjectId: ProjectId,
+            boundRunId: "run-sys-only");
+        var sysRoot = CreateFirstStartOwner("run-sys-only", "session-sys-root", isChild: false) with
+        {
+            ModelSourceMode = ModelSourceMode.HostedCopilot,
+        };
+        var sysFence = new EnvironmentGenerationFence(
+            new EnvironmentOwnerIdentity(TenantId, ProjectId, "run-sys-only", RuntimeRunStartKeys.EnvironmentId(sysRoot)), 1);
+        var sysLifecycle = new EnvironmentEgressManagerTests.FakeEnvironmentLifecycleStore(sysFence);
+        var sysManager = CreateManager(
+            sysProjects, ciliumStore, sysLifecycle, source, artifact,
+            deployHosts: ["host-a.openai.azure.com"]);
+        var sysResult = await sysManager.ApplyCoordinatorFirstStartAndVerifyAsync(
+            Caller(), sysRoot, new ApplyEnvironmentEgressRequest(sysFence, 1, 0, "k-sys-root"), CancellationToken.None);
+        Assert.True(sysResult.ReadyForDispatch);
+        Assert.Null(sysResult.FailureCode);
+        Assert.Equal(1, ciliumStore.CreateCount);
+        Assert.Throws<CiliumPolicyException>(() => sysManager.EnsureWorkloadStartAllowed());
+    }
+
+    private static RuntimeOwnerContext CreateFirstStartOwner(string runId, string sessionId, bool isChild) =>
+        new(
+            1,
+            "https://issuer.example",
+            "user-1",
+            TenantId,
+            ProjectId,
+            runId,
+            sessionId,
+            isChild ? "implementation-agent" : RuntimeActionContract.CoordinatorRootStepId,
+            "hosted-model",
+            "turn-1",
+            1,
+            2,
+            3,
+            "signed-selection-revision-1",
+            new string('a', 64),
+            1,
+            isChild ? 1 : 0,
+            1,
+            1)
+        {
+            WorkflowStepId = isChild ? "implementation" : null,
+            ModelSourceMode = ModelSourceMode.HostedCopilot,
+        };
+
+    private static ModelProviderBindingRevision CreateDirectProviderBinding(
+        string providerId,
+        string baseUrl,
+        ModelProviderBindingScope scope = ModelProviderBindingScope.Platform,
+        string? projectId = null)
+    {
+        var credentialRef = new SecretRef("kv-secret", "ver-1");
+        var credentialIdentity = new ModelCredentialIdentity(
+            Guid.Parse("11111111-1111-1111-1111-111111111111"),
+            scope,
+            projectId,
+            providerId);
+        var provenance = new ManualRuntimeRateCardReadProvenance(
+            "https://pricing.example.com/rates",
+            new DateOnly(2026, 12, 1));
+        var card = new CostRateCard(
+            "rc-1",
+            "v1",
+            SdkMeterSources.ByokTokens,
+            "USD",
+            1_000_000_000m,
+            ImmutableDictionary<string, decimal>.Empty.Add("gpt-5", 1.5m));
+        var rateCardPin = RuntimeRateCardReadContract.CreatePin(
+            new(RuntimeRateCardReadContract.CurrentSchemaVersion, card, provenance));
+        return new ModelProviderBindingRevision(
+            ModelProviderBindingRevision.CurrentContractVersion,
+            providerId,
+            scope,
+            projectId,
+            "OpenAI Direct",
+            "openai",
+            baseUrl,
+            "gpt-5",
+            "responses",
+            null,
+            ["high"],
+            128000,
+            1,
+            credentialRef.Version,
+            rateCardPin.RateCardId,
+            rateCardPin.RateCardVersion,
+            new string('c', 64))
+        {
+            CredentialIdentity = credentialIdentity,
+            CredentialReference = credentialRef,
+            RateCardPin = rateCardPin,
+        };
+    }
+
+    private static RuntimeRateCardAdmission CreateValidRateCardAdmission(
+        ModelProviderBindingRevision providerBinding,
+        RuntimeModelBindingPin pin)
+    {
+        var card = new CostRateCard(
+            "rc-1",
+            "v1",
+            SdkMeterSources.ByokTokens,
+            "USD",
+            1_000_000_000m,
+            ImmutableDictionary<string, decimal>.Empty.Add("gpt-5", 1.5m));
+        var costBinding = new CostBinding(
+            SdkMeterSources.ByokTokens,
+            "events.runtime-rate-card",
+            "1.0.0",
+            1,
+            providerBinding.ConfigurationHash,
+            providerBinding.RateCardPin!.RateCardId,
+            providerBinding.ProviderRevision,
+            ImmutableHashSet.Create(StringComparer.Ordinal, "cost.usage.price"),
+            card)
+        {
+            RuntimeRateCardPin = providerBinding.RateCardPin,
+            RuntimeByokIdentity = RuntimeByokCostBindingIdentity.From(pin, providerBinding),
+        };
+        return new RuntimeRateCardAdmission(pin, providerBinding, costBinding);
+    }
+
     private static EnvironmentEgressManager CreateManager(
         IProjectsConfigClient projects,
         EnvironmentEgressManagerTests.FakeCiliumPolicyResourceStore ciliumStore,

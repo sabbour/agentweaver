@@ -84,9 +84,12 @@ public sealed class EnvironmentEgressManager
         return resolved;
     }
 
-    private Task EnforceCanonicalCeilingAsync(CompiledEgressIntent intent, CancellationToken cancellationToken) =>
+    private Task EnforceCanonicalCeilingAsync(
+        CompiledEgressIntent intent,
+        CancellationToken cancellationToken,
+        RuntimeOwnerContext? firstStartOwner = null) =>
         CanonicalPlatformEgressCeilingEvaluator.EvaluateAsync(
-            intent, _canonicalCeiling, platformOptions, policySource, cancellationToken);
+            intent, firstStartOwner, _canonicalCeiling, platformOptions, policySource, cancellationToken);
     /// <summary>
     /// Reserves, applies, and verifies a policy generation; known provider and authority failures return a not-ready result.
     /// </summary>
@@ -136,7 +139,7 @@ public sealed class EnvironmentEgressManager
             var intent = Compile(selection);
             var network = ResolveNetworkProvider(selection, providerOptions, cilium, intent);
             TraceProviderResolution(trace, network.Resolution);
-            await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+            await EnforceCanonicalCeilingAsync(intent, cancellationToken, firstStartOwner).ConfigureAwait(false);
             var selector = EnvironmentEgressSelector.Create(
                 request.Fence.Owner.EnvironmentId,
                 selection.TenantId,
@@ -190,7 +193,7 @@ public sealed class EnvironmentEgressManager
 
                 if (requireCurrent is not null)
                     await requireCurrent(cancellationToken).ConfigureAwait(false);
-                await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+                await EnforceCanonicalCeilingAsync(intent, cancellationToken, firstStartOwner).ConfigureAwait(false);
                 providerCallStarted = true;
                 await cilium.ApplyAsync(
                     selector,
@@ -206,7 +209,7 @@ public sealed class EnvironmentEgressManager
                 TracePolicyObservation(trace, observed);
                 try
                 {
-                    await EnforceCanonicalCeilingAsync(intent, cancellationToken).ConfigureAwait(false);
+                    await EnforceCanonicalCeilingAsync(intent, cancellationToken, firstStartOwner).ConfigureAwait(false);
                 }
                 catch (CanonicalPlatformEgressCeilingException exception)
                 {

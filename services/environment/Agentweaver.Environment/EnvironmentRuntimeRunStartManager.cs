@@ -50,7 +50,7 @@ internal sealed class EnvironmentRuntimeRunStartManager(
                 throw new RuntimeAuthorizationException("runtime_start_actor_expired");
             var current = await ownerContexts.ReadAsync(
                 actor, owner.ProjectId, owner.RunId, owner.SessionId, token).ConfigureAwait(false);
-            if (current != owner)
+            if (!RuntimeContractValidation.SameOwnerContext(current, owner))
                 throw new RuntimeAuthorizationException("runtime_start_owner_context_stale");
             var selection = await egress.GetAuthorizedRunEnvironmentSelectionAsync(
                 caller, fence.Owner, token).ConfigureAwait(false);
