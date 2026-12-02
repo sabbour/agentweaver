@@ -40,6 +40,14 @@
           "System.Memory.Data": "8.0.1"
         }
       },
+      "Azure.Monitor.Query.Logs": {
+        "type": "Transitive",
+        "resolved": "1.0.0",
+        "contentHash": "ADXClIhgWGwPFBo3ijOix34lSedWZGWwKD+j3zhJQ1/qeDguKv1jRd+WhtJKmun0887orR9aImbWg0mIb6sIDg==",
+        "dependencies": {
+          "Azure.Core": "1.49.0"
+        }
+      },
       "Azure.Storage.Blobs": {
         "type": "Transitive",
         "resolved": "12.26.0",
@@ -803,6 +811,7 @@
           "Agentweaver.Providers.Sandbox.AgentSandbox": "[1.2.0, )",
           "Agentweaver.Providers.Storage.AzureFiles": "[1.0.4, )",
           "Azure.Identity": "[1.17.1, )",
+          "Azure.Monitor.Query.Logs": "[1.0.0, )",
           "Microsoft.AspNetCore.Authentication.JwtBearer": "[10.0.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.12, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"

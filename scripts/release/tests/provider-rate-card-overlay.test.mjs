@@ -416,7 +416,10 @@ test('deploy CLI parsers and deploy-from-commit rollback guard handle --provider
 
   try {
     await assert.rejects(
-      () => deployFromCommit({ sourceSha }, {
+      () => deployFromCommit({
+        sourceSha,
+        logAnalyticsWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      }, {
         root: repoRoot,
         worktreePath,
         exec,
@@ -430,6 +433,7 @@ test('deploy CLI parsers and deploy-from-commit rollback guard handle --provider
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: false,
           DEPLOY_KUSTOMIZE_TARGET_OPTION: true,
           DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
+          DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION: true,
         },
       }),
       /predates provider rate-card support/,

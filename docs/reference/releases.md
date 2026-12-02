@@ -70,8 +70,13 @@ the images in the manifest or for all images in the legacy `--image-tag` form.
 The legacy form updates all ten images.
 
 ```powershell
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --execute
 ```
+
+When the manifest selects `agentweaver.environment`, supply the foundation
+deployment receipt's `monitorWorkspaceId` customer ID for `allowed` or `denied`
+audit. A partial manifest that omits Environment preserves live audit settings
+and can omit this option.
 
 The command resolves selected references in the chosen registry to digests, runs the selected
 services' migration Jobs, applies the namespaced Kustomize overlay, and checks

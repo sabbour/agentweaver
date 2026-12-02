@@ -22,7 +22,7 @@ runtime role receives exactly `SELECT, INSERT, UPDATE` on
 `casting_generation_requests`; this grant is included in the same reviewed plan.
 Source validation does not perform a migration, grant or deployment action.
 The offline plan hash for this source catalog is
-`d90a15dc483c63029ba7da136aa9a239fd21e001dba9f537a19e69d116d5686b`.
+`618af4d4515b6fbd807f88aeeaa581a9ecdfc70f35c7d93955f1385ffdb96636`.
 It is not an approval receipt. The runner uses its explicit registered
 version list, not contiguous numbering; the absent 017 does not require a
 placeholder. The Core list is 1-16, 18-33, and 35-51; 034 is not in the
@@ -766,8 +766,10 @@ Bicep parameter. AKS-only plans show the selected mode and the later `az aks
 update` command in `postDeploymentChanges`.
 `azure:deploy-from-commit` accepts the same option and passes it to the
 Kustomize helper from the selected commit. Its default is `allowed`; the narrow
-`--projects-config-only` stage defaults to `off`. Enabled modes require audit
-support in that source commit.
+`--projects-config-only` stage defaults to `off`. For an enabled mode, pass
+`--log-analytics-workspace-id` with the `monitorWorkspaceId` customer ID from
+the guarded foundation deployment receipt. Enabled modes require audit support
+in that source commit.
 The `source.labels` aggregation field is cluster-wide and increases log
 cardinality and cost. Log Analytics also charges for ingested flow-log volume.
 

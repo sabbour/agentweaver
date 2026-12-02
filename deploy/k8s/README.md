@@ -86,8 +86,16 @@ overlay.
 ## Deploy
 
 ```powershell
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --execute
 ```
+
+When that manifest selects `agentweaver.environment` and uses the default
+`allowed` audit mode, add
+`--log-analytics-workspace-id <monitorWorkspaceId>`. The value is the customer
+ID returned by the reviewed foundation deployment receipt. A partial manifest
+that omits Environment preserves the live audit configuration and does not
+need the option. Use `--agenthost-egress-audit off` only to disable audit when
+Environment is selected.
 
 Optional overlays such as `--provider-host-request <file.json>` and
 `--provider-rate-card <file.json>` can be passed to `npm run deploy:kustomize`
@@ -225,6 +233,15 @@ DNS flows from pods in namespace `agentweaver` with
 `agentweaver.io/workload=agenthost`. `allowed` records dropped and forwarded
 flows; `denied` records dropped flows. The collector adds source labels,
 destination addresses, and DNS names to the aggregation fields.
+The deploy sets
+`Environment__EgressAudit__ContainerNetworkLogs__ClusterResourceId` to the
+selected AKS resource. It sets
+`Environment__EgressAudit__ContainerNetworkLogs__Enabled` to `true` for
+`allowed` and `denied`, and to `false` for `off`. For an enabled mode, pass
+`--log-analytics-workspace-id <customer-id>` from the foundation deployment's
+`monitorWorkspaceId` output. The importer uses workspace-scoped Log Analytics
+query access and filters `_ResourceId` to the selected AKS resource. It stores
+bounded flow batches and the durable scan cursor in PostgreSQL transactions.
 
 When audit is on, the smoke pod gets a synthetic
 `agentweaver.dev/sandbox-owner` label and attempts a connection to
@@ -315,8 +332,8 @@ in a model bindings file outside the repository, and give the file to each
 deploy:
 
 ```powershell
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --model-bindings <model-bindings.json> --execute
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --remove-model-binding <reference> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --model-bindings <model-bindings.json> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --remove-model-binding <reference> --execute
 ```
 
 `agentweaver models byok plan --overlay-output` writes the file. The helper
@@ -347,8 +364,8 @@ Run the deployment helper with that file. It uses GHCR unless you select an
 ACR login server:
 
 ```powershell
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --execute
-npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --registry <acr-login-server> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --log-analytics-workspace-id <monitorWorkspaceId> --execute
+npm run deploy:kustomize -- --image-manifest <path-to-image-manifest.json> --registry <acr-login-server> --log-analytics-workspace-id <monitorWorkspaceId> --execute
 ```
 
 The v1 image workflow pushes tags and lists digests in its run summary; it does

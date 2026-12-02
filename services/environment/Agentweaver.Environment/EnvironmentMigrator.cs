@@ -8,7 +8,7 @@ namespace Agentweaver.Environment;
 public static class EnvironmentMigrator
 {
     private const string LockName = "agentweaver.environment.migrate";
-    private const int CurrentSchemaVersion = 21;
+    private const int CurrentSchemaVersion = 22;
     private static readonly string[] SupportedMigrationIds =
     [
         "20261006150000_InitialEnvironmentLifecycle",
@@ -32,6 +32,7 @@ public static class EnvironmentMigrator
         "20261128203353_PlatformPolicyActiveClaimsAndFence",
         "20261201130000_PlatformPolicyEnrolledTargets",
         "20261201140000_GuardPlatformPolicyFreezeCommitTransition",
+        "20261201195640_AddSandboxEgressIngestionCursor",
     ];
 
     /// <summary>Ordered versions assigned to the EF migration history for maintenance planning.</summary>
@@ -90,6 +91,7 @@ public static class EnvironmentMigrator
                AND pg_catalog.to_regclass('"environment"."sandbox_owner_mappings"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."sandbox_egress_flows_attributed"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."sandbox_egress_flows_unattributed"') IS NOT NULL
+               AND pg_catalog.to_regclass('"environment"."sandbox_egress_ingestion_cursors"') IS NOT NULL
                AND pg_catalog.to_regclass('"environment"."provider_host_request_receipts"') IS NOT NULL
             """,
             connection);
@@ -272,6 +274,11 @@ public static class EnvironmentMigrator
                AND NOT has_table_privilege(current_user, 'environment.sandbox_egress_flows_unattributed', 'UPDATE')
                AND NOT has_table_privilege(current_user, 'environment.sandbox_egress_flows_unattributed', 'DELETE')
                AND NOT has_table_privilege(current_user, 'environment.sandbox_egress_flows_unattributed', 'TRUNCATE')
+               AND has_table_privilege(current_user, 'environment.sandbox_egress_ingestion_cursors', 'SELECT')
+               AND has_table_privilege(current_user, 'environment.sandbox_egress_ingestion_cursors', 'INSERT')
+               AND has_table_privilege(current_user, 'environment.sandbox_egress_ingestion_cursors', 'UPDATE')
+               AND NOT has_table_privilege(current_user, 'environment.sandbox_egress_ingestion_cursors', 'DELETE')
+               AND NOT has_table_privilege(current_user, 'environment.sandbox_egress_ingestion_cursors', 'TRUNCATE')
                AND has_table_privilege(current_user, 'environment.provider_host_request_receipts', 'SELECT')
                AND has_table_privilege(current_user, 'environment.provider_host_request_receipts', 'INSERT')
                AND NOT has_table_privilege(current_user, 'environment.provider_host_request_receipts', 'UPDATE')

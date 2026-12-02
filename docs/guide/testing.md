@@ -304,22 +304,27 @@ Run the egress installation and persistence checks:
 ```powershell
 node --test scripts\azure\tests\deploy.test.mjs scripts\azure\tests\plan.test.mjs scripts\azure\tests\infrastructure.test.mjs
 node --test scripts\release\tests\deploy-from-commit.test.mjs scripts\release\tests\simple-workflows.test.mjs
-dotnet test tests\Agentweaver.Environment.Tests\Agentweaver.Environment.Tests.csproj --configuration Release --filter "FullyQualifiedName~EnvironmentEgressAuditPostgresTests"
+dotnet test tests\Agentweaver.Environment.Tests\Agentweaver.Environment.Tests.csproj --configuration Release --filter "FullyQualifiedName~EnvironmentEgressAuditImporterTests|FullyQualifiedName~EnvironmentEgressAuditPostgresTests"
+dotnet test tests\Agentweaver.Persistence.Postgres.Tests\Agentweaver.Persistence.Postgres.Tests.csproj --configuration Release --filter "FullyQualifiedName~PlannedRuntimeGrantsTests"
+node --test scripts\azure\tests\p1-postgres-plan.test.mjs
 ```
 
 The Node tests use controlled Azure and Kubernetes transports. They check the
 `allowed` default for new and existing AKS paths, the single owned
 `ContainerNetworkLog`, exact-source forwarding, readiness gates, and explicit
-`off` behavior for narrow stages. The PostgreSQL tests check owner mapping
-retention, run isolation, append-only flow identity, replay deduplication, and
-retry after an injected write failure.
+`off` behavior for narrow stages. The .NET tests parse the confirmed `ContainerNetworkLogs` fields, exclude other
+workloads, preserve address-only Kata records, and continue past rows with
+missing source metadata. They bound workspace queries to 100 source rows,
+persist the first fixed scan window before querying, and store each flow page
+with its continuation cursor in one PostgreSQL transaction. They check
+owner mapping retention, run isolation, append-only flow identity, duplicate
+replay, first-batch failure after time advances, rollback on a later page,
+and late-row replay in the fixed overlap window.
 
-These source checks do not exercise a Log Analytics ingestion worker. Live
-acceptance must generate distinct flows in two runs, prove that Web and CLI
-return only the caller's attributed run, and prove that a failed batch resumes
-from its durable source cursor without losing or duplicating a record. That
-journey needs the proposed `ContainerNetworkLogs` importer before it can run
-against an approved non-production AKS target.
+Live acceptance still has to generate distinct flows in two runs against an
+approved non-production AKS target. It must prove that Web and CLI return only
+the caller's attributed run and that a failed batch resumes from its durable
+source cursor without losing or duplicating a record.
 
 ## Run the standard test suites
 
