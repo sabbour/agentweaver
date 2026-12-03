@@ -213,6 +213,14 @@ The dry run verifies the target, plan, exact migration image digests, candidate
 owner Deployments, original replica counts, immutable runtime ConfigMaps, and
 final workload inputs. It does not change the cluster.
 
+A `--core-owner-upgrade --dry-run` run (fresh or resume) can run from a clean
+local operator commit that is not yet on `origin/v1`. The candidate commit and
+any `--resume-core-owner-upgrade-from` original commit must still be on
+`origin/v1`. The dry run still fetches `origin/v1`, rejects dirty checkouts and
+Git errors, and records the operator commit in the receipt. Live
+`--core-owner-upgrade --execute` runs and standalone `npm run db:maintenance`
+runs still require the operator commit to be on `origin/v1`.
+
 Run the same command with `--execute` to apply it:
 
 ```powershell

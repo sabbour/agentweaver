@@ -3126,3 +3126,111 @@ test('settled successor resume accepts exact original rollForward record (includ
   }
 });
 
+test('core owner upgrade dry run allows clean unmerged operator commit only with explicit opt-in, preserving fetch, receipt, and strict guards', async () => {
+  const unmergedHead = 'e'.repeat(40);
+  const runWith = ({
+    optIn,
+    execute = false,
+    withOwnerUpgrade = true,
+    releaseLock,
+    mergeBaseResult = ok(''),
+    mergeBaseThrows = false,
+    fetchResult = ok(''),
+    dirtyDiff = false,
+  }) => {
+    const fake = world({
+      appImages: ownerImages,
+      state: {
+        kind: 'ConfigMap',
+        metadata: { name: STATE_NAME },
+        data: { handoverPrincipalObjectId: PRINCIPAL_ID },
+      },
+    });
+    const operatorDir = join(fake.receiptDir, 'operator');
+    const candidateDir = join(fake.receiptDir, 'candidate');
+    const baseExec = fake.deps.exec;
+    const exec = (command, args, settings = {}) => {
+      if (command === 'git') {
+        if (args[0] === 'diff' && dirtyDiff) return fail('', 1);
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD' && settings.cwd === operatorDir) {
+          return ok(`${unmergedHead}\n`);
+        }
+        if (args[0] === 'fetch' && args[2] === 'origin' && args[3] === 'v1') {
+          fake.calls.push({ command, args, settings });
+          return fetchResult;
+        }
+        if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[2] === unmergedHead) {
+          if (mergeBaseThrows) throw new Error('Failed to start git: ENOENT');
+          return mergeBaseResult;
+        }
+      }
+      return baseExec(command, args, settings);
+    };
+    const options = withOwnerUpgrade
+      ? ownerArgs({ receiptDir: fake.receiptDir, execute, ...(releaseLock ? { releaseLock } : {}) })
+      : {
+          ...parseDbMaintenanceArgs([
+            ...baseArgs,
+            ...(execute ? ['--execute'] : []),
+            ...(releaseLock ? ['--release-lock', releaseLock] : []),
+          ]),
+          execute,
+          receiptDir: fake.receiptDir,
+        };
+    const deps = {
+      ...fake.deps,
+      repoRoot: operatorDir,
+      candidateRoot: candidateDir,
+      readPlan: () => plan,
+      exec,
+      ...(optIn !== undefined ? { allowUnmergedOperatorCommit: optIn } : {}),
+    };
+    return { fake, run: () => runDbMaintenance(options, deps) };
+  };
+
+  // Explicit opt-in + ownerUpgrade + execute:false + no releaseLock allows clean exit-1 non-ancestor.
+  const allowed = runWith({ optIn: true, mergeBaseResult: fail('', 1) });
+  try {
+    const receipt = await allowed.run();
+    assert.equal(receipt.result, 'dry-run-passed');
+    assert.equal(receipt.mode, 'dry-run');
+    assert.equal(receipt.sourceSha, unmergedHead);
+    assert.equal(receipt.steps.find(step => step.name === 'source-verified')?.sourceSha, unmergedHead);
+    assert.ok(allowed.fake.calls.some(c => c.command === 'git' && c.args[0] === 'fetch' && c.args[3] === 'v1'));
+  } finally {
+    allowed.fake.done();
+  }
+
+  // Absent opt-in, execute:true, standalone (no ownerUpgrade), and releaseLock remain strict.
+  for (const [label, cfg] of [
+    ['absent opt-in', { optIn: undefined, mergeBaseResult: fail('', 1) }],
+    ['false opt-in', { optIn: false, mergeBaseResult: fail('', 1) }],
+    ['live execute', { optIn: true, execute: true, mergeBaseResult: fail('', 1) }],
+    ['standalone dry-run', { optIn: true, execute: false, withOwnerUpgrade: false, mergeBaseResult: fail('', 1) }],
+    ['release-lock', { optIn: true, execute: false, releaseLock: 'abcdef123456', mergeBaseResult: fail('', 1) }],
+  ]) {
+    const blocked = runWith(cfg);
+    try {
+      await assert.rejects(blocked.run(), new RegExp(`HEAD ${unmergedHead} is not on origin/v1`), label);
+    } finally {
+      blocked.fake.done();
+    }
+  }
+
+  // Git errors, status-1 with stderr, launch failures, fetch failures, and dirty trees still fail.
+  for (const [label, cfg, pattern] of [
+    ['git exit 128', { optIn: true, mergeBaseResult: fail('fatal: Not a valid object name', 128) }, /Not a valid object name/],
+    ['git exit 1 with stderr', { optIn: true, mergeBaseResult: fail('fatal: bad object', 1) }, /fatal: bad object/],
+    ['launch failure', { optIn: true, mergeBaseThrows: true }, /Failed to start git: ENOENT/],
+    ['fetch failure', { optIn: true, fetchResult: fail('fatal: remote unavailable', 128) }, /Could not fetch origin\/v1/],
+    ['dirty working tree', { optIn: true, dirtyDiff: true, mergeBaseResult: fail('', 1) }, /uncommitted changes/],
+  ]) {
+    const errored = runWith(cfg);
+    try {
+      await assert.rejects(errored.run(), pattern, label);
+    } finally {
+      errored.fake.done();
+    }
+  }
+});
+

@@ -46,6 +46,7 @@ const deployKustomize = (options, overrides = {}) =>
   });
 import { buildIdentityBrokerProviderPlan } from '../../azure/lib/identity-broker-provider-setup.mjs';
 import { classify } from '../../ci/v1-changes.mjs';
+import { IMAGE_REPOSITORIES } from '../image-repositories.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const REGISTRY = 'ghcr.io/sabbour';
@@ -6596,6 +6597,86 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
     assert.equal(brokerPatchFailCalls.some(c => c.command === 'kubectl' && c.args[0] === 'annotate' &&
       c.args[2] === 'agentweaver.io/local-deploy-restore-replicas-'), false);
     assert.equal(brokerPatchFailExec.getMaintenanceState()['ownerUpgrade.phase'], 'in_progress');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('real deployKustomize forwards allowUnmergedOperatorCommit and execute:false to runDbMaintenance during core owner dry-run', async () => {
+  const directory = scratch();
+  const calls = [];
+  const baseExec = fakeExec(calls, { distinctDigests: true });
+  try {
+    mkdirSync(path.join(directory, 'scripts', 'azure', 'lib'), { recursive: true });
+    cpSync(
+      path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+      path.join(directory, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+    );
+    const manifestPath = path.join(directory, 'all-images.json');
+    writeFileSync(manifestPath, JSON.stringify({
+      images: Object.fromEntries(IMAGE_REPOSITORIES.map((repo, index) => [
+        repo,
+        repo === 'agentweaver-agenthost'
+          ? selectedAgentHostRegistry.childDigest
+          : `sha256:${(index + 1).toString(16).padStart(64, '0')}`,
+      ])),
+    }));
+
+    const exec = (cmd, args, opts) => {
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' &&
+          ['environment', 'orchestrator', 'events-and-sessions'].includes(args[2])) {
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            apiVersion: 'apps/v1',
+            kind: 'Deployment',
+            metadata: { name: args[2], uid: `uid-${args[2]}`, resourceVersion: '1' },
+            spec: {
+              replicas: 1,
+              template: { spec: { containers: [{ name: args[2], image: `${REGISTRY}/${args[2]}@sha256:${'1'.repeat(64)}` }] } },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') {
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      return baseExec(cmd, args, opts);
+    };
+
+    let capturedMaintenanceOptions;
+    let capturedMaintenanceOverrides;
+    const result = await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      execute: false,
+      candidateSha: 'a'.repeat(40),
+      candidateTree: 'b'.repeat(40),
+    }, {
+      root: directory,
+      operatorRoot: directory,
+      exec,
+      fetchImpl: baseExec.fetchImpl,
+      verifyImageCapability: async () => {},
+      ownerUpgradeDependencies: { allowUnmergedOperatorCommit: true },
+      runDbMaintenance: async (maintenanceOptions, maintenanceOverrides) => {
+        capturedMaintenanceOptions = maintenanceOptions;
+        capturedMaintenanceOverrides = maintenanceOverrides;
+        return {
+          result: 'dry-run-passed',
+          ownerUpgrade: { originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 } },
+        };
+      },
+      log() {},
+    });
+
+    assert.equal(result.executed, false);
+    assert.equal(result.coreOwnerUpgrade, true);
+    assert.equal(capturedMaintenanceOptions?.execute, false);
+    assert.ok(capturedMaintenanceOptions?.ownerUpgrade);
+    assert.equal(capturedMaintenanceOverrides?.allowUnmergedOperatorCommit, true);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
