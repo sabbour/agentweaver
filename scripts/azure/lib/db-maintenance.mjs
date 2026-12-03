@@ -135,7 +135,51 @@ const P1_JOBS = [
 ];
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const GUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const CANONICAL_REPLICAS = /^(?:0|[1-9]\d*)$/;
+const ROLL_FORWARD_KEYS = [
+  ...P1_JOBS.map(job => `rollForward.${job.key}`),
+  'rollForward.runId',
+  'rollForward.since',
+  'rollForward.planSha256',
+  'rollForward.environmentPriorReplicas',
+];
 const FAILED_PULL = new Set(['ErrImagePull', 'ImagePullBackOff', 'InvalidImageName', 'CreateContainerConfigError']);
+
+/**
+ * Projects p1-db-maintenance-state to redacted state data plus metadata.resourceVersion,
+ * restoring the six ownerUpgrade.deployment.<p1-name>.(uid|replicas) keys only when they
+ * match canonical UUID and non-negative integer strings (those dotted keys match the JWT
+ * redaction pattern in exec.mjs).
+ */
+export function projectMaintenanceStateConfigMap(configMap) {
+  if (!configMap || typeof configMap !== 'object' || Array.isArray(configMap)) {
+    throw new TypeError('Expected a Kubernetes ConfigMap object.');
+  }
+  const rawData = configMap.data && typeof configMap.data === 'object' && !Array.isArray(configMap.data)
+    ? configMap.data
+    : {};
+  const resourceVersion = configMap.metadata?.resourceVersion;
+  const projected = JSON.parse(redact(JSON.stringify({
+    data: rawData,
+    metadata: typeof resourceVersion === 'string' ? { resourceVersion } : {},
+  })));
+  for (const job of P1_JOBS) {
+    const uidKey = `ownerUpgrade.deployment.${job.key}.uid`;
+    if (typeof rawData[uidKey] === 'string' && GUID.test(rawData[uidKey])) {
+      projected.data[uidKey] = rawData[uidKey];
+    }
+    const replicasKey = `ownerUpgrade.deployment.${job.key}.replicas`;
+    if (typeof rawData[replicasKey] === 'string' && CANONICAL_REPLICAS.test(rawData[replicasKey])) {
+      projected.data[replicasKey] = rawData[replicasKey];
+    }
+  }
+  return projected;
+}
+
+export const MAINTENANCE_STATE_READ_OPTIONS = Object.freeze({
+  projectJson: projectMaintenanceStateConfigMap,
+  preserveProjectedJson: true,
+});
 
 export const USAGE = `Usage: npm run db:maintenance -- [options]
 
@@ -571,6 +615,42 @@ function verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan) {
       throw new Error(
         `Core owner upgrade ${ownerBinding.operationId} is already bound to successor ${boundSuccessor}; ` +
         'retry with that exact successor.',
+      );
+    }
+  }
+}
+
+function verifySuccessorRollForwardRecord(stateData, ownerBinding, expectedPlanSha256) {
+  const originalRunId = stateData['ownerUpgrade.runId'];
+  if (typeof originalRunId !== 'string' || !originalRunId || stateData['rollForward.runId'] !== originalRunId) {
+    throw new Error(
+      `Roll-forward runId (${stateData['rollForward.runId'] ?? 'missing'}) does not match original ownerUpgrade.runId (${originalRunId ?? 'missing'}).`,
+    );
+  }
+  if (stateData['rollForward.planSha256'] !== expectedPlanSha256) {
+    throw new Error(
+      `Roll-forward planSha256 (${stateData['rollForward.planSha256'] ?? 'missing'}) does not match reviewed plan (${expectedPlanSha256}).`,
+    );
+  }
+  const since = stateData['rollForward.since'];
+  const timestamp = typeof since === 'string' ? Date.parse(since) : NaN;
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString() !== since) {
+    throw new Error(`Roll-forward since (${since ?? 'missing'}) is not a valid ISO timestamp.`);
+  }
+  for (const job of P1_JOBS) {
+    const expected = ownerBinding.originalOwnerImages[job.key];
+    if (stateData[`rollForward.${job.key}`] !== expected) {
+      throw new Error(
+        `Roll-forward ${job.key} (${stateData[`rollForward.${job.key}`] ?? 'missing'}) does not match original image (${expected}).`,
+      );
+    }
+  }
+  if (Object.hasOwn(stateData, 'rollForward.environmentPriorReplicas')) {
+    const envPrior = stateData['rollForward.environmentPriorReplicas'];
+    const originalEnvReplicas = stateData['ownerUpgrade.deployment.environment.replicas'];
+    if (typeof envPrior !== 'string' || !CANONICAL_REPLICAS.test(envPrior) || envPrior !== originalEnvReplicas) {
+      throw new Error(
+        `Roll-forward environmentPriorReplicas (${envPrior ?? 'missing'}) does not match original replicas (${originalEnvReplicas ?? 'missing'}).`,
       );
     }
   }
@@ -1025,7 +1105,7 @@ export async function runDbMaintenance(options, overrides = {}) {
 
     // 8. State ConfigMap: the recorded handover principal, the schema versions recorded by earlier
     // runs, and any roll-forward a failed run left behind. Read once, here, for every mode.
-    const stateRead = kubectl(['get', 'configmap', STATE_NAME, '-o', 'json']);
+    const stateRead = kubectl(['get', 'configmap', STATE_NAME, '-o', 'json'], MAINTENANCE_STATE_READ_OPTIONS);
     if (stateRead.status !== 0 && !/NotFound/i.test(stateRead.stderr ?? ''))
       throw new Error(`Could not read ${STATE_NAME}: ${redact((stateRead.stderr ?? '').trim())}`);
     const stateData = stateRead.status === 0 ? JSON.parse(stateRead.stdout).data ?? {} : {};
@@ -1148,27 +1228,38 @@ export async function runDbMaintenance(options, overrides = {}) {
       .map(job => [job.key, stateData[`rollForward.${job.key}`]]));
     const pendingPlanSha256 = stateData['rollForward.planSha256'];
     const pendingEnvPriorReplicas = stateData['rollForward.environmentPriorReplicas'];
-    const hasPendingRecovery = Object.keys(pendingImages).length > 0 ||
-      Boolean(pendingPlanSha256) ||
-      pendingEnvPriorReplicas !== undefined;
+    const hasPendingRecovery = isSuccessorResume
+      ? ROLL_FORWARD_KEYS.some(key => Object.hasOwn(stateData, key))
+      : Object.keys(pendingImages).length > 0 || Boolean(pendingPlanSha256) || pendingEnvPriorReplicas !== undefined;
+    const successorRecordKeys = [
+      ...ROLL_FORWARD_KEYS,
+      'ownerUpgrade.runId',
+      ...P1_JOBS.flatMap(job => [
+        `ownerUpgrade.deployment.${job.key}.uid`, `ownerUpgrade.deployment.${job.key}.replicas`,
+      ]),
+    ];
     if (options.migrationsOnly && hasPendingRecovery) {
       throw new Error(`Run ${stateData['rollForward.runId']} has an unfinished application roll-forward. ` +
         'Finish that existing maintenance run before starting a migrations-only deployment.');
     }
     if (!options.prepareOnly && hasPendingRecovery) {
-      if (pendingPlanSha256 && pendingPlanSha256 !== expectedPlanSha256)
-        throw new Error(`Run ${stateData['rollForward.runId']} recorded plan hash ${pendingPlanSha256}, not ${expectedPlanSha256}. ` +
-          'Rerun with the same reviewed plan.');
-      if (pendingEnvPriorReplicas !== undefined && !/^\d+$/.test(pendingEnvPriorReplicas))
-        throw new Error(`Run ${stateData['rollForward.runId']} recorded invalid environmentPriorReplicas '${pendingEnvPriorReplicas}'.`);
-      const differing = P1_JOBS.filter(job => {
-        const expected = imageReference(job.component, options[job.digestOption]);
-        return pendingImages[job.key] && pendingImages[job.key] !== expected;
-      });
-      if (differing.length)
-        throw new Error(`Run ${stateData['rollForward.runId']} migrated the schema and must roll forward. ` +
-          `Rerun with the same digests: ${differing.map(job => `${job.key}=${pendingImages[job.key]}`).join(', ')}. ` +
-          'Rolling back to older images is not supported.');
+      if (isSuccessorResume) {
+        verifySuccessorRollForwardRecord(stateData, ownerBinding, expectedPlanSha256);
+      } else {
+        if (pendingPlanSha256 && pendingPlanSha256 !== expectedPlanSha256)
+          throw new Error(`Run ${stateData['rollForward.runId']} recorded plan hash ${pendingPlanSha256}, not ${expectedPlanSha256}. ` +
+            'Rerun with the same reviewed plan.');
+        if (pendingEnvPriorReplicas !== undefined && !/^\d+$/.test(pendingEnvPriorReplicas))
+          throw new Error(`Run ${stateData['rollForward.runId']} recorded invalid environmentPriorReplicas '${pendingEnvPriorReplicas}'.`);
+        const differing = P1_JOBS.filter(job => {
+          const expected = imageReference(job.component, options[job.digestOption]);
+          return pendingImages[job.key] && pendingImages[job.key] !== expected;
+        });
+        if (differing.length)
+          throw new Error(`Run ${stateData['rollForward.runId']} migrated the schema and must roll forward. ` +
+            `Rerun with the same digests: ${differing.map(job => `${job.key}=${pendingImages[job.key]}`).join(', ')}. ` +
+            'Rolling back to older images is not supported.');
+      }
       receipt.rollForward = {
         pendingFromRun: stateData['rollForward.runId'],
         ...(pendingPlanSha256 ? { planSha256: pendingPlanSha256 } : {}),
@@ -1485,7 +1576,7 @@ export async function runDbMaintenance(options, overrides = {}) {
     };
 
     // Re-read state and named Environment container under the maintenance lock before any mutation.
-    const liveStateRes = kubectl(['get', 'configmap', STATE_NAME, '-o', 'json']);
+    const liveStateRes = kubectl(['get', 'configmap', STATE_NAME, '-o', 'json'], MAINTENANCE_STATE_READ_OPTIONS);
     let liveStateData = {};
     let liveStateResourceVersion;
     if (liveStateRes.status === 0) {
@@ -1496,10 +1587,7 @@ export async function runDbMaintenance(options, overrides = {}) {
       throw new Error(`Could not reread ${STATE_NAME} under lock: ${redact((liveStateRes.stderr ?? '').trim())}`);
     }
     const recoveryKeys = [
-      ...P1_JOBS.map(job => `rollForward.${job.key}`),
-      'rollForward.runId',
-      'rollForward.planSha256',
-      'rollForward.environmentPriorReplicas',
+      ...(isSuccessorResume ? successorRecordKeys : ROLL_FORWARD_KEYS.filter(key => key !== 'rollForward.since')),
       'orchestrator.schema',
     ];
     for (const key of recoveryKeys) {
@@ -1556,6 +1644,7 @@ export async function runDbMaintenance(options, overrides = {}) {
           throw new Error(`ConfigMap ${STATE_NAME} is missing metadata.resourceVersion under lock.`);
         }
         verifySuccessorStateEvidence(liveStateData, ownerBinding, committedPlan);
+        if (hasPendingRecovery) verifySuccessorRollForwardRecord(liveStateData, ownerBinding, expectedPlanSha256);
         verifySettledOwnerWorkAndProof(kubectl, {
           originalOperationId: ownerBinding.operationId,
           successorOperationId: ownerBinding.successorOperationId,
@@ -2221,7 +2310,8 @@ export async function runDbMaintenance(options, overrides = {}) {
         if (live.spec.replicas !== replicas)
           throw new Error(`Deployment ${job.key} did not restore to ${replicas} replicas.`);
       }
-      waitReady({ afterMigration: true });
+      const ownerEnvReplicas = Number(ownerOperationState['ownerUpgrade.deployment.environment.replicas']);
+      waitReady({ afterMigration: true, ...(isSuccessorResume ? { envPriorReplicas: ownerEnvReplicas } : {}) });
       updateState({
         'ownerUpgrade.phase': 'owners-ready',
         'ownerUpgrade.completedAt': deps.now().toISOString(),
@@ -2235,7 +2325,43 @@ export async function runDbMaintenance(options, overrides = {}) {
     // Services that follow the migration: those whose running image already accepts the new
     // schema (no gap) and those in a planned readiness gap. Then every service must be ready.
     if (ownerBinding) {
-      if (wroteRollForward) clearRollForward();
+      if (isSuccessorResume && hasPendingRecovery) {
+        const freshStateRes = must(
+          kubectl(['get', 'configmap', STATE_NAME, '-o', 'json'], MAINTENANCE_STATE_READ_OPTIONS),
+          `Could not reread ${STATE_NAME} before clearing roll-forward`,
+        );
+        const freshStateObj = JSON.parse(freshStateRes.stdout);
+        const freshStateData = freshStateObj.data ?? {};
+        const freshResourceVersion = freshStateObj.metadata?.resourceVersion;
+        if (!freshResourceVersion) {
+          throw new Error(`ConfigMap ${STATE_NAME} is missing metadata.resourceVersion before clearing roll-forward.`);
+        }
+        for (const key of successorRecordKeys) {
+          if ((freshStateData[key] ?? undefined) !== (stateData[key] ?? undefined)) {
+            throw new Error(`Cluster state (${key}) changed during core owner readiness; leaving roll-forward record intact.`);
+          }
+        }
+        verifySuccessorStateEvidence(freshStateData, ownerBinding, committedPlan);
+        verifySuccessorRollForwardRecord(freshStateData, ownerBinding, expectedPlanSha256);
+        const removeOps = ROLL_FORWARD_KEYS
+          .filter(key => Object.hasOwn(freshStateData, key))
+          .map(key => ({
+            op: 'remove',
+            path: `/data/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`,
+          }));
+        if (removeOps.length > 0) {
+          must(
+            kubectl(['patch', 'configmap', STATE_NAME, '--type=json', '-p', JSON.stringify([
+              { op: 'test', path: '/metadata/resourceVersion', value: freshResourceVersion },
+              ...removeOps,
+            ])]),
+            'Could not clear the roll-forward record',
+          );
+          step('roll-forward-cleared');
+        }
+      } else if (wroteRollForward) {
+        clearRollForward();
+      }
     } else if (!options.migrationsOnly) {
       deployImages(deployAfter);
       if (envPriorReplicas !== undefined) {

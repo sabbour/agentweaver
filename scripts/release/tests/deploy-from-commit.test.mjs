@@ -16,10 +16,12 @@ import {
   compareCoreOwnerUpgradeSuccessorSettings,
   computeSuccessorFinalSpecSha256,
   coreOwnerDesiredReplicas, coreOwnerUpgradeAdmissionResources, finalMigrationRepositories,
+  readMaintenanceStateData,
   renderKustomizeSnapshot,
   sourceSupportsConsumeGuard, sourceSupportsPairAVerifier,
   verifyCoreOwnerUpgradeProjectsQuiesce,
 } from '../deploy-kustomize.mjs';
+import { run } from '../../azure/lib/exec.mjs';
 import {
   parseProjectsConfigMigrationArgs,
   runProjectsConfigMigration,
@@ -1567,4 +1569,42 @@ test('deployFromCommit parses and forwards --egress-mode canonical and --canonic
   } finally {
     rmSync(canonical.testRoot, { recursive: true, force: true });
   }
+});
+
+test('readMaintenanceStateData preserves valid owner Deployment fields through real exec redaction, drops invalid entries, and handles empty --ignore-not-found output', () => {
+  const execWithOutput = output => (command, args, options = {}) => {
+    assert.equal(command, 'kubectl');
+    assert.ok(args.includes('--ignore-not-found=true'));
+    assert.equal(options.allowEmptyJson, true);
+    assert.equal(options.preserveProjectedJson, true);
+    assert.equal(typeof options.projectJson, 'function');
+    return run(process.execPath, ['-e', `process.stdout.write(${JSON.stringify(output)})`], options);
+  };
+
+  assert.equal(readMaintenanceStateData(execWithOutput(''), 'test-ctx', process.cwd()), undefined);
+
+  const rawState = JSON.stringify({
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: 'p1-db-maintenance-state', resourceVersion: '42', annotations: { secret: 'AccountKey=meta==' } },
+    data: {
+      'ownerUpgrade.phase': 'migrations-settled',
+      'ownerUpgrade.deployment.environment.uid': '11111111-2222-4333-8444-555555555555',
+      'ownerUpgrade.deployment.environment.replicas': '2',
+      'ownerUpgrade.deployment.orchestrator.uid': 'invalid-uid',
+      'ownerUpgrade.deployment.orchestrator.replicas': '-1',
+      'ownerUpgrade.deployment.events-and-sessions.uid': '33333333-2222-4333-8444-555555555555',
+      'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+      secretToken: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+    },
+  });
+  const state = readMaintenanceStateData(execWithOutput(rawState), 'test-ctx', process.cwd());
+  assert.equal(state['ownerUpgrade.phase'], 'migrations-settled');
+  assert.equal(state['ownerUpgrade.deployment.environment.uid'], '11111111-2222-4333-8444-555555555555');
+  assert.equal(state['ownerUpgrade.deployment.environment.replicas'], '2');
+  assert.equal(state['ownerUpgrade.deployment.orchestrator.uid'], undefined);
+  assert.equal(state['ownerUpgrade.deployment.orchestrator.replicas'], undefined);
+  assert.equal(state['ownerUpgrade.deployment.events-and-sessions.uid'], '33333333-2222-4333-8444-555555555555');
+  assert.equal(state['ownerUpgrade.deployment.events-and-sessions.replicas'], '1');
+  assert.equal(state.secretToken, '[redacted]');
 });
