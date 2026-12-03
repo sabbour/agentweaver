@@ -1482,6 +1482,9 @@ waits for its Pods to terminate and waits 70 seconds before replacing the
 exact map. It uses the live map's UID and resource version as delete
 preconditions and verifies the replacement data before it resumes the
 Deployment. A change to only `agenthost-runtime-v1` does not stop Environment.
+For Projects & Config runtime activation, it ignores a retained Succeeded Pod
+from a migration or credential settlement Job. Active, failed, and unrelated
+Pods remain blockers.
 
 The helper checks the caller's exact map and Deployment permissions before
 writing. It also checks the effective Agent Sandbox permissions of the

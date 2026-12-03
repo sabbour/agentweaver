@@ -307,6 +307,12 @@ function projectsMigrationPod(jobResource) {
   };
 }
 
+function retainedProjectsSettlementPod() {
+  const jobResource = readYaml('deploy/k8s/migrations/projects-config/job.yaml');
+  jobResource.metadata.name = 'projects-config-credential-settlement-1234abcd';
+  return projectsMigrationPod(jobResource);
+}
+
 function projectsWorkloadPod(deployment, phase, deletionTimestamp) {
   const metadata = {
     name: 'projects-config-7d9c6f4f8d-abcde',
@@ -3912,7 +3918,7 @@ test('selective deployment replaces the Projects ConfigMap with run-binding TLS 
   }
 });
 
-test('retained completed Projects migration Pod does not block ConfigMap activation', async () => {
+test('retained completed Projects settlement Pod does not block ConfigMap activation', async () => {
   const directory = scratch();
   const fixture = projectsActivationFixture(directory);
   const calls = [];
@@ -3921,7 +3927,7 @@ test('retained completed Projects migration Pod does not block ConfigMap activat
   const exec = fakeExec(calls, {
     liveRuntimeConfig: fixture.liveRuntimeConfig,
     state: fixture.state,
-    podList: (_, recordedCalls) => [createdProjectsMigrationPod(recordedCalls)],
+    podList: () => [retainedProjectsSettlementPod()],
   });
   try {
     await deployKustomize({ imageManifest: fixture.imageManifest }, {
@@ -4067,7 +4073,7 @@ test('remaining Projects workload Pod preserves the stop timeout and recovery', 
   }
 });
 
-test('Projects migration Pod exemption requires its full identity and no runtime map reference', async () => {
+test('Projects migration and settlement Pod exemption requires full identity and no runtime map reference', async () => {
   const directory = scratch();
   const targetMap = 'projects-config-runtime-config';
   const keyReference = {
@@ -4084,7 +4090,7 @@ test('Projects migration Pod exemption requires its full identity and no runtime
     }],
     ['non-controlling Job owner', pod => { pod.metadata.ownerReferences[0].controller = false; }],
     ['empty Job UID', pod => { pod.metadata.ownerReferences[0].uid = ''; }],
-    ['invalid generated Job name', pod => { pod.metadata.ownerReferences[0].name = 'projects-config-migration-old'; }],
+    ['invalid generated settlement Job name', pod => { pod.metadata.ownerReferences[0].name = 'projects-config-credential-settlement-old'; }],
     ['wrong Job API version', pod => { pod.metadata.ownerReferences[0].apiVersion = 'batch/v1beta1'; }],
     ['wrong migration label', pod => { pod.metadata.labels['agentweaver.io/migration'] = 'other'; }],
     ['missing migration label', pod => { delete pod.metadata.labels['agentweaver.io/migration']; }],
@@ -4131,12 +4137,12 @@ test('Projects migration Pod exemption requires its full identity and no runtime
       const exec = fakeExec(calls, {
         liveRuntimeConfig: fixture.liveRuntimeConfig,
         state: fixture.state,
-        podList: (index, recordedCalls) => {
-          const migration = createdProjectsMigrationPod(recordedCalls);
-          if (index !== 0) return [migration];
-          const candidate = structuredClone(migration);
+        podList: index => {
+          const settlement = retainedProjectsSettlementPod();
+          if (index !== 0) return [settlement];
+          const candidate = structuredClone(settlement);
           mutate(candidate);
-          return [migration, candidate];
+          return [settlement, candidate];
         },
       });
 
