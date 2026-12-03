@@ -7873,7 +7873,16 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                     ConfigureTestHttpClient(services, "runtime-run-start-broker", runtimeUsageHandler);
                 }
                 if (runtimeHostHandler is not null)
+                {
                     ConfigureTestHttpClient(services, "runtime-suspend-host", runtimeHostHandler);
+                    ConfigureTestHttpClient(services, "maf-execution-host", runtimeHostHandler);
+                    ConfigureTestHttpClient(services, "casting-generation-host", runtimeHostHandler);
+                }
+                else
+                {
+                    ConfigureTestHttpClient(services, "maf-execution-host",
+                        () => new HttpClientHandler { AllowAutoRedirect = false });
+                }
                 if (objectStore is not null)
                     services.AddSingleton<IObjectStore>(objectStore);
                 if (sandboxProvider is not null)
