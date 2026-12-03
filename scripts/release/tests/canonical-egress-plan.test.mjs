@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, X509Certificate } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1085,6 +1085,8 @@ test('canonical --execute performs guarded fresh install, creates durable target
   const targetGatewayUrl = 'https://api.6af2d5d83827af00019b70e2.westus2.aksapp.io';
 
   const fixtureDir = mkdtempSync(path.join(tmpdir(), 'agentweaver-canonical-exec-'));
+  const isolatedRoot = path.join(fixtureDir, 'candidate');
+  cpSync(path.join(root, 'deploy', 'k8s'), path.join(isolatedRoot, 'deploy', 'k8s'), { recursive: true });
   const approvedPath = path.join(fixtureDir, 'approved.json');
   const approvedNoSourcePath = path.join(fixtureDir, 'approved-no-source.json');
   const overlayPath = path.join(fixtureDir, 'model-bindings.json');
@@ -1549,7 +1551,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
           canonicalPreflight: approvedPath,
         },
         {
-          root,
+          root: isolatedRoot,
           exec: stageRequired.exec,
           fetchImpl,
           log: () => {},
@@ -1592,7 +1594,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
         canonicalPreflight: approvedPath,
       },
       {
-        root,
+        root: isolatedRoot,
         exec: replayAfterStaging.exec,
         fetchImpl,
         log: message => replayLogs.push(message),
@@ -1651,7 +1653,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
           modelBindings: overlayPath,
           canonicalPreflight: approvedNoSourcePath,
         },
-        { root, exec: unprovisioned.exec, fetchImpl, log: () => {} },
+        { root: isolatedRoot, exec: unprovisioned.exec, fetchImpl, log: () => {} },
       ),
       /must include policySource when --execute is used/,
     );
@@ -1670,7 +1672,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
           modelBindings: overlayPath,
           canonicalPreflight: approvedPath,
         },
-        { root, exec: existingUnpinned.exec, fetchImpl, log: () => {} },
+        { root: isolatedRoot, exec: existingUnpinned.exec, fetchImpl, log: () => {} },
       ),
       /already exists without agentweaver\.io\/canonical-install-pin/,
     );
@@ -1693,7 +1695,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
           modelBindings: overlayPath,
           canonicalPreflight: approvedPath,
         },
-        { root, exec: mismatchedPinHarness.exec, fetchImpl, log: () => {} },
+        { root: isolatedRoot, exec: mismatchedPinHarness.exec, fetchImpl, log: () => {} },
       ),
       /refusing a second or changed target operation/,
     );
@@ -1725,7 +1727,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
           modelBindings: overlayPath,
           canonicalPreflight: changedSourcePath,
         },
-        { root, exec: mismatchedSourceHarness.exec, fetchImpl, log: () => {} },
+        { root: isolatedRoot, exec: mismatchedSourceHarness.exec, fetchImpl, log: () => {} },
       ),
       /refusing a second or changed target operation/,
     );
@@ -1750,7 +1752,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
           modelBindings: overlayPath,
           canonicalPreflight: wrongIssuerPath,
         },
-        { root, exec: wrongIssuerHarness.exec, fetchImpl, log: () => {} },
+        { root: isolatedRoot, exec: wrongIssuerHarness.exec, fetchImpl, log: () => {} },
       ),
       /does not match ConfigMap\/gateway-runtime-config Identity__Issuer/,
     );
@@ -1772,7 +1774,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
           modelBindings: overlayPath,
           canonicalPreflight: wrongRevPath,
         },
-        { root, exec: wrongRevHarness.exec, fetchImpl, log: () => {} },
+        { root: isolatedRoot, exec: wrongRevHarness.exec, fetchImpl, log: () => {} },
       ),
       /policyPin\.policyId="canonical" and policyPin\.revision=1/,
     );
@@ -1797,7 +1799,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
             modelBindings: overlayPath,
             canonicalPreflight: approvedPath,
           },
-          { root, exec: deniedRbac.exec, fetchImpl, log: () => {} },
+          { root: isolatedRoot, exec: deniedRbac.exec, fetchImpl, log: () => {} },
         ),
         new RegExp(`cannot (?:create|get|patch) ${resource.replaceAll('.', '\\.')}`),
       );
@@ -1830,7 +1832,7 @@ test('canonical --execute performs guarded fresh install, creates durable target
           canonicalPreflight: approvedPath,
         },
         {
-          root,
+          root: isolatedRoot,
           exec: widenedSeed.exec,
           fetchImpl,
           log: () => {},
