@@ -252,6 +252,7 @@ function runBoundArgs(input) {
 export function buildCommands(input) {
   const target = targetArgs(input);
   const run = runBoundArgs(input);
+  const cancellation = ['--scope', 'projects.orchestrator'];
   const path = [
     '--path', `projectId=${input.target.projectId}`,
     '--path', `runId=${input.target.runId}`,
@@ -263,10 +264,14 @@ export function buildCommands(input) {
     { id: 'api-operations', args: ['api', 'operations', ...target] },
     { id: 'api-describe-turn-digest', args: ['api', 'describe', TURN_READ_OPERATION, ...target] },
     { id: 'auth-status-run', args: ['auth', 'status', ...target, ...run] },
-    { id: 'auth-status-project-writer', args: ['auth', 'status', ...target, '--scope', 'projects.admin'] },
+    { id: 'auth-status-cancellation', args: ['auth', 'status', ...target, ...cancellation] },
     {
       id: 'api-invoke-authorization-context',
       args: ['api', 'invoke', 'getAuthorizationContext', ...target, ...run],
+    },
+    {
+      id: 'api-invoke-cancellation-authorization-context',
+      args: ['api', 'invoke', 'getAuthorizationContext', ...target, ...cancellation],
     },
     {
       id: 'api-invoke-run-selection',
@@ -320,7 +325,7 @@ export function buildCleanupCommands(input, idempotencyKey) {
         ...targetArgs(input),
         '--path', `projectId=${input.target.projectId}`,
         '--path', `runId=${input.target.runId}`,
-        '--scope', 'projects.admin',
+        '--scope', 'projects.orchestrator',
         '--header', `Idempotency-Key=${idempotencyKey}`,
         '--body', JSON.stringify({ reason: 'task-model-completion acceptance cleanup' }),
       ],
@@ -406,18 +411,35 @@ export function validateAuthStatus(status, input, bound) {
     throw new Error('auth status returned a project or run that does not match the case input.');
   }
   if (!bound && (status.projectId != null || status.runId != null)) {
-    throw new Error('auth status returned a bound identity for the project writer.');
+    throw new Error('auth status returned a bound identity for cancellation.');
   }
   return true;
 }
 
-export function validateCallerContext(context, input) {
+export function validateCallerContext(context, input, bound = true) {
   if (context?.actorId !== input.expectedActorId
     || context?.tenantId !== input.target.tenantId
-    || context?.boundProjectId !== input.target.projectId
-    || context?.boundRunId !== input.target.runId) {
-    throw new Error('The current caller context does not match the expected actor, tenant, project, and run.');
+    || context?.boundProjectId !== (bound ? input.target.projectId : null)
+    || context?.boundRunId !== (bound ? input.target.runId : null)) {
+    throw new Error('The current caller context does not match the expected actor, tenant, and run binding.');
   }
+}
+
+export function validateCancellationContext(context, input) {
+  validateCallerContext(context, input, false);
+  const authority = context?.effectiveAuthority ?? [];
+  const hasCancelPermission = authority.some(grant =>
+    ((grant?.resourceType === 'project' && grant.resourceId === input.target.projectId)
+      || (grant?.resourceType === 'tenant' && grant.resourceId === input.target.tenantId))
+    && Array.isArray(grant.permissions)
+    && grant.permissions.some(permission =>
+      permission?.permission === 'cancelRun'
+      && Number.isSafeInteger(permission.roleRevision)
+      && permission.roleRevision > 0));
+  if (!hasCancelPermission) {
+    throw new Error('The unbound cancellation identity does not have cancelRun authority for the target.');
+  }
+  return context;
 }
 
 export function validateAcceptedSelection(selection, input) {
@@ -658,6 +680,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
   let failure = null;
   let version = null;
   let runIdentityVerified = false;
+  let cancellationIdentityVerified = false;
   let commandCount = 0;
   const runCli = dependencies.runCommand ?? runCommand;
   const now = dependencies.now ?? Date.now;
@@ -721,9 +744,9 @@ export async function runCase(options, env = process.env, dependencies = {}) {
         if (!validateAuthStatus(parseJson(record.stdout, command.id), input, true)) {
           throw new BlockedCaseError('Sign in with the run-bound projects.orchestrator identity before this case.');
         }
-      } else if (command.id === 'auth-status-project-writer') {
+      } else if (command.id === 'auth-status-cancellation') {
         if (!validateAuthStatus(parseJson(record.stdout, command.id), input, false)) {
-          throw new BlockedCaseError('Sign in with the unbound projects.admin identity before this case.');
+          throw new BlockedCaseError('Sign in with the unbound projects.orchestrator identity before this case.');
         }
       } else if (command.id === 'api-invoke-authorization-context') {
         try {
@@ -732,6 +755,13 @@ export async function runCase(options, env = process.env, dependencies = {}) {
           throw new BlockedCaseError(error.message);
         }
         runIdentityVerified = true;
+      } else if (command.id === 'api-invoke-cancellation-authorization-context') {
+        try {
+          validateCancellationContext(apiResponse(record, command.id, 200), input);
+        } catch (error) {
+          throw new BlockedCaseError(error.message);
+        }
+        cancellationIdentityVerified = true;
       } else if (command.id === 'api-invoke-run-selection') {
         try {
           selection = apiResponse(record, command.id, 200);
@@ -816,7 +846,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     failure = error.message;
   }
 
-  if (runIdentityVerified && input.approvedDisposableRun) {
+  if (runIdentityVerified && cancellationIdentityVerified && input.approvedDisposableRun) {
     cleanup.status = 'running';
     try {
       const [cancelCommand, verifyCommand] = buildCleanupCommands(input, randomUUID());

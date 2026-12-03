@@ -235,6 +235,10 @@ function projectScope() {
   return ['--scope', 'projects.admin'];
 }
 
+function cancellationScope() {
+  return ['--scope', 'projects.orchestrator'];
+}
+
 function childEnvironment(env) {
   const result = { ...env };
   for (const key of Object.keys(result)) {
@@ -340,6 +344,7 @@ function isDeepEqualPlan(reply, durablePlan) {
 
 function invoke(input, operationId, {
   projectScope: isProjectScope = false,
+  cancellationScope: isCancellationScope = false,
   pathValues = {},
   query = [],
   headers = [],
@@ -351,7 +356,9 @@ function invoke(input, operationId, {
   for (const [name, value] of Object.entries(pathValues)) args.push('--path', `${name}=${value}`);
   for (const [name, value] of query) args.push('--query', `${name}=${value}`);
   for (const [name, value] of headers) args.push('--header', `${name}=${value}`);
-  args.push(...(isProjectScope ? projectScope() : runScope(input)));
+  args.push(...(isCancellationScope
+    ? cancellationScope()
+    : isProjectScope ? projectScope() : runScope(input)));
   if (body !== undefined) args.push('--body', JSON.stringify(body));
   args.push(...extra);
   return { args, timeoutMs };
@@ -363,6 +370,28 @@ function requireProjectContext(context, input) {
     || context.tenantId !== input.target.tenantId
     || !Array.isArray(context.effectiveAuthority)) {
     throw new Error('The authorization context does not match the expected actor and tenant.');
+  }
+}
+
+function requireCancellationContext(context, input) {
+  const authority = context?.effectiveAuthority ?? [];
+  const hasCancelPermission = authority.some(grant =>
+    ((grant?.resourceType === 'project' && grant.resourceId === input.target.projectId)
+      || (grant?.resourceType === 'tenant' && grant.resourceId === input.target.tenantId))
+    && Array.isArray(grant.permissions)
+    && grant.permissions.some(permission =>
+      permission?.permission === 'cancelRun'
+      && Number.isSafeInteger(permission.roleRevision)
+      && permission.roleRevision > 0));
+  if (context?.contractVersion !== 1
+    || context.actorId !== input.expectedActorId
+    || context.tenantId !== input.target.tenantId
+    || context.boundProjectId !== null
+    || context.boundRunId !== null
+    || !Array.isArray(context.effectiveAuthority)
+    || !hasCancelPermission) {
+    throw new BlockedCaseError(
+      'The unbound projects.orchestrator cancellation identity does not match the expected actor and tenant.');
   }
 }
 
@@ -542,9 +571,13 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     const projectAuth = await execute('auth-status-project-writer', [
       'auth', 'status', ...targetArgs(input), ...projectScope(),
     ], { expected: [0], json: false });
+    const cancellationAuth = await execute('auth-status-cancellation', [
+      'auth', 'status', ...targetArgs(input), ...cancellationScope(),
+    ], { expected: [0], json: false });
     for (const [name, raw, bound] of [
       ['run auth', runAuth.stdout, true],
       ['project auth', projectAuth.stdout, false],
+      ['cancellation auth', cancellationAuth.stdout, false],
     ]) {
       const auth = parseJson(raw, name);
       if (auth?.isSignedIn !== true || auth.tenantId !== input.target.tenantId
@@ -560,6 +593,12 @@ export async function runCase(options, env = process.env, dependencies = {}) {
     requireProjectContext(context, input);
     const adminContextCall = invoke(input, 'getAuthorizationContext', { projectScope: true });
     const adminContext = await execute('project-authorization-context', adminContextCall.args);
+    const cancellationContextCall = invoke(input, 'getAuthorizationContext', {
+      cancellationScope: true,
+    });
+    const cancellationContext = await execute(
+      'cancellation-authorization-context', cancellationContextCall.args);
+    requireCancellationContext(cancellationContext, input);
     const projectCall = invoke(input, 'getProject', {
       projectScope: true,
       pathValues: { projectId: input.target.projectId },
@@ -1106,8 +1145,24 @@ export async function runCase(options, env = process.env, dependencies = {}) {
             pathValues: { projectId: input.target.projectId },
           }).args);
         requireAdminProjectContext(cleanupAuthorization, cleanupProject, input);
+        const cleanupCancellationAuth = await execute('auth-status-cancellation-cleanup', [
+          'auth', 'status', ...targetArgs(input), ...cancellationScope(),
+        ], { expected: [0], json: false });
+        const cleanupCancellationStatus = parseJson(
+          cleanupCancellationAuth.stdout, 'cleanup cancellation auth');
+        if (cleanupCancellationStatus.isSignedIn !== true
+          || cleanupCancellationStatus.tenantId !== input.target.tenantId
+          || cleanupCancellationStatus.projectId !== null
+          || cleanupCancellationStatus.runId !== null) {
+          throw new Error(
+            'The exact disposable run is missing current unbound orchestrator sign-in.');
+        }
+        const cancellationAuthorization = await execute(
+          'cancellation-cleanup-authorization-context',
+          invoke(input, 'getAuthorizationContext', { cancellationScope: true }).args);
+        requireCancellationContext(cancellationAuthorization, input);
         const cancelCall = invoke(input, 'cancelProjectRun', {
-          projectScope: true,
+          cancellationScope: true,
           pathValues: { projectId: input.target.projectId, runId: input.target.runId },
           headers: [['Idempotency-Key', randomUUID()]],
           body: { reason: 'full-flow-delivery acceptance cleanup' },
