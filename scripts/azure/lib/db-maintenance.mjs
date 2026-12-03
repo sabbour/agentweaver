@@ -414,7 +414,166 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
     finalImages: ownerUpgrade.finalImages,
     finalSpecSha256: ownerUpgrade.finalSpecSha256,
   };
+  if (ownerUpgrade.resumeOwnerUpgradeFrom !== undefined) {
+    if (ownerUpgrade.resumeOwnerUpgrade) {
+      throw new Error('--resume-core-owner-upgrade-from cannot be used with --resume-core-owner-upgrade.');
+    }
+    if (!/^[0-9a-f]{40}$/.test(ownerUpgrade.originalSha ?? '') ||
+        !/^[0-9a-f]{40}$/.test(ownerUpgrade.originalTree ?? '') ||
+        ownerUpgrade.originalSha !== ownerUpgrade.resumeOwnerUpgradeFrom) {
+      throw new Error('Successor core owner upgrade requires an exact original commit and tree.');
+    }
+    if (!ownerUpgrade.originalFinalSpecSha256 || !/^[0-9a-f]{64}$/.test(ownerUpgrade.originalFinalSpecSha256) ||
+        !ownerUpgrade.originalImages || typeof ownerUpgrade.originalImages !== 'object' ||
+        Object.keys(ownerUpgrade.originalImages).length !== IMAGE_REPOSITORIES.length ||
+        IMAGE_REPOSITORIES.some(repository => !DIGEST.test(ownerUpgrade.originalImages[repository] ?? ''))) {
+      throw new Error('Successor core owner upgrade requires the exact original settings hash and all original image digests.');
+    }
+    const originalOwnerImages = Object.fromEntries(P1_JOBS.map(job => [
+      job.key, imageReference(job.component, ownerUpgrade.originalImages[job.component.toLowerCase()]),
+    ]));
+    const originalOperationId = coreOwnerOperationId({
+      candidateSha: ownerUpgrade.originalSha,
+      candidateTree: ownerUpgrade.originalTree,
+      target: binding.target,
+      planSha256: expectedPlanSha256,
+      images: originalOwnerImages,
+    });
+    const successorOperationId = coreOwnerOperationId(binding);
+    return {
+      ...binding,
+      operationId: originalOperationId,
+      successorOperationId,
+      resumeOwnerUpgradeFrom: ownerUpgrade.resumeOwnerUpgradeFrom,
+      originalSha: ownerUpgrade.originalSha,
+      originalTree: ownerUpgrade.originalTree,
+      originalOwnerImages,
+      originalImages: ownerUpgrade.originalImages,
+      originalFinalSpecSha256: ownerUpgrade.originalFinalSpecSha256,
+    };
+  }
   return { ...binding, operationId: coreOwnerOperationId(binding) };
+}
+
+function verifyNoActiveOwnerWork(kubectl, scopes) {
+  for (const scope of new Set(scopes.filter(Boolean))) {
+    const jobsRes = kubectl(['get', 'jobs', '-l', `${RUN_LABEL}=${scope}`, '-o', 'json']);
+    if (jobsRes.status !== 0) {
+      throw new Error(`Could not inspect Jobs for ${scope}: ${redact((jobsRes.stderr || jobsRes.stdout || '').trim())}`);
+    }
+    const jobs = JSON.parse(jobsRes.stdout || '{}').items ?? [];
+    for (const item of jobs) {
+      if (!['Complete', 'Failed'].includes(jobState(item))) {
+        throw new Error(`Active or unsettled Job ${item.metadata?.name ?? 'unknown'} exists for ${scope}.`);
+      }
+    }
+    const podsRes = kubectl(['get', 'pods', '-l', `${RUN_LABEL}=${scope}`, '-o', 'json']);
+    if (podsRes.status !== 0) {
+      throw new Error(`Could not inspect Pods for ${scope}: ${redact((podsRes.stderr || podsRes.stdout || '').trim())}`);
+    }
+    const pods = JSON.parse(podsRes.stdout || '{}').items ?? [];
+    for (const pod of pods) {
+      if (!['Succeeded', 'Failed'].includes(pod.status?.phase)) {
+        throw new Error(`Active or unsettled Pod ${pod.metadata?.name ?? 'unknown'} exists for ${scope}.`);
+      }
+    }
+  }
+}
+
+function verifySettledOwnerWorkAndProof(kubectl, {
+  originalOperationId,
+  successorOperationId,
+  observedHolder,
+  originalOwnerImages,
+  committedPlan,
+  expectedPlanSha256,
+  stateData,
+}) {
+  verifyNoActiveOwnerWork(kubectl, [originalOperationId, successorOperationId, observedHolder]);
+  for (const job of P1_JOBS) {
+    const expectedJobName = `${job.jobName}-${originalOperationId}`;
+    if (stateData[`ownerUpgrade.job.${job.key}`] !== expectedJobName ||
+        stateData[`ownerUpgrade.completed.${job.key}`] !== 'true') {
+      throw new Error(`Original core owner upgrade ${originalOperationId} does not have settled ${job.key} Job evidence.`);
+    }
+    const jobRes = kubectl(['get', 'job', expectedJobName, '-o', 'json']);
+    if (jobRes.status !== 0) {
+      throw new Error(`Retained Job ${expectedJobName} is missing: ${redact((jobRes.stderr || jobRes.stdout || '').trim())}`);
+    }
+    let jobObj;
+    try { jobObj = JSON.parse(jobRes.stdout || '{}'); } catch { jobObj = {}; }
+    if (jobObj.metadata?.labels?.[RUN_LABEL] !== originalOperationId ||
+        jobObj.spec?.template?.spec?.containers?.[0]?.image !== originalOwnerImages[job.key] ||
+        jobState(jobObj) !== 'Complete') {
+      throw new Error(`Retained Job ${expectedJobName} does not match the settled original ${job.key} operation.`);
+    }
+    const logsRes = kubectl(['logs', `job/${expectedJobName}`, '--tail=-1']);
+    if (logsRes.status !== 0) {
+      throw new Error(`Could not read logs for retained Job ${expectedJobName}.`);
+    }
+    verifyGrantsMarker(logsRes.stdout ?? '', {
+      service: job.key,
+      schema: job.schema,
+      versions: committedPlan[job.planVersions],
+      planSha256: expectedPlanSha256,
+    });
+  }
+}
+
+function verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan) {
+  const phase = stateData['ownerUpgrade.phase'];
+  if (phase === 'closed') {
+    throw new Error(`Core owner upgrade ${ownerBinding.operationId} is already closed.`);
+  }
+  if (!['migrations-settled', 'owners-ready'].includes(phase)) {
+    throw new Error(
+      `Successor core owner upgrade requires a settled original operation (phase migrations-settled or owners-ready), ` +
+      `found ${phase ?? 'none'}.`,
+    );
+  }
+  const originalFields = {
+    operationId: 'ownerUpgrade.operationId',
+    originalSha: 'ownerUpgrade.candidateSha',
+    originalTree: 'ownerUpgrade.candidateTree',
+    target: 'ownerUpgrade.target',
+    planSha256: 'ownerUpgrade.planSha256',
+    originalFinalSpecSha256: 'ownerUpgrade.finalSpecSha256',
+  };
+  for (const [field, key] of Object.entries(originalFields)) {
+    if (stateData[key] !== ownerBinding[field]) {
+      throw new Error(`Recorded core owner upgrade does not match original ${field}.`);
+    }
+  }
+  if (stateData['ownerUpgrade.finalImages'] !== JSON.stringify(ownerBinding.originalImages)) {
+    throw new Error('Recorded core owner upgrade does not match original final image digests.');
+  }
+  for (const job of P1_JOBS) {
+    if (stateData[`ownerUpgrade.image.${job.key}`] !== ownerBinding.originalOwnerImages[job.key]) {
+      throw new Error(`Recorded core owner upgrade does not match original ${job.key} image.`);
+    }
+    const expectedSchema = String(Math.max(...committedPlan[job.planVersions]));
+    if (stateData[`${job.key}.schema`] !== expectedSchema) {
+      throw new Error(`Recorded ${job.key} schema (${stateData[`${job.key}.schema`] ?? 'missing'}) does not match reviewed plan (${expectedSchema}).`);
+    }
+    if (!stateData[`ownerUpgrade.deployment.${job.key}.uid`] ||
+        !/^\d+$/.test(stateData[`ownerUpgrade.deployment.${job.key}.replicas`] ?? '')) {
+      throw new Error(`Recorded deployment/${job.key} UID or original replicas are missing.`);
+    }
+  }
+  const boundSuccessor = stateData['ownerUpgrade.successorOperationId'];
+  if (boundSuccessor) {
+    if (boundSuccessor !== ownerBinding.successorOperationId ||
+        stateData['ownerUpgrade.successorSha'] !== ownerBinding.candidateSha ||
+        stateData['ownerUpgrade.successorTree'] !== ownerBinding.candidateTree ||
+        stateData['ownerUpgrade.successorImages'] !== JSON.stringify(ownerBinding.images) ||
+        stateData['ownerUpgrade.successorFinalImages'] !== JSON.stringify(ownerBinding.finalImages) ||
+        stateData['ownerUpgrade.successorFinalSpecSha256'] !== ownerBinding.finalSpecSha256) {
+      throw new Error(
+        `Core owner upgrade ${ownerBinding.operationId} is already bound to successor ${boundSuccessor}; ` +
+        'retry with that exact successor.',
+      );
+    }
+  }
 }
 
 function checkAppImages(kubectl, options) {
@@ -871,16 +1030,59 @@ export async function runDbMaintenance(options, overrides = {}) {
       throw new Error(`Could not read ${STATE_NAME}: ${redact((stateRead.stderr ?? '').trim())}`);
     const stateData = stateRead.status === 0 ? JSON.parse(stateRead.stdout).data ?? {} : {};
     const priorOwnerPhase = stateData['ownerUpgrade.phase'];
+    const isSuccessorResume = Boolean(ownerBinding?.resumeOwnerUpgradeFrom);
     ownerMigrationsSettled = ownerBinding &&
       stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
       ['migrations-settled', 'owners-ready', 'closed'].includes(priorOwnerPhase);
-    const priorOwnerOpen = ownerBinding &&
+    const priorOwnerOpen = !isSuccessorResume && ownerBinding &&
       stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
       priorOwnerPhase !== 'closed';
-    if (options.execute && priorOwnerOpen && !options.ownerUpgrade?.resumeOwnerUpgrade) {
+    if (isSuccessorResume) {
+      verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan);
+      const held = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+      if (held.status !== 0) {
+        throw new Error(`Successor core owner upgrade requires an existing expired ${LOCK_NAME} lease.`);
+      }
+      let existingLease;
+      try { existingLease = JSON.parse(held.stdout || '{}'); } catch { existingLease = {}; }
+      const observedHolder = existingLease.spec?.holderIdentity;
+      const duration = Number(existingLease.spec?.leaseDurationSeconds ?? 3600) * 1000;
+      const renewed = Date.parse(existingLease.spec?.renewTime ?? existingLease.spec?.acquireTime ?? '');
+      const expired = Number.isFinite(renewed) && deps.now().getTime() >= renewed + duration;
+      const expectedPrefix = `${ownerBinding.operationId}-`;
+      if (!expired || !existingLease.metadata?.resourceVersion ||
+          !String(observedHolder ?? '').startsWith(expectedPrefix)) {
+        throw new Error(
+          `Cannot take over ${LOCK_NAME} (${observedHolder ?? 'unknown holder'}). ` +
+          'Wait for the existing lease to expire and confirm the prior run is inactive.',
+        );
+      }
+      verifySettledOwnerWorkAndProof(kubectl, {
+        originalOperationId: ownerBinding.operationId,
+        successorOperationId: ownerBinding.successorOperationId,
+        observedHolder,
+        originalOwnerImages: ownerBinding.originalOwnerImages,
+        committedPlan,
+        expectedPlanSha256,
+        stateData,
+      });
+      receipt.ownerUpgrade.resume = true;
+      receipt.ownerUpgrade.successorOperationId = ownerBinding.successorOperationId;
+      step('owner-upgrade-successor-verified', {
+        operationId: ownerBinding.operationId,
+        successorOperationId: ownerBinding.successorOperationId,
+      });
+    } else if (options.execute && priorOwnerOpen && !options.ownerUpgrade?.resumeOwnerUpgrade) {
       throw new Error('An unfinished core owner upgrade exists. Resume it with --resume-core-owner-upgrade.');
     }
     if (priorOwnerOpen) {
+      if (stateData['ownerUpgrade.successorOperationId']) {
+        throw new Error(
+          `Core owner upgrade ${stateData['ownerUpgrade.operationId']} is already bound to successor ` +
+          `${stateData['ownerUpgrade.successorOperationId']}; resume with --resume-core-owner-upgrade-from ` +
+          `${stateData['ownerUpgrade.candidateSha']}.`,
+        );
+      }
       const fields = {
         operationId: 'ownerUpgrade.operationId',
         candidateSha: 'ownerUpgrade.candidateSha',
@@ -901,11 +1103,11 @@ export async function runDbMaintenance(options, overrides = {}) {
         throw new Error('An unfinished core owner upgrade is bound to different final settings or image digests.');
       receipt.ownerUpgrade.resume = true;
       step('owner-upgrade-resume-verified', { operationId: ownerBinding.operationId });
-    } else if (ownerBinding && stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
+    } else if (!isSuccessorResume && ownerBinding && stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
         priorOwnerPhase === 'closed') {
       receipt.ownerUpgrade.resume = true;
       step('owner-upgrade-replay-verified', { operationId: ownerBinding.operationId });
-    } else if (ownerBinding && stateData['ownerUpgrade.operationId'] &&
+    } else if (!isSuccessorResume && ownerBinding && stateData['ownerUpgrade.operationId'] &&
         stateData['ownerUpgrade.operationId'] !== ownerBinding.operationId &&
         stateData['ownerUpgrade.phase'] !== 'closed') {
       throw new Error(`Another unfinished core owner upgrade ${stateData['ownerUpgrade.operationId']} blocks this operation.`);
@@ -918,7 +1120,7 @@ export async function runDbMaintenance(options, overrides = {}) {
     // and is not signed in as a user stops here, before the lock, and names the setup command.
     let identityState;
     let handoverNeeded = false;
-    if (!options.appsOnly) {
+    if (!options.appsOnly && !isSuccessorResume) {
       identityState = readMigrationIdentity(exec, target);
       const recorded = stateData.handoverPrincipalObjectId;
       handoverNeeded = options.handover === 'always' ||
@@ -1014,6 +1216,18 @@ export async function runDbMaintenance(options, overrides = {}) {
           readImage,
           head: ownerBinding.candidateSha,
         });
+        if (isSuccessorResume) {
+          await verifyApprovedP1Image({
+            image: ownerBinding.originalOwnerImages[job.key],
+            expectedDigest: ownerBinding.originalImages[job.component.toLowerCase()],
+            readImage,
+            head: ownerBinding.originalSha,
+          });
+          if (ownerPreflightDeployments[job.key].metadata.uid !==
+              stateData[`ownerUpgrade.deployment.${job.key}.uid`]) {
+            throw new Error(`Core owner upgrade cannot resume deployment/${job.key}; its UID drifted.`);
+          }
+        }
         const staged = structuredClone(desired[job.key]);
         staged.spec.replicas = 0;
         staged.metadata.uid = ownerPreflightDeployments[job.key].metadata.uid;
@@ -1146,7 +1360,10 @@ export async function runDbMaintenance(options, overrides = {}) {
           ? ['lock', `migration-identity-${identityState.ready ? 'verified' : 'deploy'}`, 'serviceaccount-and-egress',
             ...(receipt.brokerEgressDrift && options.reconcileBrokerEgress ? ['broker-egress-reconcile'] : []),
             `handover-${handoverNeeded ? 'run' : 'skip'}`, 'cleanup', 'receipt']
-          : ownerBinding ? [
+          : isSuccessorResume ? [
+          'takeover-lease', 'bind-successor', 'restore-original-replicas', 'readiness',
+          'final-partial-handoff', 'cleanup', 'receipt',
+        ] : ownerBinding ? [
           'lock', 'record-owner-upgrade', 'drain-environment-and-orchestrator', 'stage-candidate-owners-at-zero',
           'activate-runtime-configs', 'connectivity-probes', 'environment-job', 'orchestrator-job',
           'events-and-sessions-job', 'restore-original-replicas', 'readiness', 'final-partial-handoff',
@@ -1170,51 +1387,85 @@ export async function runDbMaintenance(options, overrides = {}) {
     // ---- Execute. ----
     // Lock: creating a Lease is atomic, so a second run fails here before it changes anything.
     leaseHolder = ownerBinding ? `${ownerBinding.operationId}-${runId}` : runId;
+    const nowIso = deps.now().toISOString().replace(/\.\d+Z$/, '.000000Z');
     const lease = {
       apiVersion: 'coordination.k8s.io/v1', kind: 'Lease',
       metadata: { name: LOCK_NAME, namespace: target.namespace, labels: { [RUN_LABEL]: leaseHolder } },
       spec: {
         holderIdentity: leaseHolder,
-        acquireTime: deps.now().toISOString().replace(/\.\d+Z$/, '.000000Z'),
-        renewTime: deps.now().toISOString().replace(/\.\d+Z$/, '.000000Z'),
+        acquireTime: nowIso,
+        renewTime: nowIso,
         leaseDurationSeconds: 3600,
       },
     };
-    const lock = kubectl(['create', '-f', '-'], { input: JSON.stringify(lease) });
+    const lock = isSuccessorResume ? { status: 1 } : kubectl(['create', '-f', '-'], { input: JSON.stringify(lease) });
     if (lock.status !== 0) {
       const held = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+      if (isSuccessorResume && held.status !== 0) {
+        throw new Error(`Successor core owner upgrade requires an existing expired ${LOCK_NAME} lease.`);
+      }
       let existingLease;
       try { existingLease = JSON.parse(held.stdout || '{}'); } catch { existingLease = {}; }
       const holder = existingLease.spec?.holderIdentity;
       const duration = Number(existingLease.spec?.leaseDurationSeconds ?? 3600) * 1000;
       const renewed = Date.parse(existingLease.spec?.renewTime ?? existingLease.spec?.acquireTime ?? '');
       const expired = Number.isFinite(renewed) && deps.now().getTime() >= renewed + duration;
-      const sameOperation = ownerBinding && stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
-        String(holder).startsWith(`${ownerBinding.operationId}-`);
-      const activeJobs = sameOperation ? kubectl(['get', 'jobs', '-l', `${RUN_LABEL}=${ownerBinding.operationId}`, '-o', 'json']) : null;
-      let jobsSettled = false;
-      if (activeJobs?.status === 0) {
-        const jobs = JSON.parse(activeJobs.stdout || '{}').items ?? [];
-        jobsSettled = jobs.every(item => ['Complete', 'Failed'].includes(jobState(item)));
+      if (isSuccessorResume) {
+        const expectedPrefix = `${ownerBinding.operationId}-`;
+        if (!expired || !existingLease.metadata?.resourceVersion ||
+            !String(holder ?? '').startsWith(expectedPrefix)) {
+          throw new Error(
+            `Cannot take over ${LOCK_NAME} (${holder ?? 'unknown holder'}). ` +
+            'Wait for the existing lease to expire and confirm the prior run is inactive.',
+          );
+        }
+        verifySettledOwnerWorkAndProof(kubectl, {
+          originalOperationId: ownerBinding.operationId,
+          successorOperationId: ownerBinding.successorOperationId,
+          observedHolder: holder,
+          originalOwnerImages: ownerBinding.originalOwnerImages,
+          committedPlan,
+          expectedPlanSha256,
+          stateData,
+        });
+        const takeover = kubectl(['patch', 'lease', LOCK_NAME, '--type=json', '-p', JSON.stringify([
+          { op: 'test', path: '/metadata/resourceVersion', value: existingLease.metadata.resourceVersion },
+          { op: 'test', path: '/spec/holderIdentity', value: holder },
+          { op: 'replace', path: '/spec/holderIdentity', value: leaseHolder },
+          { op: 'replace', path: '/spec/renewTime', value: lease.spec.renewTime },
+          { op: 'replace', path: '/spec/acquireTime', value: lease.spec.acquireTime },
+          { op: 'replace', path: '/spec/leaseDurationSeconds', value: 3600 },
+        ])]);
+        must(takeover, `Could not take over expired lease ${LOCK_NAME}`);
+        adoptedOwnerLock = true;
+      } else {
+        const sameOperation = ownerBinding && stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
+          String(holder).startsWith(`${ownerBinding.operationId}-`);
+        const activeJobs = sameOperation ? kubectl(['get', 'jobs', '-l', `${RUN_LABEL}=${ownerBinding.operationId}`, '-o', 'json']) : null;
+        let jobsSettled = false;
+        if (activeJobs?.status === 0) {
+          const jobs = JSON.parse(activeJobs.stdout || '{}').items ?? [];
+          jobsSettled = jobs.every(item => ['Complete', 'Failed'].includes(jobState(item)));
+        }
+        const activePods = sameOperation ? kubectl(['get', 'pods', '-l',
+          `${RUN_LABEL}=${ownerBinding.operationId}`, '-o', 'json']) : null;
+        const podsSettled = activePods?.status === 0 &&
+          (JSON.parse(activePods.stdout || '{}').items ?? []).every(pod =>
+            ['Succeeded', 'Failed'].includes(pod.status?.phase));
+        if (!sameOperation || !options.ownerUpgrade?.resumeOwnerUpgrade || !expired || !jobsSettled || !podsSettled ||
+            !existingLease.metadata?.resourceVersion) {
+          throw new Error(`Another maintenance run holds ${LOCK_NAME} (${holder ?? 'unknown holder'}). ` +
+            'Wait for its lease to expire, then use --resume-core-owner-upgrade after proving the prior run is inactive.');
+        }
+        const takeover = kubectl(['patch', 'lease', LOCK_NAME, '--type=json', '-p', JSON.stringify([
+          { op: 'test', path: '/metadata/resourceVersion', value: existingLease.metadata.resourceVersion },
+          { op: 'replace', path: '/spec/holderIdentity', value: leaseHolder },
+          { op: 'replace', path: '/spec/renewTime', value: lease.spec.renewTime },
+          { op: 'replace', path: '/spec/acquireTime', value: lease.spec.acquireTime },
+        ])]);
+        must(takeover, `Could not take over expired lease ${LOCK_NAME}`);
+        adoptedOwnerLock = true;
       }
-      const activePods = sameOperation ? kubectl(['get', 'pods', '-l',
-        `${RUN_LABEL}=${ownerBinding.operationId}`, '-o', 'json']) : null;
-      const podsSettled = activePods?.status === 0 &&
-        (JSON.parse(activePods.stdout || '{}').items ?? []).every(pod =>
-          ['Succeeded', 'Failed'].includes(pod.status?.phase));
-      if (!sameOperation || !options.ownerUpgrade?.resumeOwnerUpgrade || !expired || !jobsSettled || !podsSettled ||
-          !existingLease.metadata?.resourceVersion) {
-        throw new Error(`Another maintenance run holds ${LOCK_NAME} (${holder ?? 'unknown holder'}). ` +
-          'Wait for its lease to expire, then use --resume-core-owner-upgrade after proving the prior run is inactive.');
-      }
-      const takeover = kubectl(['patch', 'lease', LOCK_NAME, '--type=json', '-p', JSON.stringify([
-        { op: 'test', path: '/metadata/resourceVersion', value: existingLease.metadata.resourceVersion },
-        { op: 'replace', path: '/spec/holderIdentity', value: leaseHolder },
-        { op: 'replace', path: '/spec/renewTime', value: lease.spec.renewTime },
-        { op: 'replace', path: '/spec/acquireTime', value: lease.spec.acquireTime },
-      ])]);
-      must(takeover, `Could not take over expired lease ${LOCK_NAME}`);
-      adoptedOwnerLock = true;
     }
     const leaseRead = kubectl(['get', 'lease', LOCK_NAME, '-o', 'jsonpath={.metadata.resourceVersion}']);
     leaseResourceVersion = must(leaseRead, `Could not read lease ${LOCK_NAME} resourceVersion`).stdout.trim();
@@ -1236,8 +1487,11 @@ export async function runDbMaintenance(options, overrides = {}) {
     // Re-read state and named Environment container under the maintenance lock before any mutation.
     const liveStateRes = kubectl(['get', 'configmap', STATE_NAME, '-o', 'json']);
     let liveStateData = {};
+    let liveStateResourceVersion;
     if (liveStateRes.status === 0) {
-      liveStateData = JSON.parse(liveStateRes.stdout).data ?? {};
+      const liveStateObj = JSON.parse(liveStateRes.stdout);
+      liveStateData = liveStateObj.data ?? {};
+      liveStateResourceVersion = liveStateObj.metadata?.resourceVersion;
     } else if (!/NotFound/i.test(liveStateRes.stderr ?? '')) {
       throw new Error(`Could not reread ${STATE_NAME} under lock: ${redact((liveStateRes.stderr ?? '').trim())}`);
     }
@@ -1297,49 +1551,98 @@ export async function runDbMaintenance(options, overrides = {}) {
         if (live.metadata.uid !== ownerPreflightDeployments[job.key].metadata.uid)
           throw new Error(`Deployment ${job.key} was replaced after preflight; rerun the core owner upgrade.`);
       }
-      const existing = stateData['ownerUpgrade.operationId'] === ownerBinding.operationId
-        ? stateData['ownerUpgrade.operationId']
-        : undefined;
-      if (!existing) {
-        ownerOperationState = {
-          'ownerUpgrade.operationId': ownerBinding.operationId,
-          'ownerUpgrade.candidateSha': ownerBinding.candidateSha,
-          'ownerUpgrade.candidateTree': ownerBinding.candidateTree,
-          'ownerUpgrade.target': ownerBinding.target,
-          'ownerUpgrade.planSha256': ownerBinding.planSha256,
-          'ownerUpgrade.finalSpecSha256': ownerBinding.finalSpecSha256,
-          'ownerUpgrade.finalImages': JSON.stringify(ownerBinding.finalImages),
-          'ownerUpgrade.startedAt': deps.now().toISOString(),
-          'ownerUpgrade.phase': 'recorded',
-          'ownerUpgrade.runId': runId,
+      if (isSuccessorResume) {
+        if (!liveStateResourceVersion) {
+          throw new Error(`ConfigMap ${STATE_NAME} is missing metadata.resourceVersion under lock.`);
+        }
+        verifySuccessorStateEvidence(liveStateData, ownerBinding, committedPlan);
+        verifySettledOwnerWorkAndProof(kubectl, {
+          originalOperationId: ownerBinding.operationId,
+          successorOperationId: ownerBinding.successorOperationId,
+          observedHolder: leaseHolder,
+          originalOwnerImages: ownerBinding.originalOwnerImages,
+          committedPlan,
+          expectedPlanSha256,
+          stateData: liveStateData,
+        });
+        const successorBindEntries = {
           'ownerUpgrade.holder': leaseHolder,
-          ...Object.fromEntries(P1_JOBS.flatMap(job => [
-            [`ownerUpgrade.job.${job.key}`, null],
-            [`ownerUpgrade.completed.${job.key}`, null],
-          ])),
-          ...Object.fromEntries(P1_JOBS.flatMap(job => {
-            const live = ownerPreflightDeployments[job.key];
-            return [
-              [`ownerUpgrade.image.${job.key}`, ownerBinding.images[job.key]],
-              [`ownerUpgrade.deployment.${job.key}.uid`, live.metadata.uid],
-              [`ownerUpgrade.deployment.${job.key}.replicas`, String(live.spec.replicas)],
-            ];
-          })),
+          ...(!liveStateData['ownerUpgrade.successorOperationId'] ? {
+            'ownerUpgrade.successorOperationId': ownerBinding.successorOperationId,
+            'ownerUpgrade.successorSha': ownerBinding.candidateSha,
+            'ownerUpgrade.successorTree': ownerBinding.candidateTree,
+            'ownerUpgrade.successorImages': JSON.stringify(ownerBinding.images),
+            'ownerUpgrade.successorFinalImages': JSON.stringify(ownerBinding.finalImages),
+            'ownerUpgrade.successorFinalSpecSha256': ownerBinding.finalSpecSha256,
+            'ownerUpgrade.successorBoundAt': deps.now().toISOString(),
+          } : {}),
         };
-        updateState(ownerOperationState, 'Could not record the core owner upgrade operation');
-        step('owner-upgrade-recorded', { operationId: ownerBinding.operationId });
+        const bindPatch = [
+          { op: 'test', path: '/metadata/resourceVersion', value: liveStateResourceVersion },
+          ...Object.entries(successorBindEntries).map(([key, value]) => ({
+            op: 'add',
+            path: `/data/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`,
+            value,
+          })),
+        ];
+        must(kubectl(['patch', 'configmap', STATE_NAME, '--type=json', '-p', JSON.stringify(bindPatch)]),
+          'Could not persist the successor core owner upgrade binding');
+        ownerOperationState = {
+          ...Object.fromEntries(Object.entries(liveStateData).filter(([key]) => key.startsWith('ownerUpgrade.'))),
+          ...successorBindEntries,
+        };
+        step('owner-upgrade-successor-bound', {
+          operationId: ownerBinding.operationId,
+          successorOperationId: ownerBinding.successorOperationId,
+        });
       } else {
-        ownerOperationState = Object.fromEntries(Object.entries(liveStateData)
-          .filter(([key]) => key.startsWith('ownerUpgrade.')));
-        step('owner-upgrade-resumed', { operationId: ownerBinding.operationId });
+        const existing = stateData['ownerUpgrade.operationId'] === ownerBinding.operationId
+          ? stateData['ownerUpgrade.operationId']
+          : undefined;
+        if (!existing) {
+          ownerOperationState = {
+            'ownerUpgrade.operationId': ownerBinding.operationId,
+            'ownerUpgrade.candidateSha': ownerBinding.candidateSha,
+            'ownerUpgrade.candidateTree': ownerBinding.candidateTree,
+            'ownerUpgrade.target': ownerBinding.target,
+            'ownerUpgrade.planSha256': ownerBinding.planSha256,
+            'ownerUpgrade.finalSpecSha256': ownerBinding.finalSpecSha256,
+            'ownerUpgrade.finalImages': JSON.stringify(ownerBinding.finalImages),
+            'ownerUpgrade.startedAt': deps.now().toISOString(),
+            'ownerUpgrade.phase': 'recorded',
+            'ownerUpgrade.runId': runId,
+            'ownerUpgrade.holder': leaseHolder,
+            ...Object.fromEntries(P1_JOBS.flatMap(job => [
+              [`ownerUpgrade.job.${job.key}`, null],
+              [`ownerUpgrade.completed.${job.key}`, null],
+            ])),
+            ...Object.fromEntries(P1_JOBS.flatMap(job => {
+              const live = ownerPreflightDeployments[job.key];
+              return [
+                [`ownerUpgrade.image.${job.key}`, ownerBinding.images[job.key]],
+                [`ownerUpgrade.deployment.${job.key}.uid`, live.metadata.uid],
+                [`ownerUpgrade.deployment.${job.key}.replicas`, String(live.spec.replicas)],
+              ];
+            })),
+          };
+          updateState(ownerOperationState, 'Could not record the core owner upgrade operation');
+          step('owner-upgrade-recorded', { operationId: ownerBinding.operationId });
+        } else {
+          ownerOperationState = Object.fromEntries(Object.entries(liveStateData)
+            .filter(([key]) => key.startsWith('ownerUpgrade.')));
+          step('owner-upgrade-resumed', { operationId: ownerBinding.operationId });
+        }
+        updateState({ 'ownerUpgrade.holder': leaseHolder }, 'Could not record the active upgrade holder');
       }
-      updateState({ 'ownerUpgrade.holder': leaseHolder }, 'Could not record the active upgrade holder');
       for (const job of P1_JOBS) {
         const expectedUid = ownerOperationState[`ownerUpgrade.deployment.${job.key}.uid`];
         const replicas = ownerOperationState[`ownerUpgrade.deployment.${job.key}.replicas`];
         if (expectedUid !== readOwnerDeployment(kubectl, job.key).metadata.uid || !/^\d+$/.test(replicas ?? ''))
           throw new Error(`Core owner upgrade cannot resume deployment/${job.key}; its UID or original replicas drifted.`);
       }
+      receipt.ownerUpgrade.retainedJobs = Object.fromEntries(
+        P1_JOBS.map(job => [job.key, ownerOperationState[`ownerUpgrade.job.${job.key}`]]).filter(([, v]) => Boolean(v)),
+      );
     }
 
     // Sets the pinned image on the named Deployments. Only the service container, which is named
@@ -1402,6 +1705,9 @@ export async function runDbMaintenance(options, overrides = {}) {
     // uses them as they are, so a workload identity needs no Azure deployment rights. Otherwise a
     // person deploys the declarative template; a rerun of it changes nothing. A brand-new
     // federated credential needs time before AKS tokens are accepted.
+    let wroteRollForward = false;
+    let envPriorReplicas;
+    if (!isSuccessorResume) {
     let deployment;
     if (identityState.ready) {
       deployment = { name: migrationIdentityName(target), clientId: identityState.clientId,
@@ -1596,8 +1902,6 @@ export async function runDbMaintenance(options, overrides = {}) {
       }
     }
 
-    let wroteRollForward = false;
-    let envPriorReplicas;
     if (existingEnvironmentCutover) {
       const currentReplicas = readEnvironmentDesiredReplicas(kubectl);
       envPriorReplicas = pendingEnvPriorReplicas !== undefined
@@ -1849,6 +2153,11 @@ export async function runDbMaintenance(options, overrides = {}) {
           [`ownerUpgrade.completed.${job.key}`]: 'true',
           'ownerUpgrade.phase': `${job.key}-settled`,
         }, `Could not record settled Job ${name}`);
+        ownerOperationState[`ownerUpgrade.completed.${job.key}`] = 'true';
+        receipt.ownerUpgrade.retainedJobs = {
+          ...(receipt.ownerUpgrade.retainedJobs ?? {}),
+          [job.key]: name,
+        };
       }
       step(`${job.key}-migrated`, { job: name, image: job.image, ...(marker ? { marker } : {}) });
       if (job.key === 'identity-broker' && projectsSettlementJob) {
@@ -1882,10 +2191,18 @@ export async function runDbMaintenance(options, overrides = {}) {
     // runs use it to tell whether a target image accepts the current schema.
     updateState(Object.fromEntries(P1_JOBS.map(job => [`${job.key}.schema`, String(Math.max(...plan[job.planVersions]))])),
       'Could not record the schema versions');
+    }
 
     if (ownerBinding) {
-      updateState({ 'ownerUpgrade.phase': 'migrations-settled' },
-        'Could not record settled core owner migrations');
+      if (isSuccessorResume && options.ownerUpgrade.prepareOwnerRuntime) {
+        heartbeatLease();
+        await options.ownerUpgrade.prepareOwnerRuntime();
+        heartbeatLease();
+      }
+      if (!isSuccessorResume || ownerOperationState['ownerUpgrade.phase'] !== 'owners-ready') {
+        updateState({ 'ownerUpgrade.phase': 'migrations-settled' },
+          'Could not record settled core owner migrations');
+      }
       for (const job of P1_JOBS) {
         const replicas = Number(ownerOperationState[`ownerUpgrade.deployment.${job.key}.replicas`]);
         const desired = structuredClone(options.ownerUpgrade.deployments[job.key]);
@@ -1909,7 +2226,10 @@ export async function runDbMaintenance(options, overrides = {}) {
         'ownerUpgrade.phase': 'owners-ready',
         'ownerUpgrade.completedAt': deps.now().toISOString(),
       }, 'Could not record core owner readiness');
-      step('core-owners-ready', { operationId: ownerBinding.operationId });
+      step('core-owners-ready', {
+        operationId: ownerBinding.operationId,
+        ...(isSuccessorResume ? { successorOperationId: ownerBinding.successorOperationId } : {}),
+      });
     }
 
     // Services that follow the migration: those whose running image already accepts the new
@@ -1945,7 +2265,7 @@ export async function runDbMaintenance(options, overrides = {}) {
     // Cleanup always runs: Jobs (with their pods) first, then the lock, then local files.
     // Each failure is recorded and reported, and never hides the original error.
     const cleanupErrors = [];
-    const retainedMigrationJobs = ownerBinding && primaryError
+    const retainedMigrationJobs = ownerBinding
       ? new Set(P1_JOBS.map(job => ownerOperationState?.[`ownerUpgrade.job.${job.key}`]).filter(Boolean))
       : new Set();
     for (const name of createdJobs.filter(job => !retainedMigrationJobs.has(job))) {

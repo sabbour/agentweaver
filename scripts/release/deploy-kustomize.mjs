@@ -136,6 +136,119 @@ export function coreOwnerDesiredReplicas(liveReplicas, state, candidateSha, cand
     return [name, sameOperation && Number.isInteger(persisted) && persisted >= 0 ? persisted : replicas];
   }));
 }
+
+export function computeSuccessorFinalSpecSha256({
+  workloads,
+  renderedProjectsConfigReplicas,
+  brokerDeployment,
+  brokerRuntimeConfig,
+  providerSetup,
+}) {
+  const stableWorkloads = {
+    ...workloads,
+    items: workloads.items.map(item => {
+      if (renderedProjectsConfigReplicas !== undefined &&
+          item?.kind === 'Deployment' && item?.metadata?.name === 'projects-config') {
+        return { ...item, spec: { ...item.spec, replicas: renderedProjectsConfigReplicas } };
+      }
+      return item;
+    }),
+  };
+  return createHash('sha256').update(JSON.stringify({
+    workloads: stableWorkloads,
+    brokerDeployment: brokerDeployment ?? null,
+    brokerRuntimeConfig: brokerRuntimeConfig ?? null,
+    brokerProviderConfigMap: providerSetup?.configMap ?? null,
+  })).digest('hex');
+}
+
+function normalizeContainerImages(containers, imageMap) {
+  if (!Array.isArray(containers)) return;
+  for (const container of containers) {
+    if (typeof container?.image === 'string' && imageMap.has(container.image)) {
+      container.image = `<verified-image:${imageMap.get(container.image)}>`;
+    }
+  }
+}
+
+function normalizeCoreOwnerUpgradeResources(resources, { digests, registries, agentHostTuple }) {
+  const imageMap = new Map();
+  for (const [repository, digest] of digests.entries()) {
+    const registry = registries.get(repository) ?? DEFAULT_REGISTRY;
+    imageMap.set(`${imageName(registry, repository)}@${digest}`, repository);
+  }
+  return resources.filter(Boolean).map(resource => {
+    const item = structuredClone(resource);
+    normalizeContainerImages(item.spec?.template?.spec?.containers, imageMap);
+    normalizeContainerImages(item.spec?.template?.spec?.initContainers, imageMap);
+    normalizeContainerImages(item.spec?.template?.spec?.ephemeralContainers, imageMap);
+    normalizeContainerImages(item.spec?.jobTemplate?.spec?.template?.spec?.containers, imageMap);
+    normalizeContainerImages(item.spec?.jobTemplate?.spec?.template?.spec?.initContainers, imageMap);
+    normalizeContainerImages(item.spec?.containers, imageMap);
+    if (item.kind === 'Deployment' && item.metadata?.name === 'environment') {
+      const envContainer = item.spec?.template?.spec?.containers?.find(c => c.name === 'environment');
+      if (envContainer && Array.isArray(envContainer.env) && agentHostTuple) {
+        for (const entry of envContainer.env) {
+          if (entry.name === AGENT_SANDBOX_IMAGE_SETTING && entry.value === agentHostTuple.image) {
+            entry.value = '<agenthost-tuple:image>';
+          } else if (entry.name === AGENT_SANDBOX_PLATFORM_SETTING && entry.value === agentHostTuple.platform) {
+            entry.value = '<agenthost-tuple:platform>';
+          } else if (entry.name === AGENT_SANDBOX_COMPRESSED_BYTES_SETTING &&
+              entry.value === String(agentHostTuple.compressedPullBytes)) {
+            entry.value = '<agenthost-tuple:compressedPullBytes>';
+          }
+        }
+      }
+    }
+    if (item.kind === 'ConfigMap' && item.metadata?.name === AGENTHOST_RUNTIME_CONFIG &&
+        typeof item.data?.['appsettings.json'] === 'string' && agentHostTuple) {
+      const settings = JSON.parse(item.data['appsettings.json']);
+      if (settings?.AgentHost?.Image?.Digest === agentHostTuple.digest &&
+          settings.AgentHost.Image.Platform === agentHostTuple.platform &&
+          settings.AgentHost.Image.CompressedPullBytes === agentHostTuple.compressedPullBytes) {
+        settings.AgentHost.Image = '<agenthost-tuple:Image>';
+        item.data['appsettings.json'] = JSON.stringify(settings, null, 2);
+      }
+    }
+    return item;
+  });
+}
+
+export function compareCoreOwnerUpgradeSuccessorSettings({
+  originalResources,
+  successorResources,
+  originalDigests,
+  originalRegistries,
+  originalAgentHostTuple,
+  successorDigests,
+  successorRegistries,
+  successorAgentHostTuple,
+}) {
+  const normalizedOriginal = normalizeCoreOwnerUpgradeResources(originalResources, {
+    digests: originalDigests,
+    registries: originalRegistries,
+    agentHostTuple: originalAgentHostTuple,
+  });
+  const normalizedSuccessor = normalizeCoreOwnerUpgradeResources(successorResources, {
+    digests: successorDigests,
+    registries: successorRegistries,
+    agentHostTuple: successorAgentHostTuple,
+  });
+  const label = item => `${item?.kind ?? 'Unknown'}/${item?.metadata?.name ?? 'unnamed'}`;
+  const origByKey = new Map(normalizedOriginal.map(item => [label(item), item]));
+  const succByKey = new Map(normalizedSuccessor.map(item => [label(item), item]));
+  for (const key of new Set([...origByKey.keys(), ...succByKey.keys()])) {
+    if (!origByKey.has(key)) {
+      fail(`Successor core owner upgrade adds unexpected resource ${key}.`);
+    }
+    if (!succByKey.has(key)) {
+      fail(`Successor core owner upgrade removes expected resource ${key}.`);
+    }
+    if (!isDeepStrictEqual(origByKey.get(key), succByKey.get(key))) {
+      fail(`Successor core owner upgrade changes settings in ${key} beyond verified images and image-derived values.`);
+    }
+  }
+}
 const MIGRATION_IMAGES = new Set([
   'agentweaver.identity.broker',
   ...P1_MIGRATION_IMAGES.map(([, repository]) => repository),
@@ -3979,6 +4092,17 @@ export async function deployKustomize(options, overrides = {}) {
         !/^[0-9a-f]{40}$/.test(options.candidateTree ?? '')) {
       fail('Core owner upgrade requires an exact candidate commit and tree.');
     }
+    if (options.resumeCoreOwnerUpgradeFrom !== undefined) {
+      if (options.resumeCoreOwnerUpgrade) {
+        fail('--resume-core-owner-upgrade-from cannot be used with --resume-core-owner-upgrade.');
+      }
+      if (!/^[0-9a-f]{40}$/.test(options.resumeCoreOwnerUpgradeFrom) ||
+          options.originalSha !== options.resumeCoreOwnerUpgradeFrom ||
+          !/^[0-9a-f]{40}$/.test(options.originalTree ?? '') ||
+          !options.originalRoot || !options.originalImageManifest) {
+        fail('Successor core owner upgrade requires exact original commit, tree, worktree, and image manifest.');
+      }
+    }
     if (egressMode !== 'legacy') {
       fail('Core owner upgrade currently supports the legacy handoff only.');
     }
@@ -4194,6 +4318,9 @@ export async function deployKustomize(options, overrides = {}) {
       leaseState = acquireOrVerifyMaintenanceLease(exec, context, root, overrides.heldMaintenanceRunId, now);
     }
     const brokerRuntimeConfig = findBrokerRuntimeConfig(resources);
+    const rawBrokerRuntimeConfig = structuredClone(brokerRuntimeConfig);
+    const rawBrokerDeployment = structuredClone(resources.find(resource =>
+      resource.kind === 'Deployment' && resource.metadata?.name === 'identity-broker'));
     const providerSetup = preflightBrokerRuntimeConfig(exec, context, root, brokerRuntimeConfig, resources, resourceGroup);
     if (providerSetup?.configMap) {
       log(`Preserved Identity Broker provider setup from ConfigMap/${providerSetup.configMap}.`);
@@ -4274,7 +4401,9 @@ export async function deployKustomize(options, overrides = {}) {
       resource.metadata.name === ENVIRONMENT_RUNTIME_CONFIG);
     const activateEnvironment = environmentDeployment !== undefined &&
       (pendingEnvironmentActivation || replaceEnvironmentRuntimeConfig ||
-        missingRuntimeMaps.has(ENVIRONMENT_RUNTIME_CONFIG));
+        missingRuntimeMaps.has(ENVIRONMENT_RUNTIME_CONFIG) ||
+        (Boolean(options.resumeCoreOwnerUpgradeFrom) &&
+          (replacements.length > 0 || missingRuntimeMaps.size > 0)));
     if (activateEnvironment) {
       verifyEnvironmentActivationAuthorization(exec, context, root);
       const deployment = resources.find(resource =>
@@ -4306,10 +4435,12 @@ export async function deployKustomize(options, overrides = {}) {
         fail(`The selected identity cannot delete ${resource} in namespace ${NAMESPACE}, required to update the immutable ConfigMap.`);
       }
     }
+    let renderedProjectsConfigReplicas;
     if (activateProjectsConfig) {
       const deployment = resources.find(resource =>
         resource.kind === 'Deployment' && resource.metadata?.name === 'projects-config');
       if (!deployment?.spec) fail('Kustomize must render deployment/projects-config for safe ConfigMap replacement.');
+      renderedProjectsConfigReplicas = deployment.spec.replicas;
       deployment.spec.replicas = deploymentReplicas(projectsConfigDeployment);
     }
     const workloads = {
@@ -4322,12 +4453,22 @@ export async function deployKustomize(options, overrides = {}) {
     let ownerUpgradeReceipt;
     if (options.coreOwnerUpgrade) {
       const priorState = readMaintenanceStateData(exec, context, root);
+      if (options.resumeCoreOwnerUpgradeFrom &&
+          priorState?.['ownerUpgrade.successorOperationId'] &&
+          priorState?.['ownerUpgrade.phase'] !== 'closed' &&
+          (priorState['ownerUpgrade.successorSha'] !== options.candidateSha ||
+           priorState['ownerUpgrade.successorTree'] !== options.candidateTree)) {
+        fail(`An unfinished successor core owner upgrade is already bound to ${priorState['ownerUpgrade.successorOperationId']}.`);
+      }
       const liveOwnerReplicas = Object.fromEntries(
         ['environment', 'orchestrator', 'events-and-sessions'].map(name => [
           name, readExistingDeployment(exec, context, root, name).spec.replicas,
         ]));
       const desiredOwnerReplicas = coreOwnerDesiredReplicas(
-        liveOwnerReplicas, priorState, options.candidateSha, options.candidateTree);
+        liveOwnerReplicas,
+        priorState,
+        options.originalSha ?? options.candidateSha,
+        options.originalTree ?? options.candidateTree);
       const ownerDeployments = {};
       for (const name of ['environment', 'orchestrator', 'events-and-sessions']) {
         const existing = readExistingDeployment(exec, context, root, name);
@@ -4405,6 +4546,15 @@ export async function deployKustomize(options, overrides = {}) {
       await reconcileAgentHostEgressCollector(
         exec, context, root, auditMode, log, overrides.deleteCollector, true);
       const prepareOwnerRuntime = async () => {
+        if (options.resumeCoreOwnerUpgradeFrom && !activateEnvironment &&
+            replacements.length === 0 && missingRuntimeMaps.size === 0) {
+          for (const resource of desiredRuntimeMaps) {
+            const live = readExistingNamedRuntimeConfigMap(exec, context, root, resource.metadata.name);
+            if (!live || !sameRuntimeConfig(live, resource))
+              fail(`ConfigMap/${resource.metadata.name} differs from the approved candidate settings.`);
+          }
+          return;
+        }
         if (activateEnvironment) {
           await activateEnvironmentRuntimeConfigs(
             exec, context, root, desiredRuntimeMaps, replacements, missingRuntimeMaps,
@@ -4420,6 +4570,112 @@ export async function deployKustomize(options, overrides = {}) {
           }
         }
       };
+      let originalDigests;
+      let originalFinalSpecSha256;
+      const successorFinalSpecSha256 = computeSuccessorFinalSpecSha256({
+        workloads,
+        renderedProjectsConfigReplicas,
+        brokerDeployment,
+        brokerRuntimeConfig,
+        providerSetup,
+      });
+      if (options.resumeCoreOwnerUpgradeFrom) {
+        const origRoot = options.originalRoot;
+        const origRequested = parseImageManifest(readFileSync(path.resolve(origRoot, options.originalImageManifest), 'utf8'));
+        originalDigests = new Map();
+        const originalRegistries = new Map();
+        for (const [repository, reference] of origRequested) {
+          originalRegistries.set(repository, selectedRegistry);
+          originalDigests.set(repository, resolveImageDigest(exec, origRoot, repository, reference, selectedRegistry));
+        }
+        const alreadyBoundSuccessor = Boolean(priorState?.['ownerUpgrade.successorOperationId']) &&
+          priorState?.['ownerUpgrade.phase'] !== 'closed';
+        if (alreadyBoundSuccessor) {
+          if (priorState['ownerUpgrade.successorFinalImages'] !== JSON.stringify(Object.fromEntries(digests)) ||
+              priorState['ownerUpgrade.successorFinalSpecSha256'] !== successorFinalSpecSha256) {
+            fail('Successor retry settings or image digests do not match the bound successor operation.');
+          }
+          originalFinalSpecSha256 = priorState?.['ownerUpgrade.finalSpecSha256'];
+        } else {
+          const origMeasured = await measureAgentHostRegistryImage(
+            `${imageName(originalRegistries.get('agentweaver-agenthost'), 'agentweaver-agenthost')}@` +
+              originalDigests.get('agentweaver-agenthost'),
+            fetchImpl, undefined, overrides.registryOptions);
+          const originalAgentHostTuple = {
+            digest: origMeasured.digest,
+            platform: origMeasured.platform,
+            compressedPullBytes: origMeasured.compressedPullBytes,
+            image: origMeasured.image,
+          };
+          originalDigests.set('agentweaver-agenthost', origMeasured.digest);
+
+          const origPairs = targetValuePairs(origRoot, resourceGroup);
+          const origKustomizationPath = path.join(origRoot, 'deploy', 'k8s', 'kustomization.yaml');
+          const origOriginalKustomization = readFileSync(origKustomizationPath, 'utf8');
+          let origResources;
+          try {
+            const origKustomization = parse(origOriginalKustomization);
+            const origRendered = renderKustomizeSnapshot(
+              exec, origRoot, origKustomizationPath, origOriginalKustomization,
+              origKustomization, originalDigests, originalRegistries, origPairs);
+            origResources = parseKustomizeResources(origRendered).items;
+          } finally {
+            writeFileSync(origKustomizationPath, origOriginalKustomization);
+          }
+          if (modelBindings) applyModelBindingsOverlay(origResources, modelBindings);
+          if (providerHostRequest) applyProviderHostRequestOverlay(origResources, providerHostRequest);
+          if (providerRateCard) applyProviderRateCardOverlay(origResources, providerRateCard);
+          stampEventsRuntimeConfigDigest(origResources);
+          if (liveAgentHostSettings) {
+            preserveLiveAgentHostSettings(origResources, liveAgentHostSettings, originalAgentHostTuple);
+          }
+          stampAgentHostRuntime(origResources, originalAgentHostTuple);
+          stampAgentHostModelEgress(origResources);
+          const origBrokerRuntimeConfig = findBrokerRuntimeConfig(origResources);
+          const origBrokerDeployment = origResources.find(resource =>
+            resource.kind === 'Deployment' && resource.metadata?.name === 'identity-broker');
+          stampEnvironmentEgressAudit(
+            origResources,
+            auditMode,
+            options.logAnalyticsWorkspaceId,
+            origRequested.has('agentweaver.environment'),
+            liveEnvironmentConfig);
+          if (activateProjectsConfig && projectsConfigDeployment) {
+            const origPcDep = origResources.find(resource =>
+              resource.kind === 'Deployment' && resource.metadata?.name === 'projects-config');
+            if (origPcDep?.spec && Number.isInteger(projectsConfigDeployment.spec?.replicas)) {
+              origPcDep.spec.replicas = projectsConfigDeployment.spec.replicas;
+            }
+          }
+          for (const name of ['environment', 'orchestrator', 'events-and-sessions']) {
+            const origDep = origResources.find(resource =>
+              resource.kind === 'Deployment' && resource.metadata?.name === name);
+            if (!origDep) fail(`Original Kustomize did not render deployment/${name}.`);
+            origDep.spec.replicas = desiredOwnerReplicas[name];
+          }
+          const originalWorkloads = {
+            apiVersion: 'v1',
+            kind: 'List',
+            items: origResources.filter(resource => resource.kind !== 'Namespace' &&
+              resource !== origBrokerRuntimeConfig && resource !== origBrokerDeployment),
+          };
+          originalFinalSpecSha256 = createHash('sha256').update(JSON.stringify(originalWorkloads)).digest('hex');
+          if (priorState?.['ownerUpgrade.finalSpecSha256'] !== originalFinalSpecSha256 ||
+              priorState?.['ownerUpgrade.finalImages'] !== JSON.stringify(Object.fromEntries(originalDigests))) {
+            fail('Original rendered settings or pinned images do not match the recorded core owner upgrade operation.');
+          }
+          compareCoreOwnerUpgradeSuccessorSettings({
+            originalResources: [...originalWorkloads.items, origBrokerDeployment, origBrokerRuntimeConfig],
+            successorResources: [...workloads.items, rawBrokerDeployment, rawBrokerRuntimeConfig],
+            originalDigests,
+            originalRegistries,
+            originalAgentHostTuple,
+            successorDigests: digests,
+            successorRegistries: registries,
+            successorAgentHostTuple: agentHostTuple,
+          });
+        }
+      }
       const maintenanceOptions = {
         execute: options.execute !== false,
         handover: 'auto',
@@ -4439,8 +4695,17 @@ export async function deployKustomize(options, overrides = {}) {
           candidateSha: options.candidateSha,
           candidateTree: options.candidateTree,
           resumeOwnerUpgrade: options.resumeCoreOwnerUpgrade === true,
+          ...(options.resumeCoreOwnerUpgradeFrom ? {
+            resumeOwnerUpgradeFrom: options.resumeCoreOwnerUpgradeFrom,
+            originalSha: options.originalSha,
+            originalTree: options.originalTree,
+            originalImages: Object.fromEntries(originalDigests),
+            originalFinalSpecSha256,
+          } : {}),
           finalImages: Object.fromEntries(digests),
-          finalSpecSha256: createHash('sha256').update(JSON.stringify(workloads)).digest('hex'),
+          finalSpecSha256: options.resumeCoreOwnerUpgradeFrom
+            ? successorFinalSpecSha256
+            : createHash('sha256').update(JSON.stringify(workloads)).digest('hex'),
           deployments: ownerDeployments,
           prepareOwnerRuntime,
         },
@@ -4830,6 +5095,15 @@ export async function deployKustomize(options, overrides = {}) {
         if (options.coreOwnerUpgrade && leaseState)
           renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
         ownerFinalCommitted = true;
+        for (const jobKey of ['environment', 'orchestrator', 'events-and-sessions']) {
+          const jobName = ownerUpgradeReceipt?.ownerUpgrade?.retainedJobs?.[jobKey];
+          if (jobName) {
+            exec('kubectl', [
+              'delete', 'job', jobName, '--namespace', NAMESPACE, '--context', context,
+              '--cascade=foreground', '--ignore-not-found', '--wait=true', '--timeout=120s',
+            ], { cwd: root, check: false });
+          }
+        }
       }
       if (egressMode === 'canonical') {
         log('Control plane is ready with canonical egress restrictions and policy pending. ' +

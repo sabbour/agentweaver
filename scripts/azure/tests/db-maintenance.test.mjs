@@ -5,8 +5,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, LOCK_NAME, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STATE_NAME,
-  connectivityProbeJob, imageReference, parseDbMaintenanceArgs, planServiceOrder, prepareJob, readImageSchemaRange, runDbMaintenance,
+  CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STATE_NAME,
+  connectivityProbeJob, coreOwnerOperationId, imageReference, parseDbMaintenanceArgs, planServiceOrder, prepareJob, readImageSchemaRange, runDbMaintenance,
   requireGuardAwareOwnerPods, schemaRangeFromSource, verifyGrantsMarker,
 } from '../lib/db-maintenance.mjs';
 import { p1PostgresPlanHash } from '../lib/p1-postgres-plan.mjs';
@@ -175,7 +175,23 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
       const object = cluster.get(key);
       if (!object) return fail(`NotFound: ${key}`);
       const data = { ...(object.data ?? {}) };
-      for (const [name, value] of Object.entries(JSON.parse(rest[rest.indexOf('-p') + 1]).data)) {
+      const parsedPatch = JSON.parse(rest[rest.indexOf('-p') + 1]);
+      if (Array.isArray(parsedPatch)) {
+        for (const operation of parsedPatch) {
+          if (operation.op === 'test' && operation.path === '/metadata/resourceVersion') {
+            if ((object.metadata?.resourceVersion ?? '1') !== operation.value) {
+              return fail('Conflict: ConfigMap resourceVersion mismatch');
+            }
+          } else if ((operation.op === 'add' || operation.op === 'replace') && operation.path.startsWith('/data/')) {
+            const dataKey = operation.path.slice('/data/'.length).replaceAll('~1', '/').replaceAll('~0', '~');
+            data[dataKey] = operation.value;
+          }
+        }
+        const nextVersion = String(Number(object.metadata?.resourceVersion ?? 1) + 1);
+        cluster.set(key, { ...object, metadata: { ...object.metadata, resourceVersion: nextVersion }, data });
+        return ok(`${key} patched`);
+      }
+      for (const [name, value] of Object.entries(parsedPatch.data)) {
         if (value === null) delete data[name];
         else data[name] = value;
       }
@@ -199,10 +215,14 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
     if (action === 'get') {
       const [kind, name] = rest;
       if (kind === 'jobs' && rest.includes('-l')) {
-        const items = [...cluster.values()].filter(item => item.kind === 'Job').map(item => ({
-          ...item,
-          status: { conditions: [{ type: jobOutcome(item.metadata.name), status: 'True' }] },
-        }));
+        const selector = rest[rest.indexOf('-l') + 1];
+        const [labelKey, labelVal] = selector?.includes('=') ? selector.split('=') : [];
+        const items = [...cluster.values()]
+          .filter(item => item.kind === 'Job' && (!labelKey || item.metadata?.labels?.[labelKey] === labelVal))
+          .map(item => ({
+            ...item,
+            status: { conditions: [{ type: jobOutcome(item.metadata.name), status: 'True' }] },
+          }));
         return ok(JSON.stringify({ items }));
       }
       if (kind === 'pods') {
@@ -945,6 +965,541 @@ test('core owner upgrade resumes after lost response, restores scales, and does 
     assert.equal(migrationCreates.length, 3);
     assert.equal(fake.cluster.get('deployment/environment').spec?.replicas, 2);
     assert.equal(fake.cluster.get('deployment/orchestrator').spec?.replicas, 3);
+  } finally { fake.done(); }
+});
+
+test('settled successor resume succeeds from migrations-settled, skips jobs/drain/setup, and retains proof until closed', async () => {
+  const originalSha = '3'.repeat(40);
+  const originalTree = '4'.repeat(40);
+  const successorSha = '5'.repeat(40);
+  const successorTree = '6'.repeat(40);
+  const originalImages = { ...ownerImages };
+  const successorEnvDigest = `sha256:${'e'.repeat(63)}1`;
+  const successorOrchDigest = `sha256:${'f'.repeat(63)}2`;
+  const successorEventsDigest = `sha256:${'b'.repeat(63)}3`;
+  const ownerRepoForKey = {
+    'agentweaver.environment': originalImages.environment.split('@')[1],
+    'agentweaver.orchestrator': originalImages.orchestrator.split('@')[1],
+    'agentweaver.eventsandsessions': originalImages['events-and-sessions'].split('@')[1],
+  };
+  const successorOwnerDigests = {
+    'agentweaver.environment': successorEnvDigest,
+    'agentweaver.orchestrator': successorOrchDigest,
+    'agentweaver.eventsandsessions': successorEventsDigest,
+  };
+  const originalFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, i) =>
+    [repo, ownerRepoForKey[repo] ?? digest((i + 1).toString(16))]));
+  const successorFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map(repo =>
+    [repo, successorOwnerDigests[repo] ?? originalFinalImages[repo]]));
+  const originalFinalSpecSha256 = '1'.repeat(64);
+  const successorFinalSpecSha256 = '2'.repeat(64);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const originalOpId = coreOwnerOperationId({
+    candidateSha: originalSha,
+    candidateTree: originalTree,
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: originalImages,
+  });
+  const plan = JSON.parse(readFileSync(join(process.cwd(), 'scripts/azure/lib/p1-postgres-plan.json'), 'utf8'));
+  const markerLine = (service, schema, versions) =>
+    `${GRANTS_MARKER} service=${service} schema=${schema} role=agentweaver-id-${service} versions=${versions.join(',')} planSha256=${REVIEWED_PLAN_SHA256}`;
+  const fake = world({
+    appImages: { ...originalImages },
+    appReplicas: { environment: 0, orchestrator: 0, 'events-and-sessions': 0 },
+    schemaRanges: {
+      [successorEnvDigest]: range(22, 22),
+      [successorOrchDigest]: coreRange(),
+      [successorEventsDigest]: range(13, 13),
+    },
+    state: {
+      kind: 'ConfigMap',
+      metadata: { name: STATE_NAME, resourceVersion: '10' },
+      data: {
+        handoverPrincipalObjectId: PRINCIPAL_ID,
+        'environment.schema': String(Math.max(...plan.environmentVersions)),
+        'orchestrator.schema': String(Math.max(...plan.coreVersions)),
+        'events-and-sessions.schema': String(Math.max(...plan.eventsVersions)),
+        'ownerUpgrade.operationId': originalOpId,
+        'ownerUpgrade.candidateSha': originalSha,
+        'ownerUpgrade.candidateTree': originalTree,
+        'ownerUpgrade.target': targetId,
+        'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+        'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
+        'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
+        'ownerUpgrade.phase': 'migrations-settled',
+        'ownerUpgrade.image.environment': originalImages.environment,
+        'ownerUpgrade.image.orchestrator': originalImages.orchestrator,
+        'ownerUpgrade.image.events-and-sessions': originalImages['events-and-sessions'],
+        'ownerUpgrade.completed.environment': 'true',
+        'ownerUpgrade.completed.orchestrator': 'true',
+        'ownerUpgrade.completed.events-and-sessions': 'true',
+        'ownerUpgrade.job.environment': `environment-migration-${originalOpId}`,
+        'ownerUpgrade.job.orchestrator': `orchestrator-migration-${originalOpId}`,
+        'ownerUpgrade.job.events-and-sessions': `events-and-sessions-migration-${originalOpId}`,
+        'ownerUpgrade.deployment.environment.uid': 'environment-uid',
+        'ownerUpgrade.deployment.orchestrator.uid': 'orchestrator-uid',
+        'ownerUpgrade.deployment.events-and-sessions.uid': 'events-and-sessions-uid',
+        'ownerUpgrade.deployment.environment.replicas': '2',
+        'ownerUpgrade.deployment.orchestrator.replicas': '3',
+        'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+      },
+    },
+    logs: {
+      environment: `${markerLine('environment', 'environment', plan.environmentVersions)}\n`,
+      orchestrator: `${markerLine('orchestrator', 'orchestrator', plan.coreVersions)}\n`,
+      'events-and-sessions': `${markerLine('events-and-sessions', 'events_sessions', plan.eventsVersions)}\n`,
+    },
+  });
+  for (const [key, jobPrefix] of [
+    ['environment', 'environment-migration'],
+    ['orchestrator', 'orchestrator-migration'],
+    ['events-and-sessions', 'events-and-sessions-migration'],
+  ]) {
+    const jobName = `${jobPrefix}-${originalOpId}`;
+    fake.cluster.set(`job/${jobName}`, {
+      apiVersion: 'batch/v1',
+      kind: 'Job',
+      metadata: { name: jobName, labels: { 'agentweaver.io/db-maintenance-run': originalOpId } },
+      spec: { template: { spec: { containers: [{ name: 'migrator', image: originalImages[key] }] } } },
+    });
+  }
+  fake.cluster.set(`lease/${LOCK_NAME}`, {
+    apiVersion: 'coordination.k8s.io/v1',
+    kind: 'Lease',
+    metadata: { name: LOCK_NAME, resourceVersion: '5' },
+    spec: {
+      holderIdentity: `${originalOpId}-prevrun`,
+      acquireTime: '2026-10-22T08:00:00.000000Z',
+      renewTime: '2026-10-22T08:00:00.000000Z',
+      leaseDurationSeconds: 3600,
+    },
+  });
+  const successorDeployments = Object.fromEntries([
+    ['environment', imageReference('Agentweaver.Environment', successorEnvDigest)],
+    ['orchestrator', imageReference('Agentweaver.Orchestrator', successorOrchDigest)],
+    ['events-and-sessions', imageReference('Agentweaver.EventsAndSessions', successorEventsDigest)],
+  ].map(([name, image]) => [
+    name,
+    {
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name },
+      spec: {
+        replicas: 1,
+        template: { spec: { containers: [{ name, image }] } },
+      },
+    },
+  ]));
+  const successorOpts = (overrides = {}) => ({
+    ...ownerArgs({
+      receiptDir: fake.receiptDir,
+      environmentDigest: successorEnvDigest,
+      orchestratorDigest: successorOrchDigest,
+      eventsDigest: successorEventsDigest,
+      ...overrides,
+    }),
+    ownerUpgrade: {
+      candidateSha: successorSha,
+      candidateTree: successorTree,
+      resumeOwnerUpgradeFrom: originalSha,
+      originalSha,
+      originalTree,
+      originalImages: originalFinalImages,
+      originalFinalSpecSha256,
+      finalImages: successorFinalImages,
+      finalSpecSha256: successorFinalSpecSha256,
+      deployments: successorDeployments,
+      ...(overrides.ownerUpgrade ?? {}),
+    },
+  });
+  const exec = (command, args, settings = {}) => {
+    if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD' && settings.cwd === fake.receiptDir) {
+      return ok(successorSha);
+    }
+    if (command === 'git' && args[0] === 'rev-parse' && args[1]?.endsWith('^{tree}')) {
+      return ok(successorTree);
+    }
+    return fake.deps.exec(command, args, settings);
+  };
+  const deps = {
+    ...fake.deps,
+    candidateRoot: fake.receiptDir,
+    readPlan: () => plan,
+    exec,
+    readImage: async image => {
+      const imgDigest = image.slice(image.indexOf('@') + 1);
+      if (Object.values(originalImages).some(ref => ref.endsWith(`@${imgDigest}`))) {
+        return { digest: imgDigest, sourceSha: originalSha };
+      }
+      return { digest: imgDigest, sourceSha: successorSha };
+    },
+  };
+  try {
+    // 1. Dry run passes without any cluster mutation.
+    const dryReceipt = await runDbMaintenance(successorOpts({ execute: false }), deps);
+    assert.equal(dryReceipt.result, 'dry-run-passed');
+    assert.equal(dryReceipt.plannedSteps[0], 'takeover-lease');
+    assert.ok(!fake.calls.some(c => ['patch', 'apply', 'replace', 'create', 'delete'].includes(c.args[4]) &&
+      !c.args.includes('--dry-run=server')));
+
+    // 2. Execute enters at shared owner restore, binds successor, skips jobs/drain/setup, retains proof.
+    const receipt = await runDbMaintenance(successorOpts({ execute: true }), deps);
+    assert.equal(receipt.result, 'succeeded');
+    assert.equal(receipt.steps.some(s => s.name === 'owner-upgrade-successor-bound'), true);
+    assert.equal(receipt.steps.some(s => s.name === 'core-owners-ready'), true);
+    assert.equal(receipt.steps.some(s => s.name === 'connectivity-verified'), false);
+    assert.equal(receipt.steps.some(s => s.name === 'ownership-handover-verified'), false);
+    assert.equal(receipt.steps.some(s => s.name.endsWith('-migrated')), false);
+    assert.equal(fake.calls.some(c => c.args[4] === 'create' &&
+      JSON.parse(c.settings.input ?? '{}').kind === 'Job'), false);
+    assert.equal(fake.cluster.get('deployment/environment').spec?.replicas, 2);
+    assert.equal(fake.cluster.get('deployment/orchestrator').spec?.replicas, 3);
+    assert.equal(fake.cluster.get('deployment/events-and-sessions').spec?.replicas, 1);
+    assert.ok(fake.cluster.has(`job/environment-migration-${originalOpId}`));
+    const state = fake.cluster.get(`configmap/${STATE_NAME}`).data;
+    assert.equal(state['ownerUpgrade.operationId'], originalOpId);
+    assert.equal(state['ownerUpgrade.phase'], 'owners-ready');
+    assert.equal(state['ownerUpgrade.successorOperationId'], receipt.ownerUpgrade.successorOperationId);
+
+    // 3. After final-stage failure at owners-ready, expire lease:
+    //    - ordinary resume on original fails closed
+    //    - different successor fails closed
+    //    - same exact successor retries and succeeds without creating owner migration Jobs
+    const lease = fake.cluster.get(`lease/${LOCK_NAME}`);
+    lease.spec.renewTime = '2026-10-22T08:00:00.000000Z';
+    lease.spec.acquireTime = '2026-10-22T08:00:00.000000Z';
+
+    await assert.rejects(runDbMaintenance(ownerArgs({
+      receiptDir: fake.receiptDir,
+      ownerUpgrade: {
+        candidateSha: originalSha,
+        candidateTree: originalTree,
+        resumeOwnerUpgrade: true,
+        finalImages: originalFinalImages,
+        finalSpecSha256: originalFinalSpecSha256,
+      },
+    }), { ...deps, exec: (c, a, s = {}) => c === 'git' && a[0] === 'rev-parse' && a[1] === 'HEAD' && s.cwd === fake.receiptDir ? ok(originalSha) : c === 'git' && a[0] === 'rev-parse' && a[1]?.endsWith('^{tree}') ? ok(originalTree) : fake.deps.exec(c, a, s) }),
+    /already bound to successor/);
+
+    await assert.rejects(runDbMaintenance({
+      ...successorOpts({ execute: true }),
+      ownerUpgrade: {
+        ...successorOpts().ownerUpgrade,
+        finalSpecSha256: '9'.repeat(64),
+      },
+    }, deps), /already bound to successor/);
+
+    const retryReceipt = await runDbMaintenance(successorOpts({ execute: true }), {
+      ...deps,
+      newRunId: () => '999999888888',
+    });
+    assert.equal(retryReceipt.result, 'succeeded');
+    assert.equal(fake.calls.filter(c => c.args[4] === 'create' &&
+      JSON.parse(c.settings.input ?? '{}').kind === 'Job').length, 0);
+  } finally { fake.done(); }
+});
+
+test('settled successor resume fails closed on invalid evidence with zero owner writes or Job reruns', async () => {
+  const originalSha = '3'.repeat(40);
+  const originalTree = '4'.repeat(40);
+  const successorSha = '5'.repeat(40);
+  const successorTree = '6'.repeat(40);
+  const originalImages = { ...ownerImages };
+  const successorDigest = `sha256:${'e'.repeat(63)}1`;
+  const originalFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, i) => [repo, digest((i + 1).toString(16))]));
+  const successorFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, i) =>
+    [repo, repo === 'agentweaver.environment' ? successorDigest : digest((i + 1).toString(16))]));
+  const originalFinalSpecSha256 = '1'.repeat(64);
+  const successorFinalSpecSha256 = '2'.repeat(64);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const originalOpId = coreOwnerOperationId({
+    candidateSha: originalSha,
+    candidateTree: originalTree,
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: originalImages,
+  });
+  const plan = JSON.parse(readFileSync(join(process.cwd(), 'scripts/azure/lib/p1-postgres-plan.json'), 'utf8'));
+  const fake = world({
+    appImages: originalImages,
+    appReplicas: { environment: 0, orchestrator: 0, 'events-and-sessions': 0 },
+    state: {
+      kind: 'ConfigMap',
+      metadata: { name: STATE_NAME, resourceVersion: '10' },
+      data: {
+        handoverPrincipalObjectId: PRINCIPAL_ID,
+        'environment.schema': String(Math.max(...plan.environmentVersions)),
+        'orchestrator.schema': String(Math.max(...plan.coreVersions)),
+        'events-and-sessions.schema': String(Math.max(...plan.eventsVersions)),
+        'ownerUpgrade.operationId': originalOpId,
+        'ownerUpgrade.candidateSha': originalSha,
+        'ownerUpgrade.candidateTree': originalTree,
+        'ownerUpgrade.target': targetId,
+        'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+        'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
+        'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
+        'ownerUpgrade.phase': 'runtime-configs-ready',
+        'ownerUpgrade.image.environment': originalImages.environment,
+        'ownerUpgrade.image.orchestrator': originalImages.orchestrator,
+        'ownerUpgrade.image.events-and-sessions': originalImages['events-and-sessions'],
+        'ownerUpgrade.completed.environment': 'true',
+        'ownerUpgrade.completed.orchestrator': 'true',
+        'ownerUpgrade.completed.events-and-sessions': 'true',
+        'ownerUpgrade.job.environment': `environment-migration-${originalOpId}`,
+        'ownerUpgrade.job.orchestrator': `orchestrator-migration-${originalOpId}`,
+        'ownerUpgrade.job.events-and-sessions': `events-and-sessions-migration-${originalOpId}`,
+        'ownerUpgrade.deployment.environment.uid': 'uid-environment',
+        'ownerUpgrade.deployment.orchestrator.uid': 'uid-orchestrator',
+        'ownerUpgrade.deployment.events-and-sessions.uid': 'uid-events-and-sessions',
+        'ownerUpgrade.deployment.environment.replicas': '2',
+        'ownerUpgrade.deployment.orchestrator.replicas': '3',
+        'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+      },
+    },
+  });
+  const deps = {
+    ...fake.deps,
+    candidateRoot: fake.receiptDir,
+    readPlan: () => plan,
+    exec: (c, a, s = {}) => c === 'git' && a[0] === 'rev-parse' && a[1] === 'HEAD' && s.cwd === fake.receiptDir
+      ? ok(successorSha)
+      : c === 'git' && a[0] === 'rev-parse' && a[1]?.endsWith('^{tree}')
+        ? ok(successorTree)
+        : fake.deps.exec(c, a, s),
+  };
+  try {
+    await assert.rejects(runDbMaintenance({
+      ...ownerArgs({ receiptDir: fake.receiptDir, environmentDigest: successorDigest }),
+      ownerUpgrade: {
+        candidateSha: successorSha,
+        candidateTree: successorTree,
+        resumeOwnerUpgradeFrom: originalSha,
+        originalSha,
+        originalTree,
+        originalImages: originalFinalImages,
+        originalFinalSpecSha256,
+        finalImages: successorFinalImages,
+        finalSpecSha256: successorFinalSpecSha256,
+        deployments: Object.fromEntries(['environment', 'orchestrator', 'events-and-sessions'].map(name => [
+          name, { apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name }, spec: { replicas: 1, template: { spec: { containers: [{ name, image: originalImages[name] }] } } } },
+        ])),
+      },
+    }, deps), /requires a settled original operation/);
+    assert.ok(!fake.calls.some(c => ['patch', 'apply', 'replace', 'create', 'delete'].includes(c.args[4])));
+  } finally { fake.done(); }
+});
+
+test('settled successor resume activates runtime maps under lock before restore and does not strand on binding CAS conflict', async () => {
+  const originalSha = '3'.repeat(40);
+  const originalTree = '4'.repeat(40);
+  const successorSha = '5'.repeat(40);
+  const successorTree = '6'.repeat(40);
+  const originalImages = { ...ownerImages };
+  const successorEnvDigest = `sha256:${'e'.repeat(63)}1`;
+  const successorOrchDigest = `sha256:${'f'.repeat(63)}2`;
+  const successorEventsDigest = `sha256:${'b'.repeat(63)}3`;
+  const ownerRepoForKey = {
+    'agentweaver.environment': originalImages.environment.split('@')[1],
+    'agentweaver.orchestrator': originalImages.orchestrator.split('@')[1],
+    'agentweaver.eventsandsessions': originalImages['events-and-sessions'].split('@')[1],
+  };
+  const successorOwnerDigests = {
+    'agentweaver.environment': successorEnvDigest,
+    'agentweaver.orchestrator': successorOrchDigest,
+    'agentweaver.eventsandsessions': successorEventsDigest,
+  };
+  const originalFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, i) =>
+    [repo, ownerRepoForKey[repo] ?? digest((i + 1).toString(16))]));
+  const successorFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map(repo =>
+    [repo, successorOwnerDigests[repo] ?? originalFinalImages[repo]]));
+  const originalFinalSpecSha256 = '1'.repeat(64);
+  const successorFinalSpecSha256 = '2'.repeat(64);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const originalOpId = coreOwnerOperationId({
+    candidateSha: originalSha,
+    candidateTree: originalTree,
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: originalImages,
+  });
+  const plan = JSON.parse(readFileSync(join(process.cwd(), 'scripts/azure/lib/p1-postgres-plan.json'), 'utf8'));
+  const markerLine = (service, schema, versions) =>
+    `${GRANTS_MARKER} service=${service} schema=${schema} role=agentweaver-id-${service} versions=${versions.join(',')} planSha256=${REVIEWED_PLAN_SHA256}`;
+  const fake = world({
+    appImages: { ...originalImages },
+    appReplicas: { environment: 0, orchestrator: 0, 'events-and-sessions': 0 },
+    schemaRanges: {
+      [successorEnvDigest]: range(22, 22),
+      [successorOrchDigest]: coreRange(),
+      [successorEventsDigest]: range(13, 13),
+    },
+    state: {
+      kind: 'ConfigMap',
+      metadata: { name: STATE_NAME, resourceVersion: '10' },
+      data: {
+        handoverPrincipalObjectId: PRINCIPAL_ID,
+        'environment.schema': String(Math.max(...plan.environmentVersions)),
+        'orchestrator.schema': String(Math.max(...plan.coreVersions)),
+        'events-and-sessions.schema': String(Math.max(...plan.eventsVersions)),
+        'ownerUpgrade.operationId': originalOpId,
+        'ownerUpgrade.candidateSha': originalSha,
+        'ownerUpgrade.candidateTree': originalTree,
+        'ownerUpgrade.target': targetId,
+        'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+        'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
+        'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
+        'ownerUpgrade.phase': 'migrations-settled',
+        'ownerUpgrade.image.environment': originalImages.environment,
+        'ownerUpgrade.image.orchestrator': originalImages.orchestrator,
+        'ownerUpgrade.image.events-and-sessions': originalImages['events-and-sessions'],
+        'ownerUpgrade.completed.environment': 'true',
+        'ownerUpgrade.completed.orchestrator': 'true',
+        'ownerUpgrade.completed.events-and-sessions': 'true',
+        'ownerUpgrade.job.environment': `environment-migration-${originalOpId}`,
+        'ownerUpgrade.job.orchestrator': `orchestrator-migration-${originalOpId}`,
+        'ownerUpgrade.job.events-and-sessions': `events-and-sessions-migration-${originalOpId}`,
+        'ownerUpgrade.deployment.environment.uid': 'environment-uid',
+        'ownerUpgrade.deployment.orchestrator.uid': 'orchestrator-uid',
+        'ownerUpgrade.deployment.events-and-sessions.uid': 'events-and-sessions-uid',
+        'ownerUpgrade.deployment.environment.replicas': '2',
+        'ownerUpgrade.deployment.orchestrator.replicas': '3',
+        'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+      },
+    },
+    logs: {
+      environment: `${markerLine('environment', 'environment', plan.environmentVersions)}\n`,
+      orchestrator: `${markerLine('orchestrator', 'orchestrator', plan.coreVersions)}\n`,
+      'events-and-sessions': `${markerLine('events-and-sessions', 'events_sessions', plan.eventsVersions)}\n`,
+    },
+  });
+  for (const [key, jobPrefix] of [
+    ['environment', 'environment-migration'],
+    ['orchestrator', 'orchestrator-migration'],
+    ['events-and-sessions', 'events-and-sessions-migration'],
+  ]) {
+    const jobName = `${jobPrefix}-${originalOpId}`;
+    fake.cluster.set(`job/${jobName}`, {
+      apiVersion: 'batch/v1',
+      kind: 'Job',
+      metadata: { name: jobName, labels: { 'agentweaver.io/db-maintenance-run': originalOpId } },
+      spec: { template: { spec: { containers: [{ name: 'migrator', image: originalImages[key] }] } } },
+    });
+  }
+  fake.cluster.set(`lease/${LOCK_NAME}`, {
+    apiVersion: 'coordination.k8s.io/v1',
+    kind: 'Lease',
+    metadata: { name: LOCK_NAME, resourceVersion: '5' },
+    spec: {
+      holderIdentity: `${originalOpId}-prevrun`,
+      acquireTime: '2026-10-22T08:00:00.000000Z',
+      renewTime: '2026-10-22T08:00:00.000000Z',
+      leaseDurationSeconds: 3600,
+    },
+  });
+  let injectCasConflict = true;
+  const runtimeEvents = [];
+  let mapsActivated = false;
+  const prepareOwnerRuntime = async () => {
+    const stateNow = fake.cluster.get(`configmap/${STATE_NAME}`).data;
+    assert.ok(stateNow['ownerUpgrade.successorOperationId'], 'successor must be bound before map activation');
+    const envDep = JSON.parse(fake.deps.exec('kubectl', [
+      '--context', 'ctx', '--namespace', 'agentweaver', 'get', 'deployment', 'environment', '-o', 'json',
+    ]).stdout);
+    assert.equal(envDep.spec?.replicas ?? 0, mapsActivated ? 2 : 0,
+      'environment must be at 0 replicas on initial activation and 2 on retry');
+    runtimeEvents.push(mapsActivated ? 'noop-match' : 'activated');
+    mapsActivated = true;
+  };
+  const exec = (command, args, settings = {}) => {
+    if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD' && settings.cwd === fake.receiptDir) {
+      return ok(successorSha);
+    }
+    if (command === 'git' && args[0] === 'rev-parse' && args[1]?.endsWith('^{tree}')) {
+      return ok(successorTree);
+    }
+    if (command === 'kubectl' && args[4] === 'patch' && args[5] === 'configmap' &&
+        args[6] === STATE_NAME && injectCasConflict) {
+      injectCasConflict = false;
+      const cm = fake.cluster.get(`configmap/${STATE_NAME}`);
+      cm.metadata.resourceVersion = '11';
+      fake.cluster.set(`configmap/${STATE_NAME}`, cm);
+    }
+    return fake.deps.exec(command, args, settings);
+  };
+  const deps = {
+    ...fake.deps,
+    candidateRoot: fake.receiptDir,
+    readPlan: () => plan,
+    exec,
+    readImage: async image => {
+      const imgDigest = image.slice(image.indexOf('@') + 1);
+      if (Object.values(originalImages).some(ref => ref.endsWith(`@${imgDigest}`))) {
+        return { digest: imgDigest, sourceSha: originalSha };
+      }
+      return { digest: imgDigest, sourceSha: successorSha };
+    },
+  };
+  const successorDeployments = Object.fromEntries([
+    ['environment', imageReference('Agentweaver.Environment', successorEnvDigest)],
+    ['orchestrator', imageReference('Agentweaver.Orchestrator', successorOrchDigest)],
+    ['events-and-sessions', imageReference('Agentweaver.EventsAndSessions', successorEventsDigest)],
+  ].map(([name, image]) => [
+    name,
+    {
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name },
+      spec: { replicas: 1, template: { spec: { containers: [{ name, image }] } } },
+    },
+  ]));
+  const successorOpts = {
+    ...ownerArgs({
+      receiptDir: fake.receiptDir,
+      environmentDigest: successorEnvDigest,
+      orchestratorDigest: successorOrchDigest,
+      eventsDigest: successorEventsDigest,
+    }),
+    ownerUpgrade: {
+      candidateSha: successorSha,
+      candidateTree: successorTree,
+      resumeOwnerUpgradeFrom: originalSha,
+      originalSha,
+      originalTree,
+      originalImages: originalFinalImages,
+      originalFinalSpecSha256,
+      finalImages: successorFinalImages,
+      finalSpecSha256: successorFinalSpecSha256,
+      deployments: successorDeployments,
+      prepareOwnerRuntime,
+    },
+  };
+  try {
+    // Binding CAS conflict leaves Lease with originalOpId prefix and does not activate maps.
+    await assert.rejects(runDbMaintenance(successorOpts, deps), /ConfigMap resourceVersion mismatch/);
+    assert.equal(runtimeEvents.length, 0);
+    const conflictedLease = fake.cluster.get(`lease/${LOCK_NAME}`);
+    assert.ok(conflictedLease.spec.holderIdentity.startsWith(`${originalOpId}-`));
+    assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.successorOperationId'], undefined);
+
+    // Expire Lease and retry: succeeds, binds successor, activates maps before restore.
+    conflictedLease.spec.renewTime = '2026-10-22T08:00:00.000000Z';
+    conflictedLease.spec.acquireTime = '2026-10-22T08:00:00.000000Z';
+    const receipt = await runDbMaintenance(successorOpts, { ...deps, newRunId: () => '112233445566' });
+    assert.equal(receipt.result, 'succeeded');
+    assert.deepEqual(runtimeEvents, ['activated']);
+    assert.ok(receipt.ownerUpgrade.leaseHolder.startsWith(`${originalOpId}-`));
+
+    // Retry from owners-ready: map activation is a no-op match.
+    const lease2 = fake.cluster.get(`lease/${LOCK_NAME}`);
+    lease2.spec.renewTime = '2026-10-22T08:00:00.000000Z';
+    lease2.spec.acquireTime = '2026-10-22T08:00:00.000000Z';
+    const retryReceipt = await runDbMaintenance(successorOpts, { ...deps, newRunId: () => '223344556677' });
+    assert.equal(retryReceipt.result, 'succeeded');
+    assert.deepEqual(runtimeEvents, ['activated', 'noop-match']);
   } finally { fake.done(); }
 });
 

@@ -13,6 +13,8 @@ import {
   parseDeployFromCommitArgs,
 } from '../deploy-from-commit.mjs';
 import {
+  compareCoreOwnerUpgradeSuccessorSettings,
+  computeSuccessorFinalSpecSha256,
   coreOwnerDesiredReplicas, coreOwnerUpgradeAdmissionResources, finalMigrationRepositories,
   renderKustomizeSnapshot,
   sourceSupportsConsumeGuard, sourceSupportsPairAVerifier,
@@ -417,6 +419,268 @@ test('core owner resume hashes persisted scales instead of live zero replicas', 
     { environment: 2, orchestrator: 3, 'events-and-sessions': 1 });
   assert.deepEqual(coreOwnerDesiredReplicas(live, { ...state, 'ownerUpgrade.phase': 'closed' },
     sourceSha, sourceTree), live);
+});
+
+test('settled successor resume CLI parses, enforces mutual exclusion, verifies original worktree and images', async () => {
+  const originalSha = '3'.repeat(40);
+  const originalTree = '4'.repeat(40);
+  assert.deepEqual(parseDeployFromCommitArgs([
+    sourceSha, '--core-owner-upgrade', '--resume-core-owner-upgrade-from', originalSha, '--dry-run',
+  ]), {
+    sourceSha,
+    coreOwnerUpgrade: true,
+    resumeCoreOwnerUpgradeFrom: originalSha,
+    dryRun: true,
+  });
+  assert.throws(() => parseDeployFromCommitArgs([
+    sourceSha, '--resume-core-owner-upgrade-from', originalSha, '--execute',
+  ]), /requires --core-owner-upgrade/);
+  assert.throws(() => parseDeployFromCommitArgs([
+    sourceSha, '--core-owner-upgrade', '--resume-core-owner-upgrade',
+    '--resume-core-owner-upgrade-from', originalSha, '--execute',
+  ]), /cannot be used with --resume-core-owner-upgrade/);
+  assert.throws(() => parseDeployFromCommitArgs([
+    sourceSha, '--core-owner-upgrade', '--resume-core-owner-upgrade-from', 'not-a-sha', '--execute',
+  ]), /Usage:/);
+
+  const fixture = setup();
+  const originalWorktreePath = path.join(fixture.testRoot, 'original-source');
+  const originalDigests = Object.fromEntries(IMAGE_REPOSITORIES.map((repository, index) =>
+    [repository, digestFor(index + 101)]));
+  let originalMismatch = false;
+  let ancestorOk = true;
+  const exec = (name, args, options = {}) => {
+    if (name === 'git' && args[0] === 'merge-base' && args[2] === originalSha) {
+      return { status: ancestorOk ? 0 : 1, stdout: '', stderr: '' };
+    }
+    if (name === 'git' && args[0] === 'rev-parse' && args[2] === `${originalSha}^{tree}`) {
+      return { status: 0, stdout: `${originalTree}\n`, stderr: '' };
+    }
+    if (name === 'git' && args[0] === 'worktree' && args[1] === 'add' && args[3] === originalWorktreePath) {
+      mkdirSync(originalWorktreePath);
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (name === 'git' && args[0] === 'worktree' && args[1] === 'remove' && args[3] === originalWorktreePath) {
+      rmSync(originalWorktreePath, { recursive: true, force: true });
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (name === 'docker' && args[0] === 'buildx' && args[3].endsWith(`:sha-${originalSha}`)) {
+      const repository = args[3].slice('ghcr.io/sabbour/'.length).split(':')[0];
+      return { status: 0, stdout: `${originalDigests[repository]}\n`, stderr: '' };
+    }
+    return fixture.exec(name, args, options);
+  };
+  const verifyImage = async image => {
+    const repository = image.slice('ghcr.io/sabbour/'.length).split('@')[0];
+    const digest = image.slice(image.indexOf('@') + 1);
+    if (digest === originalDigests[repository]) {
+      return {
+        sourceSha: originalMismatch && repository === IMAGE_REPOSITORIES[0] ? 'f'.repeat(40) : originalSha,
+        sourceTree: originalTree,
+      };
+    }
+    return fixture.verifyImage(image);
+  };
+  let capturedOptions;
+  const deployKustomize = async (options, overrides) => {
+    capturedOptions = options;
+    return fixture.deployKustomize(options, overrides);
+  };
+  const deployModule = {
+    DEPLOY_KUSTOMIZE_REGISTRY_OPTION: true,
+    DEPLOY_KUSTOMIZE_MODEL_BINDINGS_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_TARGET_OPTION: true,
+    DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
+    DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
+    DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
+  };
+  try {
+    await assert.rejects(deployFromCommit({
+      sourceSha,
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgradeFrom: sourceSha,
+      agentHostEgressAudit: 'off',
+      dryRun: true,
+    }, { root, worktreePath: fixture.worktreePath, originalWorktreePath, exec, verifyImage, deployKustomize, deployModule }),
+    /requires a successor commit different from the original commit/);
+
+    ancestorOk = false;
+    await assert.rejects(deployFromCommit({
+      sourceSha,
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      agentHostEgressAudit: 'off',
+      dryRun: true,
+    }, { root, worktreePath: fixture.worktreePath, originalWorktreePath, exec, verifyImage, deployKustomize, deployModule }),
+    /ancestor|descend/);
+    ancestorOk = true;
+
+    originalMismatch = true;
+    await assert.rejects(deployFromCommit({
+      sourceSha,
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      agentHostEgressAudit: 'off',
+      dryRun: true,
+    }, { root, worktreePath: fixture.worktreePath, originalWorktreePath, exec, verifyImage, deployKustomize, deployModule }),
+    /Original image/);
+    assert.equal(existsSync(originalWorktreePath), false);
+    assert.equal(existsSync(fixture.worktreePath), false);
+    originalMismatch = false;
+
+    await deployFromCommit({
+      sourceSha,
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      agentHostEgressAudit: 'off',
+      dryRun: true,
+    }, { root, worktreePath: fixture.worktreePath, originalWorktreePath, exec, verifyImage, deployKustomize, deployModule });
+    assert.equal(capturedOptions.resumeCoreOwnerUpgradeFrom, originalSha);
+    assert.equal(capturedOptions.originalSha, originalSha);
+    assert.equal(capturedOptions.originalTree, originalTree);
+    assert.equal(capturedOptions.originalRoot, originalWorktreePath);
+    assert.equal(existsSync(originalWorktreePath), false);
+    assert.equal(existsSync(fixture.worktreePath), false);
+  } finally {
+    rmSync(fixture.testRoot, { recursive: true, force: true });
+  }
+});
+
+test('compareCoreOwnerUpgradeSuccessorSettings allows verified image and image-derived substitutions only', () => {
+  const origDigests = new Map(IMAGE_REPOSITORIES.map((repo, i) => [repo, digestFor(i + 1)]));
+  const succDigests = new Map(IMAGE_REPOSITORIES.map((repo, i) => [repo, digestFor(i + 51)]));
+  const registries = new Map(IMAGE_REPOSITORIES.map(repo => [repo, 'ghcr.io/sabbour']));
+  const origTuple = {
+    digest: origDigests.get('agentweaver-agenthost'),
+    platform: 'linux/amd64',
+    compressedPullBytes: 1000,
+    image: `ghcr.io/sabbour/agentweaver-agenthost@${origDigests.get('agentweaver-agenthost')}`,
+  };
+  const succTuple = {
+    digest: succDigests.get('agentweaver-agenthost'),
+    platform: 'linux/amd64',
+    compressedPullBytes: 2000,
+    image: `ghcr.io/sabbour/agentweaver-agenthost@${succDigests.get('agentweaver-agenthost')}`,
+  };
+  const makeResources = (digests, tuple, extraEnv = [], brokerExtra = {}) => [
+    {
+      apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'environment' },
+      spec: {
+        replicas: 2,
+        template: {
+          spec: {
+            containers: [{
+              name: 'environment',
+              image: `ghcr.io/sabbour/agentweaver.environment@${digests.get('agentweaver.environment')}`,
+              env: [
+                { name: 'Environment__Sandbox__AgentSandbox__ContainerImage', value: tuple.image },
+                { name: 'Environment__Sandbox__AgentSandbox__ContainerImagePlatform', value: tuple.platform },
+                { name: 'Environment__Sandbox__AgentSandbox__ContainerImageCompressedPullBytes', value: String(tuple.compressedPullBytes) },
+                ...extraEnv,
+              ],
+            }],
+          },
+        },
+      },
+    },
+    {
+      apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'agenthost-runtime-v1' }, immutable: true,
+      data: {
+        'appsettings.json': JSON.stringify({
+          AgentHost: { Image: { Digest: tuple.digest, Platform: tuple.platform, CompressedPullBytes: tuple.compressedPullBytes } },
+        }, null, 2),
+      },
+    },
+    {
+      apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'identity-broker' },
+      spec: {
+        replicas: 1,
+        template: {
+          spec: {
+            containers: [{
+              name: 'identity-broker',
+              image: `ghcr.io/sabbour/agentweaver.identity.broker@${digests.get('agentweaver.identity.broker')}`,
+              ...brokerExtra,
+            }],
+          },
+        },
+      },
+    },
+  ];
+
+  assert.doesNotThrow(() => compareCoreOwnerUpgradeSuccessorSettings({
+    originalResources: makeResources(origDigests, origTuple),
+    successorResources: makeResources(succDigests, succTuple),
+    originalDigests: origDigests,
+    originalRegistries: registries,
+    originalAgentHostTuple: origTuple,
+    successorDigests: succDigests,
+    successorRegistries: registries,
+    successorAgentHostTuple: succTuple,
+  }));
+
+  assert.throws(() => compareCoreOwnerUpgradeSuccessorSettings({
+    originalResources: makeResources(origDigests, origTuple),
+    successorResources: makeResources(succDigests, succTuple, [{ name: 'EXTRA', value: '1' }]),
+    originalDigests: origDigests,
+    originalRegistries: registries,
+    originalAgentHostTuple: origTuple,
+    successorDigests: succDigests,
+    successorRegistries: registries,
+    successorAgentHostTuple: succTuple,
+  }), /Deployment\/environment/);
+
+  assert.throws(() => compareCoreOwnerUpgradeSuccessorSettings({
+    originalResources: makeResources(origDigests, origTuple),
+    successorResources: makeResources(succDigests, succTuple, [], { env: [{ name: 'BROKER_DRIFT', value: 'true' }] }),
+    originalDigests: origDigests,
+    originalRegistries: registries,
+    originalAgentHostTuple: origTuple,
+    successorDigests: succDigests,
+    successorRegistries: registries,
+    successorAgentHostTuple: succTuple,
+  }), /Deployment\/identity-broker/);
+});
+
+test('computeSuccessorFinalSpecSha256 stabilizes Projects replicas on retry and binds effective Broker provider map', () => {
+  const makeWorkloads = projectsReplicas => ({
+    apiVersion: 'v1',
+    kind: 'List',
+    items: [
+      { apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'projects-config' }, spec: { replicas: projectsReplicas } },
+      { apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'environment' }, spec: { replicas: 2 } },
+    ],
+  });
+  const brokerDeployment = { apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'identity-broker' }, spec: { replicas: 1 } };
+  const brokerRuntimeConfig = { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'identity-broker-runtime-config-v4' }, data: {} };
+
+  const initialHash = computeSuccessorFinalSpecSha256({
+    workloads: makeWorkloads(1),
+    renderedProjectsConfigReplicas: 1,
+    brokerDeployment,
+    brokerRuntimeConfig,
+    providerSetup: { configMap: 'identity-broker-runtime-config-v4-aaa' },
+  });
+  const retryHashWithRestoredScale = computeSuccessorFinalSpecSha256({
+    workloads: makeWorkloads(0),
+    renderedProjectsConfigReplicas: 1,
+    brokerDeployment,
+    brokerRuntimeConfig,
+    providerSetup: { configMap: 'identity-broker-runtime-config-v4-aaa' },
+  });
+  assert.equal(retryHashWithRestoredScale, initialHash);
+
+  const driftedBrokerHash = computeSuccessorFinalSpecSha256({
+    workloads: makeWorkloads(0),
+    renderedProjectsConfigReplicas: 1,
+    brokerDeployment,
+    brokerRuntimeConfig,
+    providerSetup: { configMap: 'identity-broker-runtime-config-v4-bbb' },
+  });
+  assert.notEqual(driftedBrokerHash, initialHash);
 });
 
 test('passes an absolute model bindings file and named removals to the exact-source helper', async () => {
