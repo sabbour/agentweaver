@@ -407,6 +407,25 @@ function verifyAuthorization(exec, context, root, migrationsRequired) {
     }
 }
 
+export function verifyCoreOwnerUpgradeProjectsQuiesce(exec, context, root, projectsDeployment, liveBroker) {
+  const deployments = [liveBroker && 'identity-broker', projectsDeployment && 'projects-config'].filter(Boolean);
+  if (!deployments.length) return;
+  for (const { verb, resource, subresource } of [
+    ...deployments.flatMap(name => ['update', 'patch'].map(verb => ({
+      verb, resource: `deployments.apps/${name}`, subresource: 'scale',
+    }))),
+    { verb: 'list', resource: 'pods' },
+  ]) {
+    const args = ['auth', 'can-i', verb, resource];
+    if (subresource) args.push(`--subresource=${subresource}`);
+    const permission = `${verb} ${resource}${subresource ? ` --subresource=${subresource}` : ''}`;
+    const result = kubectl(exec, context, args, root,
+      `Could not preflight Kubernetes permission ${permission} for Projects & Config quiesce`);
+    if (result.stdout.trim() !== 'yes')
+      fail(`The selected identity cannot ${permission} for the guarded Projects & Config cutover.`);
+  }
+}
+
 const CANONICAL_ENVIRONMENT_RBAC_ROLE = 'environment-canonical-egress-reader';
 const CANONICAL_ENVIRONMENT_RBAC_REQUIREMENTS = [
   ...rbacEntries('networking.k8s.io', 'networkpolicies', ['list']),
@@ -4337,6 +4356,12 @@ export async function deployKustomize(options, overrides = {}) {
           input: stringify(admissionResource),
         });
       }
+      if (options.execute === false) {
+        migrationJobs(
+          root, exec, context, digests, registries,
+          finalMigrationRepositories(requestedImages.keys(), true),
+          resourceGroup, pairs, 'core-owner-dry-run');
+      }
       await assertBrokerRollbackGuard(exec, context, root, digests, registries, verifyCapability);
       if (needsProjectsConfigMigrationGuard) {
         const projectsImage = `${imageName(
@@ -4353,15 +4378,9 @@ export async function deployKustomize(options, overrides = {}) {
         });
         // The stock cutover below handles an incompatible live Projects image by quiescing it
         // before the Projects migration. Do not require candidate-only features from the old image.
-        if (projectsConfigDeployment) {
-          if (!activateProjectsConfig)
-            fail('A core owner upgrade requires the stock guarded Projects ConfigMap activation path.');
-          const permission = kubectl(exec, context, [
-            'auth', 'can-i', 'patch', 'deployment/projects-config',
-          ], root, 'Could not preflight Projects & Config quiesce permission');
-          if (permission.stdout.trim() !== 'yes')
-            fail('The selected identity cannot patch deployment/projects-config for the guarded cutover.');
-        }
+        verifyCoreOwnerUpgradeProjectsQuiesce(
+          exec, context, root, projectsConfigDeployment,
+          readExistingDeployment(exec, context, root, 'identity-broker'));
         const brokerImage = `${imageName(
           registries.get('agentweaver.identity.broker'), 'agentweaver.identity.broker')}` +
           `@${digests.get('agentweaver.identity.broker')}`;
