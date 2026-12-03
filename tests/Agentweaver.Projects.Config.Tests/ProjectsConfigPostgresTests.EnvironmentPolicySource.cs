@@ -92,7 +92,7 @@ public sealed partial class ProjectsConfigPostgresTests
             await ExecuteOwnerSqlAsync(
                 $"GRANT SELECT, INSERT ON environment.platform_policy_proof_receipts TO \"{runtimeRole}\"");
             await ExecuteOwnerSqlAsync(
-                $"GRANT SELECT, UPDATE ON environment.platform_policy_coordination TO \"{runtimeRole}\"");
+                $"GRANT SELECT, UPDATE (epoch_high_water_mark, coordination_generation, updated_at) ON environment.platform_policy_coordination TO \"{runtimeRole}\"");
             await ExecuteOwnerSqlAsync(
                 $"GRANT SELECT, INSERT, UPDATE ON environment.platform_policy_freezes TO \"{runtimeRole}\"");
             await ExecuteOwnerSqlAsync(
