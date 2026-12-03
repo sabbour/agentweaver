@@ -304,6 +304,22 @@ completed owner migration Jobs or change database permissions. If the run
 stops again, use the same successor. The installer deletes the retained
 migration Jobs after it verifies the deployment and closes the operation.
 
+When a bound successor run stops `identity-broker` and `projects-config` under
+the maintenance Lease and runs credential settlement before a selected
+Projects & Config migration, it keeps the normal migration order. If that first
+settlement Job ends in a terminal `Failed=True` state because
+`projects_config.model_provider_credential_operations` does not exist yet
+(`Npgsql.PostgresException (0x80004005): 42P01: relation
+"projects_config.model_provider_credential_operations" does not exist`), the
+installer verifies the Job status and container log, deletes the failed Job with
+foreground cleanup, renews the Lease, runs the Projects & Config migration, and
+then runs one new settlement Job. Both workloads remain at zero replicas with
+their restore annotations until that settlement retry passes. A timeout, any
+other error, or a failure during cleanup, Lease renewal, the Projects & Config
+migration, or the settlement retry stops the run, skips the Projects & Config
+Pair A restore path, keeps both workloads stopped, and retains the recovery
+record.
+
 ## Run it from GitHub Actions
 
 Open the **v1 database maintenance** workflow and choose **Run workflow** on
