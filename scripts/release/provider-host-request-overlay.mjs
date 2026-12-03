@@ -129,29 +129,37 @@ function addCrlConfigMapMount(deployment, containerName) {
   if (!spec || !Array.isArray(spec.volumes) || !Array.isArray(spec.containers)) {
     fail(`Deployment/${deployment.metadata.name} is missing pod volumes or containers.`);
   }
-  if (spec.volumes.some(v => v.name === CRL_CONFIG_MAP || v.configMap?.name === CRL_CONFIG_MAP)) {
-    fail(`Deployment/${deployment.metadata.name} already defines ${CRL_CONFIG_MAP}.`);
-  }
-  spec.volumes.push({
-    name: CRL_CONFIG_MAP,
-    configMap: {
+  const existingVol = spec.volumes.find(v => v.name === CRL_CONFIG_MAP || v.configMap?.name === CRL_CONFIG_MAP);
+  if (existingVol) {
+    if (existingVol.name !== CRL_CONFIG_MAP || existingVol.configMap?.name !== CRL_CONFIG_MAP) {
+      fail(`Deployment/${deployment.metadata.name} has a conflicting ${CRL_CONFIG_MAP} volume.`);
+    }
+  } else {
+    spec.volumes.push({
       name: CRL_CONFIG_MAP,
-      optional: false,
-      items: [{ key: 'ca.crl', path: 'ca.crl' }],
-    },
-  });
+      configMap: {
+        name: CRL_CONFIG_MAP,
+        optional: false,
+        items: [{ key: 'ca.crl', path: 'ca.crl' }],
+      },
+    });
+  }
   const container = spec.containers.find(c => c.name === containerName);
   if (!container || !Array.isArray(container.volumeMounts)) {
     fail(`Deployment/${deployment.metadata.name} is missing container ${containerName}.`);
   }
-  if (container.volumeMounts.some(m => m.name === CRL_CONFIG_MAP || m.mountPath === CRL_MOUNT)) {
-    fail(`Deployment/${deployment.metadata.name} already mounts ${CRL_MOUNT}.`);
+  const existingMount = container.volumeMounts.find(m => m.name === CRL_CONFIG_MAP || m.mountPath === CRL_MOUNT);
+  if (existingMount) {
+    if (existingMount.name !== CRL_CONFIG_MAP || existingMount.mountPath !== CRL_MOUNT || existingMount.readOnly !== true) {
+      fail(`Deployment/${deployment.metadata.name} has a conflicting ${CRL_MOUNT} mount.`);
+    }
+  } else {
+    container.volumeMounts.push({
+      name: CRL_CONFIG_MAP,
+      mountPath: CRL_MOUNT,
+      readOnly: true,
+    });
   }
-  container.volumeMounts.push({
-    name: CRL_CONFIG_MAP,
-    mountPath: CRL_MOUNT,
-    readOnly: true,
-  });
 }
 
 function addServicePort(service) {
@@ -260,8 +268,10 @@ export function applyProviderHostRequestOverlay(resources, overlay) {
     ServiceBackendCrl__FilePath: `${CRL_MOUNT}/ca.crl`,
   };
 
+  const projectsSharedCrlKeys = new Set(['ServiceBackendCrl__LoopbackPort', 'ServiceBackendCrl__FilePath']);
   for (const key of Object.keys(projectsEntries)) {
     if (Object.hasOwn(projectsConfig.data ?? {}, key)) {
+      if (projectsSharedCrlKeys.has(key) && projectsConfig.data[key] === projectsEntries[key]) continue;
       fail(`ConfigMap/${PROJECTS_CONFIG_MAP} already defines ${key}.`);
     }
   }

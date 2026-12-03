@@ -365,6 +365,7 @@ if (builder.Configuration.GetSection(RemoteMcpCredentialUseComposition.SectionNa
     throw new InvalidOperationException("Remote MCP credential use requires configured Remote MCP OAuth.");
 builder.AddHostedModelCatalogCredentialUseTls();
 var providerRemovalLegacyCheckEnabled = builder.AddProviderRemovalLegacyCheckTls();
+var loopbackCrl = Agentweaver.Identity.LoopbackCrlEndpoint.AddLoopbackCrl(builder);
 if (builder.AddRemoteMcpCredentialUseTls())
     builder.Services.AddHttpClient<RemoteMcpCurrentCallVerificationClient>(client =>
         client.Timeout = TimeSpan.FromSeconds(15))
@@ -562,6 +563,7 @@ app.MapIssueSyncGrants(issueSyncWorker);
 app.MapIdentitySecretRedemptionEndpoints();
 app.MapModelProviderCredentialEndpoints();
 app.MapProviderRemovalLegacyCheckEndpoint(providerRemovalLegacyCheckEnabled);
+Agentweaver.Identity.LoopbackCrlEndpoint.MapLoopbackCrl(app, loopbackCrl);
 app.MapCopilotConnectionEndpoints();
 app.MapRemoteMcpOAuthManagementEndpoints();
 app.MapGitHubRepoAppStatusEndpoint();

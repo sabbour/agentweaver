@@ -15,6 +15,7 @@ import {
 } from './deploy-kustomize.mjs';
 import { targetValuePairs } from './target-values.mjs';
 import { hasHostRequestKeys } from './provider-host-request-overlay.mjs';
+import { hasBrokerRemovalEnv, hasProjectsRemovalKeys } from './provider-removal-overlay.mjs';
 import {
   EVENTS_RATE_CARD_KEYS,
   hasRateCardKeys,
@@ -31,7 +32,7 @@ export const DEPLOY_FROM_COMMIT_USAGE =
   'Usage: npm run azure:deploy-from-commit -- <full-lowercase-40-character-commit-sha> ' +
   '[--registry <registry>] [--resource-group <name>] [--projects-config-only] [--model-bindings <file.json>] ' +
   '[--remove-model-binding <reference>]... [--provider-host-request <file.json>] ' +
-  '[--provider-rate-card <file.json>] [--egress-mode <legacy|canonical>] ' +
+  '[--provider-rate-card <file.json>] [--provider-removal <file.json>] [--egress-mode <legacy|canonical>] ' +
   '[--canonical-preflight <file.json>] [--agenthost-egress-audit <mode>] ' +
   '[--log-analytics-workspace-id <customer-id>] [--core-owner-upgrade] ' +
   '[--resume-core-owner-upgrade | --resume-core-owner-upgrade-from <original-full-sha>] (--execute|--dry-run)\n' +
@@ -55,6 +56,7 @@ export function parseDeployFromCommitArgs(argv) {
   let modelBindings;
   let providerHostRequest;
   let providerRateCard;
+  let providerRemoval;
   let resourceGroup;
   let agentHostEgressAudit;
   let logAnalyticsWorkspaceId;
@@ -112,6 +114,10 @@ export function parseDeployFromCommitArgs(argv) {
       if (providerRateCard !== undefined || argv[index + 1] === undefined ||
           argv[index + 1].startsWith('--')) fail(DEPLOY_FROM_COMMIT_USAGE);
       providerRateCard = path.resolve(argv[++index]);
+    } else if (argv[index] === '--provider-removal') {
+      if (providerRemoval !== undefined || argv[index + 1] === undefined ||
+          argv[index + 1].startsWith('--')) fail(DEPLOY_FROM_COMMIT_USAGE);
+      providerRemoval = path.resolve(argv[++index]);
     } else if (argv[index] === '--remove-model-binding') {
       const reference = argv[index + 1];
       if (reference === undefined || reference.startsWith('--') ||
@@ -185,6 +191,7 @@ export function parseDeployFromCommitArgs(argv) {
     ...(modelBindings === undefined ? {} : { modelBindings }),
     ...(providerHostRequest === undefined ? {} : { providerHostRequest }),
     ...(providerRateCard === undefined ? {} : { providerRateCard }),
+    ...(providerRemoval === undefined ? {} : { providerRemoval }),
     ...(removeModelBindings.length ? { removeModelBindings } : {}),
     ...(agentHostEgressAudit === undefined ? {} : { agentHostEgressAudit }),
     ...(logAnalyticsWorkspaceId === undefined ? {} : { logAnalyticsWorkspaceId }),
@@ -429,9 +436,57 @@ async function verifyLiveExactPairA(
   return passed;
 }
 
+function requireLiveProviderRemovalDisabledForOlderDeployer(exec, context, worktreePath, resourceGroup, sourceSha) {
+  assertTargetContext(exec, context, worktreePath, resourceGroup ?? 'agentweaver');
+  const projectsRead = command(
+    exec,
+    'kubectl',
+    [
+      'get', 'configmap', 'projects-config-runtime-config', '--ignore-not-found=true', '--output=json',
+      '--context', context, '--namespace', 'agentweaver',
+    ],
+    worktreePath,
+    'Could not read ConfigMap/projects-config-runtime-config');
+  if (projectsRead.stdout.trim()) {
+    let configMap;
+    try {
+      configMap = JSON.parse(projectsRead.stdout);
+    } catch {
+      fail('Kubernetes returned invalid JSON for ConfigMap/projects-config-runtime-config.');
+    }
+    if (hasProjectsRemovalKeys(configMap)) {
+      fail(
+        `The live cluster has provider removal enabled, and source ${sourceSha} ` +
+        'predates provider removal overlay support; select a newer source commit.');
+    }
+  }
+  const brokerRead = command(
+    exec,
+    'kubectl',
+    [
+      'get', 'deployment', 'identity-broker', '--ignore-not-found=true', '--output=json',
+      '--context', context, '--namespace', 'agentweaver',
+    ],
+    worktreePath,
+    'Could not read Deployment/identity-broker');
+  if (brokerRead.stdout.trim()) {
+    let deployment;
+    try {
+      deployment = JSON.parse(brokerRead.stdout);
+    } catch {
+      fail('Kubernetes returned invalid JSON for Deployment/identity-broker.');
+    }
+    if (hasBrokerRemovalEnv(deployment)) {
+      fail(
+        `The live cluster has provider removal enabled, and source ${sourceSha} ` +
+        'predates provider removal overlay support; select a newer source commit.');
+    }
+  }
+}
+
 export async function deployFromCommit({
   sourceSha, registry = DEFAULT_REGISTRY, modelBindings, removeModelBindings, providerHostRequest,
-  providerRateCard, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
+  providerRateCard, providerRemoval, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
   logAnalyticsWorkspaceId, egressMode = 'legacy', canonicalPreflight,
   coreOwnerUpgrade = false, resumeCoreOwnerUpgrade = false, resumeCoreOwnerUpgradeFrom, dryRun = false,
 }, overrides = {}) {
@@ -489,6 +544,9 @@ export async function deployFromCommit({
   const rateCardOptions = {
     ...(providerRateCard === undefined ? {} : { providerRateCard: path.resolve(providerRateCard) }),
   };
+  const removalOptions = {
+    ...(providerRemoval === undefined ? {} : { providerRemoval: path.resolve(providerRemoval) }),
+  };
   if (modelOptions.modelBindings !== undefined && !existsSync(modelOptions.modelBindings)) {
     fail(`model bindings file does not exist: ${modelOptions.modelBindings}`);
   }
@@ -497,6 +555,9 @@ export async function deployFromCommit({
   }
   if (rateCardOptions.providerRateCard !== undefined && !existsSync(rateCardOptions.providerRateCard)) {
     fail(`provider rate-card file does not exist: ${rateCardOptions.providerRateCard}`);
+  }
+  if (removalOptions.providerRemoval !== undefined && !existsSync(removalOptions.providerRemoval)) {
+    fail(`provider removal file does not exist: ${removalOptions.providerRemoval}`);
   }
   const exec = overrides.exec ?? run;
   const verifyImage = overrides.verifyImage ?? verifyServiceRegistryImage;
@@ -702,6 +763,13 @@ export async function deployFromCommit({
     if (deployModule?.DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION !== true) {
       requireLiveProviderRateCardDisabledForOlderDeployer(exec, context, worktreePath, resourceGroup, sourceSha);
     }
+    if (removalOptions.providerRemoval !== undefined &&
+        deployModule?.DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION !== true) {
+      fail(`source ${sourceSha} predates the Kustomize provider removal option; select a newer source commit.`);
+    }
+    if (deployModule?.DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION !== true) {
+      requireLiveProviderRemovalDisabledForOlderDeployer(exec, context, worktreePath, resourceGroup, sourceSha);
+    }
     if ((consumeGuardNeeded || commitSupportsConsumeGuard) &&
         deployModule?.DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD !== true) {
       fail(`source ${sourceSha} predates Projects & Config consume-guard deployment support; select a newer source commit.`);
@@ -738,7 +806,7 @@ export async function deployFromCommit({
       : overrides.ownerUpgradeDependencies;
     try {
       result = await deployKustomize(
-        { imageManifest, registry, ...modelOptions, ...hostRequestOptions, ...rateCardOptions,
+        { imageManifest, registry, ...modelOptions, ...hostRequestOptions, ...rateCardOptions, ...removalOptions,
           agentHostEgressAudit: auditMode,
           ...(auditMode === 'off' ? {} : { logAnalyticsWorkspaceId }),
           ...(egressMode === 'canonical' ? { egressMode: 'canonical', canonicalPreflight: path.resolve(canonicalPreflight), execute: true } : {}),

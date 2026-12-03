@@ -171,6 +171,7 @@ function setup({
       heldMaintenanceRunId: overrides.heldMaintenanceRunId,
       registry: options.registry,
       modelBindings: options.modelBindings,
+      providerRemoval: options.providerRemoval,
       removeModelBindings: options.removeModelBindings,
       resourceGroup: options.resourceGroup,
       agentHostEgressAudit: options.agentHostEgressAudit,
@@ -201,7 +202,7 @@ function setup({
 function runDeploy(fixture, registry = 'ghcr.io/sabbour', registryAwareHelper = true,
   modelOptions = {}, modelAwareHelper = true, targetAwareHelper = true, auditAwareHelper = true,
   providerHostRequestAwareHelper = true, providerRateCardAwareHelper = true,
-  consumeGuardAwareHelper = true) {
+  consumeGuardAwareHelper = true, providerRemovalAwareHelper = true) {
   const auditMode = modelOptions.agentHostEgressAudit ??
     (modelOptions.projectsConfigOnly ? 'off' : 'allowed');
   return deployFromCommit({
@@ -223,6 +224,7 @@ function runDeploy(fixture, registry = 'ghcr.io/sabbour', registryAwareHelper = 
       DEPLOY_KUSTOMIZE_MODEL_BINDINGS_OPTION: modelAwareHelper,
       DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: providerHostRequestAwareHelper,
       DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: providerRateCardAwareHelper,
+      DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: providerRemovalAwareHelper,
       DEPLOY_KUSTOMIZE_TARGET_OPTION: targetAwareHelper,
       DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
       DEPLOY_KUSTOMIZE_AUDIT_OPTION: auditAwareHelper,
@@ -493,6 +495,7 @@ test('settled successor resume CLI parses, enforces mutual exclusion, verifies o
     DEPLOY_KUSTOMIZE_MODEL_BINDINGS_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_TARGET_OPTION: true,
     DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
     DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
@@ -972,6 +975,41 @@ test('protects an already enabled provider host-request channel before invoking 
     rmSync(enabled.testRoot, { recursive: true, force: true });
   }
 
+  // Verify --provider-removal forwarding and older-deployer protection when live removal is enabled.
+  const removalForward = setupWithKubectl({ liveEnabled: false });
+  const removalFile = path.join(removalForward.testRoot, 'removal.json');
+  writeFileSync(removalFile, '{"kind":"agentweaver.provider-removal-overlay","schemaVersion":1}');
+  try {
+    await runDeploy(removalForward, undefined, true, { providerRemoval: removalFile }, true, true, true, false);
+    assert.equal(removalForward.deployment.providerRemoval, removalFile);
+  } finally {
+    rmSync(removalForward.testRoot, { recursive: true, force: true });
+  }
+
+  const removalOlder = setupWithKubectl({ liveEnabled: false });
+  const origRemovalExec = removalOlder.exec;
+  removalOlder.exec = (name, args, options = {}) => {
+    if (name === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'projects-config-runtime-config') {
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          kind: 'ConfigMap',
+          metadata: { name: 'projects-config-runtime-config', namespace: 'agentweaver' },
+          data: { ProjectsConfig__ProviderRemovalAcceptanceEnabled: 'true' },
+        }),
+        stderr: '',
+      };
+    }
+    return origRemovalExec(name, args, options);
+  };
+  try {
+    await assert.rejects(
+      runDeploy(removalOlder, undefined, true, {}, true, true, true, true, true, true, false),
+      /predates provider removal overlay support/);
+  } finally {
+    rmSync(removalOlder.testRoot, { recursive: true, force: true });
+  }
+
   const wrongTarget = setupWithKubectl({ liveEnabled: false, apiServer: 'https://wrong-cluster.example:443' });
   try {
     await assert.rejects(
@@ -1089,6 +1127,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
           DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         },
       }),
@@ -1146,6 +1185,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
         DEPLOY_KUSTOMIZE_REGISTRY_OPTION: true,
         DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
         DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
         DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
       },
     });
@@ -1436,6 +1476,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
           DEPLOY_KUSTOMIZE_REGISTRY_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         },
       }),
@@ -1531,6 +1572,7 @@ test('deployFromCommit parses and forwards --egress-mode canonical and --canonic
         DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
         DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
         DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
         DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         DEPLOY_KUSTOMIZE_CANONICAL_EGRESS_EXECUTE_OPTION: true,
       },
@@ -1561,6 +1603,7 @@ test('deployFromCommit parses and forwards --egress-mode canonical and --canonic
           DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         },
       }),
@@ -1620,6 +1663,7 @@ test('core owner upgrade dry-run opts in to unmerged operator commit only after 
     DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
   };
 
