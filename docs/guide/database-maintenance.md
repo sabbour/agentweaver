@@ -71,7 +71,7 @@ complete table or constraint shape before it accepts the schema.
 | Broker egress check | Compares the live Broker migration egress policy with the repository and reports any DNS name that differs. | Read-only unless you explicitly add `--reconcile-broker-egress` to an execute run. |
 | Setup check | Reads the migration identity, its federated credential, and the recorded handover. A workload identity that would need either one stops here and names the setup command. | Read-only. |
 | Service image check | Reads running and target schema ranges and chooses deployment order in normal maintenance mode. The check is skipped by `--migrations-only`. If the plan includes Core 047, the runner still checks Orchestrator and Environment Deployment images and guard-aware pods before the migration Jobs. | Read-only. |
-| Lock | Creates the Lease `p1-db-maintenance-lock`. A second run fails here. | The runner tries to release it during cleanup. If it remains, confirm the prior run is inactive before using `--release-lock`. |
+| Lock | Creates the Lease `p1-db-maintenance-lock`. A second run fails here. | The runner releases a normal run's Lease during cleanup. A settled owner installer can mark its own Lease ready for takeover; a crash leaves the timeout in place. |
 | Migration identity | Uses the existing identity when it and its federated credential match. Otherwise a run signed in as the PostgreSQL Entra administrator deploys `infra/bicep/p1-postgres-migration-identity.bicep`. | Check the receipt and identity readback before another execute run. |
 | ServiceAccount and egress | Applies `p1-postgres-migration` and its egress policy with server-side apply. | Check the receipt and live state before retrying an uncertain update. |
 | Ownership handover | Makes the migration identity the owner of the `environment`, `orchestrator`, and `events_sessions` schemas. | Recorded in the ConfigMap `p1-db-maintenance-state`; check the recorded handover before retrying. |
@@ -253,9 +253,11 @@ handoff. The handoff inherits the three verified owner images and omits their
 migration Jobs. It still applies and verifies the other candidate workloads,
 settings, and the separate AgentHost image.
 
-If execution stops, fix the reported condition and wait for the maintenance
-Lease to expire. Confirm that the prior operator process stopped, then rerun
-the same exact command with `--resume-core-owner-upgrade`:
+If execution stops, fix the reported condition. A bound installer that has
+stopped its own work and proved that all owner migration Jobs and Pods are
+terminal marks its existing Lease ready for takeover before it exits. Confirm
+that the prior operator process stopped, then rerun the same exact command with
+`--resume-core-owner-upgrade`:
 
 ```powershell
 npm run azure:deploy-from-commit -- `
@@ -267,22 +269,29 @@ npm run azure:deploy-from-commit -- `
   --execute
 ```
 
-The takeover uses the Lease resource version and accepts only an expired Lease
-with no active migration Jobs or Pods. Keep the candidate, target, image
-digests, audit mode, and approved settings unchanged. A different input is a
-different operation. Do not scale an old owner image up or roll an owner image
-back after a migration Job has been submitted.
+The takeover uses compare-and-swap tests on the Lease resource version and
+holder. It accepts only an expired Lease with no active migration Jobs or Pods.
+If the installer crashes, loses ownership, or cannot prove settlement, the
+original timeout remains. Keep the candidate, target, image digests, audit
+mode, and approved settings unchanged. A different input is a different
+operation. Do not scale an old owner image up or roll an owner image back
+after a migration Job has been submitted.
 
 The owner upgrade holds its Lease for the final handoff, not only for database
-maintenance. The command renews and checks the holder with the Lease resource
-version before final mutations and each rollout. It closes the owner operation
-after final readback and smoke checks.
+maintenance. The wrapper renews and checks the holder with the Lease resource
+version before final mutations and each rollout. If final rollout or smoke
+checks fail after cleanup, the wrapper uses the same guarded Lease handoff.
+The check covers resources labeled with the owner operation, the database
+runner's Lease holder and run ID, and the prior holder from a takeover. A
+normal final handoff continues under that Lease. The command closes the owner
+operation after final readback and smoke checks.
 
 ### Resume a settled core owner upgrade from a successor commit
 
 If all three owner migration Jobs completed and a service cannot start, resume
-with a corrected commit on `origin/v1` that descends from the original. Wait
-for the maintenance Lease to expire, then run a dry run:
+with a corrected commit on `origin/v1` that descends from the original. After
+the stopped installer marks the existing Lease ready, or after the original
+timeout expires, run a dry run:
 
 ```powershell
 npm run azure:deploy-from-commit -- `
@@ -530,8 +539,8 @@ clear, use the same approved image digests; migrators skip versions already
 applied.
 
 If a run stops without cleanup, for example because the machine lost power, its
-lock stays. The next run prints the holder's run ID. After you confirm that run
-is not active, release its lock:
+lock keeps the original timeout. The next run prints the holder's run ID.
+After you confirm that run is not active, release its lock:
 
 ```powershell
 npm run db:maintenance -- --release-lock <run-id>

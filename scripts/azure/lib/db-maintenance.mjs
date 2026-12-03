@@ -503,29 +503,106 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
   return { ...binding, operationId: coreOwnerOperationId(binding) };
 }
 
+function readStrictItems(kubectl, args, description) {
+  const result = kubectl(args);
+  if (result.status !== 0) {
+    throw new Error(`Could not inspect ${description}: ${redact((result.stderr || result.stdout || '').trim())}`);
+  }
+  let inventory;
+  try { inventory = JSON.parse(result.stdout || ''); } catch {
+    throw new Error(`Could not parse ${description}.`);
+  }
+  if (!inventory || !Array.isArray(inventory.items)) {
+    throw new Error(`Could not read ${description} items array.`);
+  }
+  return inventory.items;
+}
+
 function verifyNoActiveOwnerWork(kubectl, scopes) {
   for (const scope of new Set(scopes.filter(Boolean))) {
-    const jobsRes = kubectl(['get', 'jobs', '-l', `${RUN_LABEL}=${scope}`, '-o', 'json']);
-    if (jobsRes.status !== 0) {
-      throw new Error(`Could not inspect Jobs for ${scope}: ${redact((jobsRes.stderr || jobsRes.stdout || '').trim())}`);
-    }
-    const jobs = JSON.parse(jobsRes.stdout || '{}').items ?? [];
+    const jobs = readStrictItems(kubectl,
+      ['get', 'jobs', '-l', `${RUN_LABEL}=${scope}`, '-o', 'json'], `Jobs for ${scope}`);
     for (const item of jobs) {
       if (!['Complete', 'Failed'].includes(jobState(item))) {
         throw new Error(`Active or unsettled Job ${item.metadata?.name ?? 'unknown'} exists for ${scope}.`);
       }
     }
-    const podsRes = kubectl(['get', 'pods', '-l', `${RUN_LABEL}=${scope}`, '-o', 'json']);
-    if (podsRes.status !== 0) {
-      throw new Error(`Could not inspect Pods for ${scope}: ${redact((podsRes.stderr || podsRes.stdout || '').trim())}`);
-    }
-    const pods = JSON.parse(podsRes.stdout || '{}').items ?? [];
+    const pods = readStrictItems(kubectl,
+      ['get', 'pods', '-l', `${RUN_LABEL}=${scope}`, '-o', 'json'], `Pods for ${scope}`);
     for (const pod of pods) {
       if (!['Succeeded', 'Failed'].includes(pod.status?.phase)) {
         throw new Error(`Active or unsettled Pod ${pod.metadata?.name ?? 'unknown'} exists for ${scope}.`);
       }
     }
   }
+}
+
+function yieldSettledOwnerLock(kubectl, {
+  leaseHolder,
+  leaseResourceVersion,
+  ownerBinding,
+  runId,
+  previousHolder,
+  now,
+}) {
+  const leaseRes = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+  const stateRes = kubectl(['get', 'configmap', STATE_NAME, '-o', 'json']);
+  if (leaseRes.status !== 0 || stateRes.status !== 0) return false;
+
+  let lease;
+  let state;
+  try {
+    lease = JSON.parse(leaseRes.stdout || '{}');
+    state = JSON.parse(stateRes.stdout || '{}');
+  } catch {
+    return false;
+  }
+  if (!lease || typeof lease !== 'object' || Array.isArray(lease) ||
+      !state || typeof state !== 'object' || Array.isArray(state)) return false;
+  const data = state.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const duration = Number(lease.spec?.leaseDurationSeconds);
+  if (!lease.metadata?.resourceVersion ||
+      lease.metadata.resourceVersion !== leaseResourceVersion ||
+      lease.spec?.holderIdentity !== leaseHolder ||
+      duration !== 3600 ||
+      data['ownerUpgrade.operationId'] !== ownerBinding.operationId ||
+      data['ownerUpgrade.holder'] !== leaseHolder ||
+      !['migrations-settled', 'owners-ready'].includes(data['ownerUpgrade.phase'])) {
+    return false;
+  }
+
+  try {
+    for (const job of P1_JOBS) {
+      const expectedName = `${job.jobName}-${ownerBinding.operationId}`;
+      if (data[`ownerUpgrade.job.${job.key}`] !== expectedName ||
+          data[`ownerUpgrade.completed.${job.key}`] !== 'true') {
+        return false;
+      }
+      const jobRes = kubectl(['get', 'job', expectedName, '-o', 'json']);
+      if (jobRes.status !== 0) return false;
+      let jobDetail;
+      try { jobDetail = JSON.parse(jobRes.stdout || ''); } catch { return false; }
+      if (!jobDetail || typeof jobDetail !== 'object' || Array.isArray(jobDetail) ||
+          jobState(jobDetail) !== 'Complete') {
+        return false;
+      }
+    }
+    verifyNoActiveOwnerWork(kubectl, [
+      ownerBinding.operationId, leaseHolder, runId, previousHolder,
+    ]);
+  } catch {
+    return false;
+  }
+
+  const expiredRenewTime = new Date(now.getTime() - (duration * 1000) - 1000)
+    .toISOString().replace(/\.\d+Z$/, '.000000Z');
+  const yielded = kubectl(['patch', 'lease', LOCK_NAME, '--type=json', '-p', JSON.stringify([
+    { op: 'test', path: '/metadata/resourceVersion', value: lease.metadata.resourceVersion },
+    { op: 'test', path: '/spec/holderIdentity', value: leaseHolder },
+    { op: 'replace', path: '/spec/renewTime', value: expiredRenewTime },
+  ])]);
+  return yielded.status === 0;
 }
 
 function verifySettledOwnerWorkAndProof(kubectl, {
@@ -537,7 +614,11 @@ function verifySettledOwnerWorkAndProof(kubectl, {
   expectedPlanSha256,
   stateData,
 }) {
-  verifyNoActiveOwnerWork(kubectl, [originalOperationId, successorOperationId, observedHolder]);
+  const observedRunId = String(observedHolder ?? '').startsWith(`${originalOperationId}-`)
+    ? String(observedHolder).slice(originalOperationId.length + 1) : undefined;
+  verifyNoActiveOwnerWork(kubectl, [
+    originalOperationId, successorOperationId, observedHolder, observedRunId,
+  ]);
   for (const job of P1_JOBS) {
     const expectedJobName = `${job.jobName}-${originalOperationId}`;
     if (stateData[`ownerUpgrade.job.${job.key}`] !== expectedJobName ||
@@ -1000,6 +1081,7 @@ export async function runDbMaintenance(options, overrides = {}) {
   let ownerMigrationsSettled = false;
   let leaseHolder;
   let leaseResourceVersion;
+  let previousOwnerHolder;
 
   try {
     // ---- Preflight. Everything here is read-only; the first failure stops the run. ----
@@ -1142,6 +1224,10 @@ export async function runDbMaintenance(options, overrides = {}) {
     const stateData = stateRead.status === 0 ? JSON.parse(stateRead.stdout).data ?? {} : {};
     const priorOwnerPhase = stateData['ownerUpgrade.phase'];
     const isSuccessorResume = Boolean(ownerBinding?.resumeOwnerUpgradeFrom);
+    previousOwnerHolder = stateData['ownerUpgrade.holder'];
+    if (ownerBinding && receipt.ownerUpgrade && typeof previousOwnerHolder === 'string') {
+      receipt.ownerUpgrade.previousLeaseHolder = previousOwnerHolder;
+    }
     ownerMigrationsSettled = ownerBinding &&
       stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
       ['migrations-settled', 'owners-ready', 'closed'].includes(priorOwnerPhase);
@@ -1563,24 +1649,25 @@ export async function runDbMaintenance(options, overrides = {}) {
       } else {
         const sameOperation = ownerBinding && stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
           String(holder).startsWith(`${ownerBinding.operationId}-`);
-        const activeJobs = sameOperation ? kubectl(['get', 'jobs', '-l', `${RUN_LABEL}=${ownerBinding.operationId}`, '-o', 'json']) : null;
-        let jobsSettled = false;
-        if (activeJobs?.status === 0) {
-          const jobs = JSON.parse(activeJobs.stdout || '{}').items ?? [];
-          jobsSettled = jobs.every(item => ['Complete', 'Failed'].includes(jobState(item)));
+        let settled = false;
+        if (sameOperation) {
+          try {
+            verifyNoActiveOwnerWork(kubectl, [
+              ownerBinding.operationId, holder, runId, previousOwnerHolder,
+            ]);
+            settled = true;
+          } catch {
+            settled = false;
+          }
         }
-        const activePods = sameOperation ? kubectl(['get', 'pods', '-l',
-          `${RUN_LABEL}=${ownerBinding.operationId}`, '-o', 'json']) : null;
-        const podsSettled = activePods?.status === 0 &&
-          (JSON.parse(activePods.stdout || '{}').items ?? []).every(pod =>
-            ['Succeeded', 'Failed'].includes(pod.status?.phase));
-        if (!sameOperation || !options.ownerUpgrade?.resumeOwnerUpgrade || !expired || !jobsSettled || !podsSettled ||
+        if (!sameOperation || !options.ownerUpgrade?.resumeOwnerUpgrade || !expired || !settled ||
             !existingLease.metadata?.resourceVersion) {
           throw new Error(`Another maintenance run holds ${LOCK_NAME} (${holder ?? 'unknown holder'}). ` +
             'Wait for its lease to expire, then use --resume-core-owner-upgrade after proving the prior run is inactive.');
         }
         const takeover = kubectl(['patch', 'lease', LOCK_NAME, '--type=json', '-p', JSON.stringify([
           { op: 'test', path: '/metadata/resourceVersion', value: existingLease.metadata.resourceVersion },
+          { op: 'test', path: '/spec/holderIdentity', value: holder },
           { op: 'replace', path: '/spec/holderIdentity', value: leaseHolder },
           { op: 'replace', path: '/spec/renewTime', value: lease.spec.renewTime },
           { op: 'replace', path: '/spec/acquireTime', value: lease.spec.acquireTime },
@@ -2431,13 +2518,32 @@ export async function runDbMaintenance(options, overrides = {}) {
       if (removed.status !== 0) cleanupErrors.push(`job ${name}`);
     }
     if (lockHeld) {
-      // Delete the Lease only while it still names this run.
-      const holder = kubectl(['get', 'lease', LOCK_NAME, '-o', 'jsonpath={.spec.holderIdentity}']).stdout?.trim();
-      const released = !ownerBinding && holder === (leaseHolder ?? runId) &&
-        kubectl(['delete', 'lease', LOCK_NAME]).status === 0;
-      receipt.cleanup.lock = released;
-      if (ownerBinding) receipt.cleanup.lock = primaryError ? 'retained-for-resume' : 'retained-for-final-handoff';
-      else if (!released) cleanupErrors.push(`lease ${LOCK_NAME}`);
+      if (ownerBinding) {
+        let yielded = false;
+        if (primaryError) {
+          try {
+            yielded = yieldSettledOwnerLock(kubectl, {
+              leaseHolder,
+              leaseResourceVersion,
+              ownerBinding,
+              runId,
+              previousHolder: previousOwnerHolder,
+              now: deps.now(),
+            });
+          } catch {
+            yielded = false;
+          }
+        }
+        receipt.cleanup.lock = yielded
+          ? 'ready-for-takeover'
+          : primaryError ? 'retained-for-resume' : 'retained-for-final-handoff';
+      } else {
+        const holder = kubectl(['get', 'lease', LOCK_NAME, '-o', 'jsonpath={.spec.holderIdentity}']).stdout?.trim();
+        const released = holder === (leaseHolder ?? runId) &&
+          kubectl(['delete', 'lease', LOCK_NAME]).status === 0;
+        receipt.cleanup.lock = released;
+        if (!released) cleanupErrors.push(`lease ${LOCK_NAME}`);
+      }
     }
     try { rmSync(directory, { recursive: true, force: true }); receipt.cleanup.localFiles = true; }
     catch { cleanupErrors.push('local temporary files'); }

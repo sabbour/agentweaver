@@ -20,6 +20,7 @@ import {
   renderKustomizeSnapshot,
   sourceSupportsConsumeGuard, sourceSupportsPairAVerifier,
   verifyCoreOwnerUpgradeProjectsQuiesce,
+  yieldSettledOwnerLease,
 } from '../deploy-kustomize.mjs';
 import { run } from '../../azure/lib/exec.mjs';
 import {
@@ -342,6 +343,176 @@ test('core owner final handoff renews and fences the exclusive lease before roll
   const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
   renewHeldMaintenanceLease(exec, 'target-context', root, holder);
   assert.equal(calls.some(call => call.name === 'kubectl' && call.args[0] === 'patch'), true);
+});
+
+test('wrapper failure yields its settled owner Lease for an immediate exact retry', () => {
+  const holder = 'upgrade-11111111111111111111-abcdef123456';
+  const operationId = 'upgrade-11111111111111111111';
+  const previousHolder = 'upgrade-11111111111111111111-123456abcdef';
+  const now = 1_762_142_400_000;
+  let resourceVersion = '42';
+  let patch;
+  const jobs = ['environment', 'orchestrator', 'events-and-sessions']
+    .map(key => ({
+      key,
+      name: `${key}-migration-${operationId}`,
+    }));
+  const state = {
+    kind: 'ConfigMap',
+    data: {
+      'ownerUpgrade.operationId': operationId,
+      'ownerUpgrade.holder': holder,
+      'ownerUpgrade.phase': 'owners-ready',
+      ...Object.fromEntries(jobs.flatMap(job => [
+        [`ownerUpgrade.job.${job.key}`, job.name],
+        [`ownerUpgrade.completed.${job.key}`, 'true'],
+      ])),
+    },
+  };
+  const exec = (_name, args) => {
+    if (args[0] === 'get' && args[1] === 'configmap') return {
+      status: 0, stdout: JSON.stringify(state), stderr: '',
+    };
+    if (args[0] === 'get' && args[1] === 'lease') return {
+      status: 0, stdout: JSON.stringify({
+        metadata: { resourceVersion },
+        spec: { holderIdentity: holder, leaseDurationSeconds: 3600 },
+      }), stderr: '',
+    };
+    if (args[0] === 'get' && args[1] === 'jobs' && args.some(arg => arg.includes('db-maintenance-run='))) {
+      return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+    }
+    if (args[0] === 'get' && args[1] === 'pods' && args.some(arg => arg.includes('db-maintenance-run='))) {
+      return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+    }
+    if (args[0] === 'get' && args[1] === 'job') {
+      return { status: 0, stdout: JSON.stringify({
+        metadata: { name: args[2] },
+        status: { conditions: [{ type: 'Complete', status: 'True' }] },
+      }), stderr: '' };
+    }
+    if (args[0] === 'patch' && args[1] === 'lease') {
+      patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+      resourceVersion = '43';
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    return { status: 1, stdout: '', stderr: `unexpected ${args.join(' ')}` };
+  };
+  const yielded = yieldSettledOwnerLease(exec, 'target-context', root,
+    { runId: holder, resourceVersion: '42', ownsLease: false }, {
+      ownerUpgrade: { operationId, previousLeaseHolder: previousHolder },
+    }, () => now);
+  assert.equal(yielded, true);
+  assert.deepEqual(patch.slice(0, 2), [
+    { op: 'test', path: '/metadata/resourceVersion', value: '42' },
+    { op: 'test', path: '/spec/holderIdentity', value: holder },
+  ]);
+  const renewTime = patch.find(operation => operation.path === '/spec/renewTime').value;
+  assert.ok(now >= Date.parse(renewTime) + 3_600_000);
+});
+
+test('wrapper owner handoff fails closed for every old, operation, holder, and run label', () => {
+  const holder = 'upgrade-11111111111111111111-abcdef123456';
+  const operationId = 'upgrade-11111111111111111111';
+  const previousHolder = 'upgrade-11111111111111111111-123456abcdef';
+  const scopes = [operationId, holder, 'abcdef123456', previousHolder];
+  for (const activeScope of scopes) {
+    let patched = false;
+    const exec = (_name, args) => {
+      if (args[0] === 'get' && args[1] === 'configmap') return {
+        status: 0, stdout: JSON.stringify({ data: {
+          'ownerUpgrade.operationId': operationId,
+          'ownerUpgrade.holder': holder,
+          'ownerUpgrade.phase': 'owners-ready',
+          'ownerUpgrade.job.environment': `environment-migration-${operationId}`,
+          'ownerUpgrade.completed.environment': 'true',
+          'ownerUpgrade.job.orchestrator': `orchestrator-migration-${operationId}`,
+          'ownerUpgrade.completed.orchestrator': 'true',
+          'ownerUpgrade.job.events-and-sessions': `events-and-sessions-migration-${operationId}`,
+          'ownerUpgrade.completed.events-and-sessions': 'true',
+        } }), stderr: '',
+      };
+      if (args[0] === 'get' && args[1] === 'lease') return {
+        status: 0, stdout: JSON.stringify({
+          metadata: { resourceVersion: '42' },
+          spec: { holderIdentity: holder, leaseDurationSeconds: 3600 },
+        }), stderr: '',
+      };
+      if (args[0] === 'get' && ['jobs', 'pods'].includes(args[1])) {
+        const selected = args.find(arg => arg.startsWith('--selector'))?.split('=')[1];
+        const selectorValue = selected ?? args.find(arg =>
+          arg.includes('agentweaver.io/db-maintenance-run='))?.split('=')[1];
+        return { status: 0, stdout: JSON.stringify({
+          items: args[1] === 'pods' && selectorValue === activeScope
+            ? [{ metadata: { name: 'active' }, status: { phase: 'Running' } }]
+            : [],
+        }), stderr: '' };
+      }
+      if (args[0] === 'get' && args[1] === 'job') return {
+        status: 0, stdout: JSON.stringify({
+          status: { conditions: [{ type: 'Complete', status: 'True' }] },
+        }), stderr: '',
+      };
+      if (args[0] === 'patch' && args[1] === 'lease') patched = true;
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    assert.equal(yieldSettledOwnerLease(exec, 'target-context', root,
+      { runId: holder, resourceVersion: '42' }, {
+        ownerUpgrade: { operationId, previousLeaseHolder: previousHolder },
+      }, () => 1_762_142_400_000), false, activeScope);
+    assert.equal(patched, false, activeScope);
+  }
+});
+
+test('wrapper owner handoff retains timeout on malformed, missing, or failed evidence and patch', () => {
+  for (const scenario of ['malformed-lease', 'null-state', 'items-null', 'job-invalid', 'patch-failed']) {
+    let patched = false;
+    const holder = 'upgrade-11111111111111111111-abcdef123456';
+    const operationId = 'upgrade-11111111111111111111';
+    const validState = { data: {
+      'ownerUpgrade.operationId': operationId,
+      'ownerUpgrade.holder': holder,
+      'ownerUpgrade.phase': 'owners-ready',
+      'ownerUpgrade.job.environment': `environment-migration-${operationId}`,
+      'ownerUpgrade.completed.environment': 'true',
+      'ownerUpgrade.job.orchestrator': `orchestrator-migration-${operationId}`,
+      'ownerUpgrade.completed.orchestrator': 'true',
+      'ownerUpgrade.job.events-and-sessions': `events-and-sessions-migration-${operationId}`,
+      'ownerUpgrade.completed.events-and-sessions': 'true',
+    } };
+    const exec = (_name, args) => {
+      if (args[0] === 'get' && args[1] === 'lease') return scenario === 'malformed-lease'
+        ? { status: 0, stdout: '{', stderr: '' }
+        : { status: 0, stdout: JSON.stringify({
+          metadata: { resourceVersion: '42' },
+          spec: { holderIdentity: holder, leaseDurationSeconds: 3600 },
+        }), stderr: '' };
+      if (args[0] === 'get' && args[1] === 'configmap') return {
+        status: 0,
+        stdout: scenario === 'null-state' ? 'null' : JSON.stringify(validState),
+        stderr: '',
+      };
+      if (args[0] === 'get' && ['jobs', 'pods'].includes(args[1])) return {
+        status: 0,
+        stdout: JSON.stringify({ items: scenario === 'items-null' ? null : [] }),
+        stderr: '',
+      };
+      if (args[0] === 'get' && args[1] === 'job') return scenario === 'job-invalid'
+        ? { status: 0, stdout: '{"status":null}', stderr: '' }
+        : { status: 0, stdout: JSON.stringify({
+          status: { conditions: [{ type: 'Complete', status: 'True' }] },
+        }), stderr: '' };
+      if (args[0] === 'patch' && args[1] === 'lease') {
+        patched = true;
+        return { status: scenario === 'patch-failed' ? 1 : 0, stdout: '', stderr: 'patch failed' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    };
+    assert.equal(yieldSettledOwnerLease(exec, 'target-context', root,
+      { runId: holder, resourceVersion: '42' }, { ownerUpgrade: { operationId } },
+      () => 1_762_142_400_000), false, scenario);
+    assert.equal(patched, scenario === 'patch-failed', scenario);
+  }
 });
 
 test('core owner final handoff preserves stock migrations but skips the three settled owner Jobs', () => {
