@@ -36,68 +36,71 @@ public static class RuntimeAgentHostEndpoints
     /// audience; health routes return only liveness or readiness.
     /// </summary>
     public static IEndpointRouteBuilder MapRuntimeAgentHost(
-        this IEndpointRouteBuilder endpoints, RuntimeAgentHost host, TimeProvider timeProvider)
+        this IEndpointRouteBuilder endpoints,
+        RuntimeAgentHost host,
+        TimeProvider timeProvider,
+        Func<HttpContext, bool>? requireServiceCaller = null)
     {
         var configure = host.ConfigureEndpoint;
         endpoints.MapPost(configure.AbsolutePath,
             (HttpContext context, RuntimeBootstrapDeliveryRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ReceiveAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapPost(configure.AbsolutePath + "/activate",
             (HttpContext context, RuntimeHostConfigureRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ConfigureAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapPost(configure.AbsolutePath + "/resume-state",
             (HttpContext context, RuntimeResumeBootstrapRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ReadResumeBootstrapStateAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapGet("/runtime/v1/projects/{projectId}/hosted-model-reasoning-catalog",
             (string projectId, HttpContext context, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ReadHostedModelReasoningCatalogAsync(projectId, actor, token))).RequireAuthorization();
         endpoints.MapPost("/runtime/v1/refresh",
             (HttpContext context, RuntimeHostRefreshRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.RefreshAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapPost("/runtime/v1/turns/fixed-credit-denials/read",
             (HttpContext context, RuntimeHostFixedCreditGuardReadRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ReadFixedCreditGuardAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapPost("/runtime/v1/turns/fixed-credit-denials/select-current",
             (HttpContext context, RuntimeHostFixedCreditGuardSelectionRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.SelectCurrentFixedCreditGuardAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapPost("/runtime/v1/turns/denials/read",
             (HttpContext context, RuntimeHostNativeCreditDenialReadRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ReadNativeCreditDenialAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapPost("/runtime/v1/turns/numeric-limit-denials/read",
             (HttpContext context, RuntimeHostNumericLimitDenialReadRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ReadNumericLimitDenialAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapGet("/runtime/v1/readiness",
             (HttpContext context, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ReadinessAsync(actor, token))).RequireAuthorization();
         endpoints.MapGet("/runtime/v1/readiness/evidence",
             (HttpContext context, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ReadReadinessEvidenceAsync(actor, token))).RequireAuthorization();
         endpoints.MapGet("/runtime/v1/readiness/p1-evidence",
             (HttpContext context, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.ReadP1EvidenceAsync(actor, token))).RequireAuthorization();
         endpoints.MapPost("/runtime/v1/a2a/message:send",
             (HttpContext context, RuntimeA2ASendRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.SendAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapPost("/runtime/v1/suspend",
             (HttpContext context, RuntimeHostSuspendRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.SuspendAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapPost("/runtime/v1/workspace/resume",
             (HttpContext context, RuntimeWorkspaceResumeRequest request, CancellationToken token) =>
-                ExecuteAsync(context, configure, timeProvider,
+                ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
                     actor => host.VerifyWorkspaceResumeAsync(request, actor, token))).RequireAuthorization();
         endpoints.MapGet("/health/live", (HttpContext context) =>
         {
@@ -123,9 +126,12 @@ public static class RuntimeAgentHostEndpoints
 
     /// <summary>Authenticates one request, invokes its host operation, and maps failures to safe status codes.</summary>
     private static async Task<IResult> ExecuteAsync<T>(
-        HttpContext context, Uri audience, TimeProvider time, Func<RuntimeActorAuthorization, Task<T>> action)
+        HttpContext context, Uri audience, TimeProvider time,
+        Func<HttpContext, bool>? requireServiceCaller, Func<RuntimeActorAuthorization, Task<T>> action)
     {
         context.Response.Headers.CacheControl = "no-store";
+        if (requireServiceCaller is not null && !requireServiceCaller(context))
+            return Results.Unauthorized();
         var authentication = await context.AuthenticateAsync().ConfigureAwait(false);
         if (!authentication.Succeeded || authentication.Properties?.ExpiresUtc is not { } expiry ||
             expiry <= time.GetUtcNow() ||

@@ -54,9 +54,11 @@ readiness contract; unsupported modes must not claim compliance.
 
 ## Authentication and immutable bindings
 
-AgentHost requires an explicit HTTPS issuer, audience, owner addresses, image identity, and registered model bindings.
+AgentHost requires an explicit HTTPS issuer, audience, pinned service client certificate hashes, owner addresses, image identity, and registered model bindings.
 OpenIddict validates the bearer before a runtime route reads owner state.
-The request host and scheme must match the exact configure audience.
+Every `/runtime/v1/*` route also requires an incoming mTLS client certificate from Environment or Orchestrator that chains to the mounted service backend CA, carries `clientAuth` usage, and matches `AgentHost:Authentication:ClientCertificateSha256Pins`.
+The request host and scheme must match `AgentHost:ConfigureEndpoint`.
+Public CLI and Portal tokens carry only the platform API audience; without a pinned service client certificate, direct calls to AgentHost fail with HTTP 401.
 The host never treats a caller-supplied actor, model, credential, or placement as authority.
 
 Orchestrator supplies the current registration and immutable accepted-selection reference.

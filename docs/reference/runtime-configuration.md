@@ -1185,9 +1185,10 @@ Deployment.
 
 | Setting | Contract |
 | --- | --- |
-| `AgentHost:ConfigureEndpoint` | HTTPS configure endpoint used by Environment. The certificate must cover its hostname, and the audience must equal the full endpoint URL. |
-| `AgentHost:Authentication:Authority` | HTTPS authority that issues the configure bearer. |
-| `AgentHost:Authentication:Audience` | Exact audience for `ConfigureEndpoint`. |
+| `AgentHost:ConfigureEndpoint` | HTTPS configure endpoint used by Environment. The server certificate must cover its hostname, and runtime requests must match its scheme and authority. |
+| `AgentHost:Authentication:Authority` | HTTPS authority that issues the caller bearer. |
+| `AgentHost:Authentication:Audience` | Verified platform API audience expected on the forwarded caller bearer. |
+| `AgentHost:Authentication:ClientCertificateSha256Pins` | One to four lowercase 64-character SHA-256 fingerprints of `clientAuth` certificates chaining to `service-backend-ca` (for Environment and Orchestrator). |
 | `AgentHost:Image:Digest` | SHA-256 digest of the `linux/amd64` platform manifest. The deploy helper sets it to the same validated digest as `Environment:Sandbox:AgentSandbox:ContainerImage`. |
 | `AgentHost:Image:Platform` | Must be `linux/amd64` and match the Environment Sandbox options. |
 | `AgentHost:Image:CompressedPullBytes` | Positive compressed byte count matching the Environment Sandbox options. For a selected image, the deploy helper measures it from GHCR; for an omitted image, it retains the live validated tuple. |

@@ -433,7 +433,7 @@ test('P0 service addresses and source-backed provider defaults are exact', () =>
   });
   assert.equal(agentHost.ConfigureEndpoint,
     'https://agenthost-runtime.agentweaver.svc.cluster.local:8443/runtime/v1/configure');
-  assert.equal(agentHost.Authentication.Audience, agentHost.ConfigureEndpoint);
+  assert.equal(agentHost.Authentication.Audience, broker);
   assert.equal(agentHost.MaximumPendingTurns, 4);
   assert.equal(agentHost.BrokerAddress, serviceAddress('identity-broker', 443));
   assert.equal(agentHost.OrchestratorAddress, serviceAddress('orchestrator'));
@@ -879,6 +879,7 @@ test('runtime owner policies allow only configured issuer, database, and Kuberne
       'events-and-sessions.agentweaver.svc.cluster.local',
       'environment.agentweaver.svc.cluster.local',
       'identity-broker.agentweaver.svc.cluster.local',
+      'agenthost-runtime.agentweaver.svc.cluster.local',
     ]);
   assert.deepEqual(issuer.spec.egress[1].toFQDNs, [{ matchName: brokerHost }]);
   assert.deepEqual(ports(issuer.spec.egress[1]), [{ port: '443', protocol: 'TCP' }]);

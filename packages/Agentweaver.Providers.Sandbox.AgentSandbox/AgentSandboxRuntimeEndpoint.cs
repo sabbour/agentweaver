@@ -154,7 +154,10 @@ public sealed partial class AgentSandboxProvider
                 !string.IsNullOrEmpty(configureEndpoint.Query) ||
                 configureEndpoint.AbsolutePath != "/runtime/v1/configure" ||
                 !Uri.TryCreate(audience, UriKind.Absolute, out var audienceEndpoint) ||
-                audienceEndpoint != configureEndpoint)
+                audienceEndpoint.Scheme != Uri.UriSchemeHttps ||
+                !string.IsNullOrEmpty(audienceEndpoint.UserInfo) ||
+                !string.IsNullOrEmpty(audienceEndpoint.Fragment) ||
+                !string.IsNullOrEmpty(audienceEndpoint.Query))
                 throw RuntimeEndpointUnavailable();
             return configureEndpoint;
         }

@@ -49,8 +49,33 @@ if (args.SequenceEqual(["--verify-native-runtime"]))
 }
 
 var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.ConfigureKestrel(server => server.Limits.MaxRequestBodySize = 128 * 1024);
 var section = builder.Configuration.GetSection("AgentHost");
+var clientCertificatePins = section.GetSection("Authentication:ClientCertificateSha256Pins").Get<string[]>() ?? [];
+if (clientCertificatePins.Length is < 1 or > 4 ||
+    clientCertificatePins.Any(pin => !RuntimeServiceTlsOptions.IsPin(pin)) ||
+    clientCertificatePins.Distinct(StringComparer.OrdinalIgnoreCase).Count() != clientCertificatePins.Length)
+    throw new InvalidOperationException(
+        "AgentHost:Authentication:ClientCertificateSha256Pins requires 1 to 4 distinct SHA-256 certificate pins.");
+if (!File.Exists(RuntimeOwnerHttpTransport.ServiceBackendCaFile))
+    throw new InvalidOperationException("The service backend CA ConfigMap is required.");
+builder.WebHost.ConfigureKestrel(server =>
+{
+    server.Limits.MaxRequestBodySize = 128 * 1024;
+    server.ConfigureHttpsDefaults(https =>
+    {
+        https.SslProtocols = RuntimeServiceTlsIdentity.AllowedProtocols;
+        https.ClientCertificateMode = Microsoft.AspNetCore.Server.Kestrel.Https.ClientCertificateMode.AllowCertificate;
+        https.ClientCertificateValidation = (certificate, chain, errors) =>
+            RuntimeServiceTlsIdentity.ValidatePinnedClientCertificate(
+                certificate,
+                chain,
+                errors,
+                clientCertificatePins,
+                RuntimeOwnerHttpTransport.ServiceBackendCaFile,
+                TimeProvider.System.GetUtcNow(),
+                System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck);
+    });
+});
 var options = section.Get<RuntimeAgentHostOptions>()
     ?? throw new InvalidOperationException("Explicit AgentHost owner, placement, image, and queue configuration is required.");
 options.Validate();
@@ -147,7 +172,19 @@ builder.Services.ConfigureHttpJsonOptions(json =>
 var app = builder.Build();
 app.UseAuthentication();
 app.UseAuthorization();
-app.MapRuntimeAgentHost(app.Services.GetRequiredService<RuntimeAgentHost>(), TimeProvider.System);
+app.MapRuntimeAgentHost(
+    app.Services.GetRequiredService<RuntimeAgentHost>(),
+    TimeProvider.System,
+    requireServiceCaller: context =>
+        context.Connection.ClientCertificate is { } certificate &&
+        RuntimeServiceTlsIdentity.ValidatePinnedClientCertificate(
+            certificate,
+            null,
+            System.Net.Security.SslPolicyErrors.None,
+            clientCertificatePins,
+            RuntimeOwnerHttpTransport.ServiceBackendCaFile,
+            TimeProvider.System.GetUtcNow(),
+            System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck));
 await app.RunAsync();
 
 static string Required(string? value, string name) =>

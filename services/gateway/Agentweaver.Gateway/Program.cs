@@ -38,9 +38,29 @@ builder.Services.AddHttpClient(nameof(GatewayOwner.IdentityBroker), client =>
 builder.Services.AddHttpClient(nameof(GatewayOwner.Environment), client =>
     client.Timeout = Timeout.InfiniteTimeSpan)
     .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
+var gatewayAgentHostClientTlsSection = builder.Configuration.GetSection("Gateway:Owners:AgentHostClientTls");
+var gatewayAgentHostClientCert = gatewayAgentHostClientTlsSection.Exists()
+    ? (gatewayAgentHostClientTlsSection.Get<RuntimeServiceTlsClientOptions>()
+        ?? throw new InvalidOperationException("Invalid Gateway AgentHost client TLS configuration."))
+        .LoadCertificate(TimeProvider.System)
+    : null;
+if (options.AgentHostOwnerBaseAddress is not null && gatewayAgentHostClientCert is null)
+    throw new InvalidOperationException(
+        "Gateway:Owners:AgentHost requires Gateway:Owners:AgentHostClientTls.");
+if (gatewayAgentHostClientCert is not null)
+    builder.Services.AddKeyedSingleton("gateway-agenthost-client-tls", gatewayAgentHostClientCert);
 builder.Services.AddHttpClient(nameof(GatewayOwner.AgentHost), client =>
     client.Timeout = Timeout.InfiniteTimeSpan)
-    .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
+    .ConfigurePrimaryHttpMessageHandler(() =>
+    {
+        var handler = RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler();
+        if (gatewayAgentHostClientCert is not null)
+        {
+            handler.ClientCertificateOptions = ClientCertificateOption.Manual;
+            handler.ClientCertificates.Add(gatewayAgentHostClientCert);
+        }
+        return handler;
+    });
 builder.Services.AddSingleton<GatewayOwnerClient>();
 builder.Services.AddSingleton<IAuthorizationMiddlewareResultHandler, GatewayAuthorizationResultHandler>();
 builder.Services.AddAuthentication(OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme);

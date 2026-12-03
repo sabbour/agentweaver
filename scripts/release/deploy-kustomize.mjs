@@ -49,6 +49,11 @@ import {
   requireFirstEnablementRemovalImages,
   requireLiveProviderRemovalPreserved,
 } from './provider-removal-overlay.mjs';
+import {
+  applyAgentHostMtlsOverlay,
+  parseAgentHostMtlsOverlay,
+  requireLiveAgentHostMtlsPreserved,
+} from './agenthost-mtls-overlay.mjs';
 
 const NAMESPACE = 'agentweaver';
 const BROKER_RUNTIME_CONFIG = 'identity-broker-runtime-config-v4';
@@ -300,6 +305,7 @@ Model options:
   --provider-host-request <file.json>  Enable the private provider host-request channel with these pins.
   --provider-rate-card <file.json>     Enable the private Projects-to-Events rate-card channel.
   --provider-removal <file.json>       Enable provider removal acceptance and the private legacy-claim check channel.
+  --agenthost-mtls <file.json>         Enable pinned AgentHost inbound mTLS client certificates and pins.
   --egress-mode <mode>                 legacy (default) or canonical (plan-only without --execute; guarded fresh install with --execute and --canonical-preflight).
   --canonical-preflight <file.json>    Approved canonical input file. Required for canonical --execute; also runs read-only preflight in plan-only mode.
 
@@ -324,6 +330,7 @@ export const DEPLOY_KUSTOMIZE_MODEL_BINDINGS_OPTION = true;
 export const DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION = true;
 export const DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION = true;
 export const DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION = true;
+export const DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION = true;
 export const DEPLOY_KUSTOMIZE_TARGET_OPTION = true;
 export const DEPLOY_KUSTOMIZE_CONTEXT_OPTION = true;
 export const DEPLOY_KUSTOMIZE_AUDIT_OPTION = true;
@@ -347,6 +354,7 @@ export function parseDeployKustomizeArgs(argv) {
   let providerHostRequest;
   let providerRateCard;
   let providerRemoval;
+  let agentHostMtls;
   let resourceGroup;
   let agentHostEgressAudit = 'allowed';
   let hasAgentHostEgressAudit = false;
@@ -410,6 +418,12 @@ export function parseDeployKustomizeArgs(argv) {
       if (!providerRemoval || providerRemoval.startsWith('--')) {
         fail('--provider-removal requires a file path.');
       }
+    } else if (arg === '--agenthost-mtls') {
+      if (agentHostMtls !== undefined) fail('--agenthost-mtls may be specified only once.');
+      agentHostMtls = argv[++index];
+      if (!agentHostMtls || agentHostMtls.startsWith('--')) {
+        fail('--agenthost-mtls requires a file path.');
+      }
     } else if (arg === '--remove-model-binding') {
       const reference = argv[++index];
       if (!reference || reference.startsWith('--')) fail('--remove-model-binding requires a model reference.');
@@ -465,6 +479,7 @@ export function parseDeployKustomizeArgs(argv) {
     ...(providerHostRequest === undefined ? {} : { providerHostRequest }),
     ...(providerRateCard === undefined ? {} : { providerRateCard }),
     ...(providerRemoval === undefined ? {} : { providerRemoval }),
+    ...(agentHostMtls === undefined ? {} : { agentHostMtls }),
     ...(removeModelBindings.length ? { removeModelBindings } : {}),
     ...(resourceGroup === undefined || resourceGroup === 'agentweaver' ? {} : { resourceGroup }),
     ...(hasAgentHostEgressAudit ? { agentHostEgressAudit } : {}),
@@ -2090,7 +2105,7 @@ export function requireLiveByokBindingsPreserved(live, desired, removals = []) {
   }
 }
 
-function stampAgentHostRuntime(resources, tuple) {
+function stampAgentHostRuntime(resources, tuple, { usePlatformAudience = true } = {}) {
   const environment = resources.find(resource =>
     resource.kind === 'Deployment' && resource.metadata?.name === 'environment');
   const container = environment?.spec?.template?.spec?.containers?.find(value => value.name === 'environment');
@@ -2109,8 +2124,18 @@ function stampAgentHostRuntime(resources, tuple) {
   if (!settings.AgentHost || !settings.AgentHost.Authentication) {
     fail(`ConfigMap/${AGENTHOST_RUNTIME_CONFIG} must contain AgentHost settings.`);
   }
+  let targetAudience = AGENTHOST_CONFIGURATION_ENDPOINT;
+  if (usePlatformAudience) {
+    const environmentConfig = resources.find(resource =>
+      resource.kind === 'ConfigMap' && resource.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
+    const platformAudience = environmentConfig?.data?.Environment__Authentication__Audience;
+    if (!platformAudience || !platformAudience.startsWith('https://')) {
+      fail(`ConfigMap/${ENVIRONMENT_RUNTIME_CONFIG} must define an HTTPS Environment__Authentication__Audience.`);
+    }
+    targetAudience = platformAudience;
+  }
   settings.AgentHost.ConfigureEndpoint = AGENTHOST_CONFIGURATION_ENDPOINT;
-  settings.AgentHost.Authentication.Audience = AGENTHOST_CONFIGURATION_ENDPOINT;
+  settings.AgentHost.Authentication.Audience = targetAudience;
   settings.AgentHost.MaximumPendingTurns = 4;
   settings.AgentHost.Image = {
     Digest: tuple.digest,
@@ -3719,6 +3744,56 @@ export async function verifyImageCapability({
     }
     return;
   }
+  if (capability === 'agenthost-mtls') {
+    const program = exec('git', [
+      'show', `${sourceSha}:services/agenthost/Agentweaver.AgentHost/Program.cs`,
+    ], { check: false, cwd: root });
+    if (program.status !== 0 || !program.stdout.includes('ClientCertificateSha256Pins')) {
+      fail(`AgentHost image ${image} (${sourceSha}) does not support pinned service mTLS; ` +
+        'co-deploy a capable agentweaver.agenthost image or omit --agenthost-mtls.');
+    }
+    return;
+  }
+  if (capability === 'agenthost-legacy-audience-compatible') {
+    const program = exec('git', [
+      'show', `${sourceSha}:services/agenthost/Agentweaver.AgentHost/Program.cs`,
+    ], { check: false, cwd: root });
+    if (program.status === 0 && program.stdout.includes('ClientCertificateSha256Pins')) {
+      fail(`AgentHost image ${image} (${sourceSha}) requires --agenthost-mtls <file> with ` +
+        'environmentCertificateSha256 and orchestratorCertificateSha256.');
+    }
+    return;
+  }
+  if (capability === 'environment-agenthost-mtls') {
+    const program = exec('git', [
+      'show', `${sourceSha}:services/environment/Agentweaver.Environment/Program.cs`,
+    ], { check: false, cwd: root });
+    if (program.status !== 0 || !program.stdout.includes('AgentHostClientTls')) {
+      fail(`Environment image ${image} (${sourceSha}) does not support AgentHost client mTLS; ` +
+        'co-deploy a capable agentweaver.environment image.');
+    }
+    return;
+  }
+  if (capability === 'orchestrator-agenthost-mtls') {
+    const program = exec('git', [
+      'show', `${sourceSha}:services/orchestrator/Agentweaver.Orchestrator/Program.cs`,
+    ], { check: false, cwd: root });
+    if (program.status !== 0 || !program.stdout.includes('AgentHostClientTls')) {
+      fail(`Orchestrator image ${image} (${sourceSha}) does not support AgentHost client mTLS; ` +
+        'co-deploy a capable agentweaver.orchestrator image.');
+    }
+    return;
+  }
+  if (capability === 'gateway-agenthost-mtls') {
+    const program = exec('git', [
+      'show', `${sourceSha}:services/gateway/Agentweaver.Gateway/Program.cs`,
+    ], { check: false, cwd: root });
+    if (program.status !== 0 || !program.stdout.includes('AgentHostClientTls')) {
+      fail(`Gateway image ${image} (${sourceSha}) does not support AgentHost client mTLS; ` +
+        'co-deploy a capable agentweaver.gateway image.');
+    }
+    return;
+  }
   if (capability === 'identity-broker-provider-removal') {
     const hasEndpoint = exec('git', [
       'cat-file', '-e', `${sourceSha}:services/identity/Agentweaver.Identity.Broker/ProviderRemovalLegacyCheckComposition.cs`,
@@ -4490,6 +4565,8 @@ export async function deployKustomize(options, overrides = {}) {
     : parseProviderRateCardOverlay(readFileSync(path.resolve(root, options.providerRateCard), 'utf8'));
   const providerRemoval = options.providerRemoval === undefined ? undefined
     : parseProviderRemovalOverlay(readFileSync(path.resolve(root, options.providerRemoval), 'utf8'));
+  const agentHostMtls = options.agentHostMtls === undefined ? undefined
+    : parseAgentHostMtlsOverlay(readFileSync(path.resolve(root, options.agentHostMtls), 'utf8'));
   const requestedImages = options.imageManifest === undefined
     ? new Map(IMAGE_REPOSITORIES.map(repository => [repository, options.imageTag]))
     : parseImageManifest(readFileSync(path.resolve(root, options.imageManifest), 'utf8'));
@@ -4514,6 +4591,10 @@ export async function deployKustomize(options, overrides = {}) {
     if (providerRemoval) {
       applyProviderRemovalOverlay(resources, providerRemoval);
       log('Enabled provider removal acceptance and private legacy-claim check channel.');
+    }
+    if (agentHostMtls) {
+      applyAgentHostMtlsOverlay(resources, agentHostMtls);
+      log('Enabled pinned AgentHost service mTLS client certificates.');
     }
     stampEventsRuntimeConfigDigest(resources);
     const canonical = applyCanonicalEgressPlan(resources, approvedPreflight);
@@ -4640,7 +4721,11 @@ export async function deployKustomize(options, overrides = {}) {
     if (liveAgentHostSettings) {
       preserveLiveAgentHostSettings(resources, liveAgentHostSettings, agentHostTuple);
     }
-    stampAgentHostRuntime(resources, agentHostTuple);
+    stampAgentHostRuntime(resources, agentHostTuple, { usePlatformAudience: agentHostMtls !== undefined });
+    if (agentHostMtls) {
+      applyAgentHostMtlsOverlay(resources, agentHostMtls);
+      log('Enabled pinned AgentHost service mTLS client certificates.');
+    }
     const probeUrls = egressMode === 'canonical' ? [] : byokEndpointProbeUrls(resources);
     const prerequisites = verifyClusterPrerequisites(exec, context, root, resources, auditMode, log);
     let modelHosts;
@@ -4735,6 +4820,47 @@ export async function deployKustomize(options, overrides = {}) {
       liveEventsConfig,
       requestedImages);
     const liveBrokerDeployment = readExistingDeployment(exec, context, root, 'identity-broker');
+    const verifyCapability = overrides.verifyImageCapability ?? verifyImageCapability;
+    requireLiveAgentHostMtlsPreserved(
+      [
+        existingRuntimeMaps.get(AGENTHOST_RUNTIME_CONFIG),
+        liveEnvironmentConfig,
+        readExistingNamedRuntimeConfigMap(exec, context, root, 'orchestrator-runtime-config'),
+        readExistingNamedRuntimeConfigMap(exec, context, root, 'gateway-runtime-config'),
+      ],
+      agentHostMtls);
+    if (agentHostMtls !== undefined) {
+      await verifyCapability({
+        image: agentHostTuple.image,
+        capability: 'agenthost-mtls',
+        root,
+        exec,
+      });
+      for (const [depName, capability] of [
+        ['environment', 'environment-agenthost-mtls'],
+        ['orchestrator', 'orchestrator-agenthost-mtls'],
+        ...(agentHostMtls.gatewayCertificateSha256 ? [['gateway', 'gateway-agenthost-mtls']] : []),
+      ]) {
+        const dep = resources.find(r => r.kind === 'Deployment' && r.metadata?.name === depName);
+        const image = dep?.spec?.template?.spec?.containers?.[0]?.image;
+        if (typeof image !== 'string' || !image.length) {
+          fail(`Deployment/${depName} is missing a resolved container image.`);
+        }
+        await verifyCapability({ image, capability, root, exec });
+      }
+    } else {
+      const gatewayMap = resources.find(
+        r => r.kind === 'ConfigMap' && r.metadata?.name === 'gateway-runtime-config');
+      if (gatewayMap?.data?.Gateway__Owners__AgentHost) {
+        fail('ConfigMap/gateway-runtime-config enables Gateway__Owners__AgentHost, which requires --agenthost-mtls with gatewayCertificateSha256.');
+      }
+      await verifyCapability({
+        image: agentHostTuple.image,
+        capability: 'agenthost-legacy-audience-compatible',
+        root,
+        exec,
+      });
+    }
     requireLiveProviderRemovalPreserved(
       liveProjectsConfig,
       liveBrokerDeployment,
@@ -4820,7 +4946,6 @@ export async function deployKustomize(options, overrides = {}) {
       items: resources.filter(resource => resource.kind !== 'Namespace' &&
         resource !== brokerRuntimeConfig && resource !== brokerDeployment),
     };
-    const verifyCapability = overrides.verifyImageCapability ?? verifyImageCapability;
     if (options.coreOwnerUpgrade) {
       if (options.resumeCoreOwnerUpgradeFrom &&
           priorState?.['ownerUpgrade.successorOperationId'] &&
@@ -5013,7 +5138,8 @@ export async function deployKustomize(options, overrides = {}) {
           if (liveAgentHostSettings) {
             preserveLiveAgentHostSettings(origResources, liveAgentHostSettings, originalAgentHostTuple);
           }
-          stampAgentHostRuntime(origResources, originalAgentHostTuple);
+          stampAgentHostRuntime(origResources, originalAgentHostTuple, { usePlatformAudience: agentHostMtls !== undefined });
+          if (agentHostMtls) applyAgentHostMtlsOverlay(origResources, agentHostMtls);
           stampAgentHostModelEgress(origResources);
           const origBrokerRuntimeConfig = findBrokerRuntimeConfig(origResources);
           const origBrokerDeployment = origResources.find(resource =>

@@ -33,7 +33,17 @@ public static class RuntimeRegistrationEndpoints
         services.AddHttpClient("runtime-suspend-environment", client => client.Timeout = TimeSpan.FromSeconds(15))
             .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
         services.AddHttpClient("runtime-suspend-host", client => client.Timeout = TimeSpan.FromSeconds(30))
-            .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
+            .ConfigurePrimaryHttpMessageHandler(serviceProvider =>
+            {
+                var handler = RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler();
+                var cert = serviceProvider.GetKeyedService<System.Security.Cryptography.X509Certificates.X509Certificate2>("agenthost-client-tls");
+                if (cert is not null)
+                {
+                    handler.ClientCertificateOptions = ClientCertificateOption.Manual;
+                    handler.ClientCertificates.Add(cert);
+                }
+                return handler;
+            });
         services.AddScoped(serviceProvider => new RuntimeWorkspaceSuspendHttpClient(
             serviceProvider.GetRequiredService<IHttpClientFactory>().CreateClient("runtime-suspend-environment"),
             serviceProvider.GetRequiredService<RuntimeRegistrationOwnerOptions>().EnvironmentOwnerAddress,
