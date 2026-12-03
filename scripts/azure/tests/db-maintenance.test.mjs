@@ -5,12 +5,12 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STATE_NAME,
+  CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, MAINTENANCE_STATE_READ_OPTIONS, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STATE_NAME,
   connectivityProbeJob, coreOwnerOperationId, imageReference, parseDbMaintenanceArgs, planServiceOrder, prepareJob, readImageSchemaRange, runDbMaintenance,
   requireGuardAwareOwnerPods, schemaRangeFromSource, verifyGrantsMarker,
 } from '../lib/db-maintenance.mjs';
 import { p1PostgresPlanHash } from '../lib/p1-postgres-plan.mjs';
-import { redact } from '../lib/exec.mjs';
+import { redact, run } from '../lib/exec.mjs';
 import { parseKustomizeResources } from '../../release/kustomize-runtime.mjs';
 import { IMAGE_REPOSITORIES } from '../../release/image-repositories.mjs';
 
@@ -185,6 +185,10 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
           } else if ((operation.op === 'add' || operation.op === 'replace') && operation.path.startsWith('/data/')) {
             const dataKey = operation.path.slice('/data/'.length).replaceAll('~1', '/').replaceAll('~0', '~');
             data[dataKey] = operation.value;
+          } else if (operation.op === 'remove' && operation.path.startsWith('/data/')) {
+            const dataKey = operation.path.slice('/data/'.length).replaceAll('~1', '/').replaceAll('~0', '~');
+            if (!Object.hasOwn(data, dataKey)) return fail(`NotFound: ${dataKey}`);
+            delete data[dataKey];
           }
         }
         const nextVersion = String(Number(object.metadata?.resourceVersion ?? 1) + 1);
@@ -195,7 +199,8 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
         if (value === null) delete data[name];
         else data[name] = value;
       }
-      cluster.set(key, { ...object, data });
+      const nextVersion = String(Number(object.metadata?.resourceVersion ?? 1) + 1);
+      cluster.set(key, { ...object, metadata: { ...object.metadata, resourceVersion: nextVersion }, data });
       return ok(`${key} patched`);
     }
     if (action === 'create' || action === 'apply' || action === 'replace') {
@@ -2723,5 +2728,401 @@ test('Environment Policy ledger cutover rejects mixed image source revisions or 
         }) }),
       /revision .* does not match reviewed checkout/);
   } finally { fakeWrongSha.done(); }
+});
+
+test('MAINTENANCE_STATE_READ_OPTIONS preserves the six owner Deployment fields through real exec redaction while protecting secrets and rejecting invalid values', async () => {
+  const validConfigMap = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: {
+      name: STATE_NAME,
+      resourceVersion: '98765',
+      annotations: { secret: 'AccountKey=metadata-secret-value==' },
+    },
+    binaryData: { raw: 'c2VjcmV0' },
+    data: {
+      'ownerUpgrade.phase': 'migrations-settled',
+      'ownerUpgrade.deployment.environment.uid': '11111111-2222-4333-8444-555555555555',
+      'ownerUpgrade.deployment.environment.replicas': '2',
+      'ownerUpgrade.deployment.orchestrator.uid': '22222222-2222-4333-8444-555555555555',
+      'ownerUpgrade.deployment.orchestrator.replicas': '0',
+      'ownerUpgrade.deployment.events-and-sessions.uid': '33333333-2222-4333-8444-555555555555',
+      'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+      unrelatedSecret: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+      unrelatedConn: 'AccountKey=body-secret-value==',
+      multilineConn: 'AccountKey=first-line\nsecond-line',
+    },
+  };
+
+  // Without the projection, exec.mjs redacts all six dotted keys as JWT false positives.
+  const unprojected = JSON.parse(
+    run(process.execPath, ['-e', `process.stdout.write(${JSON.stringify(JSON.stringify(validConfigMap))})`]).stdout,
+  );
+  for (const name of ['environment', 'orchestrator', 'events-and-sessions']) {
+    assert.equal(unprojected.data[`ownerUpgrade.deployment.${name}.uid`], undefined);
+    assert.equal(unprojected.data[`ownerUpgrade.deployment.${name}.replicas`], undefined);
+  }
+
+  // With the projection, all six valid fields and metadata.resourceVersion survive; secrets and extra metadata do not.
+  const projected = JSON.parse(
+    run(
+      process.execPath,
+      ['-e', `process.stdout.write(${JSON.stringify(JSON.stringify(validConfigMap))})`],
+      MAINTENANCE_STATE_READ_OPTIONS,
+    ).stdout,
+  );
+  assert.deepEqual(projected.metadata, { resourceVersion: '98765' });
+  assert.equal(projected.binaryData, undefined);
+  assert.equal(projected.data['ownerUpgrade.phase'], 'migrations-settled');
+  assert.equal(projected.data['ownerUpgrade.deployment.environment.uid'], '11111111-2222-4333-8444-555555555555');
+  assert.equal(projected.data['ownerUpgrade.deployment.environment.replicas'], '2');
+  assert.equal(projected.data['ownerUpgrade.deployment.orchestrator.uid'], '22222222-2222-4333-8444-555555555555');
+  assert.equal(projected.data['ownerUpgrade.deployment.orchestrator.replicas'], '0');
+  assert.equal(projected.data['ownerUpgrade.deployment.events-and-sessions.uid'], '33333333-2222-4333-8444-555555555555');
+  assert.equal(projected.data['ownerUpgrade.deployment.events-and-sessions.replicas'], '1');
+  assert.equal(projected.data.unrelatedSecret, '[redacted]');
+  assert.equal(projected.data.unrelatedConn, '[redacted]');
+  assert.equal(projected.data.multilineConn, '[redacted]');
+  assert.ok(!JSON.stringify(projected).includes('metadata-secret-value'));
+  assert.ok(!JSON.stringify(projected).includes('body-secret-value'));
+
+  // Invalid UUID or replica entries are never restored under the dotted keys.
+  const invalidConfigMap = {
+    metadata: { resourceVersion: '99' },
+    data: {
+      'ownerUpgrade.deployment.environment.uid': 'not-a-uuid-AccountKey=leak',
+      'ownerUpgrade.deployment.environment.replicas': '-1',
+      'ownerUpgrade.deployment.orchestrator.uid': '22222222-2222-4333-8444-555555555555',
+      'ownerUpgrade.deployment.orchestrator.replicas': '01',
+      'ownerUpgrade.deployment.events-and-sessions.replicas': '2.5',
+    },
+  };
+  const invalidProjected = JSON.parse(
+    run(
+      process.execPath,
+      ['-e', `process.stdout.write(${JSON.stringify(JSON.stringify(invalidConfigMap))})`],
+      MAINTENANCE_STATE_READ_OPTIONS,
+    ).stdout,
+  );
+  assert.equal(invalidProjected.data['ownerUpgrade.deployment.environment.uid'], undefined);
+  assert.equal(invalidProjected.data['ownerUpgrade.deployment.environment.replicas'], undefined);
+  assert.equal(invalidProjected.data['ownerUpgrade.deployment.orchestrator.uid'], '22222222-2222-4333-8444-555555555555');
+  assert.equal(invalidProjected.data['ownerUpgrade.deployment.orchestrator.replicas'], undefined);
+  assert.equal(invalidProjected.data['ownerUpgrade.deployment.events-and-sessions.replicas'], undefined);
+  assert.ok(!JSON.stringify(invalidProjected).includes('leak'));
+
+  // Both preflight and under-Lease rereads in runDbMaintenance pass the projection options.
+  const fake = world({
+    state: validConfigMap,
+    appImages: {
+      environment: imageReference('Agentweaver.Environment', digest('d')),
+      orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+      'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+    },
+  });
+  try {
+    await runDbMaintenance(
+      { ...parseDbMaintenanceArgs([...baseArgs, '--execute']), receiptDir: fake.receiptDir },
+      {
+        ...fake.deps,
+        exec: (command, args, settings = {}) => {
+          if (command === 'kubectl' && args[4] === 'get' && args[5] === 'configmap' && args[6] === STATE_NAME && args.includes('-o') && args.includes('json')) {
+            assert.equal(typeof settings.projectJson, 'function');
+            assert.equal(settings.preserveProjectedJson, true);
+            const raw = fake.deps.exec(command, args, settings);
+            return raw.status === 0
+              ? run(process.execPath, ['-e', `process.stdout.write(${JSON.stringify(raw.stdout)})`], settings)
+              : raw;
+          }
+          return fake.deps.exec(command, args, settings);
+        },
+      },
+    );
+    const stateReads = fake.calls.filter(
+      call => call.command === 'kubectl' && call.args[4] === 'get' && call.args[5] === 'configmap' && call.args[6] === STATE_NAME && call.args.includes('-o') && call.args.includes('json'),
+    );
+    assert.equal(stateReads.length, 2);
+    for (const readCall of stateReads) {
+      assert.equal(typeof readCall.settings.projectJson, 'function');
+      assert.equal(readCall.settings.preserveProjectedJson, true);
+    }
+  } finally {
+    fake.done();
+  }
+});
+
+test('settled successor resume accepts exact original rollForward record (including 0 env replicas), rejects partial/mismatched records, and clears only with CAS after readiness', async () => {
+  const originalSha = '1'.repeat(40);
+  const originalTree = '2'.repeat(40);
+  const successorSha = '3'.repeat(40);
+  const successorTree = '4'.repeat(40);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const originalImages = {
+    environment: imageReference('Agentweaver.Environment', digest('d')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+  };
+  const successorImages = {
+    environment: imageReference('Agentweaver.Environment', digest('e')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('f')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('c')),
+  };
+  const originalOpId = coreOwnerOperationId({
+    candidateSha: originalSha,
+    candidateTree: originalTree,
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: originalImages,
+  });
+  const successorOpId = coreOwnerOperationId({
+    candidateSha: successorSha,
+    candidateTree: successorTree,
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: successorImages,
+  });
+  const originalRunId = '123456789abc';
+  const originalOwnerDigests = {
+    'agentweaver.environment': digest('d'),
+    'agentweaver.orchestrator': digest('a'),
+    'agentweaver.eventsandsessions': digest('b'),
+  };
+  const successorOwnerDigests = {
+    'agentweaver.environment': digest('e'),
+    'agentweaver.orchestrator': digest('f'),
+    'agentweaver.eventsandsessions': digest('c'),
+  };
+  const originalFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map(repo => [repo, originalOwnerDigests[repo] ?? digest('1')]));
+  const successorFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map(repo => [repo, successorOwnerDigests[repo] ?? digest('2')]));
+  const originalFinalSpecSha256 = 'a'.repeat(64);
+  const successorFinalSpecSha256 = 'b'.repeat(64);
+  const matchingRollForward = {
+    'rollForward.environment': originalImages.environment,
+    'rollForward.orchestrator': originalImages.orchestrator,
+    'rollForward.events-and-sessions': originalImages['events-and-sessions'],
+    'rollForward.planSha256': REVIEWED_PLAN_SHA256,
+    'rollForward.runId': originalRunId,
+    'rollForward.since': '2026-10-22T07:55:00.000Z',
+    'rollForward.environmentPriorReplicas': '0',
+  };
+  const baseWorld = ({ rollForwardEntries = matchingRollForward, envReplicas = 0, rolloutFails = false } = {}) => {
+    const fake = world({
+      appImages: {
+        environment: imageReference('Agentweaver.Environment', digest('e')),
+        orchestrator: imageReference('Agentweaver.Orchestrator', digest('f')),
+        'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('c')),
+      },
+      appReplicas: { environment: 0, orchestrator: 0, 'events-and-sessions': 0 },
+      schemaRanges: {
+        [digest('e')]: range(22, 22),
+        [digest('d')]: range(22, 22),
+        [digest('a')]: coreRange(),
+        [digest('f')]: coreRange(),
+        [digest('b')]: range(13, 13),
+        [digest('c')]: range(13, 13),
+      },
+      rolloutFails,
+      state: {
+        kind: 'ConfigMap',
+        metadata: { name: STATE_NAME, resourceVersion: '10' },
+        data: {
+          handoverPrincipalObjectId: PRINCIPAL_ID,
+          'environment.schema': '22',
+          'orchestrator.schema': '54',
+          'events-and-sessions.schema': '13',
+          'ownerUpgrade.operationId': originalOpId,
+          'ownerUpgrade.runId': originalRunId,
+          'ownerUpgrade.candidateSha': originalSha,
+          'ownerUpgrade.candidateTree': originalTree,
+          'ownerUpgrade.target': targetId,
+          'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+          'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
+          'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
+          'ownerUpgrade.phase': 'migrations-settled',
+          'ownerUpgrade.image.environment': originalImages.environment,
+          'ownerUpgrade.image.orchestrator': originalImages.orchestrator,
+          'ownerUpgrade.image.events-and-sessions': originalImages['events-and-sessions'],
+          'ownerUpgrade.completed.environment': 'true',
+          'ownerUpgrade.completed.orchestrator': 'true',
+          'ownerUpgrade.completed.events-and-sessions': 'true',
+          'ownerUpgrade.job.environment': `environment-migration-${originalOpId}`,
+          'ownerUpgrade.job.orchestrator': `orchestrator-migration-${originalOpId}`,
+          'ownerUpgrade.job.events-and-sessions': `events-and-sessions-migration-${originalOpId}`,
+          'ownerUpgrade.deployment.environment.uid': 'environment-uid',
+          'ownerUpgrade.deployment.orchestrator.uid': 'orchestrator-uid',
+          'ownerUpgrade.deployment.events-and-sessions.uid': 'events-and-sessions-uid',
+          'ownerUpgrade.deployment.environment.replicas': String(envReplicas),
+          'ownerUpgrade.deployment.orchestrator.replicas': '3',
+          'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+          ...rollForwardEntries,
+        },
+      },
+      logs: {
+        environment: `${marker('environment', 'environment', plan.environmentVersions)}\n`,
+        orchestrator: `${marker('orchestrator', 'orchestrator', plan.coreVersions)}\n`,
+        'events-and-sessions': `${marker('events-and-sessions', 'events_sessions', plan.eventsVersions)}\n`,
+      },
+    });
+    for (const [key, jobPrefix] of [
+      ['environment', 'environment-migration'],
+      ['orchestrator', 'orchestrator-migration'],
+      ['events-and-sessions', 'events-and-sessions-migration'],
+    ]) {
+      const jobName = `${jobPrefix}-${originalOpId}`;
+      fake.cluster.set(`job/${jobName}`, {
+        apiVersion: 'batch/v1',
+        kind: 'Job',
+        metadata: { name: jobName, labels: { 'agentweaver.io/db-maintenance-run': originalOpId } },
+        spec: { template: { spec: { containers: [{ name: 'migrator', image: originalImages[key] }] } } },
+      });
+    }
+    fake.cluster.set(`lease/${LOCK_NAME}`, {
+      apiVersion: 'coordination.k8s.io/v1',
+      kind: 'Lease',
+      metadata: { name: LOCK_NAME, resourceVersion: '5' },
+      spec: {
+        holderIdentity: `${originalOpId}-prevrun`,
+        acquireTime: '2026-10-22T08:00:00.000000Z',
+        renewTime: '2026-10-22T08:00:00.000000Z',
+        leaseDurationSeconds: 3600,
+      },
+    });
+    return fake;
+  };
+  const successorDeployments = Object.fromEntries([
+    ['environment', successorImages.environment],
+    ['orchestrator', successorImages.orchestrator],
+    ['events-and-sessions', successorImages['events-and-sessions']],
+  ].map(([name, image]) => [name, {
+    apiVersion: 'apps/v1',
+    kind: 'Deployment',
+    metadata: { name },
+    spec: { replicas: 1, template: { spec: { containers: [{ name, image }] } } },
+  }]));
+  const runSuccessor = (fake, execOverride) => runDbMaintenance({
+    ...parseDbMaintenanceArgs([
+      '--execute',
+      '--environment-digest', digest('e'),
+      '--orchestrator-digest', digest('f'),
+      '--events-digest', digest('c'),
+      '--deploy-apps',
+      '--receipt-dir', fake.receiptDir,
+    ]),
+    ownerUpgrade: {
+      candidateSha: successorSha,
+      candidateTree: successorTree,
+      resumeOwnerUpgradeFrom: originalSha,
+      originalSha,
+      originalTree,
+      originalImages: originalFinalImages,
+      originalFinalSpecSha256,
+      finalImages: successorFinalImages,
+      finalSpecSha256: successorFinalSpecSha256,
+      deployments: successorDeployments,
+    },
+  }, {
+    ...fake.deps,
+    candidateRoot: fake.receiptDir,
+    readPlan: () => plan,
+    readImage: async image => ({
+      digest: image.slice(image.indexOf('@') + 1),
+      sourceSha: [digest('e'), digest('f'), digest('c')].some(d => image.includes(d)) ? successorSha : originalSha,
+    }),
+    exec: (c, a, s = {}) => {
+      if (c === 'git' && a[0] === 'rev-parse' && a[1] === 'HEAD' && s.cwd === fake.receiptDir) return ok(successorSha);
+      if (c === 'git' && a[0] === 'rev-parse' && a[1]?.endsWith('^{tree}')) return ok(successorTree);
+      return execOverride ? execOverride(c, a, s) : fake.deps.exec(c, a, s);
+    },
+  });
+
+  // 1. Matching rollForward record (with 0 env replicas) succeeds and clears rollForward.* with CAS.
+  const okWorld = baseWorld();
+  try {
+    const receipt = await runSuccessor(okWorld);
+    assert.equal(receipt.result, 'succeeded');
+    assert.equal(receipt.rollForward?.pendingFromRun, originalRunId);
+    const savedState = okWorld.cluster.get(`configmap/${STATE_NAME}`).data;
+    for (const key of Object.keys(matchingRollForward)) {
+      assert.equal(Object.hasOwn(savedState, key), false, `${key} should be cleared`);
+    }
+    assert.equal(savedState['ownerUpgrade.phase'], 'owners-ready');
+    assert.equal(savedState['ownerUpgrade.successorOperationId'], successorOpId);
+    const jsonClearPatch = okWorld.calls.find(
+      call => call.command === 'kubectl' && call.args[4] === 'patch' && call.args[5] === 'configmap' &&
+        call.args.includes('--type=json') && call.args.some(arg => arg.includes('"op":"remove"')),
+    );
+    assert.ok(jsonClearPatch, 'expected resourceVersion CAS JSON patch to remove rollForward keys');
+  } finally {
+    okWorld.done();
+  }
+
+  // 2. Partial, marker-only, empty, or mismatched rollForward records fail before any mutation.
+  for (const [label, badEntries, pattern] of [
+    ['marker-only since', { 'rollForward.since': '2026-10-22T07:55:00.000Z' }, /Roll-forward runId/],
+    ['empty runId', { ...matchingRollForward, 'rollForward.runId': '' }, /Roll-forward runId/],
+    ['mismatched runId', { ...matchingRollForward, 'rollForward.runId': '999999999999' }, /Roll-forward runId/],
+    ['invalid date', { ...matchingRollForward, 'rollForward.since': '2026-02-30T00:00:00.000Z' }, /valid ISO timestamp/],
+    ['mismatched image', { ...matchingRollForward, 'rollForward.environment': successorImages.environment }, /Roll-forward environment/],
+    ['mismatched env replicas', { ...matchingRollForward, 'rollForward.environmentPriorReplicas': '2' }, /Roll-forward environmentPriorReplicas/],
+  ]) {
+    const badWorld = baseWorld({ rollForwardEntries: badEntries });
+    try {
+      await assert.rejects(runSuccessor(badWorld), pattern, `expected rejection for ${label}`);
+      assert.equal(badWorld.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.phase'], 'migrations-settled');
+    } finally {
+      badWorld.done();
+    }
+  }
+
+  // 3. A changed original replica count stops recovery before workload writes.
+  const lockRaceWorld = baseWorld();
+  let stateReadCount = 0;
+  try {
+    await assert.rejects(runSuccessor(lockRaceWorld, (c, a, s) => {
+      if (c === 'kubectl' && a[4] === 'get' && a[5] === 'configmap' && a[6] === STATE_NAME && a.includes('-o')) {
+        stateReadCount += 1;
+        if (stateReadCount === 2) {
+          const cm = lockRaceWorld.cluster.get(`configmap/${STATE_NAME}`);
+          cm.data['ownerUpgrade.deployment.environment.replicas'] = '2';
+        }
+      }
+      return lockRaceWorld.deps.exec(c, a, s);
+    }), /Cluster state \(ownerUpgrade\.deployment\.environment\.replicas\) changed before acquiring the maintenance lock/);
+  } finally {
+    lockRaceWorld.done();
+  }
+
+  // 4. Race during readiness leaves rollForward.* intact.
+  const readinessRaceWorld = baseWorld();
+  let readinessStateReadCount = 0;
+  try {
+    await assert.rejects(runSuccessor(readinessRaceWorld, (c, a, s) => {
+      if (c === 'kubectl' && a[4] === 'get' && a[5] === 'configmap' && a[6] === STATE_NAME && a.includes('-o')) {
+        readinessStateReadCount += 1;
+        if (readinessStateReadCount === 3) {
+          const cm = readinessRaceWorld.cluster.get(`configmap/${STATE_NAME}`);
+          cm.data['ownerUpgrade.runId'] = '999999999999';
+        }
+      }
+      return readinessRaceWorld.deps.exec(c, a, s);
+    }), /changed during core owner readiness/);
+    assert.ok(readinessRaceWorld.cluster.get(`configmap/${STATE_NAME}`).data['rollForward.runId']);
+  } finally {
+    readinessRaceWorld.done();
+  }
+
+  // 5. Failed readiness leaves rollForward.* intact.
+  const failReadyWorld = baseWorld({
+    envReplicas: 2,
+    rollForwardEntries: { ...matchingRollForward, 'rollForward.environmentPriorReplicas': '2' },
+    rolloutFails: true,
+  });
+  try {
+    await assert.rejects(runSuccessor(failReadyWorld), /exceeded its progress deadline|did not become ready|Deployment environment/i);
+    assert.equal(failReadyWorld.cluster.get(`configmap/${STATE_NAME}`).data['rollForward.runId'], originalRunId);
+    assert.equal(failReadyWorld.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.phase'], 'migrations-settled');
+  } finally {
+    failReadyWorld.done();
+  }
 });
 

@@ -17,7 +17,7 @@ import {
 import { IMAGE_REPOSITORIES } from './image-repositories.mjs';
 import { DEFAULT_REGISTRY, measureAgentHostRegistryImage, parseRegistryTarget, verifyServiceRegistryImage } from './registry.mjs';
 import { run, redact } from '../azure/lib/exec.mjs';
-import { runDbMaintenance } from '../azure/lib/db-maintenance.mjs';
+import { MAINTENANCE_STATE_READ_OPTIONS, runDbMaintenance } from '../azure/lib/db-maintenance.mjs';
 import { preserveIdentityBrokerProviderSetup } from '../azure/lib/identity-broker-provider-setup.mjs';
 import { p1PostgresTarget } from '../azure/lib/p1-postgres-plan.mjs';
 import { INSTALL_TARGETS, installTarget } from '../azure/lib/targets.mjs';
@@ -3619,10 +3619,13 @@ export async function verifyImageCapability({
   fail(`Unknown image capability ${capability}.`);
 }
 
-function readMaintenanceStateData(exec, context, root) {
+export function readMaintenanceStateData(exec, context, root) {
   const result = kubectl(exec, context, [
     'get', 'configmap', 'p1-db-maintenance-state', '--ignore-not-found=true', '--output=json',
-  ], root, 'Could not read p1-db-maintenance-state');
+  ], root, 'Could not read p1-db-maintenance-state', {
+    ...MAINTENANCE_STATE_READ_OPTIONS,
+    allowEmptyJson: true,
+  });
   if (!result.stdout.trim()) return undefined;
   try {
     return JSON.parse(result.stdout).data ?? {};
