@@ -19,6 +19,11 @@ const TARGET_KEYS = ['gatewayUrl', 'brokerIssuer', 'clientId', 'apiAudience', 't
 const EXPECTED_REQUEST_KEYS = [
   'requestId', 'tenantId', 'scope', 'projectId', 'providerId', 'providerRevision', 'host', 'port',
 ];
+const REQUEST_KEYS = [
+  'requestId', 'host', 'port', 'scope', 'tenantId', 'projectId',
+  'providerId', 'providerRevision', 'requestedAt', 'approvalStatus',
+];
+const OPTIONAL_REQUEST_KEYS = ['preparationId', 'policyRevision'];
 const TARGET_OPTIONS = [
   ['--gateway-url', 'gatewayUrl'],
   ['--broker-issuer', 'brokerIssuer'],
@@ -234,17 +239,16 @@ export function buildCommands(input, timeouts = {}) {
 export function buildListEgressCommand(input, page, options = {}) {
   const timeoutMs = options.commandTimeoutMs ?? COMMAND_TIMEOUT_MS;
   const pageSize = options.pageSize ?? DEFAULT_PAGE_SIZE;
-  const queryArgs = ['--query', 'state=requested', '--query', `pageSize=${pageSize}`];
+  const listArgs = ['--limit', String(pageSize)];
   if (options.cursor !== null && options.cursor !== undefined) {
-    queryArgs.push('--query', `cursor=${options.cursor}`);
+    listArgs.push('--cursor', options.cursor);
   }
   return {
-    id: `api-invoke-list-egress-page-${page}`,
+    id: `provider-requests-list-page-${page}`,
     args: [
-      'api', 'invoke', 'listPlatformEgressDestinations',
-      '--scope', 'projects.admin',
+      'platform', 'egress', 'provider-requests', 'list',
       ...targetArgs(input),
-      ...queryArgs,
+      ...listArgs,
     ],
     timeoutMs,
   };
@@ -357,25 +361,48 @@ export function validateAuthorizationContext(context, input) {
   }
 }
 
-function matchDestination(item, expected) {
+function validateRequest(item) {
   if (!isPlainObject(item)
-    || typeof item.destinationId !== 'string'
-    || !UUID_RE.test(item.destinationId)
-    || item.tenantId !== expected.tenantId
+    || !REQUEST_KEYS.every(key => Object.hasOwn(item, key))
+    || Object.keys(item).some(key => !REQUEST_KEYS.includes(key) && !OPTIONAL_REQUEST_KEYS.includes(key))
+    || !UUID_RE.test(item.requestId ?? '')
+    || !nonEmpty(item.tenantId, 256)
+    || !['platform', 'project'].includes(item.scope)
+    || (item.scope === 'platform' ? item.projectId !== null : !nonEmpty(item.projectId, 32))
+    || !nonEmpty(item.providerId, 128)
+    || !Number.isSafeInteger(item.providerRevision)
+    || item.providerRevision < 1
+    || !nonEmpty(item.host, 253)
+    || /\s/.test(item.host)
+    || !Number.isSafeInteger(item.port)
+    || item.port < 1
+    || item.port > 65535
+    || typeof item.requestedAt !== 'string'
+    || Number.isNaN(Date.parse(item.requestedAt))
+    || !['pending', 'accepted', 'enforced', 'failed', 'unavailable'].includes(item.approvalStatus)
+    || (Object.hasOwn(item, 'preparationId')
+      && item.preparationId !== null
+      && !UUID_RE.test(item.preparationId))
+    || (Object.hasOwn(item, 'policyRevision')
+      && item.policyRevision !== null
+      && (!Number.isSafeInteger(item.policyRevision) || item.policyRevision < 1))) {
+    throw new CaseError('failed', ALLOWLISTED_ERROR_CODES.malformedResponse);
+  }
+  return item;
+}
+
+function matchRequest(item, expected) {
+  validateRequest(item);
+  if (item.tenantId !== expected.tenantId
     || item.scope !== expected.scope
     || item.projectId !== expected.projectId
     || item.providerId !== expected.providerId
     || item.providerRevision !== expected.providerRevision
     || item.host !== expected.host
-    || item.port !== expected.port
-    || item.state !== 'requested'
-    || item.origin !== 'modelProvider'
-    || typeof item.requestedAt !== 'string'
-    || Number.isNaN(Date.parse(item.requestedAt))) {
+    || item.port !== expected.port) {
     throw new CaseError('failed', ALLOWLISTED_ERROR_CODES.requestMismatch);
   }
   return {
-    destinationId: item.destinationId.toLowerCase(),
     requestId: item.requestId.toLowerCase(),
     tenantId: item.tenantId,
     scope: item.scope,
@@ -384,9 +411,8 @@ function matchDestination(item, expected) {
     providerRevision: item.providerRevision,
     host: item.host,
     port: item.port,
-    state: item.state,
-    origin: item.origin,
     requestedAt: item.requestedAt,
+    approvalStatus: item.approvalStatus,
   };
 }
 
@@ -402,11 +428,29 @@ function validateCursor(cursor, seenCursors) {
   return cursor;
 }
 
-function mapEgressListHttpStatus(httpStatus) {
-  if (httpStatus === 403) return ALLOWLISTED_ERROR_CODES.egressListForbidden;
-  if (httpStatus === 503) return ALLOWLISTED_ERROR_CODES.egressListUnavailable;
-  if (httpStatus === 400) return ALLOWLISTED_ERROR_CODES.egressListBadRequest;
-  return ALLOWLISTED_ERROR_CODES.egressListHttpError;
+function classifyEgressListFailure(stderr) {
+  const message = typeof stderr === 'string' ? stderr.trim() : '';
+  if (message === 'Sign-in is required to list platform provider host requests (401).') {
+    return {
+      errorCode: ALLOWLISTED_ERROR_CODES.authRequired,
+      httpStatus: 401,
+      status: 'blocked',
+    };
+  }
+  if (message === 'The Gateway rejected the platform provider host request query (400).'
+    || message === 'The pagination cursor is invalid. Rerun without --cursor to start from the first page.') {
+    return { errorCode: ALLOWLISTED_ERROR_CODES.egressListBadRequest, httpStatus: 400 };
+  }
+  if (message === 'The caller is not authorized to list platform provider host requests (403).') {
+    return { errorCode: ALLOWLISTED_ERROR_CODES.egressListForbidden, httpStatus: 403 };
+  }
+  if (message === 'Platform provider host request verification is unavailable (503).') {
+    return { errorCode: ALLOWLISTED_ERROR_CODES.egressListUnavailable, httpStatus: 503 };
+  }
+  if (message === 'The Gateway returned a malformed platform provider host request page.') {
+    return { errorCode: ALLOWLISTED_ERROR_CODES.malformedResponse, httpStatus: null };
+  }
+  return null;
 }
 
 async function readJsonInput(inputPath) {
@@ -486,7 +530,11 @@ export async function runCase(options, env = process.env, overrides = {}) {
   let errorCode = ALLOWLISTED_ERROR_CODES.unexpectedError;
   let matchedDestination = null;
 
-  const execute = async (command, evaluator, { allowExitOneEnvelope = false } = {}) => {
+  const execute = async (
+    command,
+    evaluator,
+    { allowExitOneEnvelope = false, classifyExitFailure = null } = {},
+  ) => {
     const record = runner(cliPath, command.args, childEnvironment(env), command.timeoutMs);
     commandCount += 1;
     let stepStatus = 'passed';
@@ -494,19 +542,23 @@ export async function runCase(options, env = process.env, overrides = {}) {
     let httpStatus = null;
     let pageSummary = null;
     let outcome = null;
+    let outcomeStatus = 'failed';
 
     if (stepErrorCode === null && record.exitCode !== 0) {
       const parsedEnvelope = allowExitOneEnvelope && record.exitCode === 1
         ? tryParseHttpEnvelope(record.stdout)
         : null;
       if (parsedEnvelope === null || parsedEnvelope.status === 200) {
-        stepErrorCode = ALLOWLISTED_ERROR_CODES.commandFailed;
+        const classified = classifyExitFailure?.(record);
+        stepErrorCode = classified?.errorCode ?? ALLOWLISTED_ERROR_CODES.commandFailed;
+        httpStatus = classified?.httpStatus ?? null;
+        outcomeStatus = classified?.status ?? 'failed';
       }
     }
 
     if (stepErrorCode !== null) {
-      stepStatus = 'failed';
-      outcome = new CaseError('failed', stepErrorCode);
+      stepStatus = outcomeStatus;
+      outcome = new CaseError(outcomeStatus, stepErrorCode);
     } else {
       try {
         const evaluated = evaluator(record.stdout);
@@ -595,33 +647,24 @@ export async function runCase(options, env = process.env, overrides = {}) {
       });
       let nextCursor = null;
       await execute(command, (stdout) => {
-        const envelope = parseJson(stdout);
-        if (!isPlainObject(envelope) || !Number.isSafeInteger(envelope.status)) {
-          throw new CaseError('failed', ALLOWLISTED_ERROR_CODES.malformedResponse);
-        }
-        if (envelope.status !== 200) {
-          const err = new CaseError('failed', mapEgressListHttpStatus(envelope.status));
-          err.httpStatus = envelope.status;
-          throw err;
-        }
-        const body = envelope.body;
+        const body = parseJson(stdout);
         if (!isPlainObject(body)
-          || !Array.isArray(body.destinations)
+          || !exactKeys(body, ['requests', 'nextCursor'])
+          || !Array.isArray(body.requests)
+          || body.requests.length > pageSize
           || !Object.hasOwn(body, 'nextCursor')) {
           throw new CaseError('failed', ALLOWLISTED_ERROR_CODES.malformedResponse);
         }
 
         pagesRead += 1;
         let matchedOnPage = false;
-        for (const item of body.destinations) {
-          if (!isPlainObject(item) || typeof item.requestId !== 'string') {
-            throw new CaseError('failed', ALLOWLISTED_ERROR_CODES.malformedResponse);
-          }
+        for (const item of body.requests) {
+          validateRequest(item);
           if (item.requestId.toLowerCase() === input.expectedRequest.requestId) {
             if (matchedDestination !== null) {
               throw new CaseError('failed', ALLOWLISTED_ERROR_CODES.duplicateRequest);
             }
-            matchedDestination = matchDestination(item, input.expectedRequest);
+            matchedDestination = matchRequest(item, input.expectedRequest);
             matchedOnPage = true;
           }
         }
@@ -632,15 +675,14 @@ export async function runCase(options, env = process.env, overrides = {}) {
         }
 
         return {
-          httpStatus: envelope.status,
           pageSummary: {
             page,
-            itemCount: body.destinations.length,
+            itemCount: body.requests.length,
             hasNextCursor: nextCursor !== null,
             matched: matchedOnPage,
           },
         };
-      }, { allowExitOneEnvelope: true });
+      }, { classifyExitFailure: record => classifyEgressListFailure(record.stderr) });
 
       if (nextCursor === null) break;
       cursor = nextCursor;

@@ -21,8 +21,10 @@ of resources the case changes.
 
 The existing `cp-runtime-byok-egress` entry in the
 [critical-path fixture](../../tests/fixtures/critical-paths.json) remains
-read-only. It covers `listPlatformEgressDestinations` under
-`/platform/egress/destinations`. The separate
+read-only. The `runtime-byok-provider-readback` case uses
+`agentweaver platform egress provider-requests list`, which reads
+`listPlatformEgressDestinations` under `/platform/egress/destinations` and
+returns projected `requests` with `nextCursor`. The separate
 [`runtime-provider-egress-journeys` case](../../scripts/acceptance/api/runtime-provider-egress-journeys.mjs)
 exercises the normal provider commands and these Gateway operations:
 
