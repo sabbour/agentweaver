@@ -7,6 +7,7 @@ import { redact, run, runAz } from './exec.mjs';
 import { assertP0KubernetesPermissions, withP0UserKubeconfig } from './namespace-bootstrap.mjs';
 import { brokerObjectHash } from './identity-broker-runtime.mjs';
 import { parseKustomizeResources } from '../../release/kustomize-runtime.mjs';
+import { validateAndStripBrokerProviderRemovalOverlay } from '../../release/provider-removal-overlay.mjs';
 import { applyTargetValues, targetValuePairs } from '../../release/target-values.mjs';
 import { installTarget } from './targets.mjs';
 
@@ -598,6 +599,8 @@ function deploymentParts(deployment, field = 'Deployment') {
 function normalizeForSourceComparison(live, source, currentMapName, providerEnv) {
   const actual = structuredClone(live);
   const baseline = structuredClone(source);
+  validateAndStripBrokerProviderRemovalOverlay(actual, conflict);
+  validateAndStripBrokerProviderRemovalOverlay(baseline, conflict);
   const actualParts = deploymentParts(actual);
   const baselineParts = deploymentParts(baseline, 'source Deployment');
   const imagePattern = /^ghcr\.io\/sabbour\/agentweaver\.identity\.broker(?:@sha256:[a-f0-9]{64}|:sha-[a-f0-9]{40})$/;

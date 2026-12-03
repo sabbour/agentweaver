@@ -41,6 +41,14 @@ import {
   requireLiveProviderRateCardPreserved,
   verifyClusterOidcIssuer,
 } from './provider-rate-card-overlay.mjs';
+import {
+  applyProviderRemovalOverlay,
+  hasBrokerRemovalEnv,
+  hasProjectsRemovalKeys,
+  parseProviderRemovalOverlay,
+  requireFirstEnablementRemovalImages,
+  requireLiveProviderRemovalPreserved,
+} from './provider-removal-overlay.mjs';
 
 const NAMESPACE = 'agentweaver';
 const BROKER_RUNTIME_CONFIG = 'identity-broker-runtime-config-v4';
@@ -291,6 +299,7 @@ Model options:
   --remove-model-binding <reference>   Remove this live BYOK model binding. You can repeat it.
   --provider-host-request <file.json>  Enable the private provider host-request channel with these pins.
   --provider-rate-card <file.json>     Enable the private Projects-to-Events rate-card channel.
+  --provider-removal <file.json>       Enable provider removal acceptance and the private legacy-claim check channel.
   --egress-mode <mode>                 legacy (default) or canonical (plan-only without --execute; guarded fresh install with --execute and --canonical-preflight).
   --canonical-preflight <file.json>    Approved canonical input file. Required for canonical --execute; also runs read-only preflight in plan-only mode.
 
@@ -314,6 +323,7 @@ export const DEPLOY_KUSTOMIZE_REGISTRY_OPTION = true;
 export const DEPLOY_KUSTOMIZE_MODEL_BINDINGS_OPTION = true;
 export const DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION = true;
 export const DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION = true;
+export const DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION = true;
 export const DEPLOY_KUSTOMIZE_TARGET_OPTION = true;
 export const DEPLOY_KUSTOMIZE_CONTEXT_OPTION = true;
 export const DEPLOY_KUSTOMIZE_AUDIT_OPTION = true;
@@ -336,6 +346,7 @@ export function parseDeployKustomizeArgs(argv) {
   let modelBindings;
   let providerHostRequest;
   let providerRateCard;
+  let providerRemoval;
   let resourceGroup;
   let agentHostEgressAudit = 'allowed';
   let hasAgentHostEgressAudit = false;
@@ -393,6 +404,12 @@ export function parseDeployKustomizeArgs(argv) {
       if (!providerRateCard || providerRateCard.startsWith('--')) {
         fail('--provider-rate-card requires a file path.');
       }
+    } else if (arg === '--provider-removal') {
+      if (providerRemoval !== undefined) fail('--provider-removal may be specified only once.');
+      providerRemoval = argv[++index];
+      if (!providerRemoval || providerRemoval.startsWith('--')) {
+        fail('--provider-removal requires a file path.');
+      }
     } else if (arg === '--remove-model-binding') {
       const reference = argv[++index];
       if (!reference || reference.startsWith('--')) fail('--remove-model-binding requires a model reference.');
@@ -447,6 +464,7 @@ export function parseDeployKustomizeArgs(argv) {
     ...(modelBindings === undefined ? {} : { modelBindings }),
     ...(providerHostRequest === undefined ? {} : { providerHostRequest }),
     ...(providerRateCard === undefined ? {} : { providerRateCard }),
+    ...(providerRemoval === undefined ? {} : { providerRemoval }),
     ...(removeModelBindings.length ? { removeModelBindings } : {}),
     ...(resourceGroup === undefined || resourceGroup === 'agentweaver' ? {} : { resourceGroup }),
     ...(hasAgentHostEgressAudit ? { agentHostEgressAudit } : {}),
@@ -1364,6 +1382,29 @@ function verifyRequiredSecrets(exec, context, root, resources) {
   if (problems.length) {
     fail(`Required Secrets are not ready in namespace ${NAMESPACE}: ${problems.join('; ')}. ` +
       'The operator must provide them before deployment; see deploy/k8s/README.md.');
+  }
+}
+
+function verifyServiceBackendCrlConfigMap(exec, context, root) {
+  const result = kubectl(exec, context, [
+    'get', 'configmap', 'service-backend-crl', '--ignore-not-found=true', '--output=json',
+  ], root, 'Could not read ConfigMap/service-backend-crl');
+  const source = typeof result.stdout === 'string' ? result.stdout.trim() : '';
+  if (!source) {
+    fail(`ConfigMap/service-backend-crl is missing in namespace ${NAMESPACE}; create it with a nonempty ca.crl before deployment.`);
+  }
+  let configMap;
+  try {
+    configMap = JSON.parse(source);
+  } catch {
+    fail('Kubernetes returned invalid JSON for ConfigMap/service-backend-crl.');
+  }
+  const dataCrl = configMap?.data?.['ca.crl'];
+  const binaryCrl = configMap?.binaryData?.['ca.crl'];
+  const hasCrl = (typeof dataCrl === 'string' && dataCrl.length > 0) ||
+    (typeof binaryCrl === 'string' && binaryCrl.length > 0);
+  if (!hasCrl) {
+    fail(`ConfigMap/service-backend-crl in namespace ${NAMESPACE} must contain a nonempty ca.crl entry.`);
   }
 }
 
@@ -3665,6 +3706,33 @@ export async function verifyImageCapability({
     }
     return;
   }
+  if (capability === 'projects-config-provider-removal') {
+    const hasClient = exec('git', [
+      'cat-file', '-e', `${sourceSha}:services/projects-config/Agentweaver.Projects.Config/ModelProviderRemovalLegacyCheckClient.cs`,
+    ], { check: false, cwd: root });
+    const program = exec('git', [
+      'show', `${sourceSha}:services/projects-config/Agentweaver.Projects.Config/Program.cs`,
+    ], { check: false, cwd: root });
+    if (hasClient.status !== 0 || program.status !== 0 || !program.stdout.includes('AddLoopbackCrl')) {
+      fail(`Projects & Config image ${image} (${sourceSha}) does not support provider removal and loopback CRL; ` +
+        'co-deploy a capable agentweaver.projects.config image.');
+    }
+    return;
+  }
+  if (capability === 'identity-broker-provider-removal') {
+    const hasEndpoint = exec('git', [
+      'cat-file', '-e', `${sourceSha}:services/identity/Agentweaver.Identity.Broker/ProviderRemovalLegacyCheckComposition.cs`,
+    ], { check: false, cwd: root });
+    const program = exec('git', [
+      'show', `${sourceSha}:services/identity/Agentweaver.Identity.Broker/Program.cs`,
+    ], { check: false, cwd: root });
+    if (hasEndpoint.status !== 0 || program.status !== 0 ||
+        !program.stdout.includes('AddLoopbackCrl') || !program.stdout.includes('MapLoopbackCrl')) {
+      fail(`Identity Broker image ${image} (${sourceSha}) does not support provider removal legacy check and loopback CRL; ` +
+        'co-deploy a capable agentweaver.identity.broker image.');
+    }
+    return;
+  }
   fail(`Unknown image capability ${capability}.`);
 }
 
@@ -4319,6 +4387,8 @@ export async function deployKustomize(options, overrides = {}) {
     : parseProviderHostRequestOverlay(readFileSync(path.resolve(root, options.providerHostRequest), 'utf8'));
   const providerRateCard = options.providerRateCard === undefined ? undefined
     : parseProviderRateCardOverlay(readFileSync(path.resolve(root, options.providerRateCard), 'utf8'));
+  const providerRemoval = options.providerRemoval === undefined ? undefined
+    : parseProviderRemovalOverlay(readFileSync(path.resolve(root, options.providerRemoval), 'utf8'));
   const requestedImages = options.imageManifest === undefined
     ? new Map(IMAGE_REPOSITORIES.map(repository => [repository, options.imageTag]))
     : parseImageManifest(readFileSync(path.resolve(root, options.imageManifest), 'utf8'));
@@ -4339,6 +4409,10 @@ export async function deployKustomize(options, overrides = {}) {
     if (providerRateCard) {
       applyProviderRateCardOverlay(resources, providerRateCard);
       log('Enabled private Projects-to-Events rate-card authentication and network wiring.');
+    }
+    if (providerRemoval) {
+      applyProviderRemovalOverlay(resources, providerRemoval);
+      log('Enabled provider removal acceptance and private legacy-claim check channel.');
     }
     stampEventsRuntimeConfigDigest(resources);
     const canonical = applyCanonicalEgressPlan(resources, approvedPreflight);
@@ -4455,6 +4529,10 @@ export async function deployKustomize(options, overrides = {}) {
       applyProviderRateCardOverlay(resources, providerRateCard);
       log('Enabled private Projects-to-Events rate-card authentication and network wiring.');
     }
+    if (providerRemoval) {
+      applyProviderRemovalOverlay(resources, providerRemoval);
+      log('Enabled provider removal acceptance and private legacy-claim check channel.');
+    }
     stampEventsRuntimeConfigDigest(resources);
     if (liveAgentHostSettings) {
       preserveLiveAgentHostSettings(resources, liveAgentHostSettings, agentHostTuple);
@@ -4502,6 +4580,9 @@ export async function deployKustomize(options, overrides = {}) {
       log(`Preserved Identity Broker provider setup from ConfigMap/${providerSetup.configMap}.`);
     }
     verifyRequiredSecrets(exec, context, root, resources);
+    if (providerHostRequest || providerRemoval) {
+      verifyServiceBackendCrlConfigMap(exec, context, root);
+    }
     const brokerDeployment = resources.find(resource =>
       resource.kind === 'Deployment' && resource.metadata?.name === 'identity-broker');
     const runtimeConfig = resources.find(resource => resource.kind === 'ConfigMap' &&
@@ -4549,6 +4630,17 @@ export async function deployKustomize(options, overrides = {}) {
       providerRateCard,
       liveProjectsConfig,
       liveEventsConfig,
+      requestedImages);
+    const liveBrokerDeployment = readExistingDeployment(exec, context, root, 'identity-broker');
+    requireLiveProviderRemovalPreserved(
+      liveProjectsConfig,
+      liveBrokerDeployment,
+      runtimeConfig,
+      brokerDeployment);
+    requireFirstEnablementRemovalImages(
+      providerRemoval,
+      liveProjectsConfig,
+      liveBrokerDeployment,
       requestedImages);
     requireLiveAzureCostPreserved(liveEventsConfig, desiredEventsConfig);
     const missingRuntimeMaps = new Set([...existingRuntimeMaps]
@@ -4718,6 +4810,20 @@ export async function deployKustomize(options, overrides = {}) {
           capability: 'events-and-sessions-rate-card', root, exec,
         });
       }
+      if (providerRemoval || hasProjectsRemovalKeys(runtimeConfig) || hasBrokerRemovalEnv(brokerDeployment)) {
+        await verifyCapability({
+          image: `${imageName(
+            registries.get('agentweaver.projects.config'), 'agentweaver.projects.config')}` +
+            `@${digests.get('agentweaver.projects.config')}`,
+          capability: 'projects-config-provider-removal', root, exec,
+        });
+        await verifyCapability({
+          image: `${imageName(
+            registries.get('agentweaver.identity.broker'), 'agentweaver.identity.broker')}` +
+            `@${digests.get('agentweaver.identity.broker')}`,
+          capability: 'identity-broker-provider-removal', root, exec,
+        });
+      }
       await reconcileAgentHostEgressCollector(
         exec, context, root, auditMode, log, overrides.deleteCollector, true);
       const prepareOwnerRuntime = async () => {
@@ -4800,6 +4906,7 @@ export async function deployKustomize(options, overrides = {}) {
           if (modelBindings) applyModelBindingsOverlay(origResources, modelBindings);
           if (providerHostRequest) applyProviderHostRequestOverlay(origResources, providerHostRequest);
           if (providerRateCard) applyProviderRateCardOverlay(origResources, providerRateCard);
+          if (providerRemoval) applyProviderRemovalOverlay(origResources, providerRemoval);
           stampEventsRuntimeConfigDigest(origResources);
           if (liveAgentHostSettings) {
             preserveLiveAgentHostSettings(origResources, liveAgentHostSettings, originalAgentHostTuple);
@@ -4985,6 +5092,14 @@ export async function deployKustomize(options, overrides = {}) {
         `@${digests.get('agentweaver.eventsandsessions')}`;
       await verifyCapability({ image: projectsImage, capability: 'projects-config-rate-card', root, exec });
       await verifyCapability({ image: eventsImage, capability: 'events-and-sessions-rate-card', root, exec });
+    }
+    if (providerRemoval || hasProjectsRemovalKeys(runtimeConfig) || hasBrokerRemovalEnv(brokerDeployment)) {
+      const projectsImage = imageName(registries.get('agentweaver.projects.config'), 'agentweaver.projects.config') +
+        `@${digests.get('agentweaver.projects.config')}`;
+      const brokerImage = imageName(registries.get('agentweaver.identity.broker'), 'agentweaver.identity.broker') +
+        `@${digests.get('agentweaver.identity.broker')}`;
+      await verifyCapability({ image: projectsImage, capability: 'projects-config-provider-removal', root, exec });
+      await verifyCapability({ image: brokerImage, capability: 'identity-broker-provider-removal', root, exec });
     }
 
     const fenceFinalHandoff = () => {

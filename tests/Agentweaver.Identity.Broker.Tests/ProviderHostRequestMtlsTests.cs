@@ -20,6 +20,8 @@ using IProjectsHostRequestProofClient = EnvironmentService::Agentweaver.Environm
 using ProviderHostRequestStore = EnvironmentService::Agentweaver.Environment.ProviderHostRequestStore;
 using UnavailableProjectsHostRequestProofClient = EnvironmentService::Agentweaver.Environment.UnavailableProjectsHostRequestProofClient;
 using ProjectsConfigDbContext = ProjectsConfig::Agentweaver.Projects.Config.ProjectsConfigDbContext;
+using BrokerProviderRemovalLegacyCheckClient = ProjectsConfig::Agentweaver.Projects.Config.BrokerProviderRemovalLegacyCheckClient;
+using ModelProviderRemovalException = ProjectsConfig::Agentweaver.Projects.Config.ModelProviderRemovalException;
 using HttpEnvironmentHostRequestClient = ProjectsConfig::Agentweaver.Projects.Config.HttpEnvironmentHostRequestClient;
 using IEnvironmentHostRequestClient = ProjectsConfig::Agentweaver.Projects.Config.IEnvironmentHostRequestClient;
 using EnvironmentHostRequestOutcome = ProjectsConfig::Agentweaver.Projects.Config.EnvironmentHostRequestOutcome;
@@ -576,6 +578,136 @@ public sealed class ProviderHostRequestMtlsTests
         }
         catch (HttpRequestException)
         {
+        }
+    }
+
+    [Fact]
+    public async Task ProviderRemovalChannelWithLoopbackCrlSucceedsOnColdStartAndRejectsWrongPeer()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("aw-removal-crl-");
+        try
+        {
+            using var caKey = RSA.Create(2048);
+            using var caCert = CreateCa(caKey, $"Agentweaver Test CA {Guid.NewGuid():N}");
+            var caPath = Path.Combine(tempDir.FullName, "ca.crt");
+            File.WriteAllText(caPath, caCert.ExportCertificatePem());
+
+            var crlPort = GetFreeTcpPort();
+            var brokerPort = GetFreeTcpPort();
+            var crlFilePath = Path.Combine(tempDir.FullName, "ca.crl");
+            File.WriteAllBytes(crlFilePath, BuildCrl(caCert, caKey, [], 1));
+            var crlUri = new Uri($"http://127.0.0.1:{crlPort}/ca.crl");
+
+            using var projCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+            using var brokerCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+            using var wrongCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+
+            var projCertPath = Path.Combine(tempDir.FullName, "proj.crt");
+            var projKeyPath = Path.Combine(tempDir.FullName, "proj.key");
+            var brokerCertPath = Path.Combine(tempDir.FullName, "broker.crt");
+            var brokerKeyPath = Path.Combine(tempDir.FullName, "broker.key");
+            var wrongCertPath = Path.Combine(tempDir.FullName, "wrong.crt");
+            var wrongKeyPath = Path.Combine(tempDir.FullName, "wrong.key");
+            WritePem(projCert, projCertPath, projKeyPath);
+            WritePem(brokerCert, brokerCertPath, brokerKeyPath);
+            WritePem(wrongCert, wrongCertPath, wrongKeyPath);
+
+            var projPrincipal = Guid.NewGuid().ToString("D");
+            var brokerPrincipal = Guid.NewGuid().ToString("D");
+            var projPin = Sha256Hex(projCert);
+            var brokerPin = Sha256Hex(brokerCert);
+            var wrongPin = Sha256Hex(wrongCert);
+
+            var brokerOptions = new RuntimeServiceTlsOptions
+            {
+                LocalServiceName = "IdentityBroker",
+                LocalServicePrincipalId = brokerPrincipal,
+                LocalCertificatePemPath = brokerCertPath,
+                LocalPrivateKeyPemPath = brokerKeyPath,
+                LocalCertificateSha256 = brokerPin,
+                ListenerPort = brokerPort,
+                PeerServiceName = "Projects",
+                PeerServicePrincipalId = projPrincipal,
+                PeerOwnerAddress = "https://127.0.0.1:8443/",
+                PeerCertificateSha256Pins = [projPin],
+            };
+            using var brokerIdentity = new RuntimeServiceTlsIdentity(
+                brokerOptions, "IdentityBroker", "Projects", TimeProvider.System, caPath);
+
+            var builder = WebApplication.CreateBuilder();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Kestrel:Endpoints:ProviderRemovalLegacyCheck:Url"] = $"https://127.0.0.1:{brokerPort}",
+                ["ServiceBackendCrl:LoopbackPort"] = crlPort.ToString(),
+                ["ServiceBackendCrl:FilePath"] = crlFilePath,
+            });
+            var loopbackCrl = LoopbackCrlEndpoint.AddLoopbackCrl(builder);
+            builder.Services.AddKeyedSingleton(ProviderRemovalLegacyCheckComposition.RecipientTlsKey, brokerOptions);
+            builder.Services.AddKeyedSingleton(ProviderRemovalLegacyCheckComposition.RecipientTlsKey, brokerIdentity);
+            KestrelEndpointComposition.AddEndpoint(builder, (loader, _) =>
+                loader.Endpoint(ProviderRemovalLegacyCheckComposition.ListenerName, endpoint =>
+                {
+                    endpoint.HttpsOptions.ServerCertificate = brokerIdentity.Certificate;
+                    endpoint.HttpsOptions.SslProtocols = RuntimeServiceTlsIdentity.AllowedProtocols;
+                    endpoint.HttpsOptions.ClientCertificateMode = Microsoft.AspNetCore.Server.Kestrel.Https.ClientCertificateMode.RequireCertificate;
+                    endpoint.HttpsOptions.CheckCertificateRevocation = true;
+                    endpoint.HttpsOptions.ClientCertificateValidation = brokerIdentity.AcceptClientCertificate;
+                }));
+            await using var app = builder.Build();
+            app.MapLoopbackCrl(loopbackCrl);
+            app.MapPost(ProviderRemovalLegacyCheckComposition.Route, (Microsoft.AspNetCore.Http.HttpContext ctx) =>
+            {
+                ctx.Response.Headers.CacheControl = "no-store";
+                ProviderRemovalLegacyCheckComposition.RequireProjects(ctx);
+                return Microsoft.AspNetCore.Http.Results.Ok(new LegacyDisableClaimCheckResponse(false));
+            });
+            await app.StartAsync();
+
+            var projOptions = new RuntimeServiceTlsOptions
+            {
+                LocalServiceName = "Projects",
+                LocalServicePrincipalId = projPrincipal,
+                LocalCertificatePemPath = projCertPath,
+                LocalPrivateKeyPemPath = projKeyPath,
+                LocalCertificateSha256 = projPin,
+                ListenerPort = brokerPort,
+                PeerServiceName = "IdentityBroker",
+                PeerServicePrincipalId = brokerPrincipal,
+                PeerOwnerAddress = $"https://127.0.0.1:{brokerPort}/",
+                PeerCertificateSha256Pins = [brokerPin],
+            };
+            using var projIdentity = new RuntimeServiceTlsIdentity(
+                projOptions, "Projects", "IdentityBroker", TimeProvider.System, caPath);
+            using var projHandler = projIdentity.CreateHandler();
+            using var projHttp = new HttpClient(projHandler);
+            var client = new BrokerProviderRemovalLegacyCheckClient(
+                projHttp, new Uri($"https://127.0.0.1:{brokerPort}{ProviderRemovalLegacyCheckComposition.Route}"));
+
+            var hasLegacy = await client.HasUnresolvedLegacyDisableClaimAsync(
+                ModelProviderBindingScope.Project, "proj-cold", "prov-cold", CancellationToken.None);
+            Assert.False(hasLegacy);
+
+            var wrongOptions = projOptions with
+            {
+                LocalCertificatePemPath = wrongCertPath,
+                LocalPrivateKeyPemPath = wrongKeyPath,
+                LocalCertificateSha256 = wrongPin,
+            };
+            using var wrongIdentity = new RuntimeServiceTlsIdentity(
+                wrongOptions, "Projects", "IdentityBroker", TimeProvider.System, caPath);
+            using var wrongHandler = wrongIdentity.CreateHandler();
+            using var wrongHttp = new HttpClient(wrongHandler);
+            var wrongClient = new BrokerProviderRemovalLegacyCheckClient(
+                wrongHttp, new Uri($"https://127.0.0.1:{brokerPort}{ProviderRemovalLegacyCheckComposition.Route}"));
+
+            var error = await Assert.ThrowsAsync<ModelProviderRemovalException>(() =>
+                wrongClient.HasUnresolvedLegacyDisableClaimAsync(
+                    ModelProviderBindingScope.Project, "proj-cold", "prov-cold", CancellationToken.None));
+            Assert.Equal(503, error.StatusCode);
+        }
+        finally
+        {
+            try { tempDir.Delete(recursive: true); } catch { }
         }
     }
 

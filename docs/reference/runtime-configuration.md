@@ -116,6 +116,55 @@ on a dedicated port (separate from `8443` and `8444`) with matching
 `identity-broker`. Identity Broker fails startup if the Kestrel endpoint is
 configured without `IdentityBroker:ProviderRemovalLegacyCheck:Tls`.
 
+When `--provider-removal <file.json>` is passed to `deploy:kustomize` or
+`azure:deploy-from-commit`, the renderer sets
+`ProjectsConfig__ProviderRemovalAcceptanceEnabled=true`, configures
+`ProjectsConfig:ProviderRemovalLegacyCheck:Tls` and
+`IdentityBroker:ProviderRemovalLegacyCheck:Tls` on fixed TCP port `8446`
+(port name `removal-check`), mounts `projects-config-provider-removal-tls`,
+`identity-broker-provider-removal-tls`, and `service-backend-crl`, sets
+`ServiceBackendCrl__LoopbackPort` (`8445`) and `ServiceBackendCrl__FilePath`
+(`/var/run/service-backend-crl/ca.crl`), and adds `CiliumNetworkPolicy` rules
+allowing TCP `8446` and DNS lookup for
+`identity-broker.agentweaver.svc.cluster.local`. Both leaf certificates must
+chain to `/var/run/service-backend-ca/ca.crt`, include `serverAuth` and
+`clientAuth` extended key usages, and carry `http://127.0.0.1:8445/ca.crl`
+as their CRL distribution point URL. `ConfigMap/service-backend-crl` must
+exist in namespace `agentweaver` with a nonempty `ca.crl` entry.
+
+Use an off-repo JSON file for `--provider-removal <file.json>` with no private
+keys or Secret data:
+
+```json
+{
+  "kind": "agentweaver.provider-removal-overlay",
+  "schemaVersion": 1,
+  "projectsCertificateSha256": "<64-char-lowercase-sha256-hex>",
+  "brokerCertificateSha256": "<64-char-lowercase-sha256-hex>"
+}
+```
+
+Once enabled on a cluster, omitting `--provider-removal` on a later deploy
+stops before writes. Both `agentweaver.projects.config` and
+`agentweaver.identity.broker` image digests are verified for removal and
+loopback-CRL support before migrations or applies.
+
+- **Certificate rotation:** Replace `projects-config-provider-removal-tls` and
+  `identity-broker-provider-removal-tls` Secrets and `service-backend-crl` (if
+  the CRL updated), update the SHA-256 digests in the off-repo JSON file, and
+  redeploy with `--provider-removal <file.json>`.
+- **Rollback:** Set `ProjectsConfig__ProviderRemovalAcceptanceEnabled` to
+  `false` while keeping the TLS and CRL channels enabled so pending removals can
+  drain, or restore the prior `projects-config-runtime-config`,
+  `Deployment/projects-config`, `Deployment/identity-broker`, and
+  `Service/identity-broker` and delete `projects-config-provider-removal-network`
+  and `identity-broker-provider-removal-network`.
+- **Live readback and removal:** Inspect pending requests with
+  `agentweaver api` (`provider-requests list`), remove a retained keyless draft
+  through `DELETE /api/projects/{projectId}/byok-providers/{providerId}` while
+  the project is active, and archive the test project only after removal
+  completes.
+
 ## Private provider host-request channel
 
 The private channel between Projects & Config and Environment is disabled by
