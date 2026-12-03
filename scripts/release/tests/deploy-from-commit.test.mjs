@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { cpSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { IMAGE_REPOSITORIES } from '../image-repositories.mjs';
@@ -11,7 +12,11 @@ import {
   deployFromCommit,
   parseDeployFromCommitArgs,
 } from '../deploy-from-commit.mjs';
-import { sourceSupportsConsumeGuard, sourceSupportsPairAVerifier } from '../deploy-kustomize.mjs';
+import {
+  coreOwnerDesiredReplicas, coreOwnerUpgradeAdmissionResources, finalMigrationRepositories,
+  renderKustomizeSnapshot,
+  sourceSupportsConsumeGuard, sourceSupportsPairAVerifier,
+} from '../deploy-kustomize.mjs';
 import {
   parseProjectsConfigMigrationArgs,
   runProjectsConfigMigration,
@@ -165,6 +170,11 @@ function setup({
       resourceGroup: options.resourceGroup,
       agentHostEgressAudit: options.agentHostEgressAudit,
       logAnalyticsWorkspaceId: options.logAnalyticsWorkspaceId,
+      coreOwnerUpgrade: options.coreOwnerUpgrade,
+      resumeCoreOwnerUpgrade: options.resumeCoreOwnerUpgrade,
+      candidateSha: options.candidateSha,
+      candidateTree: options.candidateTree,
+      execute: options.execute,
       images: JSON.parse(readFileSync(options.imageManifest, 'utf8')).images,
     };
   };
@@ -238,6 +248,145 @@ test('requires one lowercase full commit SHA and explicit execution', () => {
   assert.deepEqual(parseDeployFromCommitArgs([
     sourceSha, '--registry', 'agentweaverasabbour.azurecr.io', '--execute',
   ]), { sourceSha, registry: 'agentweaverasabbour.azurecr.io' });
+  assert.deepEqual(parseDeployFromCommitArgs([sourceSha, '--core-owner-upgrade', '--dry-run']),
+    { sourceSha, coreOwnerUpgrade: true, dryRun: true });
+  assert.throws(() => parseDeployFromCommitArgs([sourceSha, '--dry-run']), /--dry-run is available only/);
+  assert.throws(() => parseDeployFromCommitArgs([
+    sourceSha, '--core-owner-upgrade', '--projects-config-only', '--execute',
+  ]), /cannot be used with --projects-config-only/);
+  assert.throws(() => parseDeployFromCommitArgs([
+    sourceSha, '--resume-core-owner-upgrade', '--execute',
+  ]), /requires --core-owner-upgrade/);
+  assert.deepEqual(parseDeployFromCommitArgs([
+    sourceSha, '--core-owner-upgrade', '--resume-core-owner-upgrade', '--execute',
+  ]), { sourceSha, coreOwnerUpgrade: true, resumeCoreOwnerUpgrade: true });
+});
+
+test('core owner upgrade pins candidate identity and executes through updated operator tools', async () => {
+  const fixture = setup();
+  try {
+    await runDeploy(fixture, undefined, true, { coreOwnerUpgrade: true, dryRun: true,
+      agentHostEgressAudit: 'off' });
+    assert.equal(fixture.deployment.coreOwnerUpgrade, true);
+    assert.equal(fixture.deployment.candidateSha, sourceSha);
+    assert.equal(fixture.deployment.candidateTree, sourceTree);
+    assert.equal(fixture.deployment.execute, false);
+    assert.equal(fixture.deployment.root, fixture.worktreePath);
+    assert.equal(fixture.calls.some(call => call.name === 'git' && call.args[0] === 'worktree' &&
+      call.args.includes(sourceSha)), true);
+  } finally {
+    rmSync(fixture.testRoot, { recursive: true, force: true });
+  }
+});
+
+test('core owner handoff restores the real candidate kustomization before maintenance clean check', async () => {
+  const fixture = setup();
+  mkdirSync(path.join(fixture.worktreePath, 'deploy', 'k8s'), { recursive: true });
+  cpSync(path.join(root, 'deploy', 'k8s', 'kustomization.yaml'),
+    path.join(fixture.worktreePath, 'deploy', 'k8s', 'kustomization.yaml'));
+  execFileSync('git', ['init'], { cwd: fixture.worktreePath, stdio: 'ignore' });
+  execFileSync('git', ['add', '.'], { cwd: fixture.worktreePath, stdio: 'ignore' });
+  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+    'commit', '-m', 'fixture'], { cwd: fixture.worktreePath, stdio: 'ignore' });
+  try {
+    const kustomizationPath = path.join(fixture.worktreePath, 'deploy', 'k8s', 'kustomization.yaml');
+    const original = readFileSync(kustomizationPath, 'utf8');
+    const source = { images: IMAGE_REPOSITORIES.map(name => ({ name: `ghcr.io/sabbour/${name}` })) };
+    const exec = (name, args, options) => {
+      assert.equal(name, 'kubectl');
+      assert.deepEqual(args.slice(0, 2), ['kustomize', path.join(fixture.worktreePath, 'deploy', 'k8s')]);
+      assert.notEqual(readFileSync(kustomizationPath, 'utf8'), original);
+      return { status: 0, stdout: 'apiVersion: v1\nkind: List\nitems: []\n', stderr: '' };
+    };
+    const digests = new Map(IMAGE_REPOSITORIES.map((name, index) => [name, digestFor(index + 1)]));
+    const registries = new Map(IMAGE_REPOSITORIES.map(name => [name, 'ghcr.io/sabbour']));
+    renderKustomizeSnapshot(exec, fixture.worktreePath, kustomizationPath, original, source,
+      digests, registries, []);
+    assert.equal(readFileSync(kustomizationPath, 'utf8'), original);
+    assert.equal(execFileSync('git', ['status', '--porcelain'], {
+      cwd: fixture.worktreePath, encoding: 'utf8',
+    }), '');
+  } finally {
+    rmSync(fixture.testRoot, { recursive: true, force: true });
+  }
+});
+
+test('core owner final handoff renews and fences the exclusive lease before rollout and smoke', async () => {
+  const calls = [];
+  const holder = 'upgrade-final-holder';
+  let resourceVersion = '1';
+  const exec = (name, args) => {
+    calls.push({ name, args });
+    if (name === 'kubectl' && args[0] === 'get' && args[1] === 'lease') {
+      return { status: 0, stdout: JSON.stringify({
+        metadata: { resourceVersion }, spec: { holderIdentity: holder, leaseDurationSeconds: 3600 },
+      }), stderr: '' };
+    }
+    if (name === 'kubectl' && args[0] === 'patch' && args[1] === 'lease') {
+      const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+      assert.ok(patch.some(operation =>
+        operation.op === 'replace' && operation.path === '/spec/leaseDurationSeconds' &&
+        operation.value === 3600));
+      resourceVersion = String(Number(resourceVersion) + 1);
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
+  renewHeldMaintenanceLease(exec, 'target-context', root, holder);
+  assert.equal(calls.some(call => call.name === 'kubectl' && call.args[0] === 'patch'), true);
+});
+
+test('core owner final handoff preserves stock migrations but skips the three settled owner Jobs', () => {
+  assert.deepEqual(finalMigrationRepositories(IMAGE_REPOSITORIES, false), IMAGE_REPOSITORIES);
+  assert.deepEqual(finalMigrationRepositories(IMAGE_REPOSITORIES, true),
+    IMAGE_REPOSITORIES.filter(repository => ![
+      'agentweaver.environment', 'agentweaver.orchestrator', 'agentweaver.eventsandsessions',
+    ].includes(repository)));
+});
+
+test('core owner preflight excludes replaced immutable maps from apply and checks unique create admission', () => {
+  const map = name => ({ apiVersion: 'v1', kind: 'ConfigMap',
+    metadata: { name }, immutable: true, data: {} });
+  const deployment = { apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'environment' } };
+  const result = coreOwnerUpgradeAdmissionResources(
+    { apiVersion: 'v1', kind: 'List', items: [deployment, map('agenthost-runtime-v1'),
+      map('environment-runtime-config'), map('other-runtime-config')] },
+    [map('agenthost-runtime-v1'), map('environment-runtime-config')],
+    new Set());
+  assert.deepEqual(result.admissionWorkloads.items.map(item => item.metadata.name),
+    ['environment', 'other-runtime-config']);
+  assert.deepEqual(result.configMapCreates.map(item => item.metadata.name),
+    ['agenthost-runtime-v1-admission-check', 'environment-runtime-config-admission-check']);
+  assert.ok(result.configMapCreates.every(item => item.immutable === true));
+});
+
+test('core owner upgrade rejects non-GHCR before target work', async () => {
+  const fixture = setup({ registry: 'agentweaverasabbour.azurecr.io' });
+  try {
+    await assert.rejects(runDeploy(fixture, 'agentweaverasabbour.azurecr.io', true,
+      { coreOwnerUpgrade: true, agentHostEgressAudit: 'off' }),
+    /supports only the default GHCR registry/);
+    assert.equal(fixture.calls.length, 0);
+  } finally {
+    rmSync(fixture.testRoot, { recursive: true, force: true });
+  }
+});
+
+test('core owner resume hashes persisted scales instead of live zero replicas', () => {
+  const live = { environment: 0, orchestrator: 0, 'events-and-sessions': 0 };
+  const state = {
+    'ownerUpgrade.candidateSha': sourceSha,
+    'ownerUpgrade.candidateTree': sourceTree,
+    'ownerUpgrade.phase': 'owners-ready',
+    'ownerUpgrade.deployment.environment.replicas': '2',
+    'ownerUpgrade.deployment.orchestrator.replicas': '3',
+    'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+  };
+  assert.deepEqual(coreOwnerDesiredReplicas(live, state, sourceSha, sourceTree),
+    { environment: 2, orchestrator: 3, 'events-and-sessions': 1 });
+  assert.deepEqual(coreOwnerDesiredReplicas(live, { ...state, 'ownerUpgrade.phase': 'closed' },
+    sourceSha, sourceTree), live);
 });
 
 test('passes an absolute model bindings file and named removals to the exact-source helper', async () => {

@@ -17,6 +17,7 @@ import {
 import { IMAGE_REPOSITORIES } from './image-repositories.mjs';
 import { DEFAULT_REGISTRY, measureAgentHostRegistryImage, parseRegistryTarget, verifyServiceRegistryImage } from './registry.mjs';
 import { run, redact } from '../azure/lib/exec.mjs';
+import { runDbMaintenance } from '../azure/lib/db-maintenance.mjs';
 import { preserveIdentityBrokerProviderSetup } from '../azure/lib/identity-broker-provider-setup.mjs';
 import { p1PostgresTarget } from '../azure/lib/p1-postgres-plan.mjs';
 import { INSTALL_TARGETS, installTarget } from '../azure/lib/targets.mjs';
@@ -101,6 +102,40 @@ const P1_MIGRATION_IMAGES = [
   ['orchestrator-migration', 'agentweaver.orchestrator'],
   ['events-and-sessions-migration', 'agentweaver.eventsandsessions'],
 ];
+export function finalMigrationRepositories(selectedRepositories, coreOwnerUpgrade = false) {
+  const repositories = [...selectedRepositories];
+  return coreOwnerUpgrade
+    ? repositories.filter(repository =>
+      !P1_MIGRATION_IMAGES.some(([, ownerRepository]) => ownerRepository === repository))
+    : repositories;
+}
+export function coreOwnerUpgradeAdmissionResources(workloads, replacements, missingRuntimeMaps) {
+  const replaced = new Set([
+    ...replacements.map(resource => resource.metadata.name),
+    ...missingRuntimeMaps,
+  ]);
+  const admissionWorkloads = {
+    ...workloads,
+    items: workloads.items.filter(resource =>
+      resource.kind !== 'ConfigMap' || !replaced.has(resource.metadata?.name)),
+  };
+  const configMapCreates = workloads.items
+    .filter(resource => resource.kind === 'ConfigMap' && replaced.has(resource.metadata?.name))
+    .map(resource => ({
+      ...resource,
+      metadata: { ...resource.metadata, name: `${resource.metadata.name}-admission-check` },
+    }));
+  return { admissionWorkloads, configMapCreates };
+}
+export function coreOwnerDesiredReplicas(liveReplicas, state, candidateSha, candidateTree) {
+  const sameOperation = state?.['ownerUpgrade.candidateSha'] === candidateSha &&
+    state?.['ownerUpgrade.candidateTree'] === candidateTree &&
+    state?.['ownerUpgrade.phase'] !== 'closed';
+  return Object.fromEntries(Object.entries(liveReplicas).map(([name, replicas]) => {
+    const persisted = Number(state?.[`ownerUpgrade.deployment.${name}.replicas`]);
+    return [name, sameOperation && Number.isInteger(persisted) && persisted >= 0 ? persisted : replicas];
+  }));
+}
 const MIGRATION_IMAGES = new Set([
   'agentweaver.identity.broker',
   ...P1_MIGRATION_IMAGES.map(([, repository]) => repository),
@@ -172,6 +207,7 @@ export const DEPLOY_KUSTOMIZE_AUDIT_OPTION = true;
 export const DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD = true;
 export const DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION = true;
 export const DEPLOY_KUSTOMIZE_CANONICAL_EGRESS_EXECUTE_OPTION = true;
+export const DEPLOY_KUSTOMIZE_CORE_OWNER_UPGRADE = true;
 const GUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 function fail(message) {
@@ -873,7 +909,7 @@ function stampEnvironmentEgressAudit(
 }
 
 async function reconcileAgentHostEgressCollector(exec, context, root, auditMode, log,
-  deleteCollector = deleteContainerNetworkLog) {
+  deleteCollector = deleteContainerNetworkLog, dryRun = false) {
   const resources = must(exec, 'kubectl', ['api-resources', '--api-group=acn.azure.com', '--output=name',
     '--context', context], { cwd: root }, 'Could not discover ACNS container network logs').stdout
     .split(/\s+/).filter(Boolean);
@@ -906,6 +942,7 @@ async function reconcileAgentHostEgressCollector(exec, context, root, auditMode,
     if (typeof uid !== 'string' || !uid || typeof resourceVersion !== 'string' || !resourceVersion) {
       fail(`ContainerNetworkLog/${EGRESS_AUDIT_COLLECTOR} has no UID or resourceVersion; refusing to delete it.`);
     }
+    if (dryRun) return;
     await deleteCollector({ context, root, uid, resourceVersion });
     log(`Removed ContainerNetworkLog/${EGRESS_AUDIT_COLLECTOR}.`);
     return;
@@ -915,6 +952,12 @@ async function reconcileAgentHostEgressCollector(exec, context, root, auditMode,
   if (!existing) {
     requireClusterPermission(exec, context, root, 'create', EGRESS_AUDIT_API_RESOURCE,
       'create the AgentHost egress collector');
+    if (dryRun) {
+      must(exec, 'kubectl', ['create', '--dry-run=server', '--filename', '-', '--context', context],
+        { cwd: root, input: stringify(desired) },
+        'The AgentHost egress collector create is not admitted');
+      return;
+    }
     must(exec, 'kubectl', ['create', '--filename', '-', '--context', context], { cwd: root,
       input: stringify(desired) }, 'Could not create the AgentHost egress collector');
     log(`Created ContainerNetworkLog/${EGRESS_AUDIT_COLLECTOR} in ${auditMode} mode.`);
@@ -934,6 +977,12 @@ async function reconcileAgentHostEgressCollector(exec, context, root, auditMode,
     { op: 'test', path: ownerLabelPath, value: EGRESS_AUDIT_OWNER },
     { op: 'replace', path: '/spec', value: desired.spec },
   ];
+  if (dryRun) {
+    must(exec, 'kubectl', ['patch', EGRESS_AUDIT_API_RESOURCE, EGRESS_AUDIT_COLLECTOR,
+      '--dry-run=server', '--type=json', '--patch', JSON.stringify(patch), '--context', context], { cwd: root },
+    'Could not validate AgentHost egress collector reconciliation');
+    return;
+  }
   must(exec, 'kubectl', ['patch', EGRESS_AUDIT_API_RESOURCE, EGRESS_AUDIT_COLLECTOR,
     '--type=json', '--patch', JSON.stringify(patch), '--context', context], { cwd: root },
   'Could not reconcile the AgentHost egress collector');
@@ -1553,6 +1602,7 @@ async function activateRuntimeConfig(exec, context, root, runtimeConfig, deploym
 
 async function activateEnvironmentRuntimeConfigs(
   exec, context, root, desiredMaps, replacements, missingNames, deployment, sleep, log, mapRun,
+  { restoreReplicas = true } = {},
 ) {
   const replicas = deploymentReplicas(deployment, 'environment');
   const selector = deploymentSelector(deployment, 'environment');
@@ -1582,9 +1632,11 @@ async function activateEnvironmentRuntimeConfigs(
         fail(`ConfigMap/${resource.metadata.name} does not match the desired runtime settings after replacement.`);
       }
     }
-    kubectl(exec, context, ['scale', 'deployment/environment', `--replicas=${replicas}`], root,
-      'Could not restore deployment/environment replicas after ConfigMap replacement');
-    log('Activated the AgentHost runtime ConfigMaps on deployment/environment.');
+    if (restoreReplicas) {
+      kubectl(exec, context, ['scale', 'deployment/environment', `--replicas=${replicas}`], root,
+        'Could not restore deployment/environment replicas after ConfigMap replacement');
+    }
+    log(`Activated the AgentHost runtime ConfigMaps on deployment/environment${restoreReplicas ? '.' : ' while it remains stopped.'}`);
   } catch (error) {
     let recoveryFailure;
     try {
@@ -1592,10 +1644,10 @@ async function activateEnvironmentRuntimeConfigs(
         const current = readExistingNamedRuntimeConfigMap(exec, context, root, resource.metadata.name);
         return current && sameRuntimeConfig(current, resource);
       });
-      if (mapsReady) {
+      if (mapsReady && restoreReplicas) {
         kubectl(exec, context, ['scale', 'deployment/environment', `--replicas=${replicas}`], root,
           'Could not restore deployment/environment after ConfigMap activation failed');
-      } else {
+      } else if (!mapsReady) {
         recoveryFailure = 'The AgentHost runtime ConfigMap pair is absent or incomplete; ' +
           'deployment/environment remains stopped. Rerun the deploy command to recover.';
       }
@@ -3501,6 +3553,7 @@ function acquireOrVerifyMaintenanceLease(exec, context, root, heldMaintenanceRun
     if (leaseRead.status !== 0) {
       fail(`Expected held database maintenance Lease ${MAINTENANCE_LEASE_NAME} for run ${heldMaintenanceRunId}.`);
     }
+
     const lease = JSON.parse(leaseRead.stdout || '{}');
     if (lease.spec?.holderIdentity !== heldMaintenanceRunId) {
       fail(`Database maintenance Lease ${MAINTENANCE_LEASE_NAME} is held by ${lease.spec?.holderIdentity ?? 'unknown'}, not ${heldMaintenanceRunId}.`);
@@ -3535,6 +3588,28 @@ function acquireOrVerifyMaintenanceLease(exec, context, root, heldMaintenanceRun
       }),
     });
   return { runId, ownsLease: true };
+}
+
+export function renewHeldMaintenanceLease(exec, context, root, runId) {
+  const read = exec('kubectl', [
+    'get', 'lease', MAINTENANCE_LEASE_NAME, '--namespace', NAMESPACE, '--context', context, '--output=json',
+  ], { check: false, cwd: root });
+  if (read.status !== 0) fail(`Could not renew ${MAINTENANCE_LEASE_NAME}: ${redact(read.stderr || '')}`);
+  const lease = JSON.parse(read.stdout || '{}');
+  if (lease.spec?.holderIdentity !== runId || !lease.metadata?.resourceVersion) {
+    fail(`${MAINTENANCE_LEASE_NAME} changed holder before a final handoff mutation.`);
+  }
+  const patch = [
+    { op: 'test', path: '/metadata/resourceVersion', value: lease.metadata.resourceVersion },
+    { op: 'test', path: '/spec/holderIdentity', value: runId },
+    { op: 'replace', path: '/spec/leaseDurationSeconds', value: 3600 },
+    { op: 'replace', path: '/spec/renewTime', value: new Date().toISOString().replace(/\.\d+Z$/, '.000000Z') },
+  ];
+  const renewed = exec('kubectl', [
+    'patch', 'lease', MAINTENANCE_LEASE_NAME, '--type=json', '--patch', JSON.stringify(patch),
+    '--namespace', NAMESPACE, '--context', context,
+  ], { check: false, cwd: root });
+  if (renewed.status !== 0) fail(`Could not fence the final handoff with ${MAINTENANCE_LEASE_NAME}.`);
 }
 
 const HISTORICAL_MIGRATION_JOB_NAME =
@@ -3852,7 +3927,21 @@ function runMigrationJob(job, exec, context, root, log) {
     const output = redact((logs.stdout || logs.stderr || '').trim());
     fail(`Migration Job ${name} failed: ${(wait.stderr || wait.stdout || '').trim()}${output ? `\n${output}` : ''}`);
   }
+
   log(`Migration Job ${name} completed.`);
+}
+
+export function renderKustomizeSnapshot(
+  exec, root, kustomizationPath, original, kustomization, digests, registries, pairs,
+) {
+  applyImageDigests(kustomization, digests, registries);
+  writeFileSync(kustomizationPath, stringify(kustomization));
+  try {
+    return applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
+      { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
+  } finally {
+    writeFileSync(kustomizationPath, original);
+  }
 }
 
 export async function deployKustomize(options, overrides = {}) {
@@ -3866,6 +3955,15 @@ export async function deployKustomize(options, overrides = {}) {
     fail('AgentHost egress audit must be off, allowed, or denied.');
   }
   const egressMode = options.egressMode ?? 'legacy';
+  if (options.coreOwnerUpgrade) {
+    if (!/^[0-9a-f]{40}$/.test(options.candidateSha ?? '') ||
+        !/^[0-9a-f]{40}$/.test(options.candidateTree ?? '')) {
+      fail('Core owner upgrade requires an exact candidate commit and tree.');
+    }
+    if (egressMode !== 'legacy') {
+      fail('Core owner upgrade currently supports the legacy handoff only.');
+    }
+  }
   if (!['legacy', 'canonical'].includes(egressMode)) {
     fail('--egress-mode must be legacy or canonical.');
   }
@@ -3912,8 +4010,13 @@ export async function deployKustomize(options, overrides = {}) {
 
   if (egressMode === 'canonical' && options.execute === false) {
     const pairs = targetValuePairs(root, resourceGroup);
-    const rendered = applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
-      { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
+    let rendered;
+    try {
+      rendered = applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
+        { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
+    } finally {
+      writeFileSync(kustomizationPath, originalKustomization);
+    }
     const resources = parseKustomizeResources(rendered).items;
     if (modelBindings) {
       const merged = applyModelBindingsOverlay(resources, modelBindings);
@@ -3984,6 +4087,7 @@ export async function deployKustomize(options, overrides = {}) {
     Boolean(overrides.heldMaintenanceRunId);
   let leaseState;
   let retainLeaseOnExit = false;
+  let ownerFinalCommitted = false;
   try {
     const missingRepositories = IMAGE_REPOSITORIES.filter(repository => !digests.has(repository));
     let liveAgentHostSettings;
@@ -4018,11 +4122,8 @@ export async function deployKustomize(options, overrides = {}) {
     const originalKustomization = readFileSync(kustomizationPath, 'utf8');
     try {
     const kustomization = parse(originalKustomization);
-    applyImageDigests(kustomization, digests, registries);
-    writeFileSync(kustomizationPath, stringify(kustomization));
-
-    const rendered = applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
-      { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
+    const rendered = renderKustomizeSnapshot(
+      exec, root, kustomizationPath, originalKustomization, kustomization, digests, registries, pairs);
     let resources = parseKustomizeResources(rendered).items;
     const deployments = resources.filter(resource => resource.kind === 'Deployment')
       .map(resource => resource.metadata?.name);
@@ -4075,7 +4176,7 @@ export async function deployKustomize(options, overrides = {}) {
         ? `Allowed AgentHost model egress to ${modelHosts.join(', ')} on TCP 443.`
         : 'No HostedCopilot or BYOK model bindings; AgentHost model egress allows DNS only.');
     }
-    if (needsProjectsConfigMigrationGuard) {
+    if (needsProjectsConfigMigrationGuard && !options.coreOwnerUpgrade) {
       leaseState = acquireOrVerifyMaintenanceLease(exec, context, root, overrides.heldMaintenanceRunId, now);
     }
     const brokerRuntimeConfig = findBrokerRuntimeConfig(resources);
@@ -4203,8 +4304,162 @@ export async function deployKustomize(options, overrides = {}) {
       items: resources.filter(resource => resource.kind !== 'Namespace' &&
         resource !== brokerRuntimeConfig && resource !== brokerDeployment),
     };
+    const verifyCapability = overrides.verifyImageCapability ?? verifyImageCapability;
+    let ownerUpgradeReceipt;
+    if (options.coreOwnerUpgrade) {
+      const priorState = readMaintenanceStateData(exec, context, root);
+      const liveOwnerReplicas = Object.fromEntries(
+        ['environment', 'orchestrator', 'events-and-sessions'].map(name => [
+          name, readExistingDeployment(exec, context, root, name).spec.replicas,
+        ]));
+      const desiredOwnerReplicas = coreOwnerDesiredReplicas(
+        liveOwnerReplicas, priorState, options.candidateSha, options.candidateTree);
+      const ownerDeployments = {};
+      for (const name of ['environment', 'orchestrator', 'events-and-sessions']) {
+        const existing = readExistingDeployment(exec, context, root, name);
+        if (!existing?.metadata?.uid || !Number.isInteger(existing.spec?.replicas)) {
+          fail(`Core owner upgrade requires existing deployment/${name} with a UID and explicit replicas.`);
+        }
+        const desired = workloads.items.find(resource =>
+          resource.kind === 'Deployment' && resource.metadata?.name === name);
+        if (!desired) fail(`Kustomize did not render deployment/${name}.`);
+        desired.spec.replicas = desiredOwnerReplicas[name];
+        ownerDeployments[name] = desired;
+      }
+      const candidatePlan = JSON.parse(readFileSync(
+        path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'), 'utf8'));
+      const { admissionWorkloads, configMapCreates } = coreOwnerUpgradeAdmissionResources(
+        workloads, replacements, missingRuntimeMaps);
+      kubectl(exec, context, [
+        'apply', '--dry-run=server', '--filename', '-',
+      ], root, 'The final candidate workload apply is not viable', {
+        input: stringify(admissionWorkloads),
+      });
+      for (const admissionResource of configMapCreates) {
+        kubectl(exec, context, [
+          'create', '--dry-run=server', '--filename', '-',
+        ], root, `The immutable ConfigMap/${admissionResource.metadata.name} create is not admitted`, {
+          input: stringify(admissionResource),
+        });
+      }
+      await assertBrokerRollbackGuard(exec, context, root, digests, registries, verifyCapability);
+      if (needsProjectsConfigMigrationGuard) {
+        const projectsImage = `${imageName(
+          registries.get('agentweaver.projects.config'), 'agentweaver.projects.config')}` +
+          `@${digests.get('agentweaver.projects.config')}`;
+        await verifyCapability({
+          image: projectsImage, capability: 'projects-config-consume-guard', root, exec,
+        });
+        const projectsSettlement = `${imageName(
+          registries.get('agentweaver.projects.config'), 'agentweaver.projects.config')}` +
+          `@${digests.get('agentweaver.projects.config')}`;
+        await verifyCapability({
+          image: projectsSettlement, capability: 'projects-config-settlement', root, exec,
+        });
+        // The stock cutover below handles an incompatible live Projects image by quiescing it
+        // before the Projects migration. Do not require candidate-only features from the old image.
+        if (projectsConfigDeployment) {
+          if (!activateProjectsConfig)
+            fail('A core owner upgrade requires the stock guarded Projects ConfigMap activation path.');
+          const permission = kubectl(exec, context, [
+            'auth', 'can-i', 'patch', 'deployment/projects-config',
+          ], root, 'Could not preflight Projects & Config quiesce permission');
+          if (permission.stdout.trim() !== 'yes')
+            fail('The selected identity cannot patch deployment/projects-config for the guarded cutover.');
+        }
+        const brokerImage = `${imageName(
+          registries.get('agentweaver.identity.broker'), 'agentweaver.identity.broker')}` +
+          `@${digests.get('agentweaver.identity.broker')}`;
+        await verifyCapability({
+          image: brokerImage, capability: 'identity-broker-disable-fence', root, exec,
+        });
+      }
+      if (providerRateCard) {
+        await verifyCapability({
+          image: `${imageName(
+            registries.get('agentweaver.projects.config'), 'agentweaver.projects.config')}` +
+            `@${digests.get('agentweaver.projects.config')}`,
+          capability: 'projects-config-rate-card', root, exec,
+        });
+        await verifyCapability({
+          image: `${imageName(
+            registries.get('agentweaver.eventsandsessions'), 'agentweaver.eventsandsessions')}` +
+            `@${digests.get('agentweaver.eventsandsessions')}`,
+          capability: 'events-and-sessions-rate-card', root, exec,
+        });
+      }
+      await reconcileAgentHostEgressCollector(
+        exec, context, root, auditMode, log, overrides.deleteCollector, true);
+      const prepareOwnerRuntime = async () => {
+        if (activateEnvironment) {
+          await activateEnvironmentRuntimeConfigs(
+            exec, context, root, desiredRuntimeMaps, replacements, missingRuntimeMaps,
+            environmentDeployment,
+            overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
+            log, mapRun, { restoreReplicas: false });
+        } else {
+          replaceImmutableRuntimeConfigMaps(replacements, NAMESPACE, { root, run: mapRun, fail });
+          for (const resource of desiredRuntimeMaps) {
+            const live = readExistingNamedRuntimeConfigMap(exec, context, root, resource.metadata.name);
+            if (!live || !sameRuntimeConfig(live, resource))
+              fail(`ConfigMap/${resource.metadata.name} differs from the approved candidate settings.`);
+          }
+        }
+      };
+      const maintenanceOptions = {
+        execute: options.execute !== false,
+        handover: 'auto',
+        reconcileBrokerEgress: false,
+        deployApps: true,
+        migrationsOnly: false,
+        appsOnly: false,
+        prepareOnly: false,
+        receiptDir: overrides.ownerUpgradeReceiptDir,
+        jobTimeoutSeconds: 900,
+        readinessTimeoutSeconds: 600,
+        resourceGroup,
+        environmentDigest: digests.get('agentweaver.environment'),
+        orchestratorDigest: digests.get('agentweaver.orchestrator'),
+        eventsDigest: digests.get('agentweaver.eventsandsessions'),
+        ownerUpgrade: {
+          candidateSha: options.candidateSha,
+          candidateTree: options.candidateTree,
+          resumeOwnerUpgrade: options.resumeCoreOwnerUpgrade === true,
+          finalImages: Object.fromEntries(digests),
+          finalSpecSha256: createHash('sha256').update(JSON.stringify(workloads)).digest('hex'),
+          deployments: ownerDeployments,
+          prepareOwnerRuntime,
+        },
+      };
+      ownerUpgradeReceipt = await (overrides.runDbMaintenance ?? runDbMaintenance)(maintenanceOptions, {
+        repoRoot: overrides.operatorRoot ?? process.cwd(),
+        candidateRoot: root,
+        readPlan: () => candidatePlan,
+        exec,
+        log,
+        ...(overrides.ownerUpgradeDependencies ?? {}),
+      });
+      for (const [name, replicas] of Object.entries(ownerUpgradeReceipt.ownerUpgrade.originalReplicas ?? {})) {
+        const desired = workloads.items.find(resource =>
+          resource.kind === 'Deployment' && resource.metadata?.name === name);
+        if (desired) desired.spec.replicas = replicas;
+      }
+      if (options.execute === false) {
+        return {
+          context,
+          namespace: NAMESPACE,
+          executed: false,
+          coreOwnerUpgrade: true,
+          deployments: workloads.items.filter(item => item.kind === 'Deployment').map(item => item.metadata.name),
+          ownerUpgradeReceipt,
+          images: Object.fromEntries(digests),
+        };
+      }
+      leaseState = acquireOrVerifyMaintenanceLease(
+        exec, context, root, ownerUpgradeReceipt.ownerUpgrade.leaseHolder, now);
+    }
     const assertEnvironmentOutageCutoverReady = () => {
-      if (!requestedImages.has('agentweaver.environment')) return;
+      if (options.coreOwnerUpgrade || !requestedImages.has('agentweaver.environment')) return;
       const existingEnvironment = readExistingDeployment(exec, context, root, 'environment');
       if (existingEnvironment) {
         fail('Existing Environment installations cannot run environment-migration through deploy:kustomize during the Policy ledger grant cutover; run npm run db:maintenance -- --execute --deploy-apps instead.');
@@ -4219,8 +4474,10 @@ export async function deployKustomize(options, overrides = {}) {
     };
     assertEnvironmentOutageCutoverReady();
 
+    const finalRepositories = finalMigrationRepositories(
+      requestedImages.keys(), options.coreOwnerUpgrade);
     const { jobs, brokerMigrationResources } = migrationJobs(
-      root, exec, context, digests, registries, requestedImages.keys(), resourceGroup, pairs, leaseState?.runId,
+      root, exec, context, digests, registries, finalRepositories, resourceGroup, pairs, leaseState?.runId,
     );
     if (leaseState?.runId) {
       for (const job of jobs) {
@@ -4232,7 +4489,6 @@ export async function deployKustomize(options, overrides = {}) {
       }
     }
 
-    const verifyCapability = overrides.verifyImageCapability ?? verifyImageCapability;
     let targetSupportsConsumeGuard = false;
     let consumeCutoverPriorReplicas;
     let liveProjectsConfigCompatible = true;
@@ -4276,17 +4532,24 @@ export async function deployKustomize(options, overrides = {}) {
       await verifyCapability({ image: eventsImage, capability: 'events-and-sessions-rate-card', root, exec });
     }
 
+    const fenceFinalHandoff = () => {
+      if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+    };
+    fenceFinalHandoff();
     await reconcileAgentHostEgressCollector(exec, context, root, auditMode, log, overrides.deleteCollector);
     if (brokerMigrationResources) {
+      fenceFinalHandoff();
       ensureBrokerMigrationResources(brokerMigrationResources, exec, context, root, log);
     }
 
+    fenceFinalHandoff();
     const createdPlatformEgressSeed = ensureAgentHostPlatformEgressSeed(
       exec, context, root, { requireSystemOnly: egressMode === 'canonical' });
     log(createdPlatformEgressSeed
       ? `Created CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} DNS-only seed.`
       : `Kept existing CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY}.`);
     if (prerequisites.createStorageClass) {
+      fenceFinalHandoff();
       must(exec, 'kubectl', ['create', '--filename', '-', '--context', context], {
         cwd: root, input: stringify(prerequisites.createStorageClass),
       }, `Could not create StorageClass/${prerequisites.storageClassName}`);
@@ -4302,6 +4565,7 @@ export async function deployKustomize(options, overrides = {}) {
         root,
         exec,
       });
+      fenceFinalHandoff();
       const cutover = await quiesceCredentialCutover(
         exec, context, root,
         overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
@@ -4322,6 +4586,7 @@ export async function deployKustomize(options, overrides = {}) {
       if (cutover.priorReplicas['identity-broker'] !== undefined && brokerDeployment?.spec) {
         brokerDeployment.spec.replicas = cutover.priorReplicas['identity-broker'];
       }
+      fenceFinalHandoff();
       persistBrokerDisableFenceRequired(exec, context, root);
     }
     for (const job of jobs) {
@@ -4348,6 +4613,7 @@ export async function deployKustomize(options, overrides = {}) {
           consumePendingPersisted = true;
         }
         jobStarted = true;
+        fenceFinalHandoff();
         runMigrationJob(job, exec, context, root, log);
       } catch (jobError) {
         if (leaseState?.runId) {
@@ -4441,7 +4707,14 @@ export async function deployKustomize(options, overrides = {}) {
     }
     log('Database migrations completed.');
 
-      if (activateEnvironment) {
+      fenceFinalHandoff();
+      if (activateEnvironment && options.coreOwnerUpgrade) {
+        for (const resource of desiredRuntimeMaps) {
+          const current = readExistingNamedRuntimeConfigMap(exec, context, root, resource.metadata.name);
+          if (!current || !sameRuntimeConfig(current, resource))
+            fail(`ConfigMap/${resource.metadata.name} changed after the core owner handoff.`);
+        }
+      } else if (activateEnvironment) {
         await activateEnvironmentRuntimeConfigs(exec, context, root, desiredRuntimeMaps, replacements,
           missingRuntimeMaps, environmentDeployment,
           overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
@@ -4463,8 +4736,10 @@ export async function deployKustomize(options, overrides = {}) {
       }
 
       if (egressMode === 'canonical') {
+        fenceFinalHandoff();
         applyAndVerifyCanonicalEnvironmentRbac(exec, context, root, log);
       }
+      fenceFinalHandoff();
       kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
         { input: stringify(workloads) });
       if (providerSetup) {
@@ -4473,37 +4748,70 @@ export async function deployKustomize(options, overrides = {}) {
           { op: 'test', path: '/metadata/resourceVersion', value: providerSetup.deploymentResourceVersion },
           { op: 'replace', path: '/spec', value: brokerDeployment.spec },
         ];
+        fenceFinalHandoff();
         kubectl(exec, context, ['patch', 'deployment/identity-broker', '--type=json',
           '--patch', JSON.stringify(patch)], root, 'Identity Broker Deployment update failed');
       } else {
+        fenceFinalHandoff();
         kubectl(exec, context, ['create', '--filename', '-'], root,
           'Could not create deployment/identity-broker', { input: stringify(brokerDeployment) });
       }
       log(`Applied Kustomize workloads to ${context}/${NAMESPACE}.`);
 
       for (const name of deployments) {
+        if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
         kubectl(exec, context, ['rollout', 'status', `deployment/${name}`, '--timeout=5m'], root,
           `Deployment ${name} did not become ready`);
+        if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
         log(`Deployment ${name} is ready.`);
       }
       if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
           consumeCutoverPriorReplicas !== undefined) {
+        fenceFinalHandoff();
         kubectl(exec, context, [
           'annotate', 'deployment/projects-config', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
         ], root, 'Could not clear the Projects & Config ConfigMap recovery marker');
       }
       if (cutoverAnnotated.includes('identity-broker')) {
+        fenceFinalHandoff();
         kubectl(exec, context, [
           'annotate', 'deployment/identity-broker', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
         ], root, 'Could not clear the Identity Broker cutover recovery marker');
       }
       if (activateEnvironment) {
+        fenceFinalHandoff();
         kubectl(exec, context, [
           'annotate', 'deployment/environment', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
         ], root, 'Could not clear the Environment AgentHost ConfigMap recovery marker');
       }
       await runInstallSmokeCheck(exec, context, root, prerequisites, agentHostTuple.image, probeUrls, auditMode,
         overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))), log);
+      if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+      if (options.coreOwnerUpgrade) {
+        for (const resource of workloads.items.filter(item => item.kind === 'Deployment')) {
+          const live = readExistingDeployment(exec, context, root, resource.metadata.name);
+          if (!live || live.spec?.replicas !== resource.spec?.replicas) {
+            fail(`Final readback for deployment/${resource.metadata.name} has the wrong replica count.`);
+          }
+          for (const desiredContainer of resource.spec?.template?.spec?.containers ?? []) {
+            const liveContainer = live.spec?.template?.spec?.containers?.find(
+              container => container.name === desiredContainer.name);
+            if (liveContainer?.image !== desiredContainer.image) {
+              fail(`Final readback for deployment/${resource.metadata.name} has the wrong image for ` +
+                `${desiredContainer.name}.`);
+            }
+          }
+        }
+        fenceFinalHandoff();
+        persistMaintenanceStateEntries(exec, context, root, {
+          'ownerUpgrade.phase': 'closed',
+          'ownerUpgrade.completedAt': now().toISOString(),
+          'ownerUpgrade.finalSourceSha': options.candidateSha,
+          'ownerUpgrade.finalSourceTree': options.candidateTree,
+        });
+        if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+        ownerFinalCommitted = true;
+      }
       if (egressMode === 'canonical') {
         log('Control plane is ready with canonical egress restrictions and policy pending. ' +
           'Workload starts remain closed until Step 4 Gateway routing is verified and the policy owner commits ' +
@@ -4514,6 +4822,7 @@ export async function deployKustomize(options, overrides = {}) {
         namespace: NAMESPACE,
         deployments,
         images: Object.fromEntries(digests),
+        ...(ownerUpgradeReceipt ? { coreOwnerUpgrade: true, ownerUpgradeReceipt } : {}),
         ...(egressMode === 'canonical' ? {
           egressMode: 'canonical',
           executed: true,
@@ -4525,7 +4834,7 @@ export async function deployKustomize(options, overrides = {}) {
       writeFileSync(kustomizationPath, originalKustomization);
     }
   } finally {
-    if (leaseState?.ownsLease && !retainLeaseOnExit) {
+    if (leaseState && !retainLeaseOnExit && (leaseState.ownsLease || ownerFinalCommitted)) {
       await releaseMaintenanceLease(exec, context, root, leaseState.runId, overrides.deleteMaintenanceLease);
     }
   }

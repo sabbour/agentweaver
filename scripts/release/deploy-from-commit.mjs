@@ -33,7 +33,8 @@ export const DEPLOY_FROM_COMMIT_USAGE =
   '[--remove-model-binding <reference>]... [--provider-host-request <file.json>] ' +
   '[--provider-rate-card <file.json>] [--egress-mode <legacy|canonical>] ' +
   '[--canonical-preflight <file.json>] [--agenthost-egress-audit <mode>] ' +
-  '[--log-analytics-workspace-id <customer-id>] --execute\n' +
+  '[--log-analytics-workspace-id <customer-id>] [--core-owner-upgrade] ' +
+  '[--resume-core-owner-upgrade] (--execute|--dry-run)\n' +
   'Audit mode: off, allowed, or denied. Default: allowed (off for --projects-config-only).';
 
 function fail(message) {
@@ -47,6 +48,9 @@ export function parseDeployFromCommitArgs(argv) {
   let registry = DEFAULT_REGISTRY;
   let hasRegistry = false;
   let execute = false;
+  let dryRun = false;
+  let coreOwnerUpgrade = false;
+  let resumeCoreOwnerUpgrade = false;
   let modelBindings;
   let providerHostRequest;
   let providerRateCard;
@@ -63,6 +67,15 @@ export function parseDeployFromCommitArgs(argv) {
     if (argv[index] === '--execute') {
       if (execute) fail(DEPLOY_FROM_COMMIT_USAGE);
       execute = true;
+    } else if (argv[index] === '--dry-run') {
+      if (dryRun) fail(DEPLOY_FROM_COMMIT_USAGE);
+      dryRun = true;
+    } else if (argv[index] === '--core-owner-upgrade') {
+      if (coreOwnerUpgrade) fail(DEPLOY_FROM_COMMIT_USAGE);
+      coreOwnerUpgrade = true;
+    } else if (argv[index] === '--resume-core-owner-upgrade') {
+      if (resumeCoreOwnerUpgrade) fail(DEPLOY_FROM_COMMIT_USAGE);
+      resumeCoreOwnerUpgrade = true;
     } else if (argv[index] === '--projects-config-only') {
       if (projectsConfigOnly) fail(DEPLOY_FROM_COMMIT_USAGE);
       projectsConfigOnly = true;
@@ -126,7 +139,16 @@ export function parseDeployFromCommitArgs(argv) {
       index += 1;
     } else fail(DEPLOY_FROM_COMMIT_USAGE);
   }
-  if (!execute) fail(DEPLOY_FROM_COMMIT_USAGE);
+  if (execute === dryRun) fail(DEPLOY_FROM_COMMIT_USAGE);
+  if (dryRun && !coreOwnerUpgrade) {
+    fail('--dry-run is available only with --core-owner-upgrade.');
+  }
+  if (coreOwnerUpgrade && projectsConfigOnly) {
+    fail('--core-owner-upgrade cannot be used with --projects-config-only.');
+  }
+  if (resumeCoreOwnerUpgrade && !coreOwnerUpgrade) {
+    fail('--resume-core-owner-upgrade requires --core-owner-upgrade.');
+  }
   if (egressMode === 'canonical' && projectsConfigOnly) {
     fail('--projects-config-only cannot be used with --egress-mode canonical.');
   }
@@ -141,6 +163,9 @@ export function parseDeployFromCommitArgs(argv) {
   }
   return {
     sourceSha: argv[0],
+    ...(dryRun ? { dryRun: true } : {}),
+    ...(coreOwnerUpgrade ? { coreOwnerUpgrade: true } : {}),
+    ...(resumeCoreOwnerUpgrade ? { resumeCoreOwnerUpgrade: true } : {}),
     ...(registry === DEFAULT_REGISTRY ? {} : { registry }),
     ...(modelBindings === undefined ? {} : { modelBindings }),
     ...(providerHostRequest === undefined ? {} : { providerHostRequest }),
@@ -393,6 +418,7 @@ export async function deployFromCommit({
   sourceSha, registry = DEFAULT_REGISTRY, modelBindings, removeModelBindings, providerHostRequest,
   providerRateCard, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
   logAnalyticsWorkspaceId, egressMode = 'legacy', canonicalPreflight,
+  coreOwnerUpgrade = false, resumeCoreOwnerUpgrade = false, dryRun = false,
 }, overrides = {}) {
   if (!SHA.test(sourceSha ?? '')) fail('source SHA must be a lowercase full 40-character commit SHA.');
   if (!['legacy', 'canonical'].includes(egressMode)) fail('--egress-mode must be legacy or canonical.');
@@ -419,6 +445,9 @@ export async function deployFromCommit({
   }
   if (auditMode !== 'off' && !GUID_PATTERN.test(logAnalyticsWorkspaceId ?? '')) {
     fail('--log-analytics-workspace-id is required when AgentHost egress audit is enabled.');
+  }
+  if (coreOwnerUpgrade && registry !== DEFAULT_REGISTRY) {
+    fail('core owner upgrade currently supports only the default GHCR registry.');
   }
 
   const root = path.resolve(overrides.root ?? process.cwd());
@@ -485,7 +514,7 @@ export async function deployFromCommit({
   try {
     let consumeGuardNeeded = false;
     const commitSupportsConsumeGuard = sourceSupportsConsumeGuard(exec, root, sourceSha, sourceTree);
-    if (egressMode !== 'canonical') {
+    if (egressMode !== 'canonical' && !coreOwnerUpgrade) {
       acquireMaintenanceLease(exec, context, root, maintenanceRunId, overrides.now);
       maintenanceLeaseHeld = true;
 
@@ -555,7 +584,7 @@ export async function deployFromCommit({
     const imageManifest = path.join(worktreePath, `.deploy-from-commit-${randomUUID()}.json`);
     writeFileSync(imageManifest, JSON.stringify({ images }, null, 2), { flag: 'wx' });
     const deployModule = overrides.deployModule ?? (overrides.deployKustomize ? undefined : await import(pathToFileURL(
-      path.join(worktreePath, 'scripts', 'release', 'deploy-kustomize.mjs'),
+      path.join(coreOwnerUpgrade ? root : worktreePath, 'scripts', 'release', 'deploy-kustomize.mjs'),
     ).href));
     if (registry !== DEFAULT_REGISTRY && deployModule?.DEPLOY_KUSTOMIZE_REGISTRY_OPTION !== true) {
       fail(`source ${sourceSha} predates registry-aware Kustomize deployment; select a newer source commit.`);
@@ -625,9 +654,14 @@ export async function deployFromCommit({
           agentHostEgressAudit: auditMode,
           ...(auditMode === 'off' ? {} : { logAnalyticsWorkspaceId }),
           ...(egressMode === 'canonical' ? { egressMode: 'canonical', canonicalPreflight: path.resolve(canonicalPreflight), execute: true } : {}),
-          ...(resourceGroup === undefined ? {} : { resourceGroup }) },
+          ...(resourceGroup === undefined ? {} : { resourceGroup }),
+          ...(coreOwnerUpgrade ? {
+            coreOwnerUpgrade: true, resumeCoreOwnerUpgrade,
+            candidateSha: sourceSha, candidateTree: sourceTree, execute: !dryRun,
+          } : {}) },
         {
           root: worktreePath,
+          operatorRoot: root,
           context,
           registryOptions: overrides.registryOptions,
           ...(maintenanceLeaseHeld ? { heldMaintenanceRunId: maintenanceRunId } : {}),
