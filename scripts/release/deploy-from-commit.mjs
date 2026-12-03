@@ -34,7 +34,7 @@ export const DEPLOY_FROM_COMMIT_USAGE =
   '[--provider-rate-card <file.json>] [--egress-mode <legacy|canonical>] ' +
   '[--canonical-preflight <file.json>] [--agenthost-egress-audit <mode>] ' +
   '[--log-analytics-workspace-id <customer-id>] [--core-owner-upgrade] ' +
-  '[--resume-core-owner-upgrade] (--execute|--dry-run)\n' +
+  '[--resume-core-owner-upgrade | --resume-core-owner-upgrade-from <original-full-sha>] (--execute|--dry-run)\n' +
   'Audit mode: off, allowed, or denied. Default: allowed (off for --projects-config-only).';
 
 function fail(message) {
@@ -51,6 +51,7 @@ export function parseDeployFromCommitArgs(argv) {
   let dryRun = false;
   let coreOwnerUpgrade = false;
   let resumeCoreOwnerUpgrade = false;
+  let resumeCoreOwnerUpgradeFrom;
   let modelBindings;
   let providerHostRequest;
   let providerRateCard;
@@ -76,6 +77,13 @@ export function parseDeployFromCommitArgs(argv) {
     } else if (argv[index] === '--resume-core-owner-upgrade') {
       if (resumeCoreOwnerUpgrade) fail(DEPLOY_FROM_COMMIT_USAGE);
       resumeCoreOwnerUpgrade = true;
+    } else if (argv[index] === '--resume-core-owner-upgrade-from') {
+      const value = argv[index + 1];
+      if (resumeCoreOwnerUpgradeFrom !== undefined || !SHA.test(value ?? '')) {
+        fail(DEPLOY_FROM_COMMIT_USAGE);
+      }
+      resumeCoreOwnerUpgradeFrom = value;
+      index += 1;
     } else if (argv[index] === '--projects-config-only') {
       if (projectsConfigOnly) fail(DEPLOY_FROM_COMMIT_USAGE);
       projectsConfigOnly = true;
@@ -149,6 +157,12 @@ export function parseDeployFromCommitArgs(argv) {
   if (resumeCoreOwnerUpgrade && !coreOwnerUpgrade) {
     fail('--resume-core-owner-upgrade requires --core-owner-upgrade.');
   }
+  if (resumeCoreOwnerUpgradeFrom !== undefined && !coreOwnerUpgrade) {
+    fail('--resume-core-owner-upgrade-from requires --core-owner-upgrade.');
+  }
+  if (resumeCoreOwnerUpgradeFrom !== undefined && resumeCoreOwnerUpgrade) {
+    fail('--resume-core-owner-upgrade-from cannot be used with --resume-core-owner-upgrade.');
+  }
   if (egressMode === 'canonical' && projectsConfigOnly) {
     fail('--projects-config-only cannot be used with --egress-mode canonical.');
   }
@@ -166,6 +180,7 @@ export function parseDeployFromCommitArgs(argv) {
     ...(dryRun ? { dryRun: true } : {}),
     ...(coreOwnerUpgrade ? { coreOwnerUpgrade: true } : {}),
     ...(resumeCoreOwnerUpgrade ? { resumeCoreOwnerUpgrade: true } : {}),
+    ...(resumeCoreOwnerUpgradeFrom === undefined ? {} : { resumeCoreOwnerUpgradeFrom }),
     ...(registry === DEFAULT_REGISTRY ? {} : { registry }),
     ...(modelBindings === undefined ? {} : { modelBindings }),
     ...(providerHostRequest === undefined ? {} : { providerHostRequest }),
@@ -418,9 +433,22 @@ export async function deployFromCommit({
   sourceSha, registry = DEFAULT_REGISTRY, modelBindings, removeModelBindings, providerHostRequest,
   providerRateCard, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
   logAnalyticsWorkspaceId, egressMode = 'legacy', canonicalPreflight,
-  coreOwnerUpgrade = false, resumeCoreOwnerUpgrade = false, dryRun = false,
+  coreOwnerUpgrade = false, resumeCoreOwnerUpgrade = false, resumeCoreOwnerUpgradeFrom, dryRun = false,
 }, overrides = {}) {
   if (!SHA.test(sourceSha ?? '')) fail('source SHA must be a lowercase full 40-character commit SHA.');
+  if (resumeCoreOwnerUpgradeFrom !== undefined) {
+    if (!SHA.test(resumeCoreOwnerUpgradeFrom)) {
+      fail('original commit SHA must be a lowercase full 40-character commit SHA.');
+    }
+    if (!coreOwnerUpgrade) fail('--resume-core-owner-upgrade-from requires --core-owner-upgrade.');
+    if (resumeCoreOwnerUpgrade) {
+      fail('--resume-core-owner-upgrade-from cannot be used with --resume-core-owner-upgrade.');
+    }
+    if (resumeCoreOwnerUpgradeFrom === sourceSha) {
+      fail('--resume-core-owner-upgrade-from requires a successor commit different from the original commit; ' +
+        'use --resume-core-owner-upgrade for the same commit.');
+    }
+  }
   if (!['legacy', 'canonical'].includes(egressMode)) fail('--egress-mode must be legacy or canonical.');
   if (egressMode === 'canonical' && projectsConfigOnly) {
     fail('--projects-config-only cannot be used with --egress-mode canonical.');
@@ -476,6 +504,13 @@ export async function deployFromCommit({
   const worktreePath = overrides.worktreePath ??
     path.join(path.dirname(root), `.agentweaver-deploy-from-commit-${randomUUID()}`);
   if (existsSync(worktreePath)) fail(`temporary worktree path already exists: ${worktreePath}`);
+  const originalWorktreePath = resumeCoreOwnerUpgradeFrom
+    ? (overrides.originalWorktreePath ??
+      path.join(path.dirname(root), `.agentweaver-deploy-from-commit-orig-${randomUUID()}`))
+    : undefined;
+  if (originalWorktreePath && existsSync(originalWorktreePath)) {
+    fail(`temporary original worktree path already exists: ${originalWorktreePath}`);
+  }
 
   command(exec, 'git', [
     'fetch', '--no-tags', 'origin', '+refs/heads/v1:refs/remotes/origin/v1',
@@ -491,6 +526,25 @@ export async function deployFromCommit({
   ], root, 'Could not read the selected source tree');
   const sourceTree = treeResult.stdout.trim();
   if (!SHA.test(sourceTree)) fail('Git returned an invalid source tree SHA.');
+
+  let originalTree;
+  if (resumeCoreOwnerUpgradeFrom) {
+    const originalOnV1 = exec('git', [
+      'merge-base', '--is-ancestor', resumeCoreOwnerUpgradeFrom, 'refs/remotes/origin/v1',
+    ], { cwd: root, check: false });
+    if (originalOnV1.status !== 0) fail('original commit must be an ancestor of the current origin/v1.');
+    const successorDescends = exec('git', [
+      'merge-base', '--is-ancestor', resumeCoreOwnerUpgradeFrom, sourceSha,
+    ], { cwd: root, check: false });
+    if (successorDescends.status !== 0) {
+      fail('selected successor commit must descend from the original commit.');
+    }
+    const origTreeRes = command(exec, 'git', [
+      'rev-parse', '--verify', `${resumeCoreOwnerUpgradeFrom}^{tree}`,
+    ], root, 'Could not read the original source tree');
+    originalTree = origTreeRes.stdout.trim();
+    if (!SHA.test(originalTree)) fail('Git returned an invalid original source tree SHA.');
+  }
 
   const targetResourceGroup = resourceGroup ?? 'agentweaver';
   const context = command(
@@ -509,6 +563,8 @@ export async function deployFromCommit({
   let usedHistoricalDeployer = false;
   let worktreeAdded = false;
   let worktreeAttempted = false;
+  let originalWorktreeAdded = false;
+  let originalWorktreeAttempted = false;
   let result;
   let failure;
   try {
@@ -583,6 +639,35 @@ export async function deployFromCommit({
 
     const imageManifest = path.join(worktreePath, `.deploy-from-commit-${randomUUID()}.json`);
     writeFileSync(imageManifest, JSON.stringify({ images }, null, 2), { flag: 'wx' });
+
+    let originalImageManifest;
+    if (resumeCoreOwnerUpgradeFrom) {
+      originalWorktreeAttempted = true;
+      command(exec, 'git', [
+        'worktree', 'add', '--detach', originalWorktreePath, resumeCoreOwnerUpgradeFrom,
+      ], root, `Could not create the detached original worktree at ${resumeCoreOwnerUpgradeFrom}`);
+      originalWorktreeAdded = true;
+
+      const originalImages = {};
+      for (const repository of repositories) {
+        const tag = `${registry}/${repository}:sha-${resumeCoreOwnerUpgradeFrom}`;
+        const inspected = command(exec, 'docker', [
+          'buildx', 'imagetools', 'inspect', tag, '--format', '{{.Manifest.Digest}}',
+        ], worktreePath, `Could not resolve ${tag}`);
+        const digest = inspected.stdout.trim();
+        if (!DIGEST.test(digest)) fail(`Registry returned an invalid digest for ${tag}.`);
+
+        const verified = await verifyImage(
+          `${registry}/${repository}@${digest}`, fetchImpl, undefined, overrides.registryOptions);
+        if (verified.sourceSha !== resumeCoreOwnerUpgradeFrom || verified.sourceTree !== originalTree) {
+          fail(`Original image ${repository} does not match original source ${resumeCoreOwnerUpgradeFrom} ` +
+            `and tree ${originalTree}.`);
+        }
+        originalImages[repository] = digest;
+      }
+      originalImageManifest = path.join(worktreePath, `.deploy-from-commit-orig-${randomUUID()}.json`);
+      writeFileSync(originalImageManifest, JSON.stringify({ images: originalImages }, null, 2), { flag: 'wx' });
+    }
     const deployModule = overrides.deployModule ?? (overrides.deployKustomize ? undefined : await import(pathToFileURL(
       path.join(coreOwnerUpgrade ? root : worktreePath, 'scripts', 'release', 'deploy-kustomize.mjs'),
     ).href));
@@ -657,6 +742,13 @@ export async function deployFromCommit({
           ...(resourceGroup === undefined ? {} : { resourceGroup }),
           ...(coreOwnerUpgrade ? {
             coreOwnerUpgrade: true, resumeCoreOwnerUpgrade,
+            ...(resumeCoreOwnerUpgradeFrom ? {
+              resumeCoreOwnerUpgradeFrom,
+              originalSha: resumeCoreOwnerUpgradeFrom,
+              originalTree,
+              originalRoot: originalWorktreePath,
+              originalImageManifest,
+            } : {}),
             candidateSha: sourceSha, candidateTree: sourceTree, execute: !dryRun,
           } : {}) },
         {
@@ -700,6 +792,15 @@ export async function deployFromCommit({
     }
   }
 
+  if (originalWorktreeAdded || (originalWorktreeAttempted && existsSync(originalWorktreePath))) {
+    try {
+      command(exec, 'git', ['worktree', 'remove', '--force', originalWorktreePath],
+        root, `Could not remove temporary original worktree ${originalWorktreePath}`);
+    } catch (error) {
+      const cleanupError = `Could not remove temporary original worktree "${originalWorktreePath}": ${error.message}`;
+      failure = failure ? new Error(`${failure.message}; ${cleanupError}`) : new Error(cleanupError);
+    }
+  }
   if (worktreeAdded || (worktreeAttempted && existsSync(worktreePath))) {
     try {
       command(exec, 'git', ['worktree', 'remove', '--force', worktreePath],

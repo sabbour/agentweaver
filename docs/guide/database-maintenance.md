@@ -270,6 +270,40 @@ maintenance. The command renews and checks the holder with the Lease resource
 version before final mutations and each rollout. It closes the owner operation
 after final readback and smoke checks.
 
+### Resume a settled core owner upgrade from a successor commit
+
+If all three owner migration Jobs completed and a service cannot start, resume
+with a corrected commit on `origin/v1` that descends from the original. Wait
+for the maintenance Lease to expire, then run a dry run:
+
+```powershell
+npm run azure:deploy-from-commit -- `
+  <successor-sha> `
+  --core-owner-upgrade `
+  --resume-core-owner-upgrade-from <original-sha> `
+  --resource-group <approved-target> `
+  --agenthost-egress-audit off `
+  --dry-run
+```
+
+Use the same approved deployment settings as the original run, including any
+model bindings. Run the same command with `--execute` after the dry run passes.
+
+This mode is mutually exclusive with `--resume-core-owner-upgrade`. It verifies
+the original commit, tree, pinned images, schema versions, Deployment UIDs,
+recorded replica counts, and all three retained migration Jobs and grants
+markers. The successor's rendered settings must match the original operation
+except for verified image references and values derived directly from those
+images, including Identity Broker settings.
+
+On `--execute`, the installer takes over the expired Lease and records the
+exact successor before changing workloads. If a runtime ConfigMap changes,
+the installer stops Environment pods before replacing the map. It then
+restores the owners at their recorded replica counts. It does not rerun
+completed owner migration Jobs or change database permissions. If the run
+stops again, use the same successor. The installer deletes the retained
+migration Jobs after it verifies the deployment and closes the operation.
+
 ## Run it from GitHub Actions
 
 Open the **v1 database maintenance** workflow and choose **Run workflow** on
