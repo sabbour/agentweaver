@@ -733,6 +733,9 @@ export async function deployFromCommit({
       previousKubeconfig = process.env.KUBECONFIG;
       process.env.KUBECONFIG = scopedKubeconfigPath;
     }
+    const ownerUpgradeDependencies = coreOwnerUpgrade && dryRun
+      ? { ...(overrides.ownerUpgradeDependencies ?? {}), allowUnmergedOperatorCommit: true }
+      : overrides.ownerUpgradeDependencies;
     try {
       result = await deployKustomize(
         { imageManifest, registry, ...modelOptions, ...hostRequestOptions, ...rateCardOptions,
@@ -759,6 +762,7 @@ export async function deployFromCommit({
           ...(maintenanceLeaseHeld ? { heldMaintenanceRunId: maintenanceRunId } : {}),
           onRetainLease: () => { retainOuterLease = true; },
           ...(overrides.deleteMaintenanceLease ? { deleteMaintenanceLease: overrides.deleteMaintenanceLease } : {}),
+          ...(ownerUpgradeDependencies ? { ownerUpgradeDependencies } : {}),
         });
     } finally {
       if (scopedKubeconfigPath) {

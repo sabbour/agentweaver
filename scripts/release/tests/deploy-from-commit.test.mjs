@@ -1608,3 +1608,172 @@ test('readMaintenanceStateData preserves valid owner Deployment fields through r
   assert.equal(state['ownerUpgrade.deployment.events-and-sessions.replicas'], '1');
   assert.equal(state.secretToken, '[redacted]');
 });
+
+test('core owner upgrade dry-run opts in to unmerged operator commit only after candidate and original ancestry checks', async () => {
+  const originalSha = '1'.repeat(40);
+  const originalTree = '2'.repeat(40);
+  const successorSha = '3'.repeat(40);
+  const successorTree = '4'.repeat(40);
+
+  const deployModule = {
+    DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
+    DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
+  };
+
+  for (const [label, extraArgs] of [
+    ['fresh dry-run', { coreOwnerUpgrade: true, dryRun: true }],
+    ['resume dry-run', { coreOwnerUpgrade: true, resumeCoreOwnerUpgrade: true, dryRun: true }],
+  ]) {
+    const fixture = setup();
+    let capturedOverrides;
+    try {
+      await deployFromCommit({
+        sourceSha,
+        agentHostEgressAudit: 'off',
+        ...extraArgs,
+      }, {
+        root,
+        worktreePath: fixture.worktreePath,
+        exec: fixture.exec,
+        verifyImage: fixture.verifyImage,
+        deployKustomize: async (opts, ov) => {
+          capturedOverrides = ov;
+          return fixture.deployKustomize(opts, ov);
+        },
+        deployModule,
+      });
+      assert.equal(capturedOverrides?.ownerUpgradeDependencies?.allowUnmergedOperatorCommit, true, label);
+      assert.equal(fixture.deployment.execute, false, label);
+    } finally {
+      rmSync(fixture.testRoot, { recursive: true, force: true });
+    }
+  }
+
+  // Settled successor resume dry-run also opts in after verifying both candidate and original commits.
+  const resumeFixture = setup();
+  const originalWorktreePath = path.join(resumeFixture.testRoot, 'original');
+  let resumeOverrides;
+  const originalDigests = Object.fromEntries(IMAGE_REPOSITORIES.map((repository, index) =>
+    [repository, digestFor(index + 101)]));
+  const resumeExec = (name, args, options) => {
+    if (name === 'git' && args[0] === 'worktree' && args[1] === 'add' && args[3] === originalWorktreePath) {
+      mkdirSync(originalWorktreePath);
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (name === 'git' && args[0] === 'worktree' && args[1] === 'remove' && args[3] === originalWorktreePath) {
+      rmSync(originalWorktreePath, { recursive: true, force: true });
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (name === 'git' && args[0] === 'rev-parse' && args[2] === `${originalSha}^{tree}`) {
+      return { status: 0, stdout: `${originalTree}\n`, stderr: '' };
+    }
+    if (name === 'git' && args[0] === 'rev-parse' && args[2] === `${successorSha}^{tree}`) {
+      return { status: 0, stdout: `${successorTree}\n`, stderr: '' };
+    }
+    if (name === 'docker' && args[0] === 'buildx' && args[1] === 'imagetools' && args[3]?.includes(originalSha)) {
+      const repository = args[3].slice('ghcr.io/sabbour/'.length).split(':')[0];
+      return { status: 0, stdout: `${originalDigests[repository]}\n`, stderr: '' };
+    }
+    return resumeFixture.exec(name, args, options);
+  };
+  const resumeVerifyImage = async image => {
+    const repository = image.slice('ghcr.io/sabbour/'.length).split('@')[0];
+    const digest = image.slice(image.indexOf('@') + 1);
+    return digest === originalDigests[repository]
+      ? { sourceSha: originalSha, sourceTree: originalTree }
+      : { sourceSha: successorSha, sourceTree: successorTree };
+  };
+  try {
+    await deployFromCommit({
+      sourceSha: successorSha,
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      agentHostEgressAudit: 'off',
+      dryRun: true,
+    }, {
+      root,
+      worktreePath: resumeFixture.worktreePath,
+      originalWorktreePath,
+      exec: resumeExec,
+      verifyImage: resumeVerifyImage,
+      deployKustomize: async (opts, ov) => {
+        resumeOverrides = ov;
+        return resumeFixture.deployKustomize(opts, ov);
+      },
+      deployModule,
+    });
+    assert.equal(resumeOverrides?.ownerUpgradeDependencies?.allowUnmergedOperatorCommit, true);
+    assert.equal(resumeFixture.deployment.execute, false);
+  } finally {
+    rmSync(resumeFixture.testRoot, { recursive: true, force: true });
+  }
+
+  // Candidate or original ancestry failure stops before deployKustomize is ever called.
+  for (const [label, failSha, expected] of [
+    ['candidate not on origin/v1', successorSha, /selected commit must be an ancestor/],
+    ['original not on origin/v1', originalSha, /original commit must be an ancestor/],
+  ]) {
+    const badFixture = setup();
+    let calledDeploy = false;
+    try {
+      await assert.rejects(
+        deployFromCommit({
+          sourceSha: successorSha,
+          coreOwnerUpgrade: true,
+          resumeCoreOwnerUpgradeFrom: originalSha,
+          agentHostEgressAudit: 'off',
+          dryRun: true,
+        }, {
+          root,
+          worktreePath: badFixture.worktreePath,
+          originalWorktreePath: path.join(badFixture.testRoot, 'original'),
+          exec: (name, args, options) => {
+            if (name === 'git' && args[0] === 'merge-base' && args[2] === failSha && args[3] === 'refs/remotes/origin/v1') {
+              return { status: 1, stdout: '', stderr: '' };
+            }
+            return resumeExec(name, args, options);
+          },
+          verifyImage: resumeVerifyImage,
+          deployKustomize: async () => {
+            calledDeploy = true;
+            return {};
+          },
+          deployModule,
+        }),
+        expected,
+        label,
+      );
+      assert.equal(calledDeploy, false, label);
+    } finally {
+      rmSync(badFixture.testRoot, { recursive: true, force: true });
+    }
+  }
+
+  // Live --execute never opts in to unmerged operator commits.
+  const liveFixture = setup();
+  let liveOverrides;
+  try {
+    await deployFromCommit({
+      sourceSha,
+      coreOwnerUpgrade: true,
+      agentHostEgressAudit: 'off',
+    }, {
+      root,
+      worktreePath: liveFixture.worktreePath,
+      exec: liveFixture.exec,
+      verifyImage: liveFixture.verifyImage,
+      deployKustomize: async (opts, ov) => {
+        liveOverrides = ov;
+        return liveFixture.deployKustomize(opts, ov);
+      },
+      deployModule,
+    });
+    assert.equal(liveOverrides?.ownerUpgradeDependencies?.allowUnmergedOperatorCommit, undefined);
+    assert.equal(liveFixture.deployment.execute, true);
+  } finally {
+    rmSync(liveFixture.testRoot, { recursive: true, force: true });
+  }
+});

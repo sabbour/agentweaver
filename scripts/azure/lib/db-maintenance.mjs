@@ -988,9 +988,19 @@ export async function runDbMaintenance(options, overrides = {}) {
     if (untracked.status !== 0 || untracked.stdout.trim())
       throw new Error('The working tree has untracked files. Run from a clean checkout of v1.');
     const head = must(exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot }), 'Could not read HEAD').stdout.trim();
+    const canUseUnmergedOperatorCommit = deps.allowUnmergedOperatorCommit === true &&
+      Boolean(options.ownerUpgrade) &&
+      options.execute === false &&
+      options.releaseLock === undefined;
     must(exec('git', ['fetch', '--quiet', 'origin', 'v1'], { cwd: repoRoot }), 'Could not fetch origin/v1');
-    must(exec('git', ['merge-base', '--is-ancestor', head, 'origin/v1'], { cwd: repoRoot }),
-      `HEAD ${head} is not on origin/v1. Only merged v1 code may run`);
+    const ancestry = exec('git', ['merge-base', '--is-ancestor', head, 'origin/v1'], { cwd: repoRoot });
+    if (ancestry.status !== 0) {
+      const isCleanNonAncestor = canUseUnmergedOperatorCommit &&
+        ancestry.status === 1 && !(ancestry.stderr && ancestry.stderr.trim());
+      if (!isCleanNonAncestor) {
+        must(ancestry, `HEAD ${head} is not on origin/v1. Only merged v1 code may run`);
+      }
+    }
     receipt.sourceSha = head;
     step('source-verified', { sourceSha: head });
     ownerBinding = ownerOperationBinding(options, expectedPlanSha256, target, head);
