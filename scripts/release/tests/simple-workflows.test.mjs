@@ -5098,7 +5098,9 @@ test('v9: deployKustomize reuses heldMaintenanceRunId without nested Lease and r
     const reuseExec = fakeExec(reuseCalls);
     const reuseWrappedExec = (cmd, args, opts) => {
       if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
-        return { status: 0, stdout: JSON.stringify({ spec: { holderIdentity: 'outer-run-123' } }), stderr: '' };
+        return { status: 0, stdout: JSON.stringify({
+          metadata: { resourceVersion: '1' }, spec: { holderIdentity: 'outer-run-123' },
+        }), stderr: '' };
       }
       return reuseExec(cmd, args, opts);
     };
@@ -5610,7 +5612,9 @@ test('v9: deployKustomize propagates retain-Lease to heldMaintenanceRunId owner 
     const baseRetainExec = fakeExec(retainCalls);
     const retainExec = (cmd, args, opts) => {
       if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
-        return { status: 0, stdout: JSON.stringify({ spec: { holderIdentity: 'outer-run-123' } }), stderr: '' };
+        return { status: 0, stdout: JSON.stringify({
+          metadata: { resourceVersion: '1' }, spec: { holderIdentity: 'outer-run-123' },
+        }), stderr: '' };
       }
       if (cmd === 'kubectl' && args[0] === 'delete' && args[1] === 'job') {
         return { status: 1, stdout: '', stderr: 'delete job failed' };
@@ -5728,7 +5732,9 @@ test('v9: deployKustomize cleans up Job on consumeGuardRequired failure and reta
     const basePairAExec = fakeExec(pairAFailCalls);
     const pairAFailExec = (cmd, args, opts) => {
       if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
-        return { status: 0, stdout: JSON.stringify({ spec: { holderIdentity: 'outer-run-123' } }), stderr: '' };
+        return { status: 0, stdout: JSON.stringify({
+          metadata: { resourceVersion: '1' }, spec: { holderIdentity: 'outer-run-123' },
+        }), stderr: '' };
       }
       if (cmd === 'kubectl' && args[0] === 'wait' && args.some(a => a.startsWith('job/projects-config-migration-'))) {
         return { status: 1, stdout: '', stderr: 'job wait failed' };
@@ -5760,7 +5766,9 @@ test('v9: deployKustomize cleans up Job on consumeGuardRequired failure and reta
     const baseRolloutExec = fakeExec(rolloutCalls);
     const rolloutExec = (cmd, args, opts) => {
       if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
-        return { status: 0, stdout: JSON.stringify({ spec: { holderIdentity: 'outer-run-123' } }), stderr: '' };
+        return { status: 0, stdout: JSON.stringify({
+          metadata: { resourceVersion: '1' }, spec: { holderIdentity: 'outer-run-123' },
+        }), stderr: '' };
       }
       if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && args[2] === 'projects-config') {
         return {
@@ -5899,7 +5907,9 @@ test('v9: incompatible image rejects before collector reconciliation and lost wa
     let brokerRetained = false;
     const brokerExec = (cmd, args, opts) => {
       if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
-        return { status: 0, stdout: JSON.stringify({ spec: { holderIdentity: 'outer-run-123' } }), stderr: '' };
+        return { status: 0, stdout: JSON.stringify({
+          metadata: { resourceVersion: '1' }, spec: { holderIdentity: 'outer-run-123' },
+        }), stderr: '' };
       }
       if (cmd === 'kubectl' && args[0] === 'wait' && args.some(a => a.startsWith('job/identity-broker-migration-'))) {
         return { status: 1, stdout: '', stderr: 'lost connection during wait' };
@@ -6058,7 +6068,20 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
             status: 0,
             stdout: JSON.stringify({
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
-              spec: { holderIdentity: leaseRunId },
+              spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600,
+                renewTime: '2026-10-22T10:00:00.000000Z' },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' &&
+            args[2]?.endsWith('-upgrade-owner-operation')) {
+          calls.push({ command: cmd, args, options: opts });
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: args[2] },
+              status: { conditions: [{ type: 'Complete', status: 'True' }] },
             }),
             stderr: '',
           };
@@ -6066,7 +6089,14 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
         if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
           calls.push({ command: cmd, args, options: opts });
           leaseRv += 1;
-          return { status: 0, stdout: '', stderr: '' };
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+              spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600 },
+            }),
+            stderr: '',
+          };
         }
         if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' &&
             args.includes('--ignore-not-found=true')) {
@@ -6720,8 +6750,12 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
       brokerResourceVersion = '42',
       maintenanceState = {},
       mutateAfterPreflight,
+      smokePod,
+      smokeLogs = 'SMOKE_OK\n',
     } = {}) => {
-      const baseExec = fakeExec(calls, { distinctDigests: true, liveProviderSetup: plan });
+      const baseExec = fakeExec(calls, {
+        distinctDigests: true, liveProviderSetup: plan, smokePod, smokeLogs,
+      });
       let state = { ...maintenanceState };
       let leaseRv = 10;
       let brokerPreflightSeen = false;
@@ -6793,7 +6827,20 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
             status: 0,
             stdout: JSON.stringify({
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
-              spec: { holderIdentity: leaseRunId },
+              spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600,
+                renewTime: '2026-10-22T10:00:00.000000Z' },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' &&
+            args[2]?.endsWith('-upgrade-owner-operation')) {
+          calls.push({ command: cmd, args, options: opts });
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: args[2] },
+              status: { conditions: [{ type: 'Complete', status: 'True' }] },
             }),
             stderr: '',
           };
@@ -6801,7 +6848,14 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
         if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
           calls.push({ command: cmd, args, options: opts });
           leaseRv += 1;
-          return { status: 0, stdout: '', stderr: '' };
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+              spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600 },
+            }),
+            stderr: '',
+          };
         }
         if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' &&
             args.includes('--ignore-not-found=true')) {
@@ -6945,6 +6999,8 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
     });
 
     const validState = {
+      'ownerUpgrade.operationId': 'upgrade-owner-operation',
+      'ownerUpgrade.holder': leaseRunId,
       'ownerUpgrade.candidateSha': originalSha,
       'ownerUpgrade.candidateTree': originalTree,
       'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
@@ -6956,6 +7012,12 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
       'ownerUpgrade.successorFinalImages': JSON.stringify(normalFinalImages),
       'ownerUpgrade.successorFinalSpecSha256': normalFinalSpecSha256,
       'identityBroker.disableFenceRequired': 'true',
+      'ownerUpgrade.job.environment': 'environment-migration-upgrade-owner-operation',
+      'ownerUpgrade.completed.environment': 'true',
+      'ownerUpgrade.job.orchestrator': 'orchestrator-migration-upgrade-owner-operation',
+      'ownerUpgrade.completed.orchestrator': 'true',
+      'ownerUpgrade.job.events-and-sessions': 'events-and-sessions-migration-upgrade-owner-operation',
+      'ownerUpgrade.completed.events-and-sessions': 'true',
     };
 
     // 1. Stopped bound dry-run passes and matches normal finalSpecSha256.
@@ -6971,6 +7033,7 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
         stoppedDryMaintenanceOpts = mOpts;
         return {
           ownerUpgrade: {
+            operationId: 'upgrade-owner-operation',
             leaseHolder: leaseRunId,
             successorOperationId: successorOpId,
             originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
@@ -7008,6 +7071,49 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
       log() {},
     });
     assert.equal(liveResult.coreOwnerUpgrade, true);
+
+    const failedCalls = [];
+    const failedExec = makeExec(failedCalls, {
+      maintenanceState: validState,
+      brokerResourceVersion: '42',
+      smokePod: { status: { phase: 'Failed' } },
+      smokeLogs: 'SMOKE_FAIL environment-connect\n',
+    });
+    let failedClockMs = 1_700_000_000_000;
+    await assert.rejects(
+      realDeployKustomize({ ...baseOpts, execute: true }, {
+        root: directory,
+        exec: failedExec,
+        fetchImpl: failedExec.fetchImpl,
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async mOpts => {
+          await mOpts.ownerUpgrade.prepareOwnerRuntime?.();
+          return {
+            ownerUpgrade: {
+              operationId: 'upgrade-owner-operation',
+              leaseHolder: leaseRunId,
+              successorOperationId: successorOpId,
+              originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+            },
+          };
+        },
+        deleteMaintenanceLease: async () => { throw new Error('failed wrapper must not delete Lease'); },
+        now: () => failedClockMs,
+        sleep: async ms => { failedClockMs += ms; },
+        log() {},
+      }),
+      /could not open TCP 8443 to Environment/,
+    );
+    const handoffIndex = failedCalls.findIndex(call => {
+      if (call.command !== 'kubectl' || call.args[0] !== 'patch' || call.args[1] !== 'lease') return false;
+      const patch = JSON.parse(call.args[call.args.indexOf('--patch') + 1]);
+      return patch.some(operation => operation.path === '/spec/renewTime' &&
+        Date.parse(operation.value) < failedClockMs);
+    });
+    assert.notEqual(handoffIndex, -1, 'failed wrapper must yield the settled owner Lease');
+    const lastWrite = Math.max(...failedCalls.map((call, index) =>
+      ['create', 'delete', 'apply', 'patch', 'replace', 'scale', 'annotate'].includes(call.args[0]) ? index : -1));
+    assert.equal(lastWrite, handoffIndex, 'handoff must be the final cluster write');
 
     const brokerPatchCall = execCalls.find(call =>
       call.command === 'kubectl' && call.args[0] === 'patch' && call.args[1] === 'deployment/identity-broker');

@@ -231,6 +231,14 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
         return ok(JSON.stringify({ items }));
       }
       if (kind === 'pods') {
+        const maintenanceLabel = rest.find(value =>
+          value.startsWith('agentweaver.io/db-maintenance-run='));
+        if (maintenanceLabel) {
+          const runId = maintenanceLabel.split('=')[1];
+          const items = Object.values(ownerPods).flat().filter(pod =>
+            pod.metadata?.labels?.['agentweaver.io/db-maintenance-run'] === runId);
+          return ok(JSON.stringify({ items }));
+        }
         const label = rest.find(value => value.startsWith('agentweaver.io/workload='));
         const workload = label?.split('=')[1];
         return ok(JSON.stringify({ items: ownerPods[workload] ?? [] }));
@@ -923,6 +931,9 @@ test('core owner upgrade fails closed when an uncertain Job is missing or failed
       const creates = fake.calls.filter(call => call.args[4] === 'create' &&
         JSON.parse(call.settings.input ?? '{}').metadata?.name?.startsWith('environment-migration-'));
       assert.equal(creates.length, 1);
+      assert.equal(fake.receipts[0].receipt.cleanup.lock, 'retained-for-resume');
+      assert.equal(fake.cluster.get(`lease/${LOCK_NAME}`).spec.renewTime,
+        '2026-10-22T10:00:00.000000Z');
     } finally { fake.done(); }
   }
 });
@@ -950,12 +961,29 @@ test('core owner upgrade resumes after lost response, restores scales, and does 
     assert.equal(state['ownerUpgrade.completed.events-and-sessions'], 'true');
     const priorHolder = fake.cluster.get(`lease/${LOCK_NAME}`).spec.holderIdentity;
     assert.equal(priorHolder.startsWith('upgrade-'), true);
+    assert.equal(fake.receipts[0].receipt.cleanup.lock, 'ready-for-takeover');
+    const handoffIndex = fake.calls.findIndex(call => {
+      if (call.command !== 'kubectl' || call.args[4] !== 'patch' || call.args[5] !== 'lease') return false;
+      const patch = JSON.parse(call.args[call.args.indexOf('-p') + 1] ?? '[]');
+      return patch.some(operation => operation.path === '/spec/renewTime' &&
+        Date.parse(operation.value) < Date.parse('2026-10-22T10:00:00.000Z'));
+    });
+    assert.notEqual(handoffIndex, -1);
+    const handoffPatch = JSON.parse(fake.calls[handoffIndex].args[
+      fake.calls[handoffIndex].args.indexOf('-p') + 1]);
+    assert.deepEqual(handoffPatch.slice(0, 2), [
+      {
+        op: 'test',
+        path: '/metadata/resourceVersion',
+        value: String(Number(fake.cluster.get(`lease/${LOCK_NAME}`).metadata.resourceVersion) - 1),
+      },
+      { op: 'test', path: '/spec/holderIdentity', value: priorHolder },
+    ]);
+    assert.equal(fake.calls.slice(handoffIndex + 1).some(call =>
+      call.command === 'kubectl'), false, 'the handoff patch must be the last cluster write');
     await assert.rejects(runDbMaintenance(ownerArgs({ receiptDir: fake.receiptDir }), fake.deps),
       /Resume it with --resume-core-owner-upgrade/);
     ready = true;
-    const lease = fake.cluster.get(`lease/${LOCK_NAME}`);
-    lease.spec.renewTime = '2026-10-22T08:58:00.000Z';
-    lease.spec.acquireTime = '2026-10-22T08:58:00.000Z';
     const receipt = await runDbMaintenance(ownerArgs({
       receiptDir: fake.receiptDir,
       ownerUpgrade: { resumeOwnerUpgrade: true },
@@ -971,6 +999,88 @@ test('core owner upgrade resumes after lost response, restores scales, and does 
     assert.equal(fake.cluster.get('deployment/environment').spec?.replicas, 2);
     assert.equal(fake.cluster.get('deployment/orchestrator').spec?.replicas, 3);
   } finally { fake.done(); }
+});
+
+test('settled owner lock handoff fails closed on changed state, active work, patch conflict, or write failure', async () => {
+  for (const scenario of ['state-changed', 'read-throws', 'malformed-state', 'null-lease',
+    'malformed-inventory', 'invalid-job', 'job-active', 'pod-active', 'holder-changed',
+    'resource-version-changed', 'patch-failed']) {
+    let failed = false;
+    const unsettled = () => scenario === 'job-active' && failed;
+    const ownerPods = {};
+    const fake = world({
+      appImages: { ...ownerImages },
+      appReplicas: { environment: 2, orchestrator: 3, 'events-and-sessions': 1 },
+      rolloutFails: name => {
+        if (name !== 'orchestrator') return false;
+        failed = true;
+        if (scenario === 'pod-active') {
+          const operationId = fake.cluster.get(`lease/${LOCK_NAME}`).spec.holderIdentity
+            .replace(/-abcdef123456$/, '');
+          ownerPods.orchestrator = [{
+            metadata: { name: 'active-owner-job-pod', labels: {
+              'agentweaver.io/db-maintenance-run': operationId,
+            } },
+            status: { phase: 'Running' },
+          }];
+        }
+        return true;
+      },
+      jobOutcome: () => unsettled() ? 'Running' : 'Complete',
+      ownerPods,
+      state: { kind: 'ConfigMap', metadata: { name: STATE_NAME },
+        data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+    });
+    const exec = (command, args, settings = {}) => {
+      if (command === 'kubectl' && failed && scenario === 'read-throws' &&
+          args[4] === 'get' && args[5] === 'lease') {
+        throw new Error('connection lost during handoff read');
+      }
+      if (command === 'kubectl' && failed && scenario === 'state-changed' &&
+          args[4] === 'get' && args[5] === 'configmap' && args[6] === STATE_NAME) {
+        const result = fake.deps.exec(command, args, settings);
+        if (result.status !== 0) return result;
+        const state = JSON.parse(result.stdout);
+        state.data['ownerUpgrade.phase'] = 'recorded';
+        return { ...result, stdout: JSON.stringify(state) };
+      }
+      if (command === 'kubectl' && failed && scenario === 'malformed-state' &&
+          args[4] === 'get' && args[5] === 'configmap' && args[6] === STATE_NAME) {
+        return ok('{"data":null}');
+      }
+      if (command === 'kubectl' && failed && scenario === 'null-lease' &&
+          args[4] === 'get' && args[5] === 'lease') {
+        return ok('null');
+      }
+      if (command === 'kubectl' && failed && scenario === 'malformed-inventory' &&
+          args[4] === 'get' && args.includes('-l')) {
+        return ok('{"items":null}');
+      }
+      if (command === 'kubectl' && failed && scenario === 'invalid-job' &&
+          args[4] === 'get' && args[5] === 'job') {
+        return ok('{"metadata":null}');
+      }
+      if (command === 'kubectl' && failed && args[4] === 'patch' && args[5] === 'lease') {
+        const patch = JSON.parse(args[args.indexOf('-p') + 1]);
+        const isHandoff = patch.some(operation => operation.path === '/spec/renewTime' &&
+          Date.parse(operation.value) < Date.parse('2026-10-22T10:00:00.000Z'));
+        if (isHandoff) {
+          const lease = fake.cluster.get(`lease/${LOCK_NAME}`);
+          if (scenario === 'holder-changed') lease.spec.holderIdentity = 'different-holder';
+          if (scenario === 'resource-version-changed') lease.metadata.resourceVersion = '999';
+          if (scenario === 'patch-failed') return fail('connection lost during handoff patch');
+        }
+      }
+      return fake.deps.exec(command, args, settings);
+    };
+    try {
+      await assert.rejects(runDbMaintenance(ownerArgs({ receiptDir: fake.receiptDir }),
+        { ...fake.deps, exec }), /orchestrator did not become ready/);
+      assert.equal(fake.receipts[0].receipt.cleanup.lock, 'retained-for-resume', scenario);
+      assert.equal(fake.cluster.get(`lease/${LOCK_NAME}`).spec.renewTime,
+        '2026-10-22T10:00:00.000000Z', scenario);
+    } finally { fake.done(); }
+  }
 });
 
 test('settled successor resume succeeds from migrations-settled, skips jobs/drain/setup, and retains proof until closed', async () => {

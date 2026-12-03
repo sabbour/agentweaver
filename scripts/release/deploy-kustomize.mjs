@@ -3806,18 +3806,25 @@ function acquireOrVerifyMaintenanceLease(exec, context, root, heldMaintenanceRun
       fail(`Expected held database maintenance Lease ${MAINTENANCE_LEASE_NAME} for run ${heldMaintenanceRunId}.`);
     }
 
-    const lease = JSON.parse(leaseRead.stdout || '{}');
-    if (lease.spec?.holderIdentity !== heldMaintenanceRunId) {
+    let lease;
+    try { lease = JSON.parse(leaseRead.stdout || ''); } catch { fail(`Could not parse ${MAINTENANCE_LEASE_NAME}.`); }
+    if (lease?.spec?.holderIdentity !== heldMaintenanceRunId ||
+        !lease.metadata?.resourceVersion) {
       fail(`Database maintenance Lease ${MAINTENANCE_LEASE_NAME} is held by ${lease.spec?.holderIdentity ?? 'unknown'}, not ${heldMaintenanceRunId}.`);
     }
-    return { runId: heldMaintenanceRunId, ownsLease: false };
+    return {
+      runId: heldMaintenanceRunId,
+      ownsLease: false,
+      resourceVersion: lease.metadata.resourceVersion,
+    };
   }
   const existing = exec('kubectl', [
     'get', 'lease', MAINTENANCE_LEASE_NAME, '--namespace', NAMESPACE, '--context', context, '--output=json',
   ], { check: false, cwd: root });
   if (existing.status === 0) {
-    const lease = JSON.parse(existing.stdout || '{}');
-    fail(`Database maintenance lock is held by ${lease.spec?.holderIdentity ?? 'an unknown run'}.`);
+    let lease;
+    try { lease = JSON.parse(existing.stdout || ''); } catch { fail(`Could not parse ${MAINTENANCE_LEASE_NAME}.`); }
+    fail(`Database maintenance lock is held by ${lease?.spec?.holderIdentity ?? 'an unknown run'}.`);
   }
   if (!/NotFound/i.test(existing.stderr ?? '')) {
     fail(`Could not inspect ${MAINTENANCE_LEASE_NAME}: ${redact(existing.stderr ?? '')}`);
@@ -3839,7 +3846,7 @@ function acquireOrVerifyMaintenanceLease(exec, context, root, heldMaintenanceRun
         },
       }),
     });
-  return { runId, ownsLease: true };
+  return { runId, ownsLease: true, resourceVersion: '1' };
 }
 
 export function renewHeldMaintenanceLease(exec, context, root, runId) {
@@ -3847,8 +3854,11 @@ export function renewHeldMaintenanceLease(exec, context, root, runId) {
     'get', 'lease', MAINTENANCE_LEASE_NAME, '--namespace', NAMESPACE, '--context', context, '--output=json',
   ], { check: false, cwd: root });
   if (read.status !== 0) fail(`Could not renew ${MAINTENANCE_LEASE_NAME}: ${redact(read.stderr || '')}`);
-  const lease = JSON.parse(read.stdout || '{}');
-  if (lease.spec?.holderIdentity !== runId || !lease.metadata?.resourceVersion) {
+  let lease;
+  try { lease = JSON.parse(read.stdout || ''); } catch {
+    fail(`Could not parse ${MAINTENANCE_LEASE_NAME} before renewal.`);
+  }
+  if (lease?.spec?.holderIdentity !== runId || !lease.metadata?.resourceVersion) {
     fail(`${MAINTENANCE_LEASE_NAME} changed holder before a final handoff mutation.`);
   }
   const patch = [
@@ -3859,9 +3869,12 @@ export function renewHeldMaintenanceLease(exec, context, root, runId) {
   ];
   const renewed = exec('kubectl', [
     'patch', 'lease', MAINTENANCE_LEASE_NAME, '--type=json', '--patch', JSON.stringify(patch),
-    '--namespace', NAMESPACE, '--context', context,
+    '--namespace', NAMESPACE, '--context', context, '--output=json',
   ], { check: false, cwd: root });
   if (renewed.status !== 0) fail(`Could not fence the final handoff with ${MAINTENANCE_LEASE_NAME}.`);
+  let result;
+  try { result = JSON.parse(renewed.stdout || ''); } catch { result = undefined; }
+  return result?.metadata?.resourceVersion ?? lease.metadata.resourceVersion;
 }
 
 const HISTORICAL_MIGRATION_JOB_NAME =
@@ -3869,45 +3882,65 @@ const HISTORICAL_MIGRATION_JOB_NAME =
 
 export function isMaintenanceRunSettled(
   exec,
-  { context, baseArgs = [], root, runId, checkUnlabeledMigrationJobs = false },
+  { context, baseArgs = [], root, runId, runIds, checkUnlabeledMigrationJobs = false },
 ) {
   const contextArgs = context ? ['--context', context] : [];
-  const jobsRes = exec('kubectl', [
-    ...baseArgs, 'get', 'jobs', ...contextArgs, '--namespace', NAMESPACE,
-    '--selector', `${MAINTENANCE_RUN_LABEL}=${runId}`, '--output=json',
-  ], { check: false, cwd: root });
-  if (jobsRes.status !== 0) return false;
-  const jobs = JSON.parse(jobsRes.stdout || '{}').items ?? [];
-  if (jobs.some(j => !(j.status?.conditions ?? []).some(c =>
-    (c.type === 'Complete' || c.type === 'Failed') && c.status === 'True'))) {
-    return false;
-  }
-  const podsRes = exec('kubectl', [
-    ...baseArgs, 'get', 'pods', ...contextArgs, '--namespace', NAMESPACE,
-    '--selector', `${MAINTENANCE_RUN_LABEL}=${runId}`, '--output=json',
-  ], { check: false, cwd: root });
-  if (podsRes.status !== 0) return false;
-  const pods = JSON.parse(podsRes.stdout || '{}').items ?? [];
-  if (pods.some(p => !['Succeeded', 'Failed'].includes(p.status?.phase))) {
-    return false;
+  const readItems = args => {
+    const result = exec('kubectl', args, { check: false, cwd: root });
+    if (result.status !== 0) return undefined;
+    try {
+      const inventory = JSON.parse(result.stdout || '');
+      return inventory && Array.isArray(inventory.items) ? inventory.items : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  for (const scope of new Set(runIds ?? [runId].filter(Boolean))) {
+    const jobs = readItems([
+      ...baseArgs, 'get', 'jobs', ...contextArgs, '--namespace', NAMESPACE,
+      '--selector', `${MAINTENANCE_RUN_LABEL}=${scope}`, '--output=json',
+    ]);
+    if (!jobs || jobs.some(j => !(Array.isArray(j.status?.conditions) &&
+      j.status.conditions.some(c => (c.type === 'Complete' || c.type === 'Failed') && c.status === 'True')))) {
+      return false;
+    }
+    const pods = readItems([
+      ...baseArgs, 'get', 'pods', ...contextArgs, '--namespace', NAMESPACE,
+      '--selector', `${MAINTENANCE_RUN_LABEL}=${scope}`, '--output=json',
+    ]);
+    if (!pods || pods.some(p => !['Succeeded', 'Failed'].includes(p.status?.phase))) {
+      return false;
+    }
   }
   if (!checkUnlabeledMigrationJobs) return true;
   const allJobsRes = exec('kubectl', [
     ...baseArgs, 'get', 'jobs', ...contextArgs, '--namespace', NAMESPACE, '--output=json',
   ], { check: false, cwd: root });
   if (allJobsRes.status !== 0) return false;
-  const allJobs = (JSON.parse(allJobsRes.stdout || '{}').items ?? []).filter(j =>
+  let allJobs;
+  try {
+    const inventory = JSON.parse(allJobsRes.stdout || '');
+    if (!Array.isArray(inventory?.items)) return false;
+    allJobs = inventory.items;
+  } catch { return false; }
+  allJobs = allJobs.filter(j =>
     HISTORICAL_MIGRATION_JOB_NAME.test(j.metadata?.name ?? '') ||
     Boolean(j.metadata?.labels?.['agentweaver.io/migration']));
-  if (allJobs.some(j => !(j.status?.conditions ?? []).some(c =>
-    (c.type === 'Complete' || c.type === 'Failed') && c.status === 'True'))) {
+  if (allJobs.some(j => !(Array.isArray(j.status?.conditions) && j.status.conditions.some(c =>
+    (c.type === 'Complete' || c.type === 'Failed') && c.status === 'True')))) {
     return false;
   }
   const allPodsRes = exec('kubectl', [
     ...baseArgs, 'get', 'pods', ...contextArgs, '--namespace', NAMESPACE, '--output=json',
   ], { check: false, cwd: root });
   if (allPodsRes.status !== 0) return false;
-  const allPods = (JSON.parse(allPodsRes.stdout || '{}').items ?? []).filter(p =>
+  let allPods;
+  try {
+    const inventory = JSON.parse(allPodsRes.stdout || '');
+    if (!Array.isArray(inventory?.items)) return false;
+    allPods = inventory.items;
+  } catch { return false; }
+  allPods = allPods.filter(p =>
     HISTORICAL_MIGRATION_JOB_NAME.test(p.metadata?.labels?.['job-name'] ?? '') ||
     Boolean(p.metadata?.labels?.['agentweaver.io/migration']));
   return !allPods.some(p => !['Succeeded', 'Failed'].includes(p.status?.phase));
@@ -3915,6 +3948,74 @@ export function isMaintenanceRunSettled(
 
 function isProjectsConfigMaintenanceSettled(exec, context, root, runId) {
   return isMaintenanceRunSettled(exec, { context, root, runId });
+}
+
+export function yieldSettledOwnerLease(exec, context, root, leaseState, ownerUpgradeReceipt, now) {
+  const stateRes = exec('kubectl', [
+    'get', 'configmap', 'p1-db-maintenance-state', '--namespace', NAMESPACE,
+    '--context', context, '--output=json',
+  ], { check: false, cwd: root });
+  const leaseRes = exec('kubectl', [
+    'get', 'lease', MAINTENANCE_LEASE_NAME, '--namespace', NAMESPACE,
+    '--context', context, '--output=json',
+  ], { check: false, cwd: root });
+  if (stateRes.status !== 0 || leaseRes.status !== 0) return false;
+
+  let state;
+  let lease;
+  try {
+    state = JSON.parse(stateRes.stdout || '');
+    lease = JSON.parse(leaseRes.stdout || '');
+  } catch {
+    return false;
+  }
+  const data = state?.data;
+  const owner = ownerUpgradeReceipt?.ownerUpgrade;
+  if (!data || typeof data !== 'object' || Array.isArray(data) ||
+      !lease || typeof lease !== 'object' || Array.isArray(lease) ||
+      !lease.metadata?.resourceVersion || lease.metadata.resourceVersion !== leaseState.resourceVersion ||
+      lease.spec?.holderIdentity !== leaseState.runId || Number(lease.spec?.leaseDurationSeconds) !== 3600 ||
+      data['ownerUpgrade.phase'] !== 'owners-ready' ||
+      data['ownerUpgrade.operationId'] !== owner?.operationId ||
+      data['ownerUpgrade.holder'] !== leaseState.runId) {
+    return false;
+  }
+
+  const rawRunId = leaseState.runId.startsWith(`${owner.operationId}-`)
+    ? leaseState.runId.slice(owner.operationId.length + 1) : undefined;
+  if (!isMaintenanceRunSettled(exec, {
+    context,
+    root,
+    runIds: [owner.operationId, leaseState.runId, rawRunId, owner.previousLeaseHolder],
+  })) return false;
+  for (const key of ['environment', 'orchestrator', 'events-and-sessions']) {
+    const name = data[`ownerUpgrade.job.${key}`];
+    if (data[`ownerUpgrade.completed.${key}`] !== 'true' || typeof name !== 'string' || !name) return false;
+    const jobRes = exec('kubectl', [
+      'get', 'job', name, '--namespace', NAMESPACE, '--context', context, '--output=json',
+    ], { check: false, cwd: root });
+    if (jobRes.status !== 0) return false;
+    try {
+      const job = JSON.parse(jobRes.stdout || '');
+      if (!job || !Array.isArray(job.status?.conditions) ||
+          !job.status.conditions.some(condition =>
+            condition.type === 'Complete' && condition.status === 'True')) return false;
+    } catch {
+      return false;
+    }
+  }
+
+  const expired = new Date(new Date(now()).getTime() - 3_601_000)
+    .toISOString().replace(/\.\d+Z$/, '.000000Z');
+  const patched = exec('kubectl', [
+    'patch', 'lease', MAINTENANCE_LEASE_NAME, '--type=json', '--patch', JSON.stringify([
+      { op: 'test', path: '/metadata/resourceVersion', value: lease.metadata.resourceVersion },
+      { op: 'test', path: '/spec/holderIdentity', value: leaseState.runId },
+      { op: 'replace', path: '/spec/renewTime', value: expired },
+    ]),
+    '--namespace', NAMESPACE, '--context', context,
+  ], { check: false, cwd: root });
+  return patched.status === 0;
 }
 
 async function releaseMaintenanceLease(exec, context, root, runId, deleteLease = deleteKubernetesResourceWithPreconditions) {
@@ -4472,6 +4573,8 @@ export async function deployKustomize(options, overrides = {}) {
   let leaseState;
   let retainLeaseOnExit = false;
   let ownerFinalCommitted = false;
+  let deploymentError;
+  let ownerUpgradeReceipt;
   try {
     const missingRepositories = IMAGE_REPOSITORIES.filter(repository => !digests.has(repository));
     let liveAgentHostSettings;
@@ -4718,7 +4821,6 @@ export async function deployKustomize(options, overrides = {}) {
         resource !== brokerRuntimeConfig && resource !== brokerDeployment),
     };
     const verifyCapability = overrides.verifyImageCapability ?? verifyImageCapability;
-    let ownerUpgradeReceipt;
     if (options.coreOwnerUpgrade) {
       if (options.resumeCoreOwnerUpgradeFrom &&
           priorState?.['ownerUpgrade.successorOperationId'] &&
@@ -5103,8 +5205,10 @@ export async function deployKustomize(options, overrides = {}) {
     }
 
     const fenceFinalHandoff = () => {
-      if (options.coreOwnerUpgrade && leaseState)
-        renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+      if (options.coreOwnerUpgrade && leaseState) {
+        leaseState.resourceVersion =
+          renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+      }
     };
     fenceFinalHandoff();
     await reconcileAgentHostEgressCollector(exec, context, root, auditMode, log, overrides.deleteCollector);
@@ -5433,11 +5537,13 @@ export async function deployKustomize(options, overrides = {}) {
 
         for (const name of deployments) {
           if (options.coreOwnerUpgrade && leaseState)
-            renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+            leaseState.resourceVersion =
+              renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
           kubectl(exec, context, ['rollout', 'status', `deployment/${name}`, '--timeout=5m'], root,
             `Deployment ${name} did not become ready`);
           if (options.coreOwnerUpgrade && leaseState)
-            renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+            leaseState.resourceVersion =
+              renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
           log(`Deployment ${name} is ready.`);
         }
         if (!deferredSettlement) {
@@ -5464,7 +5570,8 @@ export async function deployKustomize(options, overrides = {}) {
         await runInstallSmokeCheck(exec, context, root, prerequisites, agentHostTuple.image, probeUrls, auditMode,
           sleepFn, log);
         if (options.coreOwnerUpgrade && leaseState)
-          renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+          leaseState.resourceVersion =
+            renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
         if (options.coreOwnerUpgrade) {
           for (const resource of workloads.items.filter(item => item.kind === 'Deployment')) {
             verifyFinalDeploymentReadback(resource);
@@ -5548,7 +5655,8 @@ export async function deployKustomize(options, overrides = {}) {
           'ownerUpgrade.finalSourceTree': options.candidateTree,
         });
         if (options.coreOwnerUpgrade && leaseState)
-          renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+          leaseState.resourceVersion =
+            renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
         ownerFinalCommitted = true;
         for (const jobKey of ['environment', 'orchestrator', 'events-and-sessions']) {
           const jobName = ownerUpgradeReceipt?.ownerUpgrade?.retainedJobs?.[jobKey];
@@ -5581,8 +5689,18 @@ export async function deployKustomize(options, overrides = {}) {
     } finally {
       writeFileSync(kustomizationPath, originalKustomization);
     }
+  } catch (error) {
+    deploymentError = error;
+    throw error;
   } finally {
-    if (leaseState && !retainLeaseOnExit && (leaseState.ownsLease || ownerFinalCommitted)) {
+    if (deploymentError && options.coreOwnerUpgrade && leaseState && !retainLeaseOnExit &&
+        !ownerFinalCommitted) {
+      try {
+        yieldSettledOwnerLease(exec, context, root, leaseState, ownerUpgradeReceipt, now);
+      } catch {
+        // Preserve the original deployment error and timeout when handoff evidence is uncertain.
+      }
+    } else if (leaseState && !retainLeaseOnExit && (leaseState.ownsLease || ownerFinalCommitted)) {
       await releaseMaintenanceLease(exec, context, root, leaseState.runId, overrides.deleteMaintenanceLease);
     }
   }
