@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -152,6 +152,8 @@ test('deploy CLI parsers accept --agenthost-mtls and reject invalid usage', () =
 
 test('deployKustomize execute aborts before any Kubernetes write when --agenthost-mtls Secrets are missing', async () => {
   const scratch = mkdtempSync(path.join(tmpdir(), 'aw-3190-deploy-'));
+  const isolatedRoot = path.join(scratch, 'candidate');
+  cpSync(path.join(root, 'deploy', 'k8s'), path.join(isolatedRoot, 'deploy', 'k8s'), { recursive: true });
   const mtlsPath = path.join(scratch, 'agenthost-mtls.json');
   writeFileSync(mtlsPath, JSON.stringify({
     kind: 'agentweaver.agenthost-mtls-overlay',
@@ -189,7 +191,7 @@ test('deployKustomize execute aborts before any Kubernetes write when --agenthos
         execute: true,
         agentHostEgressAudit: 'off',
       }, {
-        root,
+        root: isolatedRoot,
         heldMaintenanceRunId: 'test-run-3190',
         exec: (cmd, args) => {
           if (cmd === 'kubectl' && args[0] !== 'auth' &&
@@ -202,7 +204,7 @@ test('deployKustomize execute aborts before any Kubernetes write when --agenthos
           if (cmd === 'kubectl' && args[0] === 'kustomize') {
             return {
               status: 0,
-              stdout: execFileSync('kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')], { cwd: root, encoding: 'utf8' }),
+              stdout: execFileSync('kubectl', ['kustomize', path.join(isolatedRoot, 'deploy', 'k8s')], { cwd: isolatedRoot, encoding: 'utf8' }),
               stderr: '',
             };
           }
@@ -468,29 +470,33 @@ test('deployKustomize aborts before writes when new AgentHost image omits --agen
   const fullManifest = manifestText.replace('"size":0,"digest":""', `"size":${Buffer.byteLength(configText)},"digest":"${configDigest}"`);
   const manifestDigest = `sha256:${createHash('sha256').update(fullManifest).digest('hex')}`;
 
+  const scratch = mkdtempSync(path.join(tmpdir(), 'aw-3190-deploy-legacy-'));
+  const isolatedRoot = path.join(scratch, 'candidate');
+  cpSync(path.join(root, 'deploy', 'k8s'), path.join(isolatedRoot, 'deploy', 'k8s'), { recursive: true });
   const writes = [];
-  await assert.rejects(
-    () => deployKustomize({
-      imageTag: 'sha-' + 'a'.repeat(40),
-      execute: true,
-      agentHostEgressAudit: 'off',
-    }, {
-      root,
-      heldMaintenanceRunId: 'test-run-3190',
-      exec: (cmd, args) => {
-        if (cmd === 'kubectl' && args[0] !== 'auth' &&
-            args.some(a => ['apply', 'create', 'delete', 'patch', 'replace'].includes(a))) {
-          writes.push([cmd, ...args]);
-        }
-        if (cmd === 'kubectl' && args[0] === 'config') return { status: 0, stdout: 'test-context\n', stderr: '' };
-        if (cmd === 'kubectl' && args[0] === 'auth' && args[1] === 'can-i') return { status: 0, stdout: 'yes\n', stderr: '' };
-        if (cmd === 'kubectl' && args[0] === 'kustomize') {
-          return {
-            status: 0,
-            stdout: execFileSync('kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')], { cwd: root, encoding: 'utf8' }),
-            stderr: '',
-          };
-        }
+  try {
+    await assert.rejects(
+      () => deployKustomize({
+        imageTag: 'sha-' + 'a'.repeat(40),
+        execute: true,
+        agentHostEgressAudit: 'off',
+      }, {
+        root: isolatedRoot,
+        heldMaintenanceRunId: 'test-run-3190',
+        exec: (cmd, args) => {
+          if (cmd === 'kubectl' && args[0] !== 'auth' &&
+              args.some(a => ['apply', 'create', 'delete', 'patch', 'replace'].includes(a))) {
+            writes.push([cmd, ...args]);
+          }
+          if (cmd === 'kubectl' && args[0] === 'config') return { status: 0, stdout: 'test-context\n', stderr: '' };
+          if (cmd === 'kubectl' && args[0] === 'auth' && args[1] === 'can-i') return { status: 0, stdout: 'yes\n', stderr: '' };
+          if (cmd === 'kubectl' && args[0] === 'kustomize') {
+            return {
+              status: 0,
+              stdout: execFileSync('kubectl', ['kustomize', path.join(isolatedRoot, 'deploy', 'k8s')], { cwd: isolatedRoot, encoding: 'utf8' }),
+              stderr: '',
+            };
+          }
         if (cmd === 'kubectl' && args[0] === 'get') {
           if (args.includes('runtimeclass') || args.includes('runtimeclass/kata-vm-isolation')) {
             return { status: 0, stdout: JSON.stringify({ handler: 'kata' }), stderr: '' };
@@ -606,6 +612,9 @@ test('deployKustomize aborts before writes when new AgentHost image omits --agen
         });
       },
     }),
-    /requires --agenthost-mtls/);
-  assert.deepEqual(writes, []);
+      /requires --agenthost-mtls/);
+    assert.deepEqual(writes, []);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
