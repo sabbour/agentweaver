@@ -5928,3 +5928,675 @@ test('v9: incompatible image rejects before collector reconciliation and lost wa
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('bound successor recovery preserves normal order and defers pre-ledger settlement once after Projects migration', async () => {
+  const directory = scratch();
+  try {
+    mkdirSync(path.join(directory, 'scripts', 'azure', 'lib'), { recursive: true });
+    writeFileSync(
+      path.join(directory, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+      readFileSync(path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json')),
+    );
+    const manifestPath = path.join(directory, 'images.json');
+    const images = Object.fromEntries(imageRepositories.map(repository => [
+      repository,
+      repository === 'agentweaver-agenthost' ? existingAgentHostRegistry.childDigest : selectedTag,
+    ]));
+    writeFileSync(manifestPath, JSON.stringify({ images }));
+
+    const originalSha = 'a'.repeat(40);
+    const originalTree = 'b'.repeat(40);
+    const candidateSha = 'c'.repeat(40);
+    const candidateTree = 'd'.repeat(40);
+    const leaseRunId = 'bound-successor-run-1';
+    const preLedgerError =
+      'Npgsql.PostgresException (0x80004005): 42P01: relation "projects_config.model_provider_credential_operations" does not exist';
+
+    const makeCoreOwnerExec = (calls, handlers = {}) => {
+      const baseExec = fakeExec(calls, { distinctDigests: true });
+      let maintenanceState = handlers.initialMaintenanceState ?? {};
+      let leaseRv = 10;
+      const liveDeployments = new Map();
+      const seedDeployment = name => {
+        if (liveDeployments.has(name)) return liveDeployments.get(name);
+        const baseDepRes = baseExec('kubectl', [
+          'get', 'deployment', name, '--namespace', 'agentweaver', '--context', 'test-context',
+          '--ignore-not-found=true', '--output=json',
+        ], {});
+        if (baseDepRes.status === 0 && baseDepRes.stdout) {
+          const parsed = JSON.parse(baseDepRes.stdout);
+          parsed.metadata = {
+            ...(parsed.metadata ?? {}),
+            uid: parsed.metadata?.uid ?? `${name}-uid-1`,
+            resourceVersion: parsed.metadata?.resourceVersion ?? '1',
+            ...(!handlers.skipStopAnnotation && (name === 'identity-broker' || name === 'projects-config') ? {
+              annotations: {
+                ...(parsed.metadata?.annotations ?? {}),
+                'agentweaver.io/local-deploy-restore-replicas': '1',
+              },
+            } : {}),
+          };
+          if (name === 'identity-broker' || name === 'projects-config') {
+            parsed.spec = { ...(parsed.spec ?? {}), replicas: 0 };
+          }
+          liveDeployments.set(name, parsed);
+          return parsed;
+        }
+        const fallback = {
+          apiVersion: 'apps/v1',
+          kind: 'Deployment',
+          metadata: {
+            name,
+            namespace: 'agentweaver',
+            uid: `${name}-uid-1`,
+            resourceVersion: '1',
+            ...(!handlers.skipStopAnnotation && (name === 'identity-broker' || name === 'projects-config')
+              ? { annotations: { 'agentweaver.io/local-deploy-restore-replicas': '1' } }
+              : {}),
+          },
+          spec: {
+            replicas: name === 'identity-broker' || name === 'projects-config' ? 0 : 1,
+            selector: { matchLabels: { 'app.kubernetes.io/name': name } },
+            template: {
+              spec: {
+                containers: [{
+                  name,
+                  image: `${REGISTRY}/agentweaver.${name.replace(/-/g, '.')}@sha256:${'2'.repeat(64)}`,
+                }],
+              },
+            },
+          },
+        };
+        liveDeployments.set(name, fallback);
+        return fallback;
+      };
+      const exec = (cmd, args, opts) => {
+        if (handlers.before) {
+          const override = handlers.before(cmd, args, opts, { maintenanceState });
+          if (override !== undefined) {
+            calls.push({ command: cmd, args, options: opts });
+            return override;
+          }
+        }
+        if (handlers.missingProjectsRuntimeConfig && cmd === 'kubectl' && args[0] === 'get' &&
+            args[1] === 'configmap' && args[2] === 'projects-config-runtime-config') {
+          calls.push({ command: cmd, args, options: opts });
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') {
+          calls.push({ command: cmd, args, options: opts });
+          return { status: 0, stdout: JSON.stringify({ data: maintenanceState }), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('p1-db-maintenance-state')) {
+          calls.push({ command: cmd, args, options: opts });
+          const parsed = JSON.parse(opts.input);
+          maintenanceState = { ...maintenanceState, ...(parsed.data ?? {}) };
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' &&
+            ((args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') ||
+             args[1] === 'configmap/p1-db-maintenance-state')) {
+          calls.push({ command: cmd, args, options: opts });
+          const patchIdx = args.includes('-p') ? args.indexOf('-p') : args.indexOf('--patch');
+          const parsed = JSON.parse(args[patchIdx + 1]);
+          for (const [k, v] of Object.entries(parsed.data ?? {})) {
+            if (v === null) delete maintenanceState[k];
+            else maintenanceState[k] = v;
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
+          calls.push({ command: cmd, args, options: opts });
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+              spec: { holderIdentity: leaseRunId },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
+          calls.push({ command: cmd, args, options: opts });
+          leaseRv += 1;
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' &&
+            args.includes('--ignore-not-found=true')) {
+          calls.push({ command: cmd, args, options: opts });
+          return { status: 0, stdout: JSON.stringify(seedDeployment(args[2])), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'apply' && opts?.input) {
+          const applied = parse(opts.input);
+          for (const item of applied?.items ?? []) {
+            if (item?.kind === 'Deployment' && item.metadata?.name) {
+              const prev = seedDeployment(item.metadata.name);
+              liveDeployments.set(item.metadata.name, {
+                ...item,
+                metadata: { ...(prev.metadata ?? {}), ...(item.metadata ?? {}), annotations: prev.metadata?.annotations },
+              });
+            }
+          }
+          return baseExec(cmd, args, opts);
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'deployment/identity-broker') {
+          const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+          const replaceSpec = patch.find(op => op.op === 'replace' && op.path === '/spec');
+          if (replaceSpec) {
+            const prev = seedDeployment('identity-broker');
+            prev.spec = replaceSpec.value;
+          }
+          return baseExec(cmd, args, opts);
+        }
+        if (cmd === 'kubectl' && args[0] === 'scale' && args[1]?.startsWith('deployment/')) {
+          const name = args[1].slice('deployment/'.length);
+          const replicasArg = args.find(a => a.startsWith('--replicas='));
+          if (replicasArg) {
+            seedDeployment(name).spec.replicas = Number(replicasArg.split('=')[1]);
+          }
+          return baseExec(cmd, args, opts);
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods' && args.includes('--selector')) {
+          calls.push({ command: cmd, args, options: opts });
+          const selector = args[args.indexOf('--selector') + 1] ?? '';
+          if (selector.startsWith('job-name=projects-config-credential-settlement-')) {
+            const jobName = selector.slice('job-name='.length);
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                items: [{
+                  metadata: {
+                    name: `${jobName}-pod-1`,
+                    ownerReferences: [{ kind: 'Job', name: jobName, uid: `${jobName}-uid` }],
+                  },
+                  spec: { containers: [{ name: 'migration' }] },
+                }],
+              }),
+              stderr: '',
+            };
+          }
+          return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' &&
+            args[2]?.startsWith('projects-config-credential-settlement-')) {
+          calls.push({ command: cmd, args, options: opts });
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: args[2], uid: `${args[2]}-uid` },
+              status: { conditions: [{ type: 'Complete', status: 'True' }] },
+            }),
+            stderr: '',
+          };
+        }
+        return baseExec(cmd, args, opts);
+      };
+      exec.fetchImpl = baseExec.fetchImpl;
+      exec.getMaintenanceState = () => maintenanceState;
+      return exec;
+    };
+
+    const baseOpts = {
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      originalSha,
+      originalTree,
+      originalRoot: directory,
+      originalImageManifest: manifestPath,
+    };
+
+    // Capture exact original finalSpecSha256 and bound successor finalSpecSha256 via dry-run.
+    let capturedOriginal;
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha: originalSha,
+      candidateTree: originalTree,
+      execute: false,
+    }, {
+      root: directory,
+      exec: makeCoreOwnerExec([], { skipStopAnnotation: true, missingProjectsRuntimeConfig: true }),
+      runDbMaintenance: async mOpts => {
+        capturedOriginal = mOpts.ownerUpgrade;
+        return {
+          ownerUpgrade: {
+            leaseHolder: leaseRunId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      verifyImageCapability: async () => {},
+      log() {},
+    });
+    let capturedSuccessor;
+    await realDeployKustomize({ ...baseOpts, execute: false }, {
+      root: directory,
+      exec: makeCoreOwnerExec([], {
+        skipStopAnnotation: true,
+        missingProjectsRuntimeConfig: true,
+        initialMaintenanceState: {
+          'ownerUpgrade.finalSpecSha256': capturedOriginal.finalSpecSha256,
+          'ownerUpgrade.finalImages': JSON.stringify(capturedOriginal.finalImages),
+        },
+      }),
+      runDbMaintenance: async mOpts => {
+        capturedSuccessor = mOpts.ownerUpgrade;
+        return {
+          ownerUpgrade: {
+            leaseHolder: leaseRunId,
+            successorOperationId: 'op-successor-1',
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      verifyImageCapability: async () => {},
+      log() {},
+    });
+    const boundInitialState = () => ({
+      'ownerUpgrade.successorOperationId': 'op-successor-1',
+      'ownerUpgrade.phase': 'in_progress',
+      'ownerUpgrade.successorSha': candidateSha,
+      'ownerUpgrade.successorTree': candidateTree,
+      'ownerUpgrade.successorFinalSpecSha256': capturedSuccessor.finalSpecSha256,
+      'ownerUpgrade.successorFinalImages': JSON.stringify(capturedSuccessor.finalImages),
+    });
+
+    const runBoundSuccessor = (calls, exec, extraOverrides = {}) => realDeployKustomize(baseOpts, {
+      root: directory,
+      exec,
+      runDbMaintenance: async mOpts => {
+        if (mOpts.execute !== false) {
+          await mOpts.ownerUpgrade.prepareOwnerRuntime();
+        }
+        return {
+          ownerUpgrade: {
+            leaseHolder: leaseRunId,
+            successorOperationId: 'op-successor-1',
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      deleteMaintenanceLease: async () => {},
+      sleep: async () => {},
+      verifyImageCapability: async () => {},
+      ...extraOverrides,
+    });
+
+    // 1. Normal order succeeds without a second settlement Job.
+    const normalCalls = [];
+    await runBoundSuccessor(normalCalls, makeCoreOwnerExec(normalCalls, { initialMaintenanceState: boundInitialState() }), {
+      log() {},
+    });
+    const normalJobs = normalCalls
+      .filter(c => c.command === 'kubectl' && c.args[0] === 'create' && c.options?.input?.includes('kind: Job'))
+      .map(c => parse(c.options.input).metadata.name.split('-').slice(0, -1).join('-'));
+    assert.deepEqual(normalJobs, [
+      'identity-broker-migration',
+      'projects-config-credential-settlement',
+      'projects-config-migration',
+    ]);
+
+    // 2. Bound successor missing-table error defers settlement once to after Projects migration,
+    //    keeps both workloads stopped with annotations until retry, smoke, and readback pass, and verifies settled Jobs.
+    const deferCalls = [];
+    const logs = [];
+    const createdSettlementNames = [];
+    const deferExec = makeCoreOwnerExec(deferCalls, {
+      initialMaintenanceState: boundInitialState(),
+      before: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-credential-settlement-')) {
+          createdSettlementNames.push(parse(opts.input).metadata.name);
+          return undefined;
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2] === createdSettlementNames[0]) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: createdSettlementNames[0], uid: `${createdSettlementNames[0]}-uid` },
+              status: { conditions: [{ type: 'Failed', status: 'True', reason: 'BackoffLimitExceeded' }] },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args[1] === `pod/${createdSettlementNames[0]}-pod-1` &&
+            args.includes('--container') && args[args.indexOf('--container') + 1] === 'migration') {
+          return { status: 0, stdout: `${preLedgerError}\n`, stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    await runBoundSuccessor(deferCalls, deferExec, { log: message => logs.push(message) });
+    assert.equal(createdSettlementNames.length, 2);
+    assert.notEqual(createdSettlementNames[0], createdSettlementNames[1]);
+
+    const createdJobResources = deferCalls
+      .filter(c => c.command === 'kubectl' && c.args[0] === 'create' && c.options?.input?.includes('kind: Job'))
+      .map(c => parse(c.options.input));
+    assert.deepEqual(
+      createdJobResources.map(j => j.metadata.name.split('-').slice(0, -1).join('-')),
+      [
+        'identity-broker-migration',
+        'projects-config-credential-settlement',
+        'projects-config-migration',
+        'projects-config-credential-settlement',
+      ],
+    );
+    assert.equal(createdJobResources[3].metadata.labels['agentweaver.io/db-maintenance-run'], leaseRunId);
+
+    const firstEvidenceIdx = deferCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'logs' &&
+      c.args[1] === `pod/${createdSettlementNames[0]}-pod-1`);
+    const firstDeleteIdx = deferCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'delete' &&
+      c.args[1] === 'job' && c.args[2] === createdSettlementNames[0]);
+    const projectsMigIdx = deferCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'create' &&
+      c.options?.input?.includes('projects-config-migration-'));
+    const secondSettleCreateIdx = deferCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'create' &&
+      c.options?.input?.includes(createdSettlementNames[1]));
+    const secondSettleWaitIdx = deferCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'wait' &&
+      c.args.includes(`job/${createdSettlementNames[1]}`));
+    const applyIdx = deferCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'apply' &&
+      !c.args.includes('--dry-run=server'));
+    const smokeIdx = deferCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'create' &&
+      c.options?.input?.includes('agentweaver-install-smoke-'));
+    const clearPcAnnotationIdx = deferCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'annotate' &&
+      c.args[1] === 'deployment/projects-config' && c.args[2] === 'agentweaver.io/local-deploy-restore-replicas-');
+    const clearBrokerAnnotationIdx = deferCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'annotate' &&
+      c.args[1] === 'deployment/identity-broker' && c.args[2] === 'agentweaver.io/local-deploy-restore-replicas-');
+    const readbackBrokerIdx = deferCalls.findLastIndex((c, idx) => idx < clearBrokerAnnotationIdx &&
+      c.command === 'kubectl' && c.args[0] === 'get' && c.args[1] === 'deployment' && c.args[2] === 'identity-broker');
+
+    assert.ok(firstEvidenceIdx >= 0 && firstEvidenceIdx < firstDeleteIdx, 'named pod container log must be checked before cleanup');
+    assert.ok(firstDeleteIdx < projectsMigIdx && projectsMigIdx < secondSettleCreateIdx);
+    assert.ok(secondSettleWaitIdx < applyIdx, 'workloads must stay stopped until settlement retry passes');
+    assert.ok(smokeIdx >= 0 && smokeIdx < readbackBrokerIdx && readbackBrokerIdx < clearPcAnnotationIdx &&
+      readbackBrokerIdx < clearBrokerAnnotationIdx, 'annotations must stay until smoke and readback of both pass');
+    assert.equal(deferExec.getMaintenanceState()['ownerUpgrade.phase'], 'closed');
+    assert.ok(logs.some(m => m.includes('deferring credential settlement until after the Projects & Config migration')));
+
+    // 3a. Timeout on first settlement Job (no Failed=True condition) must NOT defer.
+    const timeoutCalls = [];
+    let timeoutSettleName;
+    let fakeClock = 1_000_000;
+    const timeoutExec = makeCoreOwnerExec(timeoutCalls, {
+      initialMaintenanceState: boundInitialState(),
+      before: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-credential-settlement-')) {
+          timeoutSettleName = parse(opts.input).metadata.name;
+          return undefined;
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2] === timeoutSettleName) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({ metadata: { name: timeoutSettleName, uid: `${timeoutSettleName}-uid` }, status: { active: 1 } }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args.some(a => a === `job/${timeoutSettleName}`)) {
+          return { status: 0, stdout: `${preLedgerError}\n`, stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    await assert.rejects(
+      runBoundSuccessor(timeoutCalls, timeoutExec, {
+        now: () => {
+          const current = fakeClock;
+          fakeClock += 20 * 60_000;
+          return current;
+        },
+        log() {},
+      }),
+      /timed out waiting/,
+    );
+    assert.equal(timeoutCalls.some(c => c.command === 'kubectl' && c.args[0] === 'create' &&
+      c.options?.input?.includes('projects-config-migration-')), false);
+    assert.equal(timeoutExec.getMaintenanceState()['ownerUpgrade.phase'], 'in_progress');
+
+    // 3b. Terminal Failed=True with a different error must NOT defer.
+    const otherErrCalls = [];
+    let otherSettleName;
+    const otherErrExec = makeCoreOwnerExec(otherErrCalls, {
+      initialMaintenanceState: boundInitialState(),
+      before: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-credential-settlement-')) {
+          otherSettleName = parse(opts.input).metadata.name;
+          return undefined;
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2] === otherSettleName) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: otherSettleName, uid: `${otherSettleName}-uid` },
+              status: { conditions: [{ type: 'Failed', status: 'True', reason: 'BackoffLimitExceeded' }] },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args[1] === `pod/${otherSettleName}-pod-1`) {
+          return { status: 0, stdout: '28P01: password authentication failed\n', stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    await assert.rejects(runBoundSuccessor(otherErrCalls, otherErrExec, { log() {} }), /password authentication failed/);
+    assert.equal(otherErrCalls.some(c => c.command === 'kubectl' && c.args[0] === 'create' &&
+      c.options?.input?.includes('projects-config-migration-')), false);
+
+    // 3c. Projects migration failure after deferral skips Pair A restore and keeps both workloads at 0/annotations.
+    const migFailCalls = [];
+    let migFailSettleName;
+    let migFailPcName;
+    let pairACalled = false;
+    const migFailExec = makeCoreOwnerExec(migFailCalls, {
+      initialMaintenanceState: boundInitialState(),
+      before: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-credential-settlement-')) {
+          migFailSettleName = parse(opts.input).metadata.name;
+          return undefined;
+        }
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-migration-')) {
+          migFailPcName = parse(opts.input).metadata.name;
+          return undefined;
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2] === migFailSettleName) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: migFailSettleName, uid: `${migFailSettleName}-uid` },
+              status: { conditions: [{ type: 'Failed', status: 'True', reason: 'BackoffLimitExceeded' }] },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args[1] === `pod/${migFailSettleName}-pod-1`) {
+          return { status: 0, stdout: `${preLedgerError}\n`, stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'wait' && args.some(a => a === `job/${migFailPcName}`)) {
+          return { status: 1, stdout: '', stderr: 'projects migration failed' };
+        }
+        return undefined;
+      },
+    });
+    await assert.rejects(
+      runBoundSuccessor(migFailCalls, migFailExec, {
+        verifyExactPairA: async () => { pairACalled = true; return true; },
+        log() {},
+      }),
+      /projects migration failed/,
+    );
+    assert.equal(pairACalled, false, 'Pair A restore path must not run on deferred Projects migration failure');
+    assert.equal(
+      migFailCalls.some(c => c.command === 'kubectl' && c.args[0] === 'scale' && !c.args.includes('--replicas=0')),
+      false,
+    );
+    assert.equal(migFailCalls.some(c => c.command === 'kubectl' && c.args[0] === 'annotate' &&
+      c.args[2] === 'agentweaver.io/local-deploy-restore-replicas-'), false);
+    assert.equal(migFailExec.getMaintenanceState()['ownerUpgrade.phase'], 'in_progress');
+
+    // 3d. Retry settlement failure (even with 42P01) must NOT defer again and keeps workloads stopped.
+    const retryFailCalls = [];
+    const retryNames = [];
+    const retryFailExec = makeCoreOwnerExec(retryFailCalls, {
+      initialMaintenanceState: boundInitialState(),
+      before: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-credential-settlement-')) {
+          retryNames.push(parse(opts.input).metadata.name);
+          return undefined;
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2] === retryNames[0]) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: retryNames[0], uid: `${retryNames[0]}-uid` },
+              status: { conditions: [{ type: 'Failed', status: 'True', reason: 'BackoffLimitExceeded' }] },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args[1] === `pod/${retryNames[0]}-pod-1`) {
+          return { status: 0, stdout: `${preLedgerError}\n`, stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'wait' && retryNames[1] && args.includes(`job/${retryNames[1]}`)) {
+          return { status: 1, stdout: '', stderr: 'error: condition not met' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && retryNames[1] && args.includes(`job/${retryNames[1]}`)) {
+          return { status: 0, stdout: `${preLedgerError}\n`, stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    await assert.rejects(runBoundSuccessor(retryFailCalls, retryFailExec, { log() {} }), /42P01/);
+    assert.equal(retryNames.length, 2);
+    assert.equal(retryFailCalls.some(c => c.command === 'kubectl' && c.args[0] === 'apply' &&
+      !c.args.includes('--dry-run=server')), false);
+    assert.equal(retryFailExec.getMaintenanceState()['ownerUpgrade.phase'], 'in_progress');
+
+    // 3e. Foreground cleanup failure on first settlement Job retains Lease and does not proceed.
+    const cleanupFailCalls = [];
+    let cleanupSettleName;
+    let cleanupRetained = false;
+    const cleanupFailExec = makeCoreOwnerExec(cleanupFailCalls, {
+      initialMaintenanceState: boundInitialState(),
+      before: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-credential-settlement-')) {
+          cleanupSettleName = parse(opts.input).metadata.name;
+          return undefined;
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2] === cleanupSettleName) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: cleanupSettleName, uid: `${cleanupSettleName}-uid` },
+              status: { conditions: [{ type: 'Failed', status: 'True', reason: 'BackoffLimitExceeded' }] },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args[1] === `pod/${cleanupSettleName}-pod-1`) {
+          return { status: 0, stdout: `${preLedgerError}\n`, stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'delete' && args[1] === 'job' && args[2] === cleanupSettleName) {
+          return { status: 1, stdout: '', stderr: 'delete failed' };
+        }
+        return undefined;
+      },
+    });
+    await assert.rejects(
+      runBoundSuccessor(cleanupFailCalls, cleanupFailExec, {
+        onRetainLease: () => { cleanupRetained = true; },
+        log() {},
+      }),
+      /42P01/,
+    );
+    assert.equal(cleanupRetained, true);
+    assert.equal(cleanupFailCalls.some(c => c.command === 'kubectl' && c.args[0] === 'create' &&
+      c.options?.input?.includes('projects-config-migration-')), false);
+
+    // 3f. DeadlineExceeded with matching 42P01 container log must NOT defer.
+    const deadlineCalls = [];
+    let deadlineSettleName;
+    const deadlineExec = makeCoreOwnerExec(deadlineCalls, {
+      initialMaintenanceState: boundInitialState(),
+      before: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-credential-settlement-')) {
+          deadlineSettleName = parse(opts.input).metadata.name;
+          return undefined;
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2] === deadlineSettleName) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: deadlineSettleName, uid: `${deadlineSettleName}-uid` },
+              status: { conditions: [{ type: 'Failed', status: 'True', reason: 'DeadlineExceeded' }] },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args[1] === `pod/${deadlineSettleName}-pod-1`) {
+          return { status: 0, stdout: `${preLedgerError}\n`, stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    await assert.rejects(
+      runBoundSuccessor(deadlineCalls, deadlineExec, { log() {} }),
+      error => {
+        assert.match(error.message, /DeadlineExceeded/);
+        assert.deepEqual(Object.keys(error), []);
+        return true;
+      },
+    );
+    assert.equal(deadlineCalls.some(c => c.command === 'kubectl' && c.args[0] === 'create' &&
+      c.options?.input?.includes('projects-config-migration-')), false);
+    assert.equal(deadlineExec.getMaintenanceState()['ownerUpgrade.phase'], 'in_progress');
+
+    // 3g. Broker patch failure after Projects apply re-quiesces both workloads, preserves annotations, and retains recovery state.
+    const brokerPatchFailCalls = [];
+    let brokerFailSettleName;
+    const brokerPatchFailExec = makeCoreOwnerExec(brokerPatchFailCalls, {
+      initialMaintenanceState: boundInitialState(),
+      before: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-credential-settlement-')) {
+          brokerFailSettleName ??= parse(opts.input).metadata.name;
+          return undefined;
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2] === brokerFailSettleName) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: brokerFailSettleName, uid: `${brokerFailSettleName}-uid` },
+              status: { conditions: [{ type: 'Failed', status: 'True', reason: 'BackoffLimitExceeded' }] },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args[1] === `pod/${brokerFailSettleName}-pod-1`) {
+          return { status: 0, stdout: `${preLedgerError}\n`, stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'deployment/identity-broker') {
+          return { status: 1, stdout: '', stderr: 'simulated identity-broker patch failure' };
+        }
+        return undefined;
+      },
+    });
+    await assert.rejects(
+      runBoundSuccessor(brokerPatchFailCalls, brokerPatchFailExec, { log() {} }),
+      /Identity Broker Deployment update failed/,
+    );
+    const applyRealIdx = brokerPatchFailCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'apply' &&
+      !c.args.includes('--dry-run=server'));
+    const reQuiescePcIdx = brokerPatchFailCalls.findIndex((c, idx) => idx > applyRealIdx &&
+      c.command === 'kubectl' && c.args[0] === 'scale' &&
+      c.args[1] === 'deployment/projects-config' && c.args.includes('--replicas=0'));
+    assert.ok(applyRealIdx >= 0 && reQuiescePcIdx > applyRealIdx, 'Projects must be re-quiesced to 0 after Broker patch failure');
+    assert.equal(brokerPatchFailCalls.some(c => c.command === 'kubectl' && c.args[0] === 'annotate' &&
+      c.args[2] === 'agentweaver.io/local-deploy-restore-replicas-'), false);
+    assert.equal(brokerPatchFailExec.getMaintenanceState()['ownerUpgrade.phase'], 'in_progress');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

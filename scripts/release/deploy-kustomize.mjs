@@ -3497,11 +3497,12 @@ export function buildProjectsConfigMigrationJob(
   return job;
 }
 
-function buildProjectsConfigSettlementJob(root, exec, context, digests, registries, resourceGroup, pairs) {
+function buildProjectsConfigSettlementJob(root, exec, context, digests, registries, resourceGroup, pairs, runId) {
   return buildProjectsConfigMigrationJob(
     root, exec, context, digests, registries, resourceGroup, pairs,
     `projects-config-credential-settlement-${randomUUID().slice(0, 8)}`,
     ['dotnet', 'Agentweaver.Projects.Config.dll', '--settle-credential-operations'],
+    runId,
   );
 }
 
@@ -4044,6 +4045,105 @@ function applyImageDigests(kustomization, digests, registries) {
   }
   if (IMAGE_REPOSITORIES.some(repository => !seen.has(`${DEFAULT_REGISTRY}/${repository}`))) {
     fail('deploy/k8s is missing a published image repository.');
+  }
+}
+
+const PRE_LEDGER_SETTLEMENT_ERROR =
+  'Npgsql.PostgresException (0x80004005): 42P01: relation "projects_config.model_provider_credential_operations" does not exist';
+const JOB_TIMEOUT_MS = 15 * 60_000;
+const JOB_POLL_INTERVAL_MS = 5_000;
+const preLedgerSettlementErrors = new WeakSet();
+
+function isTerminalFailedSettlementJob(job, jobError) {
+  return (job.spec?.template?.spec?.containers?.length ?? 0) === 1 &&
+    preLedgerSettlementErrors.has(jobError);
+}
+
+async function runSettlementMigrationJob(job, exec, context, root, log, sleep, now) {
+  const name = job.metadata.name;
+  const expectedContainerName = job.spec?.template?.spec?.containers?.length === 1
+    ? job.spec.template.spec.containers[0].name
+    : undefined;
+  kubectl(exec, context, ['create', '--filename', '-'], root, `Could not create migration Job ${name}`,
+    { input: stringify(job) });
+  const deadline = now() + JOB_TIMEOUT_MS;
+  while (true) {
+    const jobRes = exec('kubectl', [
+      'get', 'job', name, '--namespace', NAMESPACE, '--context', context, '--output=json',
+    ], { check: false, cwd: root });
+    if (jobRes.status === 0 && jobRes.stdout) {
+      let liveJob;
+      try {
+        liveJob = JSON.parse(jobRes.stdout);
+      } catch {
+        liveJob = undefined;
+      }
+      const liveJobUid = liveJob?.metadata?.name === name ? liveJob.metadata.uid : undefined;
+      const conditions = liveJobUid ? liveJob.status?.conditions ?? [] : [];
+      if (conditions.some(c => c?.type === 'Complete' && c?.status === 'True')) {
+        log(`Migration Job ${name} completed.`);
+        return;
+      }
+      const failedCond = conditions.find(c => c?.type === 'Failed' && c?.status === 'True');
+      if (failedCond) {
+        let matchedPreLedgerError = false;
+        let fallbackLogText = '';
+        if (expectedContainerName) {
+          const podsRes = exec('kubectl', [
+            'get', 'pods', '--selector', `job-name=${name}`, '--namespace', NAMESPACE,
+            '--context', context, '--output=json',
+          ], { check: false, cwd: root });
+          if (podsRes.status === 0 && podsRes.stdout) {
+            try {
+              const pods = JSON.parse(podsRes.stdout).items ?? [];
+              const ownedPods = pods.filter(pod =>
+                (pod.metadata?.ownerReferences ?? []).some(ref =>
+                  ref?.kind === 'Job' && ref?.name === name && ref?.uid === liveJobUid));
+              if (ownedPods.length === 1) {
+                const pod = ownedPods[0];
+                const containers = pod.spec?.containers ?? [];
+                if (containers.length === 1 && containers[0]?.name === expectedContainerName) {
+                  const logs = exec('kubectl', [
+                    'logs', `pod/${pod.metadata.name}`, '--container', expectedContainerName,
+                    '--namespace', NAMESPACE, '--context', context,
+                  ], { check: false, cwd: root });
+                  if (logs.status === 0 &&
+                      typeof logs.stdout === 'string' &&
+                      logs.stdout.includes(PRE_LEDGER_SETTLEMENT_ERROR) &&
+                      failedCond.reason !== 'DeadlineExceeded' &&
+                      !conditions.some(c => c?.type === 'Complete' && c?.status === 'True')) {
+                    matchedPreLedgerError = true;
+                  }
+                  fallbackLogText = redact((logs.stdout || logs.stderr || '').trim());
+                }
+              }
+            } catch {
+              // Ignore malformed pod list JSON; matchedPreLedgerError remains false.
+            }
+          }
+        }
+        if (!fallbackLogText) {
+          const logs = exec('kubectl', [
+            'logs', `job/${name}`, '--all-containers=true', '--context', context, '--namespace', NAMESPACE,
+          ], { check: false, cwd: root });
+          fallbackLogText = redact((logs.stdout || logs.stderr || '').trim());
+        }
+        const reason = failedCond.reason ? ` (${failedCond.reason})` : '';
+        const error = new Error(
+          `Kustomize deployment: Migration Job ${name} failed${reason}${fallbackLogText ? `\n${fallbackLogText}` : ''}`,
+        );
+        if (matchedPreLedgerError) preLedgerSettlementErrors.add(error);
+        throw error;
+      }
+    }
+    if (now() >= deadline) {
+      const logs = exec('kubectl', [
+        'logs', `job/${name}`, '--all-containers=true', '--context', context, '--namespace', NAMESPACE,
+      ], { check: false, cwd: root });
+      const output = redact((logs.stdout || logs.stderr || '').trim());
+      fail(`Migration Job ${name} timed out waiting for completion${output ? `\n${output}` : ''}`);
+    }
+    await sleep(JOB_POLL_INTERVAL_MS);
   }
 }
 
@@ -4872,11 +4972,19 @@ export async function deployKustomize(options, overrides = {}) {
       fenceFinalHandoff();
       persistBrokerDisableFenceRequired(exec, context, root);
     }
-    for (const job of jobs) {
+    const isBoundSuccessorPath = Boolean(
+      options.coreOwnerUpgrade &&
+      options.resumeCoreOwnerUpgradeFrom &&
+      ownerUpgradeReceipt?.ownerUpgrade?.successorOperationId,
+    );
+    let deferredSettlement = false;
+    for (let jobIndex = 0; jobIndex < jobs.length; jobIndex += 1) {
+      const job = jobs[jobIndex];
       if (job.metadata?.name?.startsWith('environment-migration-')) {
         assertEnvironmentOutageCutoverReady();
       }
       const isProjectsMigration = job.metadata?.name?.startsWith('projects-config-migration-');
+      const isSettlementJob = job.metadata?.name?.startsWith('projects-config-credential-settlement-');
       let consumePendingPersisted = false;
       let jobStarted = false;
       try {
@@ -4897,8 +5005,28 @@ export async function deployKustomize(options, overrides = {}) {
         }
         jobStarted = true;
         fenceFinalHandoff();
-        runMigrationJob(job, exec, context, root, log);
+        if (isSettlementJob && !deferredSettlement && isBoundSuccessorPath) {
+          await runSettlementMigrationJob(
+            job, exec, context, root, log,
+            overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
+            now,
+          );
+        } else {
+          runMigrationJob(job, exec, context, root, log);
+        }
       } catch (jobError) {
+        const hasPendingProjectsMigration = jobs.slice(jobIndex + 1).some(
+          candidate => candidate.metadata?.name?.startsWith('projects-config-migration-'),
+        );
+        const canDeferSettlement =
+          isSettlementJob &&
+          !deferredSettlement &&
+          isBoundSuccessorPath &&
+          Boolean(leaseState?.runId) &&
+          cutoverAnnotated.includes('identity-broker') &&
+          cutoverAnnotated.includes('projects-config') &&
+          hasPendingProjectsMigration &&
+          isTerminalFailedSettlementJob(job, jobError);
         if (leaseState?.runId) {
           const jobName = job.metadata.name;
           let settled = true;
@@ -4919,7 +5047,22 @@ export async function deployKustomize(options, overrides = {}) {
             throw jobError;
           }
         }
-        if (isProjectsMigration) {
+        if (canDeferSettlement) {
+          try {
+            fenceFinalHandoff();
+          } catch (leaseError) {
+            retainLeaseOnExit = true;
+            overrides.onRetainLease?.();
+            if (leaseError && typeof leaseError === 'object') leaseError.retainMaintenanceLease = true;
+            throw leaseError;
+          }
+          deferredSettlement = true;
+          log(`Migration Job ${job.metadata.name} failed because ` +
+            'projects_config.model_provider_credential_operations does not exist yet; ' +
+            'deferring credential settlement until after the Projects & Config migration.');
+          continue;
+        }
+        if (isProjectsMigration && !deferredSettlement) {
           if (consumePendingPersisted || inheritedConsumeGuardPending || consumeCutoverPriorReplicas !== undefined) {
             const exactPairA = typeof overrides.verifyExactPairA === 'function'
               ? Boolean(await overrides.verifyExactPairA({ exec, context, root }))
@@ -4988,6 +5131,38 @@ export async function deployKustomize(options, overrides = {}) {
         if (requiredError) throw requiredError;
       }
     }
+    if (deferredSettlement) {
+      const retrySettlementJob = buildProjectsConfigSettlementJob(
+        root, exec, context, digests, registries, resourceGroup, pairs, leaseState?.runId,
+      );
+      let retryStarted = false;
+      try {
+        fenceFinalHandoff();
+        retryStarted = true;
+        runMigrationJob(retrySettlementJob, exec, context, root, log);
+      } catch (retryError) {
+        if (leaseState?.runId) {
+          const retryName = retrySettlementJob.metadata.name;
+          let settled = true;
+          if (retryStarted) {
+            const deleted = exec('kubectl', [
+              'delete', 'job', retryName, '--namespace', NAMESPACE, '--context', context,
+              '--cascade=foreground', '--ignore-not-found', '--wait=true', '--timeout=120s',
+            ], { check: false, cwd: root });
+            settled = deleted.status === 0 &&
+              isProjectsConfigMaintenanceSettled(exec, context, root, leaseState.runId);
+          } else {
+            settled = isProjectsConfigMaintenanceSettled(exec, context, root, leaseState.runId);
+          }
+          if (!settled) {
+            retainLeaseOnExit = true;
+            overrides.onRetainLease?.();
+            if (retryError && typeof retryError === 'object') retryError.retainMaintenanceLease = true;
+          }
+        }
+        throw retryError;
+      }
+    }
     log('Database migrations completed.');
 
       fenceFinalHandoff();
@@ -5022,76 +5197,127 @@ export async function deployKustomize(options, overrides = {}) {
         fenceFinalHandoff();
         applyAndVerifyCanonicalEnvironmentRbac(exec, context, root, log);
       }
-      fenceFinalHandoff();
-      kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
-        { input: stringify(workloads) });
-      if (providerSetup) {
-        const patch = [
-          { op: 'test', path: '/metadata/uid', value: providerSetup.deploymentUid },
-          { op: 'test', path: '/metadata/resourceVersion', value: providerSetup.deploymentResourceVersion },
-          { op: 'replace', path: '/spec', value: brokerDeployment.spec },
-        ];
-        fenceFinalHandoff();
-        kubectl(exec, context, ['patch', 'deployment/identity-broker', '--type=json',
-          '--patch', JSON.stringify(patch)], root, 'Identity Broker Deployment update failed');
-      } else {
-        fenceFinalHandoff();
-        kubectl(exec, context, ['create', '--filename', '-'], root,
-          'Could not create deployment/identity-broker', { input: stringify(brokerDeployment) });
-      }
-      log(`Applied Kustomize workloads to ${context}/${NAMESPACE}.`);
-
-      for (const name of deployments) {
-        if (options.coreOwnerUpgrade && leaseState)
-          renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
-        kubectl(exec, context, ['rollout', 'status', `deployment/${name}`, '--timeout=5m'], root,
-          `Deployment ${name} did not become ready`);
-        if (options.coreOwnerUpgrade && leaseState)
-          renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
-        log(`Deployment ${name} is ready.`);
-      }
-      if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
-          consumeCutoverPriorReplicas !== undefined) {
-        fenceFinalHandoff();
-        kubectl(exec, context, [
-          'annotate', 'deployment/projects-config', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
-        ], root, 'Could not clear the Projects & Config ConfigMap recovery marker');
-      }
-      if (cutoverAnnotated.includes('identity-broker')) {
-        fenceFinalHandoff();
-        kubectl(exec, context, [
-          'annotate', 'deployment/identity-broker', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
-        ], root, 'Could not clear the Identity Broker cutover recovery marker');
-      }
-      if (activateEnvironment) {
-        fenceFinalHandoff();
-        kubectl(exec, context, [
-          'annotate', 'deployment/environment', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
-        ], root, 'Could not clear the Environment AgentHost ConfigMap recovery marker');
-      }
-      await runInstallSmokeCheck(exec, context, root, prerequisites, agentHostTuple.image, probeUrls, auditMode,
-        overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))), log);
-      if (options.coreOwnerUpgrade && leaseState)
-        renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
-      if (options.coreOwnerUpgrade) {
-        for (const resource of workloads.items.filter(item => item.kind === 'Deployment')) {
-          const live = readExistingDeployment(exec, context, root, resource.metadata.name);
-          if (!live || live.spec?.replicas !== resource.spec?.replicas) {
-            fail(`Final readback for deployment/${resource.metadata.name} has the wrong replica count.`);
-          }
-          for (const desiredContainer of resource.spec?.template?.spec?.containers ?? []) {
-            const liveContainer = live.spec?.template?.spec?.containers?.find(
-              container => container.name === desiredContainer.name);
-            if (liveContainer?.image !== desiredContainer.image) {
-              fail(`Final readback for deployment/${resource.metadata.name} has the wrong image for ` +
-                `${desiredContainer.name}.`);
-            }
+      const sleepFn = overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)));
+      const verifyFinalDeploymentReadback = resource => {
+        const live = readExistingDeployment(exec, context, root, resource.metadata.name);
+        if (!live || live.spec?.replicas !== resource.spec?.replicas) {
+          fail(`Final readback for deployment/${resource.metadata.name} has the wrong replica count.`);
+        }
+        for (const desiredContainer of resource.spec?.template?.spec?.containers ?? []) {
+          const liveContainer = live.spec?.template?.spec?.containers?.find(
+            container => container.name === desiredContainer.name);
+          if (liveContainer?.image !== desiredContainer.image) {
+            fail(`Final readback for deployment/${resource.metadata.name} has the wrong image for ` +
+              `${desiredContainer.name}.`);
           }
         }
+      };
+      const applyAndVerifyHandoff = async () => {
+        fenceFinalHandoff();
+        kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
+          { input: stringify(workloads) });
+        if (providerSetup) {
+          const patch = [
+            { op: 'test', path: '/metadata/uid', value: providerSetup.deploymentUid },
+            { op: 'test', path: '/metadata/resourceVersion', value: providerSetup.deploymentResourceVersion },
+            { op: 'replace', path: '/spec', value: brokerDeployment.spec },
+          ];
+          fenceFinalHandoff();
+          kubectl(exec, context, ['patch', 'deployment/identity-broker', '--type=json',
+            '--patch', JSON.stringify(patch)], root, 'Identity Broker Deployment update failed');
+        } else {
+          fenceFinalHandoff();
+          kubectl(exec, context, ['create', '--filename', '-'], root,
+            'Could not create deployment/identity-broker', { input: stringify(brokerDeployment) });
+        }
+        log(`Applied Kustomize workloads to ${context}/${NAMESPACE}.`);
+
+        for (const name of deployments) {
+          if (options.coreOwnerUpgrade && leaseState)
+            renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+          kubectl(exec, context, ['rollout', 'status', `deployment/${name}`, '--timeout=5m'], root,
+            `Deployment ${name} did not become ready`);
+          if (options.coreOwnerUpgrade && leaseState)
+            renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+          log(`Deployment ${name} is ready.`);
+        }
+        if (!deferredSettlement) {
+          if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
+              consumeCutoverPriorReplicas !== undefined) {
+            fenceFinalHandoff();
+            kubectl(exec, context, [
+              'annotate', 'deployment/projects-config', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
+            ], root, 'Could not clear the Projects & Config ConfigMap recovery marker');
+          }
+          if (cutoverAnnotated.includes('identity-broker')) {
+            fenceFinalHandoff();
+            kubectl(exec, context, [
+              'annotate', 'deployment/identity-broker', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
+            ], root, 'Could not clear the Identity Broker cutover recovery marker');
+          }
+        }
+        if (activateEnvironment) {
+          fenceFinalHandoff();
+          kubectl(exec, context, [
+            'annotate', 'deployment/environment', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
+          ], root, 'Could not clear the Environment AgentHost ConfigMap recovery marker');
+        }
+        await runInstallSmokeCheck(exec, context, root, prerequisites, agentHostTuple.image, probeUrls, auditMode,
+          sleepFn, log);
+        if (options.coreOwnerUpgrade && leaseState)
+          renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+        if (options.coreOwnerUpgrade) {
+          for (const resource of workloads.items.filter(item => item.kind === 'Deployment')) {
+            verifyFinalDeploymentReadback(resource);
+          }
+          if (deferredSettlement && brokerDeployment) {
+            verifyFinalDeploymentReadback(brokerDeployment);
+          }
+        }
+        if (deferredSettlement) {
+          if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
+              consumeCutoverPriorReplicas !== undefined) {
+            fenceFinalHandoff();
+            kubectl(exec, context, [
+              'annotate', 'deployment/projects-config', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
+            ], root, 'Could not clear the Projects & Config ConfigMap recovery marker');
+          }
+          if (cutoverAnnotated.includes('identity-broker')) {
+            fenceFinalHandoff();
+            kubectl(exec, context, [
+              'annotate', 'deployment/identity-broker', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
+            ], root, 'Could not clear the Identity Broker cutover recovery marker');
+          }
+        }
+      };
+      if (deferredSettlement) {
+        try {
+          await applyAndVerifyHandoff();
+        } catch (handoffError) {
+          try {
+            fenceFinalHandoff();
+            await quiesceCredentialCutover(exec, context, root, sleepFn, log, now);
+          } catch (reQuiesceError) {
+            retainLeaseOnExit = true;
+            overrides.onRetainLease?.();
+            if (handoffError && typeof handoffError === 'object') {
+              handoffError.retainMaintenanceLease = true;
+            }
+            throw new AggregateError(
+              [handoffError, reQuiesceError],
+              `${handoffError.message}; ${reQuiesceError.message}`,
+            );
+          }
+          throw handoffError;
+        }
+      } else {
+        await applyAndVerifyHandoff();
+      }
+      if (options.coreOwnerUpgrade) {
         fenceFinalHandoff();
         persistMaintenanceStateEntries(exec, context, root, {
           'ownerUpgrade.phase': 'closed',
-          'ownerUpgrade.completedAt': now().toISOString(),
+          'ownerUpgrade.completedAt': new Date(now()).toISOString(),
           'ownerUpgrade.finalSourceSha': options.candidateSha,
           'ownerUpgrade.finalSourceTree': options.candidateTree,
         });
