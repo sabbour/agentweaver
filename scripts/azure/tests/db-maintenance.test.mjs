@@ -12,6 +12,7 @@ import {
 import { p1PostgresPlanHash } from '../lib/p1-postgres-plan.mjs';
 import { redact } from '../lib/exec.mjs';
 import { parseKustomizeResources } from '../../release/kustomize-runtime.mjs';
+import { IMAGE_REPOSITORIES } from '../../release/image-repositories.mjs';
 
 const digest = character => `sha256:${character.repeat(64)}`;
 const range = (minSchema, maxSchema, supportedVersions = Array.from(
@@ -69,7 +70,13 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
   const relayCalls = [];
   const exec = (command, args, settings = {}) => {
     calls.push({ command, args, settings });
-    if (command === 'git') return args[0] === 'rev-parse' ? ok('a'.repeat(40) + '\n') : ok('');
+    if (command === 'git') {
+      if (args[0] === 'rev-parse') {
+        return ok(`${args[1]?.endsWith('^{tree}') ? 'b'.repeat(40) : 'a'.repeat(40)}\n`);
+      }
+      if (args[0] === 'symbolic-ref') return fail('detached');
+      return ok('');
+    }
     if (command === 'dotnet' || command === 'kubelogin') return ok();
     if (command === 'az') {
       if (args[0] === 'account') return ok(JSON.stringify({ id: DB_MAINTENANCE_TARGET.subscriptionId,
@@ -100,6 +107,16 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
     if (action === 'get' && rest[0] === 'deployment') {
       if (!appImages[rest[1]]) return fail(`NotFound: deployment/${rest[1]}`);
       if (rest.includes('jsonpath={.spec.replicas}')) return ok(String(appReplicas[rest[1]] ?? 1));
+      if (rest.includes('-o') && rest.includes('json')) {
+        return ok(JSON.stringify({
+          apiVersion: 'apps/v1', kind: 'Deployment',
+          metadata: { name: rest[1], uid: `${rest[1]}-uid`, resourceVersion: '1' },
+          spec: {
+            replicas: appReplicas[rest[1]] ?? 1,
+            template: { spec: { containers: [{ name: rest[1], image: appImages[rest[1]] }] } },
+          },
+        }));
+      }
       return ok(appImages[rest[1]]);
     }
     if (action === 'scale') {
@@ -131,6 +148,26 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
         }
         return ok(`deployment.apps/${name} patched`);
       }
+      if (rest[0] === 'lease') {
+        const lease = cluster.get(`lease/${rest[1]}`);
+        if (!lease) return fail(`NotFound: lease/${rest[1]}`);
+        const patch = JSON.parse(rest[rest.indexOf('-p') + 1]);
+        if (Array.isArray(patch)) {
+          for (const operation of patch) {
+            if (operation.op === 'test') {
+              const current = operation.path === '/metadata/resourceVersion'
+                ? lease.metadata.resourceVersion
+                : operation.path === '/spec/holderIdentity' ? lease.spec.holderIdentity : undefined;
+              if (current !== operation.value) return fail('Conflict: precondition failed');
+            } else if (operation.path === '/spec/renewTime') lease.spec.renewTime = operation.value;
+            else if (operation.path === '/spec/acquireTime') lease.spec.acquireTime = operation.value;
+            else if (operation.path === '/spec/holderIdentity') lease.spec.holderIdentity = operation.value;
+          }
+          lease.metadata.resourceVersion = String(Number(lease.metadata.resourceVersion ?? 1) + 1);
+        }
+        cluster.set(`lease/${rest[1]}`, lease);
+        return ok(JSON.stringify(lease));
+      }
       const key = `${rest[0]}/${rest[1]}`;
       const object = cluster.get(key);
       if (!object) return fail(`NotFound: ${key}`);
@@ -142,15 +179,29 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
       cluster.set(key, { ...object, data });
       return ok(`${key} patched`);
     }
-    if (action === 'create' || action === 'apply') {
+    if (action === 'create' || action === 'apply' || action === 'replace') {
       const object = JSON.parse(settings.input);
+      if (['apply', 'replace'].includes(action) && args.includes('--dry-run=server')) return ok(JSON.stringify(object));
       const key = `${object.kind.toLowerCase()}/${object.metadata.name}`;
+      if (object.kind === 'Lease') object.metadata.resourceVersion ??= '1';
+      if (object.kind === 'Deployment') {
+        appImages[object.metadata.name] = object.spec.template.spec.containers.find(
+          container => container.name === object.metadata.name)?.image ?? appImages[object.metadata.name];
+        appReplicas[object.metadata.name] = object.spec.replicas;
+      }
       if (action === 'create' && cluster.has(key)) return fail(`AlreadyExists: ${key}`);
       cluster.set(key, object);
       return ok(`${key} created`);
     }
     if (action === 'get') {
       const [kind, name] = rest;
+      if (kind === 'jobs' && rest.includes('-l')) {
+        const items = [...cluster.values()].filter(item => item.kind === 'Job').map(item => ({
+          ...item,
+          status: { conditions: [{ type: jobOutcome(item.metadata.name), status: 'True' }] },
+        }));
+        return ok(JSON.stringify({ items }));
+      }
       if (kind === 'pods') {
         const label = rest.find(value => value.startsWith('agentweaver.io/workload='));
         const workload = label?.split('=')[1];
@@ -160,11 +211,13 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
       if (!object) return fail(`NotFound: ${kind}/${name}`);
       if (kind === 'job') {
         const type = jobOutcome(name);
-        return ok(JSON.stringify({ status: { conditions: [{ type, status: 'True' }] } }));
+        return ok(JSON.stringify({ ...object, status: { conditions: [{ type, status: 'True' }] } }));
       }
       const jsonpath = rest.find(arg => arg.startsWith('jsonpath='));
       if (jsonpath) return ok(jsonpath.includes('acquireTime')
-        ? `${object.spec.holderIdentity} ${object.spec.acquireTime}` : object.spec.holderIdentity);
+        ? `${object.spec.holderIdentity} ${object.spec.acquireTime}`
+        : jsonpath.includes('resourceVersion') ? object.metadata?.resourceVersion ?? '1'
+          : object.spec.holderIdentity);
       return ok(JSON.stringify(object));
     }
     if (action === 'logs') {
@@ -203,6 +256,35 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
 }
 
 const baseArgs = ['--environment-digest', digest('d'), '--orchestrator-digest', digest('a'), '--events-digest', digest('b')];
+const ownerImages = {
+  environment: imageReference('Agentweaver.Environment', digest('d')),
+  orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+  'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+};
+const ownerDeployments = () => Object.fromEntries(Object.entries(ownerImages).map(([name, image]) => [name, {
+  apiVersion: 'apps/v1',
+  kind: 'Deployment',
+  metadata: { name },
+  spec: {
+    replicas: 1,
+    template: { metadata: { labels: { 'agentweaver.io/workload': name } },
+      spec: { containers: [{ name, image }] } },
+  },
+}]));
+const ownerArgs = (overrides = {}) => ({
+  ...parseDbMaintenanceArgs([...baseArgs, '--deploy-apps', '--execute']),
+  ...overrides,
+  ownerUpgrade: {
+    candidateSha: 'a'.repeat(40),
+    candidateTree: 'b'.repeat(40),
+    finalSpecSha256: 'c'.repeat(64),
+    finalImages: Object.fromEntries(IMAGE_REPOSITORIES.map((repository, index) =>
+      [repository, digest((index + 1).toString(16))])),
+    deployments: ownerDeployments(),
+    prepareOwnerRuntime: async () => {},
+    ...(overrides.ownerUpgrade ?? {}),
+  },
+});
 const kubectlActions = calls => calls.filter(call => call.command === 'kubectl' && call.args[0] !== 'kustomize')
   .map(call => call.args[4]);
 
@@ -618,6 +700,231 @@ test('Core 047 refuses an older scaled-to-zero owner Deployment', async () => {
     }, fake.deps), /Update the orchestrator Deployment to the reviewed image/);
     assert.equal(fake.calls.some(call => call.args[4] === 'create' &&
       call.settings.input && JSON.parse(call.settings.input).metadata?.name?.startsWith('orchestrator-migration-')), false);
+  } finally { fake.done(); }
+});
+
+test('core owner upgrade rejects a different operation binding before writes', async () => {
+  const candidate = ownerImages;
+  const fake = world({
+    appImages: {
+      environment: candidate.environment,
+      orchestrator: candidate.orchestrator,
+      'events-and-sessions': candidate['events-and-sessions'],
+    },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: {
+      handoverPrincipalObjectId: PRINCIPAL_ID,
+      'ownerUpgrade.operationId': 'upgrade-different',
+      'ownerUpgrade.candidateSha': 'c'.repeat(40),
+      'ownerUpgrade.candidateTree': 'd'.repeat(40),
+      'ownerUpgrade.target': `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+        `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`,
+      'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+      'ownerUpgrade.image.environment': candidate.environment,
+      'ownerUpgrade.image.orchestrator': candidate.orchestrator,
+      'ownerUpgrade.image.events-and-sessions': candidate['events-and-sessions'],
+    } },
+  });
+  try {
+    await assert.rejects(runDbMaintenance(ownerArgs({
+      receiptDir: fake.receiptDir,
+      ownerUpgrade: { resumeOwnerUpgrade: true },
+    }), fake.deps),
+      /unfinished core owner upgrade upgrade-different/);
+    assert.ok(!fake.calls.some(call => call.args[4] === 'patch' || call.args[4] === 'apply'));
+  } finally { fake.done(); }
+});
+
+test('a closed different operation cannot settle a new owner upgrade Job set', async () => {
+  const oldData = {
+    handoverPrincipalObjectId: PRINCIPAL_ID,
+    'ownerUpgrade.operationId': 'upgrade-old-operation',
+    'ownerUpgrade.phase': 'closed',
+    'ownerUpgrade.completed.environment': 'true',
+    'ownerUpgrade.completed.orchestrator': 'true',
+    'ownerUpgrade.completed.events-and-sessions': 'true',
+    'ownerUpgrade.job.environment': 'environment-migration-old',
+    'ownerUpgrade.job.orchestrator': 'orchestrator-migration-old',
+    'ownerUpgrade.job.events-and-sessions': 'events-and-sessions-migration-old',
+  };
+  const fake = world({
+    appImages: {
+      environment: imageReference('Agentweaver.Environment', digest('e')),
+      orchestrator: imageReference('Agentweaver.Orchestrator', digest('f')),
+      'events-and-sessions': ownerImages['events-and-sessions'],
+    },
+    schemaRanges: { [digest('e')]: range(12, 12), [digest('f')]: coreRange() },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME }, data: oldData },
+  });
+  try {
+    const receipt = await runDbMaintenance(ownerArgs({ receiptDir: fake.receiptDir }), fake.deps);
+    assert.equal(receipt.result, 'succeeded');
+    assert.deepEqual(receipt.steps.map(step => step.name).filter(name => name.endsWith('-migrated')), [
+      'environment-migrated', 'orchestrator-migrated', 'events-and-sessions-migrated',
+    ]);
+    assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.operationId']
+      !== 'upgrade-old-operation', true);
+  } finally { fake.done(); }
+});
+
+test('core owner upgrade rejects a terminating owner pod immediately before Core', async () => {
+  const fake = world({
+    appImages: {
+      environment: imageReference('Agentweaver.Environment', digest('e')),
+      orchestrator: imageReference('Agentweaver.Orchestrator', digest('f')),
+      'events-and-sessions': ownerImages['events-and-sessions'],
+    },
+    appReplicas: { environment: 1, orchestrator: 2, 'events-and-sessions': 1 },
+    schemaRanges: {
+      [digest('e')]: range(12, 12),
+      [digest('f')]: range(31, 46, [31, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46]),
+    },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME },
+      data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+  });
+  let environmentPodReads = 0;
+  const exec = (command, args, settings = {}) => {
+    if (command === 'kubectl' && args[4] === 'get' && args[5] === 'pods' &&
+        args.includes('agentweaver.io/workload=environment')) {
+      environmentPodReads++;
+      if (environmentPodReads >= 2) {
+        return ok(JSON.stringify({ items: [{
+          metadata: { name: 'environment-terminating' },
+          status: { phase: 'Running' },
+          spec: { containers: [{ name: 'environment', image: ownerImages.environment }] },
+        }] }));
+      }
+    }
+    return fake.deps.exec(command, args, settings);
+  };
+  try {
+    await assert.rejects(runDbMaintenance(ownerArgs({ receiptDir: fake.receiptDir }), {
+      ...fake.deps, exec,
+    }), /did not remain stopped at zero/);
+    assert.equal(fake.calls.some(call => call.args[4] === 'create' &&
+      call.settings.input?.includes('orchestrator-migration-')), false);
+    assert.equal(fake.cluster.get('lease/p1-db-maintenance-lock').spec.holderIdentity.startsWith('upgrade-'), true);
+  } finally { fake.done(); }
+});
+
+test('core owner upgrade adopts an uncertain Job create without submitting a duplicate', async () => {
+  const fake = world({
+    appImages: {
+      environment: imageReference('Agentweaver.Environment', digest('e')),
+      orchestrator: imageReference('Agentweaver.Orchestrator', digest('f')),
+      'events-and-sessions': ownerImages['events-and-sessions'],
+    },
+    appReplicas: { environment: 2, orchestrator: 3, 'events-and-sessions': 1 },
+    schemaRanges: { [digest('e')]: range(12, 12), [digest('f')]: coreRange() },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME },
+      data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+  });
+  let lostEnvironmentCreate = false;
+  const exec = (command, args, settings = {}) => {
+    const result = fake.deps.exec(command, args, settings);
+    if (command === 'kubectl' && args[4] === 'create' && settings.input) {
+      const object = JSON.parse(settings.input);
+      if (object.kind === 'Job' && object.metadata.name.startsWith('environment-migration-') &&
+          !lostEnvironmentCreate) {
+        lostEnvironmentCreate = true;
+        return fail('request timed out after the API server accepted it');
+      }
+    }
+    return result;
+  };
+  try {
+    const receipt = await runDbMaintenance(ownerArgs({ receiptDir: fake.receiptDir }), {
+      ...fake.deps, exec,
+    });
+    assert.equal(receipt.result, 'succeeded');
+    assert.ok(receipt.steps.some(step => step.name === 'environment-job-adopted'));
+    const environmentCreates = fake.calls.filter(call => call.args[4] === 'create' &&
+      JSON.parse(call.settings.input ?? '{}').metadata?.name?.startsWith('environment-migration-'));
+    assert.equal(environmentCreates.length, 1);
+    assert.equal(JSON.parse(environmentCreates[0].settings.input).spec.ttlSecondsAfterFinished, undefined);
+    assert.equal(fake.cluster.get('deployment/environment').spec?.replicas, 2);
+    assert.equal(fake.cluster.get('deployment/orchestrator').spec?.replicas, 3);
+  } finally { fake.done(); }
+});
+
+test('core owner upgrade fails closed when an uncertain Job is missing or failed', async () => {
+  for (const state of ['Missing', 'Failed']) {
+    const fake = world({
+      appImages: {
+        environment: imageReference('Agentweaver.Environment', digest('e')),
+        orchestrator: imageReference('Agentweaver.Orchestrator', digest('f')),
+        'events-and-sessions': ownerImages['events-and-sessions'],
+      },
+      appReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+      jobOutcome: name => state === 'Failed' && name.startsWith('environment-migration-')
+        ? 'Failed' : 'Complete',
+      schemaRanges: { [digest('e')]: range(12, 12), [digest('f')]: coreRange() },
+      state: { kind: 'ConfigMap', metadata: { name: STATE_NAME },
+        data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+    });
+    const exec = (command, args, settings = {}) => {
+      if (command === 'kubectl' && args[4] === 'create' && settings.input) {
+        const object = JSON.parse(settings.input);
+        if (object.kind === 'Job' && object.metadata.name.startsWith('environment-migration-')) {
+          fake.deps.exec(command, args, settings);
+          if (state === 'Missing') fake.cluster.delete(`job/${object.metadata.name}`);
+          return fail('connection lost after submit');
+        }
+      }
+      return fake.deps.exec(command, args, settings);
+    };
+    try {
+      await assert.rejects(runDbMaintenance(ownerArgs({ receiptDir: fake.receiptDir }), { ...fake.deps, exec }),
+        state === 'Missing' ? /is missing after its create/ : /Job .* failed/);
+      const creates = fake.calls.filter(call => call.args[4] === 'create' &&
+        JSON.parse(call.settings.input ?? '{}').metadata?.name?.startsWith('environment-migration-'));
+      assert.equal(creates.length, 1);
+    } finally { fake.done(); }
+  }
+});
+
+test('core owner upgrade resumes after lost response, restores scales, and does not rerun Jobs', async () => {
+  let ready = false;
+  const fake = world({
+    appImages: {
+      environment: imageReference('Agentweaver.Environment', digest('e')),
+      orchestrator: imageReference('Agentweaver.Orchestrator', digest('f')),
+      'events-and-sessions': ownerImages['events-and-sessions'],
+    },
+    appReplicas: { environment: 2, orchestrator: 3, 'events-and-sessions': 1 },
+    rolloutFails: name => !ready && name === 'orchestrator',
+    schemaRanges: { [digest('e')]: range(12, 12), [digest('f')]: coreRange() },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME },
+      data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+  });
+  try {
+    await assert.rejects(runDbMaintenance(ownerArgs({ receiptDir: fake.receiptDir }), fake.deps),
+      /orchestrator did not become ready/);
+    const state = fake.cluster.get(`configmap/${STATE_NAME}`).data;
+    assert.equal(state['ownerUpgrade.completed.environment'], 'true');
+    assert.equal(state['ownerUpgrade.completed.orchestrator'], 'true');
+    assert.equal(state['ownerUpgrade.completed.events-and-sessions'], 'true');
+    const priorHolder = fake.cluster.get(`lease/${LOCK_NAME}`).spec.holderIdentity;
+    assert.equal(priorHolder.startsWith('upgrade-'), true);
+    await assert.rejects(runDbMaintenance(ownerArgs({ receiptDir: fake.receiptDir }), fake.deps),
+      /Resume it with --resume-core-owner-upgrade/);
+    ready = true;
+    const lease = fake.cluster.get(`lease/${LOCK_NAME}`);
+    lease.spec.renewTime = '2026-10-22T08:58:00.000Z';
+    lease.spec.acquireTime = '2026-10-22T08:58:00.000Z';
+    const receipt = await runDbMaintenance(ownerArgs({
+      receiptDir: fake.receiptDir,
+      ownerUpgrade: { resumeOwnerUpgrade: true },
+    }), { ...fake.deps, newRunId: () => 'fedcba654321' });
+    assert.equal(receipt.result, 'succeeded');
+    assert.equal(receipt.ownerUpgrade.resume, true);
+    assert.notEqual(receipt.ownerUpgrade.leaseHolder, priorHolder);
+    assert.ok(receipt.steps.some(step => step.name === 'environment-migration-already-settled'));
+    const migrationCreates = fake.calls.filter(call => call.args[4] === 'create' &&
+      /^(?:environment|orchestrator|events-and-sessions)-migration-/.test(
+        JSON.parse(call.settings.input ?? '{}').metadata?.name ?? ''));
+    assert.equal(migrationCreates.length, 3);
+    assert.equal(fake.cluster.get('deployment/environment').spec?.replicas, 2);
+    assert.equal(fake.cluster.get('deployment/orchestrator').spec?.replicas, 3);
   } finally { fake.done(); }
 });
 

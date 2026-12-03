@@ -190,6 +190,86 @@ npm run db:maintenance -- --execute --deploy-apps `
 
 Leave out `--broker-digest` when the Broker has no new migrations.
 
+## Upgrade existing core owners across a readiness gap
+
+Use `--core-owner-upgrade` with the exact-source deployment command when the
+new Environment or Orchestrator image cannot start on the live database
+schema. Run the command from a clean, trusted operator checkout. The command
+creates a clean detached worktree at the named candidate commit and verifies
+the candidate tree and all ten image identities.
+
+Check the full handoff before the outage:
+
+```powershell
+npm run azure:deploy-from-commit -- `
+  <candidate-sha> `
+  --core-owner-upgrade `
+  --resource-group <approved-target> `
+  --agenthost-egress-audit off `
+  --dry-run
+```
+
+The dry run verifies the target, plan, exact migration image digests, candidate
+owner Deployments, original replica counts, immutable runtime ConfigMaps, and
+final workload inputs. It does not change the cluster.
+
+Run the same command with `--execute` to apply it:
+
+```powershell
+npm run azure:deploy-from-commit -- `
+  <candidate-sha> `
+  --core-owner-upgrade `
+  --resource-group <approved-target> `
+  --agenthost-egress-audit off `
+  --execute
+```
+
+Replace `<candidate-sha>` with the reviewed lowercase 40-character commit.
+Replace `<approved-target>` with the approved registered target. The core
+owner path uses the default `ghcr.io/sabbour` registry. Keep every argument
+identical between preflight and execution.
+
+The execute path takes the shared maintenance Lease and records the candidate,
+target, plan, image digests, Deployment UIDs, and original replica counts in
+`p1-db-maintenance-state`. It stops Environment and Orchestrator, waits for all
+non-terminal owner pods to exit, and stages the three candidate owner
+templates at zero replicas. It then activates the approved immutable AgentHost
+and Environment runtime ConfigMaps while the Environment owner is stopped.
+
+Each migration Job identity is recorded before submission. A retry adopts an
+existing Job only when its operation label and image match, waits for the Job,
+and checks its grants marker. The owner images stay at the candidate digest
+after any migration Job has been submitted. The command restores the recorded
+replica counts and checks owner readiness before the stock partial workload
+handoff. The handoff inherits the three verified owner images and omits their
+migration Jobs. It still applies and verifies the other candidate workloads,
+settings, and the separate AgentHost image.
+
+If execution stops, fix the reported condition and wait for the maintenance
+Lease to expire. Confirm that the prior operator process stopped, then rerun
+the same exact command with `--resume-core-owner-upgrade`:
+
+```powershell
+npm run azure:deploy-from-commit -- `
+  <candidate-sha> `
+  --core-owner-upgrade `
+  --resume-core-owner-upgrade `
+  --resource-group <approved-target> `
+  --agenthost-egress-audit off `
+  --execute
+```
+
+The takeover uses the Lease resource version and accepts only an expired Lease
+with no active migration Jobs or Pods. Keep the candidate, target, image
+digests, audit mode, and approved settings unchanged. A different input is a
+different operation. Do not scale an old owner image up or roll an owner image
+back after a migration Job has been submitted.
+
+The owner upgrade holds its Lease for the final handoff, not only for database
+maintenance. The command renews and checks the holder with the Lease resource
+version before final mutations and each rollout. It closes the owner operation
+after final readback and smoke checks.
+
 ## Run it from GitHub Actions
 
 Open the **v1 database maintenance** workflow and choose **Run workflow** on
