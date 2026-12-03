@@ -74,7 +74,10 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
       if (args[0] === 'rev-parse') {
         return ok(`${args[1]?.endsWith('^{tree}') ? 'b'.repeat(40) : 'a'.repeat(40)}\n`);
       }
-      if (args[0] === 'symbolic-ref') return fail('detached');
+      if (args[0] === 'symbolic-ref') {
+        if (settings.check !== false) throw new Error('git symbolic-ref throws unless check:false');
+        return fail('detached');
+      }
       return ok('');
     }
     if (command === 'dotnet' || command === 'kubelogin') return ok();
@@ -731,6 +734,23 @@ test('core owner upgrade rejects a different operation binding before writes', a
     }), fake.deps),
       /unfinished core owner upgrade upgrade-different/);
     assert.ok(!fake.calls.some(call => call.args[4] === 'patch' || call.args[4] === 'apply'));
+  } finally { fake.done(); }
+});
+
+test('core owner upgrade accepts exact symbolic-ref status 1 for a detached candidate', async () => {
+  const fake = world({
+    appImages: ownerImages,
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME },
+      data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+  });
+  try {
+    const receipt = await runDbMaintenance(
+      ownerArgs({ receiptDir: fake.receiptDir, execute: false }),
+      fake.deps);
+    assert.equal(receipt.result, 'dry-run-passed');
+    const symbolic = fake.calls.find(call =>
+      call.command === 'git' && call.args[0] === 'symbolic-ref');
+    assert.equal(symbolic.settings.check, false);
   } finally { fake.done(); }
 });
 
