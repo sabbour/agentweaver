@@ -4010,13 +4010,8 @@ export async function deployKustomize(options, overrides = {}) {
 
   if (egressMode === 'canonical' && options.execute === false) {
     const pairs = targetValuePairs(root, resourceGroup);
-    let rendered;
-    try {
-      rendered = applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
-        { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
-    } finally {
-      writeFileSync(kustomizationPath, originalKustomization);
-    }
+    const rendered = applyTargetValues(must(exec, 'kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')],
+      { cwd: root }, 'Kustomize rendering failed').stdout, pairs);
     const resources = parseKustomizeResources(rendered).items;
     if (modelBindings) {
       const merged = applyModelBindingsOverlay(resources, modelBindings);
@@ -4533,7 +4528,8 @@ export async function deployKustomize(options, overrides = {}) {
     }
 
     const fenceFinalHandoff = () => {
-      if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+      if (options.coreOwnerUpgrade && leaseState)
+        renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
     };
     fenceFinalHandoff();
     await reconcileAgentHostEgressCollector(exec, context, root, auditMode, log, overrides.deleteCollector);
@@ -4759,10 +4755,12 @@ export async function deployKustomize(options, overrides = {}) {
       log(`Applied Kustomize workloads to ${context}/${NAMESPACE}.`);
 
       for (const name of deployments) {
-        if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+        if (options.coreOwnerUpgrade && leaseState)
+          renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
         kubectl(exec, context, ['rollout', 'status', `deployment/${name}`, '--timeout=5m'], root,
           `Deployment ${name} did not become ready`);
-        if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+        if (options.coreOwnerUpgrade && leaseState)
+          renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
         log(`Deployment ${name} is ready.`);
       }
       if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
@@ -4786,7 +4784,8 @@ export async function deployKustomize(options, overrides = {}) {
       }
       await runInstallSmokeCheck(exec, context, root, prerequisites, agentHostTuple.image, probeUrls, auditMode,
         overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))), log);
-      if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+      if (options.coreOwnerUpgrade && leaseState)
+        renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
       if (options.coreOwnerUpgrade) {
         for (const resource of workloads.items.filter(item => item.kind === 'Deployment')) {
           const live = readExistingDeployment(exec, context, root, resource.metadata.name);
@@ -4809,7 +4808,8 @@ export async function deployKustomize(options, overrides = {}) {
           'ownerUpgrade.finalSourceSha': options.candidateSha,
           'ownerUpgrade.finalSourceTree': options.candidateTree,
         });
-        if (leaseState) renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+        if (options.coreOwnerUpgrade && leaseState)
+          renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
         ownerFinalCommitted = true;
       }
       if (egressMode === 'canonical') {
