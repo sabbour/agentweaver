@@ -6681,3 +6681,514 @@ test('real deployKustomize forwards allowUnmergedOperatorCommit and execute:fals
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('stopped bound Broker recovery with active provider v4 passes dry-run and execute, matches normal hash, and rejects drift before Broker patch', async () => {
+  const directory = scratch();
+  try {
+    mkdirSync(path.join(directory, 'scripts', 'azure', 'lib'), { recursive: true });
+    writeFileSync(
+      path.join(directory, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+      readFileSync(path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'), 'utf8'),
+    );
+    const manifestPath = path.join(directory, 'all-images.json');
+    writeFileSync(manifestPath, JSON.stringify({
+      images: Object.fromEntries(IMAGE_REPOSITORIES.map((repo, index) => [
+        repo,
+        repo === 'agentweaver-agenthost'
+          ? selectedAgentHostRegistry.childDigest
+          : `sha256:${(index + 1).toString(16).padStart(64, '0')}`,
+      ])),
+    }));
+
+    const originalSha = 'a'.repeat(40);
+    const originalTree = 'b'.repeat(40);
+    const candidateSha = 'c'.repeat(40);
+    const candidateTree = 'd'.repeat(40);
+    const leaseRunId = 'stopped-broker-run-1';
+    const successorOpId = `upgrade-${'e'.repeat(20)}`;
+    const plan = buildIdentityBrokerProviderPlan(providerSetupInput, root);
+
+    const makeExec = (calls, {
+      brokerReplicas = 0,
+      restoreAnnotation = '1',
+      brokerResourceVersion = '42',
+      maintenanceState = {},
+      mutateAfterPreflight,
+    } = {}) => {
+      const baseExec = fakeExec(calls, { distinctDigests: true, liveProviderSetup: plan });
+      let state = { ...maintenanceState };
+      let leaseRv = 10;
+      let brokerPreflightSeen = false;
+      const liveDeployments = new Map();
+
+      const seedDeployment = name => {
+        if (liveDeployments.has(name)) return liveDeployments.get(name);
+        const baseRes = baseExec('kubectl', [
+          'get', 'deployment', name, '--namespace', 'agentweaver', '--context', 'test-context',
+          '--ignore-not-found=true', '--output=json',
+        ], {});
+        const parsed = baseRes.status === 0 && baseRes.stdout
+          ? JSON.parse(baseRes.stdout)
+          : {
+              apiVersion: 'apps/v1',
+              kind: 'Deployment',
+              metadata: { name, namespace: 'agentweaver' },
+              spec: {
+                replicas: 1,
+                selector: { matchLabels: { 'app.kubernetes.io/name': name } },
+                template: {
+                  spec: {
+                    containers: [{
+                      name,
+                      image: `${REGISTRY}/agentweaver.${name.replace(/-/g, '.')}@sha256:${'2'.repeat(64)}`,
+                    }],
+                  },
+                },
+              },
+            };
+        parsed.metadata = {
+          ...(parsed.metadata ?? {}),
+          uid: parsed.metadata?.uid ?? `uid-${name}`,
+          resourceVersion: name === 'identity-broker' ? brokerResourceVersion : (parsed.metadata?.resourceVersion ?? '1'),
+        };
+        if (name === 'identity-broker') {
+          parsed.spec.replicas = brokerReplicas;
+          if (restoreAnnotation !== null && restoreAnnotation !== undefined) {
+            parsed.metadata.annotations = {
+              ...(parsed.metadata.annotations ?? {}),
+              'agentweaver.io/local-deploy-restore-replicas': restoreAnnotation,
+            };
+          }
+        }
+        liveDeployments.set(name, parsed);
+        return parsed;
+      };
+
+      const exec = (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') {
+          calls.push({ command: cmd, args, options: opts });
+          return { status: 0, stdout: JSON.stringify({ data: state }), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' &&
+            ((args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') ||
+             args[1] === 'configmap/p1-db-maintenance-state')) {
+          calls.push({ command: cmd, args, options: opts });
+          const patchIdx = args.includes('-p') ? args.indexOf('-p') : args.indexOf('--patch');
+          const parsed = JSON.parse(args[patchIdx + 1]);
+          for (const [k, v] of Object.entries(parsed.data ?? {})) {
+            if (v === null) delete state[k];
+            else state[k] = v;
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
+          calls.push({ command: cmd, args, options: opts });
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+              spec: { holderIdentity: leaseRunId },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
+          calls.push({ command: cmd, args, options: opts });
+          leaseRv += 1;
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' &&
+            args.includes('--ignore-not-found=true')) {
+          calls.push({ command: cmd, args, options: opts });
+          const dep = seedDeployment(args[2]);
+          if (args[2] === 'identity-broker') {
+            if (brokerPreflightSeen && mutateAfterPreflight) {
+              mutateAfterPreflight(dep);
+            }
+            brokerPreflightSeen = true;
+          }
+          return { status: 0, stdout: JSON.stringify(dep), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'apply' && opts?.input) {
+          const applied = parse(opts.input);
+          for (const item of applied?.items ?? []) {
+            if (item?.kind === 'Deployment' && item.metadata?.name) {
+              const prev = seedDeployment(item.metadata.name);
+              liveDeployments.set(item.metadata.name, {
+                ...item,
+                metadata: { ...(prev.metadata ?? {}), ...(item.metadata ?? {}), annotations: prev.metadata?.annotations },
+              });
+            }
+          }
+          return baseExec(cmd, args, opts);
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'deployment/identity-broker') {
+          calls.push({ command: cmd, args, options: opts });
+          const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+          const prev = seedDeployment('identity-broker');
+          const uidTest = patch.find(op => op.op === 'test' && op.path === '/metadata/uid');
+          const rvTest = patch.find(op => op.op === 'test' && op.path === '/metadata/resourceVersion');
+          if ((uidTest && uidTest.value !== prev.metadata.uid) ||
+              (rvTest && rvTest.value !== prev.metadata.resourceVersion)) {
+            return { status: 1, stdout: '', stderr: 'Conflict: UID or resourceVersion precondition failed' };
+          }
+          const replaceSpec = patch.find(op => op.op === 'replace' && op.path === '/spec');
+          if (replaceSpec) {
+            prev.spec = replaceSpec.value;
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'scale' && args[1]?.startsWith('deployment/')) {
+          const name = args[1].slice('deployment/'.length);
+          const replicasArg = args.find(a => a.startsWith('--replicas='));
+          if (replicasArg) {
+            seedDeployment(name).spec.replicas = Number(replicasArg.split('=')[1]);
+          }
+          return baseExec(cmd, args, opts);
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods' && args.includes('--selector')) {
+          calls.push({ command: cmd, args, options: opts });
+          return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' &&
+            args[2]?.startsWith('projects-config-credential-settlement-')) {
+          calls.push({ command: cmd, args, options: opts });
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: args[2], uid: `${args[2]}-uid` },
+              status: { conditions: [{ type: 'Complete', status: 'True' }] },
+            }),
+            stderr: '',
+          };
+        }
+        return baseExec(cmd, args, opts);
+      };
+      exec.fetchImpl = baseExec.fetchImpl;
+      return exec;
+    };
+
+    const baseOpts = {
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      originalSha,
+      originalTree,
+      originalRoot: directory,
+      originalImageManifest: manifestPath,
+    };
+
+    let originalFinalSpecSha256;
+    let originalFinalImages;
+    const origExec = makeExec([], { brokerReplicas: 1, restoreAnnotation: undefined });
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha: originalSha,
+      candidateTree: originalTree,
+      execute: false,
+    }, {
+      root: directory,
+      exec: origExec,
+      fetchImpl: origExec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        originalFinalSpecSha256 = mOpts.ownerUpgrade.finalSpecSha256;
+        originalFinalImages = mOpts.ownerUpgrade.finalImages;
+        return {
+          ownerUpgrade: {
+            leaseHolder: leaseRunId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    });
+
+    let normalFinalSpecSha256;
+    let normalFinalImages;
+    const normalExec = makeExec([], {
+      brokerReplicas: 1,
+      restoreAnnotation: undefined,
+      maintenanceState: {
+        'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
+        'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
+      },
+    });
+    await realDeployKustomize({ ...baseOpts, execute: false }, {
+      root: directory,
+      exec: normalExec,
+      fetchImpl: normalExec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        normalFinalSpecSha256 = mOpts.ownerUpgrade.finalSpecSha256;
+        normalFinalImages = mOpts.ownerUpgrade.finalImages;
+        return {
+          ownerUpgrade: {
+            leaseHolder: leaseRunId,
+            successorOperationId: successorOpId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    });
+
+    const validState = {
+      'ownerUpgrade.candidateSha': originalSha,
+      'ownerUpgrade.candidateTree': originalTree,
+      'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
+      'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
+      'ownerUpgrade.phase': 'owners-ready',
+      'ownerUpgrade.successorOperationId': successorOpId,
+      'ownerUpgrade.successorSha': candidateSha,
+      'ownerUpgrade.successorTree': candidateTree,
+      'ownerUpgrade.successorFinalImages': JSON.stringify(normalFinalImages),
+      'ownerUpgrade.successorFinalSpecSha256': normalFinalSpecSha256,
+      'identityBroker.disableFenceRequired': 'true',
+    };
+
+    // 1. Stopped bound dry-run passes and matches normal finalSpecSha256.
+    let stoppedDryMaintenanceOpts;
+    const dryCalls = [];
+    const dryExec = makeExec(dryCalls, { maintenanceState: validState });
+    const dryResult = await realDeployKustomize({ ...baseOpts, execute: false }, {
+      root: directory,
+      exec: dryExec,
+      fetchImpl: dryExec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        stoppedDryMaintenanceOpts = mOpts;
+        return {
+          ownerUpgrade: {
+            leaseHolder: leaseRunId,
+            successorOperationId: successorOpId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    });
+    assert.equal(dryResult.executed, false);
+    assert.equal(stoppedDryMaintenanceOpts.ownerUpgrade.finalSpecSha256, normalFinalSpecSha256);
+    assert.equal(stoppedDryMaintenanceOpts.ownerUpgrade.requireBoundSuccessor, true);
+
+    // 2. Stopped bound execute passes, keeps original preflight Broker RV, and restores saved count + provider refs.
+    const execCalls = [];
+    const liveExec = makeExec(execCalls, { maintenanceState: validState, brokerResourceVersion: '42' });
+    let clockMs = 1_700_000_000_000;
+    const liveResult = await realDeployKustomize({ ...baseOpts, execute: true }, {
+      root: directory,
+      exec: liveExec,
+      fetchImpl: liveExec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        await mOpts.ownerUpgrade.prepareOwnerRuntime?.();
+        return {
+          ownerUpgrade: {
+            leaseHolder: leaseRunId,
+            successorOperationId: successorOpId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      deleteMaintenanceLease: async () => {},
+      now: () => clockMs,
+      sleep: async ms => { clockMs += ms; },
+      log() {},
+    });
+    assert.equal(liveResult.coreOwnerUpgrade, true);
+
+    const brokerPatchCall = execCalls.find(call =>
+      call.command === 'kubectl' && call.args[0] === 'patch' && call.args[1] === 'deployment/identity-broker');
+    assert.ok(brokerPatchCall, 'deployment/identity-broker must be patched');
+    const patchOps = JSON.parse(brokerPatchCall.args[brokerPatchCall.args.indexOf('--patch') + 1]);
+    assert.deepEqual(patchOps.find(op => op.path === '/metadata/uid'), {
+      op: 'test', path: '/metadata/uid', value: 'uid-identity-broker',
+    });
+    assert.deepEqual(patchOps.find(op => op.path === '/metadata/resourceVersion'), {
+      op: 'test', path: '/metadata/resourceVersion', value: '42',
+    });
+    const patchedSpec = patchOps.find(op => op.path === '/spec').value;
+    assert.equal(patchedSpec.replicas, 1);
+    const brokerContainer = patchedSpec.template.spec.containers.find(c => c.name === 'identity-broker');
+    assert.equal(brokerContainer.envFrom.find(e => e.configMapRef).configMapRef.name, plan.configMap.metadata.name);
+    assert.deepEqual(
+      brokerContainer.env.find(e => e.name === 'IdentityBroker__GitHubRepoApp__OAuthClientSecret').valueFrom.secretKeyRef,
+      { name: 'github-repo-app-oauth', key: 'oauth-client-secret', optional: false },
+    );
+    assert.equal(
+      patchedSpec.template.metadata.annotations['agentweaver.io/provider-setup-fingerprint'],
+      plan.deployment.podTemplateAnnotations['agentweaver.io/provider-setup-fingerprint'],
+    );
+    assert.ok(execCalls.some(call =>
+      call.command === 'kubectl' && call.args[0] === 'annotate' &&
+      call.args[1] === 'deployment/identity-broker' &&
+      call.args[2] === 'agentweaver.io/local-deploy-restore-replicas-'));
+
+    // 3. Reject missing/changed binding, wrong phase, missing fence, invalid/missing restore annotation, or post-preflight RV/annotation drift.
+    for (const [label, cfg] of [
+      ['missing fence', { maintenanceState: { ...validState, 'identityBroker.disableFenceRequired': 'false' } }],
+      ['phase migrations-settled', { maintenanceState: { ...validState, 'ownerUpgrade.phase': 'migrations-settled' } }],
+      ['missing successor binding', { maintenanceState: { ...validState, 'ownerUpgrade.successorOperationId': undefined } }],
+      ['changed successor sha', { maintenanceState: { ...validState, 'ownerUpgrade.successorSha': 'f'.repeat(40) } }],
+      ['missing restore annotation', { maintenanceState: validState, restoreAnnotation: null }],
+      ['invalid restore annotation 01', { maintenanceState: validState, restoreAnnotation: '01' }],
+      ['mismatched restore annotation 2', { maintenanceState: validState, restoreAnnotation: '2' }],
+    ]) {
+      const badCalls = [];
+      const badExec = makeExec(badCalls, cfg);
+      await assert.rejects(
+        realDeployKustomize({ ...baseOpts, execute: false }, {
+          root: directory,
+          exec: badExec,
+          fetchImpl: badExec.fetchImpl,
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async () => { throw new Error('runDbMaintenance must not run'); },
+          log() {},
+        }),
+        /identity_broker_provider_source_conflict/,
+        `preflight must reject ${label}`,
+      );
+      assert.equal(badCalls.some(c => c.command === 'kubectl' && c.args[0] === 'patch' && c.args[1] === 'deployment/identity-broker'), false);
+    }
+
+    for (const [label, mutate] of [
+      ['changed resourceVersion after preflight', dep => { dep.metadata.resourceVersion = '99'; }],
+      ['changed restore annotation after preflight', dep => { dep.metadata.annotations['agentweaver.io/local-deploy-restore-replicas'] = '2'; }],
+      ['scaled replicas after preflight', dep => { dep.spec.replicas = 1; }],
+    ]) {
+      const driftCalls = [];
+      const driftExec = makeExec(driftCalls, { maintenanceState: validState, mutateAfterPreflight: mutate });
+      let driftClockMs = 1_700_000_000_000;
+      await assert.rejects(
+        realDeployKustomize({ ...baseOpts, execute: true }, {
+          root: directory,
+          exec: driftExec,
+          fetchImpl: driftExec.fetchImpl,
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async mOpts => {
+            await mOpts.ownerUpgrade.prepareOwnerRuntime?.();
+            return {
+              ownerUpgrade: {
+                leaseHolder: leaseRunId,
+                successorOperationId: successorOpId,
+                originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+              },
+            };
+          },
+          deleteMaintenanceLease: async () => {},
+          now: () => driftClockMs,
+          sleep: async ms => { driftClockMs += ms; },
+          log() {},
+        }),
+        /changed after preflight during stopped-Broker recovery/,
+        `cutover must reject ${label}`,
+      );
+      assert.equal(driftCalls.some(c => c.command === 'kubectl' && c.args[0] === 'patch' && c.args[1] === 'deployment/identity-broker'), false);
+      assert.equal(driftCalls.some(c => c.command === 'kubectl' && c.args[0] === 'scale' && c.args[1] === 'deployment/identity-broker'), false);
+      assert.equal(driftCalls.some(c => c.command === 'kubectl' && c.args[0] === 'annotate' && c.args[1] === 'deployment/identity-broker'), false);
+      assert.equal(driftCalls.some(c => c.command === 'kubectl' && c.args[0] === 'create' &&
+        !c.args.includes('--dry-run=server') &&
+        c.options?.input?.includes('kind: Job') &&
+        (c.options?.input?.includes('projects-config-credential-settlement-') ||
+         c.options?.input?.includes('identity-broker-migration-'))), false);
+    }
+
+    // 4. Rejected guarded patch after deferred settlement re-quiesces Projects and leaves changed Broker untouched.
+    const deferredCalls = [];
+    const baseDeferredExec = makeExec(deferredCalls, { maintenanceState: validState, brokerResourceVersion: '42' });
+    let firstSettlementName;
+    let firstSettlementFailed = false;
+    const deferredExec = (cmd, args, opts) => {
+      if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('projects-config-credential-settlement-')) {
+        const name = parse(opts.input).metadata.name;
+        if (!firstSettlementName) firstSettlementName = name;
+        return baseDeferredExec(cmd, args, opts);
+      }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2] === firstSettlementName &&
+          !firstSettlementFailed) {
+        deferredCalls.push({ command: cmd, args, options: opts });
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            metadata: { name: firstSettlementName, uid: `${firstSettlementName}-uid` },
+            status: { conditions: [{ type: 'Failed', status: 'True', reason: 'BackoffLimitExceeded' }] },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'kubectl' && args[0] === 'logs' && args[1] === `pod/${firstSettlementName}-pod-1`) {
+        deferredCalls.push({ command: cmd, args, options: opts });
+        firstSettlementFailed = true;
+        return {
+          status: 0,
+          stdout: 'Npgsql.PostgresException (0x80004005): 42P01: relation "projects_config.model_provider_credential_operations" does not exist\n',
+          stderr: '',
+        };
+      }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods' &&
+          args.includes(`job-name=${firstSettlementName}`)) {
+        deferredCalls.push({ command: cmd, args, options: opts });
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            items: [{
+              metadata: {
+                name: `${firstSettlementName}-pod-1`,
+                ownerReferences: [{ kind: 'Job', name: firstSettlementName, uid: `${firstSettlementName}-uid` }],
+              },
+              spec: { containers: [{ name: 'migration' }] },
+            }],
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'deployment/identity-broker') {
+        deferredCalls.push({ command: cmd, args, options: opts });
+        return { status: 1, stdout: '', stderr: 'Conflict: UID or resourceVersion precondition failed' };
+      }
+      return baseDeferredExec(cmd, args, opts);
+    };
+    deferredExec.fetchImpl = baseDeferredExec.fetchImpl;
+    let deferredClockMs = 1_700_000_000_000;
+    await assert.rejects(
+      realDeployKustomize({ ...baseOpts, execute: true }, {
+        root: directory,
+        exec: deferredExec,
+        fetchImpl: deferredExec.fetchImpl,
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async mOpts => {
+          await mOpts.ownerUpgrade.prepareOwnerRuntime?.();
+          return {
+            ownerUpgrade: {
+              leaseHolder: leaseRunId,
+              successorOperationId: successorOpId,
+              originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+            },
+          };
+        },
+        deleteMaintenanceLease: async () => {},
+        now: () => deferredClockMs,
+        sleep: async ms => { deferredClockMs += ms; },
+        log() {},
+      }),
+      /Identity Broker Deployment update failed/,
+    );
+    const deferredApplyIdx = deferredCalls.findIndex(c => c.command === 'kubectl' && c.args[0] === 'apply' &&
+      !c.args.includes('--dry-run=server'));
+    assert.ok(deferredApplyIdx >= 0);
+    assert.ok(deferredCalls.some((c, idx) => idx > deferredApplyIdx &&
+      c.command === 'kubectl' && c.args[0] === 'scale' &&
+      c.args[1] === 'deployment/projects-config' && c.args.includes('--replicas=0')));
+    assert.equal(deferredCalls.some((c, idx) => idx > deferredApplyIdx &&
+      c.command === 'kubectl' && (c.args[0] === 'scale' || c.args[0] === 'annotate') &&
+      c.args[1] === 'deployment/identity-broker'), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

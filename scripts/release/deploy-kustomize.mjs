@@ -1532,7 +1532,41 @@ function brokerRuntimeConfigDifferences(live, candidate) {
   return [...differences].sort();
 }
 
-function preflightBrokerRuntimeConfig(exec, context, root, candidate, resources, resourceGroup) {
+function canProjectStoppedBrokerForPreservation(liveDeployment, candidateDeployment, options, priorState) {
+  if (!options?.coreOwnerUpgrade ||
+      typeof options.resumeCoreOwnerUpgradeFrom !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(options.resumeCoreOwnerUpgradeFrom) ||
+      options.originalSha !== options.resumeCoreOwnerUpgradeFrom ||
+      typeof options.originalTree !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(options.originalTree) ||
+      typeof options.candidateSha !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(options.candidateSha) ||
+      typeof options.candidateTree !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(options.candidateTree) ||
+      !priorState ||
+      typeof priorState !== 'object') {
+    return undefined;
+  }
+  if (priorState['ownerUpgrade.candidateSha'] !== options.originalSha ||
+      priorState['ownerUpgrade.candidateTree'] !== options.originalTree ||
+      !/^upgrade-[0-9a-f]{20}$/.test(priorState['ownerUpgrade.successorOperationId'] ?? '') ||
+      priorState['ownerUpgrade.successorSha'] !== options.candidateSha ||
+      priorState['ownerUpgrade.successorTree'] !== options.candidateTree ||
+      priorState['ownerUpgrade.phase'] !== 'owners-ready' ||
+      priorState['identityBroker.disableFenceRequired'] !== 'true') {
+    return undefined;
+  }
+  if (liveDeployment?.spec?.replicas !== 0) return undefined;
+  const saved = liveDeployment.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
+  if (typeof saved !== 'string' || !/^(?:0|[1-9]\d*)$/.test(saved)) return undefined;
+  const renderedReplicas = candidateDeployment?.spec?.replicas ?? 1;
+  if (!Number.isSafeInteger(renderedReplicas) || Number(saved) !== renderedReplicas) return undefined;
+  return saved;
+}
+
+function preflightBrokerRuntimeConfig(
+  exec, context, root, candidate, resources, resourceGroup, options = {}, priorState = undefined,
+) {
   let result;
   try {
     result = exec('kubectl', [
@@ -1564,10 +1598,24 @@ function preflightBrokerRuntimeConfig(exec, context, root, candidate, resources,
   }
   const liveDeployment = readExistingDeployment(exec, context, root, 'identity-broker');
   if (!liveDeployment) return undefined;
-  return preserveIdentityBrokerProviderSetup(resources, liveDeployment, name =>
+  const candidateDeployment = resources.find(resource =>
+    resource?.kind === 'Deployment' && resource.metadata?.name === 'identity-broker');
+  const savedReplicas = canProjectStoppedBrokerForPreservation(
+    liveDeployment, candidateDeployment, options, priorState);
+  const deploymentForPreservation = savedReplicas !== undefined
+    ? (() => {
+        const projected = structuredClone(liveDeployment);
+        projected.spec = { ...projected.spec, replicas: Number(savedReplicas) };
+        return projected;
+      })()
+    : liveDeployment;
+  const preserved = preserveIdentityBrokerProviderSetup(resources, deploymentForPreservation, name =>
     name === BROKER_RUNTIME_CONFIG
       ? live
       : readExistingNamedRuntimeConfigMap(exec, context, root, name), root, resourceGroup);
+  return savedReplicas !== undefined
+    ? { ...preserved, projectedStoppedBroker: true, projectedRestoreReplicas: savedReplicas }
+    : preserved;
 }
 
 function deploymentReplicas(deployment, name = 'projects-config') {
@@ -3994,14 +4042,35 @@ async function assertBrokerRollbackGuard(exec, context, root, digests, registrie
   await verifyCapability({ image: target, capability: 'identity-broker-disable-fence', root, exec });
 }
 
-async function quiesceCredentialCutover(exec, context, root, sleep, log, now) {
+async function quiesceCredentialCutover(exec, context, root, sleep, log, now, options = {}) {
+  const {
+    deployments = ['identity-broker', 'projects-config'],
+    projectedBrokerGuard = undefined,
+  } = options;
   const priorReplicas = {};
   const annotated = [];
   for (const [name, ignorePod] of [
     ['identity-broker', () => false],
     ['projects-config', isRetainedProjectsConfigMigrationPod],
   ]) {
+    if (!deployments.includes(name)) continue;
     const existing = readExistingDeployment(exec, context, root, name);
+    if (name === 'identity-broker' && projectedBrokerGuard) {
+      if (!existing ||
+          existing.metadata?.uid !== projectedBrokerGuard.uid ||
+          existing.metadata?.resourceVersion !== projectedBrokerGuard.resourceVersion ||
+          existing.spec?.replicas !== 0 ||
+          existing.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION] !==
+            projectedBrokerGuard.restoreReplicas) {
+        fail('deployment/identity-broker changed after preflight during stopped-Broker recovery; refusing credential cutover.');
+      }
+      priorReplicas[name] = Number(projectedBrokerGuard.restoreReplicas);
+      annotated.push(name);
+      const selector = deploymentSelector(existing, name);
+      await waitForDeploymentPodsToStop(exec, context, root, selector, sleep, name, ignorePod, now);
+      log(`Stopped deployment/${name} (prior replicas=${priorReplicas[name]}) for credential cutover quiescence.`);
+      continue;
+    }
     if (!existing) continue;
     const marker = existing.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
     if (typeof marker === 'string' && /^\d+$/.test(marker)) {
@@ -4424,7 +4493,11 @@ export async function deployKustomize(options, overrides = {}) {
     const rawBrokerRuntimeConfig = structuredClone(brokerRuntimeConfig);
     const rawBrokerDeployment = structuredClone(resources.find(resource =>
       resource.kind === 'Deployment' && resource.metadata?.name === 'identity-broker'));
-    const providerSetup = preflightBrokerRuntimeConfig(exec, context, root, brokerRuntimeConfig, resources, resourceGroup);
+    const priorState = options.coreOwnerUpgrade
+      ? readMaintenanceStateData(exec, context, root)
+      : undefined;
+    const providerSetup = preflightBrokerRuntimeConfig(
+      exec, context, root, brokerRuntimeConfig, resources, resourceGroup, options, priorState);
     if (providerSetup?.configMap) {
       log(`Preserved Identity Broker provider setup from ConfigMap/${providerSetup.configMap}.`);
     }
@@ -4555,7 +4628,6 @@ export async function deployKustomize(options, overrides = {}) {
     const verifyCapability = overrides.verifyImageCapability ?? verifyImageCapability;
     let ownerUpgradeReceipt;
     if (options.coreOwnerUpgrade) {
-      const priorState = readMaintenanceStateData(exec, context, root);
       if (options.resumeCoreOwnerUpgradeFrom &&
           priorState?.['ownerUpgrade.successorOperationId'] &&
           priorState?.['ownerUpgrade.phase'] !== 'closed' &&
@@ -4804,6 +4876,7 @@ export async function deployKustomize(options, overrides = {}) {
             originalTree: options.originalTree,
             originalImages: Object.fromEntries(originalDigests),
             originalFinalSpecSha256,
+            ...(providerSetup?.projectedStoppedBroker ? { requireBoundSuccessor: true } : {}),
           } : {}),
           finalImages: Object.fromEntries(digests),
           finalSpecSha256: options.resumeCoreOwnerUpgradeFrom
@@ -4953,9 +5026,18 @@ export async function deployKustomize(options, overrides = {}) {
         exec, context, root,
         overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
         log, now,
+        providerSetup?.projectedStoppedBroker
+          ? {
+              projectedBrokerGuard: {
+                uid: providerSetup.deploymentUid,
+                resourceVersion: providerSetup.deploymentResourceVersion,
+                restoreReplicas: providerSetup.projectedRestoreReplicas,
+              },
+            }
+          : undefined,
       );
       cutoverAnnotated = cutover.annotated;
-      if (providerSetup && cutover.annotated.includes('identity-broker')) {
+      if (providerSetup && cutover.annotated.includes('identity-broker') && !providerSetup.projectedStoppedBroker) {
         const refreshedBroker = readExistingDeployment(exec, context, root, 'identity-broker');
         if (refreshedBroker?.metadata?.resourceVersion) {
           providerSetup.deploymentResourceVersion = refreshedBroker.metadata.resourceVersion;
@@ -5212,6 +5294,7 @@ export async function deployKustomize(options, overrides = {}) {
           }
         }
       };
+      let brokerPatched = false;
       const applyAndVerifyHandoff = async () => {
         fenceFinalHandoff();
         kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
@@ -5225,6 +5308,7 @@ export async function deployKustomize(options, overrides = {}) {
           fenceFinalHandoff();
           kubectl(exec, context, ['patch', 'deployment/identity-broker', '--type=json',
             '--patch', JSON.stringify(patch)], root, 'Identity Broker Deployment update failed');
+          brokerPatched = true;
         } else {
           fenceFinalHandoff();
           kubectl(exec, context, ['create', '--filename', '-'], root,
@@ -5296,7 +5380,34 @@ export async function deployKustomize(options, overrides = {}) {
         } catch (handoffError) {
           try {
             fenceFinalHandoff();
-            await quiesceCredentialCutover(exec, context, root, sleepFn, log, now);
+            if (providerSetup?.projectedStoppedBroker) {
+              await quiesceCredentialCutover(
+                exec, context, root, sleepFn, log, now, { deployments: ['projects-config'] },
+              );
+              if (brokerPatched) {
+                const liveBroker = readExistingDeployment(exec, context, root, 'identity-broker');
+                if (liveBroker?.metadata?.uid === providerSetup.deploymentUid &&
+                    liveBroker.metadata.resourceVersion &&
+                    JSON.stringify(liveBroker.spec) === JSON.stringify(brokerDeployment.spec)) {
+                  const patch = [
+                    { op: 'test', path: '/metadata/uid', value: providerSetup.deploymentUid },
+                    { op: 'test', path: '/metadata/resourceVersion', value: liveBroker.metadata.resourceVersion },
+                    { op: 'add', path: '/metadata/annotations', value: {
+                      ...liveBroker.metadata.annotations,
+                      [PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION]: providerSetup.projectedRestoreReplicas,
+                    } },
+                    { op: 'replace', path: '/spec/replicas', value: 0 },
+                  ];
+                  fenceFinalHandoff();
+                  kubectl(exec, context, ['patch', 'deployment/identity-broker', '--type=json',
+                    '--patch', JSON.stringify(patch)], root, 'Could not stop the restored Identity Broker');
+                  await waitForDeploymentPodsToStop(exec, context, root,
+                    deploymentSelector(liveBroker, 'identity-broker'), sleepFn, 'identity-broker', () => false, now);
+                }
+              }
+            } else {
+              await quiesceCredentialCutover(exec, context, root, sleepFn, log, now);
+            }
           } catch (reQuiesceError) {
             retainLeaseOnExit = true;
             overrides.onRetainLease?.();

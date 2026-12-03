@@ -328,6 +328,19 @@ migration, or the settlement retry stops the run, skips the Projects & Config
 Pair A restore path, keeps both workloads stopped, and retains the recovery
 record.
 
+When you retry that stopped bound successor from the same commit and tree with
+`ownerUpgrade.phase=owners-ready`, `identityBroker.disableFenceRequired=true`,
+and `deployment/identity-broker` at `0` replicas with a valid
+`agentweaver.io/local-deploy-restore-replicas` annotation matching the rendered
+replica count, the installer projects a cloned Deployment at the saved replica
+count for the provider setup check without changing the live `spec`. Database
+maintenance requires that exact bound successor, `owners-ready` phase, and
+Broker fence both on its preflight read and under the maintenance Lease, with no
+first-time bind fallback. At the final credential cutover, the installer
+verifies the stopped Broker's UID, `resourceVersion`, zero replicas, and
+unchanged restore annotation against preflight before continuing, and uses that
+preflight `resourceVersion` as the write fence for the final Broker patch.
+
 ## Run it from GitHub Actions
 
 Open the **v1 database maintenance** workflow and choose **Run workflow** on
