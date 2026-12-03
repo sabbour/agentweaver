@@ -36,7 +36,7 @@ public sealed class CriticalPathCoverageTests
 
     [Theory]
     [MemberData(nameof(PathIds))]
-    public void CoveredOperationsRunThroughTheNamedCliCase(string id)
+    public async Task CoveredOperationsRunThroughTheNamedCliCase(string id)
     {
         JsonObject path = CriticalPath(id);
         string caseScript = path["caseScript"]!.GetValue<string>();
@@ -61,13 +61,21 @@ public sealed class CriticalPathCoverageTests
                 RegexOptions.CultureInvariant)
             .Select(match => WorkspaceOperations[match.Groups["command"].Value])
             .ToHashSet(StringComparer.Ordinal);
+        HashSet<string> nativeOperations = [];
+        if (Regex.IsMatch(
+                script,
+                @"args\s*:\s*\[\s*'platform'\s*,\s*'egress'\s*,\s*'provider-requests'\s*,\s*'list'",
+                RegexOptions.CultureInvariant))
+        {
+            nativeOperations = await TraceProviderRequestListOperationsAsync();
+        }
         HashSet<string> covered = Strings(path["coveredOperations"]);
         Assert.NotEmpty(covered);
 
         foreach (string operation in covered)
         {
             Assert.Contains(operation, Routes.Select(item => item.OperationId));
-            if (workspaceOperations.Contains(operation))
+            if (workspaceOperations.Contains(operation) || nativeOperations.Contains(operation))
                 continue;
 
             Assert.Contains(operation, invokedOperations);
@@ -90,12 +98,108 @@ public sealed class CriticalPathCoverageTests
         }
     }
 
+    private static async Task<HashSet<string>> TraceProviderRequestListOperationsAsync()
+    {
+        var client = new RecordingProviderRequestListClient();
+        var factory = new RecordingProviderRequestListFactory(client);
+        using var httpClient = new HttpClient();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        int exitCode = await CliApplication.RunAsync(
+            [
+                "platform", "egress", "provider-requests", "list",
+                "--gateway-url", "https://gateway.example.invalid",
+                "--broker-issuer", "https://identity.example.invalid/issuer",
+                "--client-id", "agentweaver-cli",
+                "--api-audience", "https://gateway.example.invalid",
+                "--tenant-id", "tenant-1",
+            ],
+            new CliRuntimeOptions(
+                GatewayClientFactory: factory,
+                HttpClient: httpClient,
+                Output: output,
+                Error: error));
+
+        Assert.True(exitCode == 0, $"The provider-request command failed: {error}");
+        Assert.Equal("", error.ToString());
+        return client.InvokedOperations.ToHashSet(StringComparer.Ordinal);
+    }
+
     private static readonly Dictionary<string, string> WorkspaceOperations = new(StringComparer.Ordinal)
     {
         ["refs"] = "listWorkspaceRepositoryRefs",
         ["tree"] = "readWorkspaceRepositoryTree",
         ["file"] = "readWorkspaceRepositoryFile",
     };
+
+    private sealed class RecordingProviderRequestListFactory(IGatewayClient client) : IGatewayClientFactory
+    {
+        public IGatewayClient Create(CliIdentity identity) => client;
+    }
+
+    private sealed class RecordingProviderRequestListClient : IGatewayClient
+    {
+        private static readonly JsonObject DiscoveryDocument = JsonNode.Parse(
+            """
+            {
+              "openapi": "3.1.0",
+              "security": [{"Bearer": []}],
+              "components": {
+                "securitySchemes": {
+                  "Bearer": {"type": "http", "scheme": "bearer"}
+                }
+              },
+              "paths": {
+                "/api/v1/platform/egress/destinations": {
+                  "get": {
+                    "operationId": "listPlatformEgressDestinations",
+                    "parameters": [
+                      {"name": "state", "in": "query", "required": false, "schema": {"type": "string"}},
+                      {"name": "pageSize", "in": "query", "required": false, "schema": {"type": "integer"}},
+                      {"name": "cursor", "in": "query", "required": false, "schema": {"type": "string"}}
+                    ],
+                    "responses": {"200": {"content": {"application/json": {}}}},
+                    "x-agentweaver-max-response-bytes": 524288
+                  }
+                }
+              }
+            }
+            """)!.AsObject();
+
+        public List<string> InvokedOperations { get; } = [];
+        public CliIdentity Identity { get; } = default!;
+        public IReadOnlyList<JsonObject> Calls => [];
+
+        public Task<JsonObject> DiscoverAsync(CancellationToken ct) =>
+            Task.FromResult(DiscoveryDocument.DeepClone().AsObject());
+
+        public Task<JsonObject> ValidateAuthorizationContextAsync(CancellationToken ct) =>
+            throw new NotSupportedException();
+
+        public Task<GatewayResponse> InvokeAsync(
+            string operationId,
+            GatewayInvocation invocation,
+            CancellationToken ct)
+        {
+            InvokedOperations.Add(operationId);
+            return Task.FromResult(new GatewayResponse(
+                200,
+                JsonNode.Parse("""{"destinations":[],"nextCursor":null}"""),
+                new Dictionary<string, string>(),
+                new JsonObject { ["contentType"] = "application/json" }));
+        }
+
+        public Task<GatewayResponse> InvokeRawAsync(
+            string method,
+            string url,
+            byte[]? body,
+            IReadOnlyDictionary<string, string>? headers,
+            bool outputRequested,
+            Func<string, ValueTask>? onEventChunk,
+            CancellationToken ct) =>
+            throw new NotSupportedException();
+    }
 
     [Theory]
     [MemberData(nameof(PathIds))]
