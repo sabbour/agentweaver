@@ -16,6 +16,7 @@ import {
   coreOwnerDesiredReplicas, coreOwnerUpgradeAdmissionResources, finalMigrationRepositories,
   renderKustomizeSnapshot,
   sourceSupportsConsumeGuard, sourceSupportsPairAVerifier,
+  verifyCoreOwnerUpgradeProjectsQuiesce,
 } from '../deploy-kustomize.mjs';
 import {
   parseProjectsConfigMigrationArgs,
@@ -371,6 +372,35 @@ test('core owner upgrade rejects non-GHCR before target work', async () => {
   } finally {
     rmSync(fixture.testRoot, { recursive: true, force: true });
   }
+});
+
+test('core owner preflight accepts an unchanged Projects map while keeping quiesce permissions', () => {
+  const calls = [];
+  const exec = (_command, args) => {
+    calls.push(args);
+    return { status: 0, stdout: 'yes\n', stderr: '' };
+  };
+  verifyCoreOwnerUpgradeProjectsQuiesce(exec, 'target-context', root, {
+    kind: 'Deployment',
+    metadata: { name: 'projects-config' },
+    spec: {
+      replicas: 1,
+      template: { spec: { containers: [{ image: 'ghcr.io/sabbour/agentweaver.projects.config:old' }] } },
+    },
+  }, { metadata: { name: 'identity-broker' } });
+  assert.deepEqual(calls.map(args => args.slice(2, 5)), [
+    ['update', 'deployments.apps/identity-broker', '--subresource=scale'],
+    ['patch', 'deployments.apps/identity-broker', '--subresource=scale'],
+    ['update', 'deployments.apps/projects-config', '--subresource=scale'],
+    ['patch', 'deployments.apps/projects-config', '--subresource=scale'],
+    ['list', 'pods', '--context'],
+  ]);
+  const denied = (_command, args) => ({
+    status: 0, stdout: args[2] === 'update' ? 'no\n' : 'yes\n', stderr: '',
+  });
+  assert.throws(() => verifyCoreOwnerUpgradeProjectsQuiesce(
+    denied, 'target-context', root, { metadata: { name: 'projects-config' } }),
+  /cannot update deployments\.apps\/projects-config --subresource=scale/);
 });
 
 test('core owner resume hashes persisted scales instead of live zero replicas', () => {
