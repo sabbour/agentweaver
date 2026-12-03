@@ -124,7 +124,7 @@ public sealed class EnvironmentRemoteMcpConnectionPostgresTests(EnvironmentPostg
             GRANT SELECT, INSERT ON environment.platform_policy_apply_reservations TO {RuntimeRole};
             GRANT SELECT, INSERT ON environment.platform_policy_proof_holds TO {RuntimeRole};
             GRANT SELECT, INSERT ON environment.platform_policy_proof_receipts TO {RuntimeRole};
-            GRANT SELECT, UPDATE ON environment.platform_policy_coordination TO {RuntimeRole};
+            GRANT SELECT, UPDATE (epoch_high_water_mark, coordination_generation, updated_at) ON environment.platform_policy_coordination TO {RuntimeRole};
             GRANT SELECT, INSERT, UPDATE ON environment.platform_policy_freezes TO {RuntimeRole};
             GRANT SELECT, INSERT, UPDATE ON environment.platform_policy_target_generations TO {RuntimeRole};
             GRANT SELECT, INSERT, UPDATE, DELETE ON environment.platform_policy_active_claims TO {RuntimeRole};
@@ -274,6 +274,55 @@ public sealed class EnvironmentRemoteMcpConnectionPostgresTests(EnvironmentPostg
                 await ExecuteSqlAsync(fixture.DataSource,
                     $"REVOKE DELETE ON environment.platform_policy_proof_holds FROM {RuntimeRole}");
             }
+
+            foreach (var requiredColumn in new[] { "epoch_high_water_mark", "coordination_generation", "updated_at" })
+            {
+                await ExecuteSqlAsync(fixture.DataSource,
+                    $"REVOKE UPDATE ({requiredColumn}) ON environment.platform_policy_coordination FROM {RuntimeRole}");
+                try
+                {
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        EnvironmentMigrator.VerifyRuntimeAuthorityAsync(runtimeDataSource));
+                }
+                finally
+                {
+                    await ExecuteSqlAsync(fixture.DataSource,
+                        $"GRANT UPDATE ({requiredColumn}) ON environment.platform_policy_coordination TO {RuntimeRole}");
+                }
+            }
+
+            await ExecuteSqlAsync(fixture.DataSource,
+                $"GRANT UPDATE ON environment.platform_policy_coordination TO {RuntimeRole}");
+            try
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    EnvironmentMigrator.VerifyRuntimeAuthorityAsync(runtimeDataSource));
+            }
+            finally
+            {
+                await ExecuteSqlAsync(fixture.DataSource,
+                    $"REVOKE UPDATE ON environment.platform_policy_coordination FROM {RuntimeRole}");
+                await ExecuteSqlAsync(fixture.DataSource,
+                    $"GRANT UPDATE (epoch_high_water_mark, coordination_generation, updated_at) ON environment.platform_policy_coordination TO {RuntimeRole}");
+            }
+
+            foreach (var extraColumn in new[] { "registry_revision", "singleton_id" })
+            {
+                await ExecuteSqlAsync(fixture.DataSource,
+                    $"GRANT UPDATE ({extraColumn}) ON environment.platform_policy_coordination TO {RuntimeRole}");
+                try
+                {
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        EnvironmentMigrator.VerifyRuntimeAuthorityAsync(runtimeDataSource));
+                }
+                finally
+                {
+                    await ExecuteSqlAsync(fixture.DataSource,
+                        $"REVOKE UPDATE ({extraColumn}) ON environment.platform_policy_coordination FROM {RuntimeRole}");
+                }
+            }
+
+            await EnvironmentMigrator.VerifyRuntimeAuthorityAsync(runtimeDataSource);
         }
         finally
         {
