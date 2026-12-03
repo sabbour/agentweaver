@@ -43,6 +43,14 @@ function ok(body) {
   };
 }
 
+function commandFailure(stderr, stdout = '') {
+  return {
+    ...ok(stdout),
+    exitCode: 1,
+    stderr,
+  };
+}
+
 function envelope(status, body, headers = { 'Cache-Control': 'no-store', [HEADER_MARKER]: 'secret-header-value' }) {
   return {
     ...ok({ status, headers, body }),
@@ -50,40 +58,34 @@ function envelope(status, body, headers = { 'Cache-Control': 'no-store', [HEADER
   };
 }
 
-function destinationFromExpected(input, overrides = {}) {
+function requestFromExpected(input, overrides = {}) {
   return {
-    destinationId: '11111111-1111-4111-8111-111111111111',
     requestId: input.expectedRequest.requestId,
     host: input.expectedRequest.host,
     port: input.expectedRequest.port,
-    state: 'requested',
-    origin: 'modelProvider',
     scope: input.expectedRequest.scope,
     projectId: input.expectedRequest.projectId,
     tenantId: input.expectedRequest.tenantId,
     providerId: input.expectedRequest.providerId,
     providerRevision: input.expectedRequest.providerRevision,
-    requestedBy: input.expectedActorId,
     requestedAt: '2026-11-25T09:55:00.000Z',
+    approvalStatus: 'pending',
     ...overrides,
   };
 }
 
-function unrelatedDestination() {
+function unrelatedRequest() {
   return {
-    destinationId: '22222222-2222-4222-8222-222222222222',
     requestId: '33333333-3333-4333-8333-333333333333',
     host: UNRELATED_HOST_MARKER,
     port: 443,
-    state: 'requested',
-    origin: 'modelProvider',
     scope: 'platform',
     projectId: null,
     tenantId: UNRELATED_TENANT_MARKER,
     providerId: UNRELATED_PROVIDER_MARKER,
     providerRevision: 7,
-    requestedBy: 'other-actor',
     requestedAt: '2026-11-25T09:50:00.000Z',
+    approvalStatus: 'pending',
   };
 }
 
@@ -94,6 +96,8 @@ function fakeApphost(caseInput, overrides = {}) {
       ? 'version'
       : args[0] === 'api' && args[1] === 'invoke'
         ? `api invoke ${args[2]}`
+        : args[0] === 'platform' && args[1] === 'egress'
+          ? 'platform egress provider-requests list'
         : `${args[0]} ${args[1] ?? ''}`.trim();
     calls.push({ key, args, env, timeoutMs });
     if (overrides[key]) {
@@ -129,9 +133,9 @@ function fakeApphost(caseInput, overrides = {}) {
             permissions: [{ permission: 'readPlatformRuntimeDefaults', roleRevision: 1 }],
           }],
         });
-      case 'api invoke listPlatformEgressDestinations':
-        return envelope(200, {
-          destinations: [unrelatedDestination(), destinationFromExpected(caseInput)],
+      case 'platform egress provider-requests list':
+        return ok({
+          requests: [unrelatedRequest(), requestFromExpected(caseInput)],
           nextCursor: null,
         });
       default:
@@ -192,11 +196,11 @@ test('commands use explicit target options, unbound projects.admin scope, and li
   assert.equal(commands[2].args[commands[2].args.indexOf('--scope') + 1], 'projects.admin');
 
   const listCmd = buildListEgressCommand(parsed, 1, { cursor: CURSOR_MARKER });
-  assert.deepEqual(listCmd.args.slice(0, 5), [
-    'api', 'invoke', 'listPlatformEgressDestinations', '--scope', 'projects.admin',
+  assert.deepEqual(listCmd.args.slice(0, 4), [
+    'platform', 'egress', 'provider-requests', 'list',
   ]);
-  assert.ok(listCmd.args.includes('state=requested'));
-  assert.ok(listCmd.args.includes(`cursor=${CURSOR_MARKER}`));
+  assert.equal(listCmd.args[listCmd.args.indexOf('--limit') + 1], '50');
+  assert.equal(listCmd.args[listCmd.args.indexOf('--cursor') + 1], CURSOR_MARKER);
 
   assert.throws(() => resolveCliPath('agentweaver.exe'), /invalid_cli_path/);
   assert.throws(() => resolveCliPath(path.resolve(directory, 'node.exe')), /invalid_cli_path/);
@@ -243,15 +247,15 @@ test('passes across empty-page pagination and excludes unrelated rows, cursors, 
   await withFixture(async ({ cliPath, casePath, outputPath, caseInput }) => {
     let pageCalls = 0;
     const { runner } = fakeApphost(caseInput, {
-      'api invoke listPlatformEgressDestinations': (args) => {
+      'platform egress provider-requests list': (args) => {
         pageCalls += 1;
         if (pageCalls === 1) {
-          assert.ok(!args.some(arg => arg.startsWith('cursor=')));
-          return envelope(200, { destinations: [], nextCursor: CURSOR_MARKER });
+          assert.ok(!args.includes('--cursor'));
+          return ok({ requests: [], nextCursor: CURSOR_MARKER });
         }
-        assert.ok(args.includes(`cursor=${CURSOR_MARKER}`));
-        return envelope(200, {
-          destinations: [unrelatedDestination(), destinationFromExpected(caseInput)],
+        assert.equal(args[args.indexOf('--cursor') + 1], CURSOR_MARKER);
+        return ok({
+          requests: [unrelatedRequest(), requestFromExpected(caseInput)],
           nextCursor: null,
         });
       },
@@ -325,32 +329,43 @@ test('rejects identity, binding, and platform admin authorization failures', asy
 test('rejects wrong request, missing request, repeated cursor, malformed cursor, and page limit exhaustion', async () => {
   for (const [name, overrides, expectedCode, extraRunOptions] of [
     ['wrong request host', {
-      'api invoke listPlatformEgressDestinations': (_args, calls) => envelope(200, {
-        destinations: [destinationFromExpected(validateInput(example), { host: 'wrong.example.invalid' })],
+      'platform egress provider-requests list': () => ok({
+        requests: [requestFromExpected(validateInput(example), { host: 'wrong.example.invalid' })],
         nextCursor: null,
       }),
     }, ALLOWLISTED_ERROR_CODES.requestMismatch],
     ['missing request', {
-      'api invoke listPlatformEgressDestinations': () => envelope(200, {
-        destinations: [unrelatedDestination()],
+      'platform egress provider-requests list': () => ok({
+        requests: [unrelatedRequest()],
         nextCursor: null,
       }),
     }, ALLOWLISTED_ERROR_CODES.requestNotFound],
     ['repeated cursor', {
-      'api invoke listPlatformEgressDestinations': () => envelope(200, {
-        destinations: [],
+      'platform egress provider-requests list': () => ok({
+        requests: [],
         nextCursor: 'page_cursor_1',
       }),
     }, ALLOWLISTED_ERROR_CODES.repeatedCursor],
     ['malformed cursor', {
-      'api invoke listPlatformEgressDestinations': () => envelope(200, {
-        destinations: [],
+      'platform egress provider-requests list': () => ok({
+        requests: [],
         nextCursor: 'bad cursor with spaces!',
       }),
     }, ALLOWLISTED_ERROR_CODES.malformedCursor],
+    ['missing next cursor', {
+      'platform egress provider-requests list': () => ok({
+        requests: [],
+      }),
+    }, ALLOWLISTED_ERROR_CODES.malformedResponse],
+    ['malformed request row', {
+      'platform egress provider-requests list': () => ok({
+        requests: [{ requestId: example.expectedRequest.requestId }],
+        nextCursor: null,
+      }),
+    }, ALLOWLISTED_ERROR_CODES.malformedResponse],
     ['page limit exceeded', {
-      'api invoke listPlatformEgressDestinations': (_args, calls) => envelope(200, {
-        destinations: [],
+      'platform egress provider-requests list': (_args, calls) => ok({
+        requests: [],
         nextCursor: `cursor_${calls.length}`,
       }),
     }, ALLOWLISTED_ERROR_CODES.pageLimitExceeded, { maxPages: 2 }],
@@ -373,39 +388,73 @@ test('rejects wrong request, missing request, repeated cursor, malformed cursor,
   }
 });
 
+test('continues after an exact match and rejects a duplicate on a later cursor page', async () => {
+  await withFixture(async ({ cliPath, casePath, outputPath, caseInput }) => {
+    let page = 0;
+    const { runner } = fakeApphost(caseInput, {
+      'platform egress provider-requests list': () => {
+        page += 1;
+        return ok({
+          requests: [requestFromExpected(caseInput)],
+          nextCursor: page === 1 ? 'next_page' : null,
+        });
+      },
+    });
+    const code = await runCase(
+      { inputPath: casePath, outputPath, dryRun: false },
+      { PATH: process.env.PATH, AGENTWEAVER_CLI_PATH: cliPath },
+      { runCommand: runner },
+    );
+    assert.equal(code, 1);
+    const result = JSON.parse(await readFile(path.join(outputPath, 'result.json'), 'utf8'));
+    assert.equal(result.errorCode, ALLOWLISTED_ERROR_CODES.duplicateRequest);
+    assert.equal(result.pagesRead, 2);
+  });
+});
+
 test('maps 403, 503, malformed output, abnormal exits, and timeouts to static allowlisted codes without leaking stderr or raw output', async () => {
-  for (const [name, overrides, expectedCode, expectedHttpStatus = null] of [
+  for (const [name, overrides, expectedCode, expectedHttpStatus = null, expectedExitCode = 1] of [
     ['auth context 403', {
       'api invoke getAuthorizationContext': () => envelope(403, { code: 'forbidden', detail: STDERR_MARKER }),
     }, ALLOWLISTED_ERROR_CODES.authContextHttpError, 403],
+    ['401 requires sign-in', {
+      'platform egress provider-requests list': () => commandFailure(
+        'Sign-in is required to list platform provider host requests (401).\n',
+      ),
+    }, ALLOWLISTED_ERROR_CODES.authRequired, 401, 2],
     ['403 forbidden', {
-      'api invoke listPlatformEgressDestinations': () => envelope(403, { code: 'forbidden', detail: STDERR_MARKER }),
+      'platform egress provider-requests list': () => commandFailure(
+        'The caller is not authorized to list platform provider host requests (403).\n',
+      ),
     }, ALLOWLISTED_ERROR_CODES.egressListForbidden, 403],
     ['503 unavailable', {
-      'api invoke listPlatformEgressDestinations': () => envelope(503, { code: 'egress_proof_unavailable', detail: STDERR_MARKER }),
+      'platform egress provider-requests list': () => commandFailure(
+        'Platform provider host request verification is unavailable (503).\n',
+      ),
     }, ALLOWLISTED_ERROR_CODES.egressListUnavailable, 503],
     ['400 bad request', {
-      'api invoke listPlatformEgressDestinations': () => envelope(400, { code: 'invalid_pagination', detail: STDERR_MARKER }),
+      'platform egress provider-requests list': () => commandFailure(
+        'The Gateway rejected the platform provider host request query (400).\n',
+      ),
     }, ALLOWLISTED_ERROR_CODES.egressListBadRequest, 400],
     ['malformed json on exit 0', {
-      'api invoke listPlatformEgressDestinations': () => ok(`not-json-${STDERR_MARKER}`),
+      'platform egress provider-requests list': () => ok(`not-json-${STDERR_MARKER}`),
     }, ALLOWLISTED_ERROR_CODES.malformedJson],
     ['invalid stdout on exit 1', {
-      'api invoke listPlatformEgressDestinations': () => ({
-        ...ok(`not-json-${UNRELATED_TENANT_MARKER}`),
-        exitCode: 1,
-        stderr: STDERR_MARKER,
-      }),
+      'platform egress provider-requests list': () => commandFailure(
+        STDERR_MARKER,
+        `not-json-${UNRELATED_TENANT_MARKER}`,
+      ),
     }, ALLOWLISTED_ERROR_CODES.commandFailed],
-    ['abnormal exit 2 with envelope', {
-      'api invoke listPlatformEgressDestinations': () => ({
-        ...envelope(403, { code: 'forbidden', detail: UNRELATED_TENANT_MARKER }),
+    ['abnormal exit 2', {
+      'platform egress provider-requests list': () => ({
+        ...ok(UNRELATED_TENANT_MARKER),
         exitCode: 2,
         stderr: STDERR_MARKER,
       }),
     }, ALLOWLISTED_ERROR_CODES.commandFailed],
     ['command failure with sensitive stderr', {
-      'api invoke listPlatformEgressDestinations': () => ({
+      'platform egress provider-requests list': () => ({
         ...ok(''),
         exitCode: 1,
         stdout: UNRELATED_TENANT_MARKER,
@@ -413,7 +462,7 @@ test('maps 403, 503, malformed output, abnormal exits, and timeouts to static al
       }),
     }, ALLOWLISTED_ERROR_CODES.commandFailed],
     ['command timeout', {
-      'api invoke listPlatformEgressDestinations': () => ({
+      'platform egress provider-requests list': () => ({
         ...ok(''),
         exitCode: null,
         signal: 'SIGTERM',
@@ -429,7 +478,7 @@ test('maps 403, 503, malformed output, abnormal exits, and timeouts to static al
         { PATH: process.env.PATH, AGENTWEAVER_CLI_PATH: cliPath },
         { runCommand: runner },
       );
-      assert.equal(code, 1, name);
+      assert.equal(code, expectedExitCode, name);
       const resultText = await readFile(path.join(outputPath, 'result.json'), 'utf8');
       const commandsText = await readFile(path.join(outputPath, 'commands.jsonl'), 'utf8');
       assert.equal(JSON.parse(resultText).errorCode, expectedCode, name);

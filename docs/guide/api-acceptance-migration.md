@@ -563,8 +563,10 @@ sensitive-header guards.
 
 The `runtime-byok-provider-readback` case checks one known, pending
 bring-your-own-key (BYOK) model-provider host request through
-`listPlatformEgressDestinations` using the native CLI. It does not create,
-approve, or change any host request.
+`agentweaver platform egress provider-requests list`. It does not create,
+approve, or change any host request. The command reads the
+`listPlatformEgressDestinations` operation internally and prints the supported
+`requests` and `nextCursor` result to standard output.
 
 ### Before you begin
 
@@ -604,20 +606,21 @@ Do not pass `--project-id` or `--run-id`.
 
    The script removes ambient target, project, and run environment variables,
    verifies the unbound `projects.admin` authorization context, and pages
-   through `listPlatformEgressDestinations` with `state=requested`. It processes
-   list pages in memory and writes only allowlisted command status, timing
-   summaries, static error codes, and the matched destination fields to
+   through `platform egress provider-requests list`. It processes list pages in
+   memory and writes only allowlisted command status, timing summaries, static
+   error codes, and the matched request fields to
    `commands.jsonl` and `result.json`. If a run fails, start a new run from
    page 1 with a new evidence directory.
 
 ### Verify the result
 
 A `passed` result (exit code `0`) confirms that the unbound actor matched and
-that `listPlatformEgressDestinations` returned the exact `expectedRequest` with
-`state: "requested"` and `origin: "modelProvider"`. A missing sign-in or missing
-Gateway operation returns `blocked` (exit code `2`). Any identity, binding,
-pagination, matching, HTTP, parsing, or timeout error returns `failed` (exit
-code `1`) with a static allowlisted `errorCode`.
+that the dedicated list command returned the exact `expectedRequest` on the
+pending queue. The dedicated CLI validates the upstream request state and
+origin before it projects the response. A missing sign-in or missing Gateway
+operation returns `blocked` (exit code `2`). Any identity, binding, pagination,
+matching, HTTP, parsing, or timeout error returns `failed` (exit code `1`) with
+a static allowlisted `errorCode`.
 
 ## Prepare provider egress journeys
 
