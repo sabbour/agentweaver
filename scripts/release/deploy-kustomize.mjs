@@ -1651,7 +1651,7 @@ function isRetainedProjectsConfigMigrationPod(pod) {
       pod.metadata?.labels?.['agentweaver.io/migration'] !== 'projects-config' ||
       pod.spec?.serviceAccountName !== 'projects-config-migration' ||
       !owner || typeof owner.uid !== 'string' || !owner.uid.trim() ||
-      !/^projects-config-migration-[a-f0-9]{8}$/.test(owner.name ?? '')) {
+      !/^projects-config-(?:migration|credential-settlement)-[a-f0-9]{8}$/.test(owner.name ?? '')) {
     return false;
   }
 

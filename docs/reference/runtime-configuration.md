@@ -199,6 +199,11 @@ Most checked-in runtime ConfigMaps are immutable. For the existing-installation
 procedure and its limits, see
 [Replace an immutable runtime ConfigMap](../guide/deploy-to-azure.md#replace-an-immutable-runtime-configmap).
 
+When `deploy:kustomize` activates `projects-config-runtime-config`, it ignores
+only retained Succeeded Pods owned by a Projects & Config migration or credential
+settlement Job. The Pod must use the Projects & Config migration identity and
+must not reference the runtime ConfigMap.
+
 Before `deploy:kustomize` runs a migration or writes to Kubernetes, it requires
 the live `identity-broker-runtime-config-v4` ConfigMap to match the complete
 rendered Broker map, including `data`, `binaryData`, and `immutable`. The
