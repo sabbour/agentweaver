@@ -699,7 +699,9 @@ export async function runDbMaintenance(options, overrides = {}) {
   const candidateRoot = deps.candidateRoot ?? repoRoot;
   const injectedPlan = deps.readPlan ? deps.readPlan() : null;
   const expectedPlanSha256 = injectedPlan ? p1PostgresPlanHash(injectedPlan) : REVIEWED_PLAN_SHA256;
-  const { exec, log } = deps;
+  const exec = (command, args, options = {}) =>
+    deps.exec(command, args, { check: false, ...options });
+  const { log } = deps;
   // Reads only the OCI revision needed to inspect each migrator's accepted schema range.
   // Tests replace it, or only the registry read, to stay offline.
   deps.imageSchemaRange ??= (image, component) => readImageSchemaRange({ image, component,
@@ -760,9 +762,9 @@ export async function runDbMaintenance(options, overrides = {}) {
         'Could not read the candidate HEAD').stdout.trim();
       const candidateTree = must(exec('git', ['rev-parse', `${candidateHead}^{tree}`], { cwd: candidateRoot }),
         'Could not read the candidate tree').stdout.trim();
-      const candidateBranch = exec('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: candidateRoot });
+      const candidateBranch = exec('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: candidateRoot, check: false });
       if (candidateHead !== ownerBinding.candidateSha || candidateTree !== ownerBinding.candidateTree ||
-          candidateBranch.status === 0) {
+          candidateBranch.status !== 1) {
         throw new Error('The candidate input must be a clean detached worktree at the exact reviewed commit and tree.');
       }
       receipt.ownerUpgrade = { ...ownerBinding };
