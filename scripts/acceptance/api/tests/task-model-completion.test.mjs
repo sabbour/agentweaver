@@ -227,21 +227,30 @@ function fakeApphost(input, options = {}) {
       return options.describeFailed ? fail() : plain(description);
     }
     if (args[0] === 'auth' && args[1] === 'status') {
-      const writer = args.includes('projects.admin');
+      const bound = args.includes('--project-id');
       return plain({
         isSignedIn: true,
         tenantId: input.target.tenantId,
-        projectId: writer ? null : input.target.projectId,
-        runId: writer ? null : input.target.runId,
+        projectId: bound ? input.target.projectId : null,
+        runId: bound ? input.target.runId : null,
       });
     }
     switch (operation) {
       case 'getAuthorizationContext':
-        return ok({
+        return ok(options.cancellationContext && !args.includes('--project-id')
+          ? options.cancellationContext(input)
+          : {
           actorId: input.expectedActorId,
           tenantId: input.target.tenantId,
-          boundProjectId: input.target.projectId,
-          boundRunId: input.target.runId,
+          boundProjectId: args.includes('--project-id') ? input.target.projectId : null,
+          boundRunId: args.includes('--project-id') ? input.target.runId : null,
+          ...(!args.includes('--project-id') ? {
+            effectiveAuthority: [{
+              resourceType: 'project',
+              resourceId: input.target.projectId,
+              permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+            }],
+          } : {}),
         });
       case 'getRunSelection':
         return ok(options.selection ?? acceptedSelection(input));
@@ -633,7 +642,7 @@ test('case retries the same dispatch, checks completion and usage, then cancels 
     });
 
     const cancel = calls.find(call => call.args[2] === 'cancelProjectRun');
-    assert.ok(cancel.args.includes('projects.admin'));
+    assert.ok(cancel.args.includes('projects.orchestrator'));
     assert.ok(!cancel.args.includes('--project-id'));
     assert.ok(!cancel.args.includes('--run-id'));
     assert.deepEqual(childEnvironment({
@@ -731,6 +740,52 @@ test('native apphost validation and dry-run do not invoke the apphost or create 
   });
 });
 
+test('unbound cancellation identity must match the expected actor before dispatch', async () => {
+  await withScratch(async context => {
+    const { exitCode, result, calls } = await runFake(context, {
+      cancellationContext: input => ({
+        actorId: 'different-actor',
+        tenantId: input.target.tenantId,
+        boundProjectId: null,
+        boundRunId: null,
+        effectiveAuthority: [{
+          resourceType: 'project',
+          resourceId: input.target.projectId,
+          permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+        }],
+      }),
+    });
+    assert.equal(exitCode, 2);
+    assert.equal(result.dispatch.status, 'blocked');
+    assert.equal(result.cleanup.status, 'not-attempted');
+    assert.ok(!calls.some(call => call.args[2] === 'dispatchCoordinatorExecution'));
+    assert.ok(!calls.some(call => call.args[2] === 'cancelProjectRun'));
+  });
+});
+
+test('unbound cancellation identity needs cancelRun authority before dispatch', async () => {
+  await withScratch(async context => {
+    const { exitCode, result, calls } = await runFake(context, {
+      cancellationContext: input => ({
+        actorId: input.expectedActorId,
+        tenantId: input.target.tenantId,
+        boundProjectId: null,
+        boundRunId: null,
+        effectiveAuthority: [{
+          resourceType: 'project',
+          resourceId: input.target.projectId,
+          permissions: [{ permission: 'readRunSelection', roleRevision: 1 }],
+        }],
+      }),
+    });
+    assert.equal(exitCode, 2);
+    assert.equal(result.dispatch.status, 'blocked');
+    assert.equal(result.cleanup.status, 'not-attempted');
+    assert.ok(!calls.some(call => call.args[2] === 'dispatchCoordinatorExecution'));
+    assert.ok(!calls.some(call => call.args[2] === 'cancelProjectRun'));
+  });
+});
+
 test('dispatch and cleanup commands use the public API through the native CLI', () => {
   const input = validateInput(example);
   const operations = buildCommands(input).map(command => command.id);
@@ -740,8 +795,9 @@ test('dispatch and cleanup commands use the public API through the native CLI', 
     'api-operations',
     'api-describe-turn-digest',
     'auth-status-run',
-    'auth-status-project-writer',
+    'auth-status-cancellation',
     'api-invoke-authorization-context',
+    'api-invoke-cancellation-authorization-context',
     'api-invoke-run-selection',
     'api-invoke-decisions',
   ]);
@@ -749,5 +805,11 @@ test('dispatch and cleanup commands use the public API through the native CLI', 
   assert.equal(buildRunUsageCommand(input).args[2], 'readRunUsage');
   const [cancel, verify] = buildCleanupCommands(input, 'cleanup-key');
   assert.equal(cancel.args[2], 'cancelProjectRun');
+  assert.ok(cancel.args.includes('projects.orchestrator'));
+  assert.ok(!cancel.args.includes('--project-id'));
+  assert.ok(!cancel.args.includes('--run-id'));
   assert.equal(verify.args[2], 'readRunStatus');
+  assert.ok(verify.args.includes('projects.orchestrator'));
+  assert.equal(verify.args[verify.args.indexOf('--project-id') + 1], input.target.projectId);
+  assert.equal(verify.args[verify.args.indexOf('--run-id') + 1], input.target.runId);
 });

@@ -251,12 +251,12 @@ function fakeApphost(input, options = {}) {
       });
     }
     if (args[0] === 'auth' && args[1] === 'status') {
-      const writer = args.includes('projects.admin');
+      const bound = args.includes('--project-id');
       return plain({
         isSignedIn: true,
         tenantId: input.target.tenantId,
-        projectId: writer ? null : input.target.projectId,
-        runId: writer ? null : input.target.runId,
+        projectId: bound ? input.target.projectId : null,
+        runId: bound ? input.target.runId : null,
       });
     }
     switch (operation) {
@@ -267,6 +267,24 @@ function fakeApphost(input, options = {}) {
             tenantId: input.target.tenantId,
             boundProjectId: null,
             boundRunId: null,
+            effectiveAuthority: [{
+              resourceType: 'project',
+              resourceId: input.target.projectId,
+              permissions: [{ permission: 'writeProjects', roleRevision: 1 }],
+            }],
+          });
+        }
+        if (!args.includes('--project-id')) {
+          return ok(options.cancellationContext ?? {
+            actorId: input.expectedActorId,
+            tenantId: input.target.tenantId,
+            boundProjectId: null,
+            boundRunId: null,
+            effectiveAuthority: [{
+              resourceType: 'project',
+              resourceId: input.target.projectId,
+              permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+            }],
           });
         }
         return ok(options.runContext ?? {
@@ -376,7 +394,7 @@ test('case input requires approval, a bound run, a selected model, and finite ru
   }), /Gateway URL/);
 });
 
-test('commands use run-bound API invoke and separate unbound project-writer authority', () => {
+test('commands use separate run-bound read and unbound cancellation authority', () => {
   const input = validateInput(example);
   assert.deepEqual(buildCommands(input).map(command => command.id), [
     'version',
@@ -385,8 +403,10 @@ test('commands use run-bound API invoke and separate unbound project-writer auth
     'api-describe-turn-digest',
     'auth-status-run',
     'auth-status-project-writer',
+    'auth-status-cancellation',
     'api-invoke-authorization-context',
     'api-invoke-admin-authorization-context',
+    'api-invoke-cancellation-authorization-context',
     'api-invoke-run-selection',
   ]);
   assert.equal(buildGenerateCommand(input, 'key').args[2], 'generateProjectWorkflow');
@@ -394,10 +414,13 @@ test('commands use run-bound API invoke and separate unbound project-writer auth
   assert.equal(buildJobResultCommand(input, randomUUID()).args[2], 'readProjectWorkflowGenerationResult');
   const [cancel, verify] = buildCleanupCommands(input, 'cleanup-key');
   assert.equal(cancel.args[2], 'cancelProjectRun');
-  assert.ok(cancel.args.includes('projects.admin'));
+  assert.ok(cancel.args.includes('projects.orchestrator'));
   assert.ok(!cancel.args.includes('--project-id'));
   assert.ok(!cancel.args.includes('--run-id'));
   assert.equal(verify.args[2], 'readRunStatus');
+  assert.ok(verify.args.includes('projects.orchestrator'));
+  assert.ok(verify.args.includes('--project-id'));
+  assert.ok(verify.args.includes('--run-id'));
   assert.ok(verify.args.includes(input.target.projectId));
   assert.ok(verify.args.includes(input.target.runId));
 });
@@ -487,7 +510,7 @@ test('case invokes all workflow operations, validates completion, and cancels th
       assert.equal(turn.args[index + 1], id);
     }
     const cancel = calls.find(call => call.args[2] === 'cancelProjectRun');
-    assert.ok(cancel.args.includes('projects.admin'));
+    assert.ok(cancel.args.includes('projects.orchestrator'));
     assert.ok(!cancel.args.includes('--project-id'));
     assert.deepEqual(childEnvironment({
       PATH: 'system-path',
@@ -752,28 +775,56 @@ test('standard cleanup rejects cancellation alone, missing/zero summary, and cou
 
 test('standard caller context gates block both generation and cleanup on mismatch', async t => {
   for (const [name, overrides] of Object.entries({
-    'wrong admin actor': {
-      adminContext: input => ({
-        actorId: 'other-admin',
+    'wrong cancellation actor': {
+      cancellationContext: input => ({
+        actorId: 'other-actor',
         tenantId: input.target.tenantId,
         boundProjectId: null,
         boundRunId: null,
+        effectiveAuthority: [{
+          resourceType: 'project',
+          resourceId: input.target.projectId,
+          permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+        }],
       }),
     },
-    'wrong admin tenant': {
-      adminContext: input => ({
+    'wrong cancellation tenant': {
+      cancellationContext: input => ({
         actorId: input.expectedActorId,
         tenantId: 'other-tenant',
         boundProjectId: null,
         boundRunId: null,
+        effectiveAuthority: [{
+          resourceType: 'project',
+          resourceId: input.target.projectId,
+          permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+        }],
       }),
     },
-    'bound admin context': {
-      adminContext: input => ({
+    'bound cancellation context': {
+      cancellationContext: input => ({
         actorId: input.expectedActorId,
         tenantId: input.target.tenantId,
         boundProjectId: input.target.projectId,
         boundRunId: null,
+        effectiveAuthority: [{
+          resourceType: 'project',
+          resourceId: input.target.projectId,
+          permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+        }],
+      }),
+    },
+    'wrong cancellation grant': {
+      cancellationContext: input => ({
+        actorId: input.expectedActorId,
+        tenantId: input.target.tenantId,
+        boundProjectId: null,
+        boundRunId: null,
+        effectiveAuthority: [{
+          resourceType: 'project',
+          resourceId: input.target.projectId,
+          permissions: [{ permission: 'readRunSelection', roleRevision: 1 }],
+        }],
       }),
     },
     'mismatched run context': {
@@ -787,6 +838,7 @@ test('standard caller context gates block both generation and cleanup on mismatc
   })) {
     await t.test(name, () => withScratch(async context => {
       const { exitCode, result, calls } = await runFake(context, {
+        cancellationContext: overrides.cancellationContext?.(context.caseInput),
         adminContext: overrides.adminContext?.(context.caseInput),
         runContext: overrides.runContext?.(context.caseInput),
       });
@@ -1154,6 +1206,24 @@ async function runCreditZeroFake(context, scenario = {}) {
                 tenantId: input.target.tenantId,
                 boundProjectId: null,
                 boundRunId: null,
+                effectiveAuthority: [{
+                  resourceType: 'project',
+                  resourceId: input.target.projectId,
+                  permissions: [{ permission: 'writeProjects', roleRevision: 1 }],
+                }],
+              });
+            }
+            if (!args.includes('--project-id')) {
+              return ok(scenario.cancellationContext ?? {
+                actorId: input.expectedActorId,
+                tenantId: input.target.tenantId,
+                boundProjectId: null,
+                boundRunId: null,
+                effectiveAuthority: [{
+                  resourceType: 'project',
+                  resourceId: input.target.projectId,
+                  permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+                }],
               });
             }
             return ok({
@@ -1526,6 +1596,24 @@ test('credit-zero gates generation and cancellation on persisted cancellation-re
                 tenantId: context.caseInput.target.tenantId,
                 boundProjectId: null,
                 boundRunId: null,
+                effectiveAuthority: [{
+                  resourceType: 'project',
+                  resourceId: context.caseInput.target.projectId,
+                  permissions: [{ permission: 'writeProjects', roleRevision: 1 }],
+                }],
+              });
+            }
+            if (!args.includes('--project-id')) {
+              return ok({
+                actorId: context.caseInput.expectedActorId,
+                tenantId: context.caseInput.target.tenantId,
+                boundProjectId: null,
+                boundRunId: null,
+                effectiveAuthority: [{
+                  resourceType: 'project',
+                  resourceId: context.caseInput.target.projectId,
+                  permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+                }],
               });
             }
             return ok({
@@ -1561,6 +1649,7 @@ test('credit-zero gates generation and cancellation on persisted cancellation-re
     assert.equal(savedCancel.projectId, context.caseInput.target.projectId);
     assert.equal(savedCancel.runId, context.caseInput.target.runId);
     assert.equal(savedCancel.expectedAdminActorId, context.caseInput.expectedActorId);
+    assert.equal(savedCancel.expectedCancellationActorId, context.caseInput.expectedActorId);
     assert.equal(typeof savedCancel.idempotencyKey, 'string');
     assert.deepEqual(savedCancel.body, { reason: 'workflow-generation-credit-zero acceptance cleanup' });
   });
@@ -1629,6 +1718,24 @@ test('credit-zero caps job read timeout and rejects proof returned after polling
                 tenantId: context.caseInput.target.tenantId,
                 boundProjectId: null,
                 boundRunId: null,
+                effectiveAuthority: [{
+                  resourceType: 'project',
+                  resourceId: context.caseInput.target.projectId,
+                  permissions: [{ permission: 'writeProjects', roleRevision: 1 }],
+                }],
+              });
+            }
+            if (!args.includes('--project-id')) {
+              return ok({
+                actorId: context.caseInput.expectedActorId,
+                tenantId: context.caseInput.target.tenantId,
+                boundProjectId: null,
+                boundRunId: null,
+                effectiveAuthority: [{
+                  resourceType: 'project',
+                  resourceId: context.caseInput.target.projectId,
+                  permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+                }],
               });
             }
             return ok({
@@ -1728,6 +1835,11 @@ test('credit-zero blocks mismatched admin actor without submitting or cancelling
         tenantId: context.caseInput.target.tenantId,
         boundProjectId: null,
         boundRunId: null,
+        effectiveAuthority: [{
+          resourceType: 'project',
+          resourceId: context.caseInput.target.projectId,
+          permissions: [{ permission: 'writeProjects', roleRevision: 1 }],
+        }],
       },
     });
     assert.equal(outcome.exitCode, 2);
@@ -1827,9 +1939,37 @@ test('credit-zero reports blocked exit 2 when capped job status read hits ETIMED
               : { isSignedIn: true, tenantId: context.caseInput.target.tenantId });
           }
           if (operation === 'getAuthorizationContext') {
-            return ok(args.includes('projects.admin')
-              ? { actorId: context.caseInput.expectedActorId, tenantId: context.caseInput.target.tenantId, boundProjectId: null, boundRunId: null }
-              : { actorId: context.caseInput.expectedActorId, tenantId: context.caseInput.target.tenantId, boundProjectId: context.caseInput.target.projectId, boundRunId: context.caseInput.target.runId });
+            if (args.includes('projects.admin')) {
+              return ok({
+                actorId: context.caseInput.expectedActorId,
+                tenantId: context.caseInput.target.tenantId,
+                boundProjectId: null,
+                boundRunId: null,
+                effectiveAuthority: [{
+                  resourceType: 'project',
+                  resourceId: context.caseInput.target.projectId,
+                  permissions: [{ permission: 'writeProjects', roleRevision: 1 }],
+                }],
+              });
+            }
+            return ok(!args.includes('--project-id')
+              ? {
+                  actorId: context.caseInput.expectedActorId,
+                  tenantId: context.caseInput.target.tenantId,
+                  boundProjectId: null,
+                  boundRunId: null,
+                  effectiveAuthority: [{
+                    resourceType: 'project',
+                    resourceId: context.caseInput.target.projectId,
+                    permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
+                  }],
+                }
+              : {
+                  actorId: context.caseInput.expectedActorId,
+                  tenantId: context.caseInput.target.tenantId,
+                  boundProjectId: context.caseInput.target.projectId,
+                  boundRunId: context.caseInput.target.runId,
+                });
           }
           if (operation === 'getRunSelection') return ok(creditZeroSelection(context.caseInput));
           if (operation === 'readSessionStatus') return ok(sessionStatus);

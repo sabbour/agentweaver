@@ -135,7 +135,9 @@ test('polls a pending completion when the CLI reports HTTP 404 with exit code on
   assert.equal(result.requestId.length, 36);
 });
 
-test('missing sign-in blocks before protected work', async () => {
+test('invalid cancellation actor or grant blocks before protected work', async t => {
+  for (const failure of ['actor', 'grant']) {
+    await t.test(failure, async () => {
   const scratch = path.join(directory, `.full-flow-${randomUUID()}`);
   await mkdir(scratch);
   try {
@@ -156,9 +158,9 @@ test('missing sign-in blocks before protected work', async () => {
         return record(JSON.stringify(requiredOperations.map(operationId => ({ operationId }))));
       }
       if (args[0] === 'auth' && args[1] === 'status') {
-        const bound = args.includes('projects.orchestrator');
+        const bound = args.includes('--project-id');
         return record(JSON.stringify({
-          isSignedIn: !bound,
+          isSignedIn: true,
           tenantId: input.target.tenantId,
           projectId: bound ? input.target.projectId : null,
           runId: bound ? input.target.runId : null,
@@ -168,18 +170,30 @@ test('missing sign-in blocks before protected work', async () => {
         const operation = args[2];
         switch (operation) {
           case 'getAuthorizationContext':
+            {
+            const cancellation = args.includes('projects.orchestrator') && !args.includes('--project-id');
             return ok({
               contractVersion: 1,
-              actorId: input.expectedActorId,
+              actorId: cancellation && failure === 'actor'
+                ? 'different-actor'
+                : input.expectedActorId,
               tenantId: input.target.tenantId,
-              boundProjectId: args.includes('projects.admin') ? null : input.target.projectId,
-              boundRunId: args.includes('projects.admin') ? null : input.target.runId,
+              boundProjectId: args.includes('--project-id') ? input.target.projectId : null,
+              boundRunId: args.includes('--run-id') ? input.target.runId : null,
               effectiveAuthority: args.includes('projects.admin') ? [{
                 resourceType: 'project',
                 resourceId: input.target.projectId,
                 permissions: [{ permission: 'writeProjects', roleRevision: 1 }],
+              }] : cancellation ? [{
+                resourceType: 'project',
+                resourceId: input.target.projectId,
+                permissions: [{
+                  permission: failure === 'grant' ? 'readRunSelection' : 'cancelRun',
+                  roleRevision: 1,
+                }],
               }] : [],
             });
+            }
           case 'getProject':
             return ok({
               projectId: input.target.projectId,
@@ -284,11 +298,13 @@ test('missing sign-in blocks before protected work', async () => {
     assert.equal(outcome.status, 'blocked');
     assert.equal(outcome.exitCode, 2);
     assert.equal(calls.some(args => [
-      'sendProjectRunMessage', 'setProjectBacklogTaskState', 'claimBacklogTask',
+      'formulateCastingProposal', 'sendProjectRunMessage', 'setProjectBacklogTaskState', 'claimBacklogTask',
       'dispatchCoordinatorExecution', 'cancelProjectRun', 'updateProject',
     ].includes(args[2])), false);
   } finally {
     await rm(scratch, { recursive: true, force: true });
+  }
+    });
   }
 });
 
@@ -364,7 +380,7 @@ test('runs the controlled casting-to-completion journey and exact cleanup', asyn
         return record(JSON.stringify(requiredOperations.map(operationId => ({ operationId }))));
       }
       if (args[0] === 'auth' && args[1] === 'status') {
-        const bound = args.includes('projects.orchestrator');
+        const bound = args.includes('--project-id');
         return record(JSON.stringify({
           isSignedIn: true,
           tenantId: input.target.tenantId,
@@ -376,16 +392,21 @@ test('runs the controlled casting-to-completion journey and exact cleanup', asyn
       switch (operation) {
         case 'getAuthorizationContext': {
           const admin = args.includes('projects.admin');
+          const cancellation = !admin && !args.includes('--project-id');
           return ok({
             contractVersion: 1,
             actorId: input.expectedActorId,
             tenantId: input.target.tenantId,
-            boundProjectId: admin ? null : input.target.projectId,
-            boundRunId: admin ? null : input.target.runId,
+            boundProjectId: args.includes('--project-id') ? input.target.projectId : null,
+            boundRunId: args.includes('--run-id') ? input.target.runId : null,
             effectiveAuthority: admin ? [{
               resourceType: 'project',
               resourceId: input.target.projectId,
               permissions: [{ permission: 'writeProjects', roleRevision: 1 }],
+            }] : cancellation ? [{
+              resourceType: 'project',
+              resourceId: input.target.projectId,
+              permissions: [{ permission: 'cancelRun', roleRevision: 1 }],
             }] : [],
           });
         }
@@ -720,6 +741,14 @@ test('runs the controlled casting-to-completion journey and exact cleanup', asyn
     assert.equal(planCalls.length, 2);
     assert.deepEqual(planIdempotencyKeys, [planIdempotencyKeys[0], planIdempotencyKeys[0]]);
     assert.equal(calls.some(args => args[2] === 'sendProjectRunMessage'), false);
+    const cancel = calls.find(args => args[2] === 'cancelProjectRun');
+    assert.ok(cancel.includes('projects.orchestrator'));
+    assert.ok(!cancel.includes('--project-id'));
+    assert.ok(!cancel.includes('--run-id'));
+    const status = calls.find(args => args[2] === 'readRunStatus');
+    assert.ok(status.includes('projects.orchestrator'));
+    assert.equal(status[status.indexOf('--project-id') + 1], input.target.projectId);
+    assert.equal(status[status.indexOf('--run-id') + 1], input.target.runId);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

@@ -131,10 +131,13 @@ not launch a browser or delete the job or draft.
 You need Node.js 24, the self-contained native apphost for the source commit,
 and an approved non-production Gateway. Prepare a disposable run whose accepted
 root session and model selection match the case. The same actor and tenant
-need two CLI identities:
+need three CLI identities:
 
 - A run-bound `projects.orchestrator` identity for the exact project and run.
-- An unbound `projects.admin` identity with no project or run selector.
+- An unbound `projects.orchestrator` identity with no project or run selector.
+- An unbound `projects.admin` identity with `writeProjects` authority for the
+  exact project. The Gateway uses this identity for the
+  `X-Agentweaver-Project-Authorization` bearer on generation.
 
 The case checks both identities before it submits the generation request. If
 you need to sign in, use the normal `agentweaver auth login` flow for each
@@ -195,11 +198,11 @@ the fields in the example and rejects unknown fields.
    apphost path and hash, and evidence path. It does not execute the apphost,
    contact the Gateway, or create evidence.
 
-4. If either identity is not signed in, use `agentweaver auth login` with the
-   matching scope and selectors. Sign in to `projects.orchestrator` with the
-   project and run selectors. Sign in to `projects.admin` without either
-   selector. Use the same actor, tenant, and target options. The case does not
-   start sign-in.
+4. If any identity is not signed in, use `agentweaver auth login` with the
+   matching scope and selectors. Sign in to `projects.orchestrator` once with
+   the project and run selectors and once without either selector. Sign in to
+   `projects.admin` without either selector. Use the same actor, tenant, and
+   target options. The case does not start sign-in.
 
 5. Run the case:
 
@@ -208,9 +211,10 @@ the fields in the example and rejects unknown fields.
    ```
 
    The script checks the exact apphost hash, sign-in state, both caller
-   contexts (`projects.orchestrator` bound to the project and run, and unbound
-   `projects.admin`), and the accepted selection. Before submission, it checks
-   that the apphost and Gateway support the turn digest read. It then uses
+   contexts (run-bound and unbound `projects.orchestrator`, plus unbound
+   `projects.admin`), their required grants, and the accepted selection.
+   Before submission, it checks that the apphost and Gateway support the turn
+   digest read. It then uses
    `api invoke` to submit the generation request, poll job status, and read the
    completed result. It reads the stored reply's hash, sends one
    `cancelProjectRun` request with an idempotency key, and polls `readRunStatus`
@@ -267,8 +271,9 @@ Prepare a disposable run on an approved non-production Gateway with:
 - A ready root coordinator session in a nonterminal run (`runtimeStartup.state: "ready"`).
 - Initial decision state (`stateVersion: 1`) matching the session `executionFence`.
 
-Sign in with both the run-bound `projects.orchestrator` identity (for reads)
-and the unbound `projects.admin` identity (for cancellation).
+Sign in with the run-bound `projects.orchestrator` identity (for reads), the
+unbound `projects.orchestrator` identity (for cancellation), and the unbound
+`projects.admin` identity (for the generation project-authorization bearer).
 
 ### Prepare and run the case
 
@@ -342,8 +347,9 @@ node scripts\acceptance\api\full-flow-delivery.mjs `
   --input $caseInput --output $evidence
 ```
 
-The case requires one unbound `projects.admin` sign-in and one
-`projects.orchestrator` sign-in bound to the exact project and run. It proves
+The case requires one unbound `projects.admin` sign-in, one unbound
+`projects.orchestrator` sign-in, and one `projects.orchestrator` sign-in bound
+to the exact project and run. It proves
 the disposable project's owner identity, generates and confirms casting and
 the workflow, captures one task, and derives the WorkPlan ID from the exact
 saved model reply. It polls the exact persisted result. A pending read returns
@@ -390,10 +396,11 @@ source commit you want to test. Prepare a disposable run with:
 - A BYOK model selection pinned to the expected model.
 - Run limits that match the case input.
 
-Sign in as the expected actor and tenant with two CLI identities:
+Sign in as the expected actor and tenant with two `projects.orchestrator` CLI
+identities:
 
 - A run-bound `projects.orchestrator` identity for the exact project and run.
-- An unbound `projects.admin` identity, with no project or run selector, to
+- An unbound `projects.orchestrator` identity, with no project or run selector, to
   cancel the disposable run.
 
 The case does not sign in or launch a browser. Use the supported CLI login
@@ -463,9 +470,9 @@ not add credentials, tokens, prompts, or task content.
    contact the Gateway, or create evidence.
 
 4. Sign in with both identities for the same target. Use the project and run
-   selectors for `projects.orchestrator`. Do not use either selector for
-   `projects.admin`. The case checks both sign-ins, caller context, accepted
-   selection, and decision state before it dispatches the task.
+   selectors for the run-bound identity. Do not use either selector for the
+   cancellation identity. The case checks both sign-ins, caller contexts,
+   accepted selection, and decision state before it dispatches the task.
 
 5. Run the case:
 

@@ -271,6 +271,7 @@ function runBoundArgs(input) {
 export function buildCommands(input) {
   const target = targetArgs(input);
   const run = runBoundArgs(input);
+  const cancellation = ['--scope', 'projects.orchestrator'];
   const commands = [
     { id: 'version', args: ['--version'] },
     ...(input.caseId === CREDIT_ZERO_CASE_ID ? [] : [{ id: 'help', args: ['--help'], metadataOnly: true }]),
@@ -284,6 +285,7 @@ export function buildCommands(input) {
         }]),
     { id: 'auth-status-run', args: ['auth', 'status', ...target, ...run] },
     { id: 'auth-status-project-writer', args: ['auth', 'status', ...target, '--scope', 'projects.admin'] },
+    { id: 'auth-status-cancellation', args: ['auth', 'status', ...target, ...cancellation] },
     {
       id: 'api-invoke-authorization-context',
       args: ['api', 'invoke', 'getAuthorizationContext', ...target, ...run],
@@ -291,6 +293,10 @@ export function buildCommands(input) {
     {
       id: 'api-invoke-admin-authorization-context',
       args: ['api', 'invoke', 'getAuthorizationContext', ...target, '--scope', 'projects.admin'],
+    },
+    {
+      id: 'api-invoke-cancellation-authorization-context',
+      args: ['api', 'invoke', 'getAuthorizationContext', ...target, ...cancellation],
     },
     {
       id: 'api-invoke-run-selection',
@@ -383,7 +389,7 @@ export function buildCleanupCommands(input, idempotencyKey, body = { reason: 'wo
         ...targetArgs(input),
         '--path', `projectId=${input.target.projectId}`,
         '--path', `runId=${input.target.runId}`,
-        '--scope', 'projects.admin',
+        '--scope', 'projects.orchestrator',
         '--header', `Idempotency-Key=${idempotencyKey}`,
         '--body', JSON.stringify(body),
       ],
@@ -510,7 +516,7 @@ export function validateAuthStatus(status, input, bound) {
     throw new Error('auth status returned a project or run that does not match the case input.');
   }
   if (!bound && (status.projectId != null || status.runId != null)) {
-    throw new Error('auth status returned a bound identity for the project writer.');
+    throw new Error('auth status returned a bound identity for cancellation.');
   }
   return true;
 }
@@ -523,7 +529,41 @@ export function validateCallerContext(context, input, bound = true) {
     throw new Error('The current caller context does not match the expected bound project and run.');
   }
   if (!bound && (context?.boundProjectId != null || context?.boundRunId != null)) {
-    throw new Error('The admin caller context must be unbound.');
+    throw new Error('The cancellation caller context must be unbound.');
+  }
+  return context;
+}
+
+export function validateCancellationContext(context, input) {
+  validateCallerContext(context, input, false);
+  const authority = context?.effectiveAuthority ?? [];
+  const hasCancelPermission = authority.some(grant =>
+    ((grant?.resourceType === 'project' && grant.resourceId === input.target.projectId)
+      || (grant?.resourceType === 'tenant' && grant.resourceId === input.target.tenantId))
+    && Array.isArray(grant.permissions)
+    && grant.permissions.some(permission =>
+      permission?.permission === 'cancelRun'
+      && Number.isSafeInteger(permission.roleRevision)
+      && permission.roleRevision > 0));
+  if (!hasCancelPermission) {
+    throw new Error('The unbound cancellation identity does not have cancelRun authority for the target.');
+  }
+  return context;
+}
+
+export function validateProjectWriterContext(context, input) {
+  validateCallerContext(context, input, false);
+  const authority = context?.effectiveAuthority ?? [];
+  const hasWritePermission = authority.some(grant =>
+    grant?.resourceType === 'project'
+    && grant.resourceId === input.target.projectId
+    && Array.isArray(grant.permissions)
+    && grant.permissions.some(permission =>
+      permission?.permission === 'writeProjects'
+      && Number.isSafeInteger(permission.roleRevision)
+      && permission.roleRevision > 0));
+  if (!hasWritePermission) {
+    throw new Error('The unbound project-writer identity does not have writeProjects authority for the target.');
   }
   return context;
 }
@@ -1036,6 +1076,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
   let version = null;
   let runIdentityVerified = false;
   let verifiedAdminActorId = null;
+  let verifiedCancellationActorId = null;
   let preflightPassed = false;
   let cancellationRequestPersisted = false;
   let readySession = null;
@@ -1131,6 +1172,11 @@ export async function runCase(options, env = process.env, dependencies = {}) {
         if (!signedIn) {
           throw new BlockedCaseError('Sign in with the unbound projects.admin identity before this case.');
         }
+      } else if (command.id === 'auth-status-cancellation') {
+        const signedIn = validateAuthStatus(parseJson(record.stdout, command.id), input, false);
+        if (!signedIn) {
+          throw new BlockedCaseError('Sign in with the unbound projects.orchestrator identity before this case.');
+        }
       } else if (command.id === 'api-invoke-authorization-context') {
         try {
           validateCallerContext(apiResponse(record, command.id, 200), input, true);
@@ -1138,10 +1184,18 @@ export async function runCase(options, env = process.env, dependencies = {}) {
           throw new BlockedCaseError(error.message);
         }
         runIdentityVerified = true;
+      } else if (command.id === 'api-invoke-cancellation-authorization-context') {
+        const cancellationContext = apiResponse(record, command.id, 200);
+        try {
+          validateCancellationContext(cancellationContext, input);
+        } catch (error) {
+          throw new BlockedCaseError(error.message);
+        }
+        verifiedCancellationActorId = cancellationContext.actorId;
       } else if (command.id === 'api-invoke-admin-authorization-context') {
         const adminContext = apiResponse(record, command.id, 200);
         try {
-          validateCallerContext(adminContext, input, false);
+          validateProjectWriterContext(adminContext, input);
         } catch (error) {
           throw new BlockedCaseError(error.message);
         }
@@ -1186,6 +1240,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
           projectId: input.target.projectId,
           runId: input.target.runId,
           expectedAdminActorId: verifiedAdminActorId,
+          expectedCancellationActorId: verifiedCancellationActorId,
           idempotencyKey: cancellationKey,
           body: cancellationBody,
         }));
@@ -1400,7 +1455,7 @@ export async function runCase(options, env = process.env, dependencies = {}) {
         : 'Preflight did not complete.';
       cleanup.cancellationRetained = false;
     }
-  } else if (runIdentityVerified && verifiedAdminActorId !== null && input.approvedDisposableRun) {
+  } else if (runIdentityVerified && verifiedCancellationActorId !== null && input.approvedDisposableRun) {
     cleanup.status = 'running';
     const cleanupDeadline = now() + (dependencies.cleanupDeadlineMs ?? CLEANUP_DEADLINE_MS);
     const pollIntervalMs = dependencies.cleanupPollIntervalMs ?? CLEANUP_POLL_INTERVAL_MS;
