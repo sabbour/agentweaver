@@ -494,7 +494,11 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
       originalOwnerImages,
       originalImages: ownerUpgrade.originalImages,
       originalFinalSpecSha256: ownerUpgrade.originalFinalSpecSha256,
+      ...(ownerUpgrade.requireBoundSuccessor ? { requireBoundSuccessor: true } : {}),
     };
+  }
+  if (ownerUpgrade.requireBoundSuccessor) {
+    throw new Error('Stopped-Broker bound successor requirement requires --resume-core-owner-upgrade-from.');
   }
   return { ...binding, operationId: coreOwnerOperationId(binding) };
 }
@@ -605,6 +609,23 @@ function verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan) {
     }
   }
   const boundSuccessor = stateData['ownerUpgrade.successorOperationId'];
+  if (ownerBinding.requireBoundSuccessor) {
+    if (phase !== 'owners-ready') {
+      throw new Error(
+        `Stopped-Broker successor recovery requires ownerUpgrade.phase=owners-ready, found ${phase ?? 'none'}.`,
+      );
+    }
+    if (stateData['identityBroker.disableFenceRequired'] !== 'true') {
+      throw new Error(
+        'Stopped-Broker successor recovery requires identityBroker.disableFenceRequired=true.',
+      );
+    }
+    if (!boundSuccessor) {
+      throw new Error(
+        `Stopped-Broker successor recovery requires an existing bound successor (${ownerBinding.successorOperationId}).`,
+      );
+    }
+  }
   if (boundSuccessor) {
     if (boundSuccessor !== ownerBinding.successorOperationId ||
         stateData['ownerUpgrade.successorSha'] !== ownerBinding.candidateSha ||
