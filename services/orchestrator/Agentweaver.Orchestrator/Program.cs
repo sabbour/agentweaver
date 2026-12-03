@@ -224,8 +224,36 @@ builder.Services.AddHttpClient<EventsAddressedMessageClient>()
     .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
 builder.Services.AddHttpClient<RuntimeRunAdmissionClient>(client => client.Timeout = TimeSpan.FromSeconds(20))
     .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
+var agentHostClientTlsSection = builder.Configuration.GetSection("Orchestrator:RuntimeBootstrap:AgentHostClientTls");
+var agentHostClientCert = agentHostClientTlsSection.Exists()
+    ? (agentHostClientTlsSection.Get<RuntimeServiceTlsClientOptions>()
+        ?? throw new InvalidOperationException("Invalid AgentHost client TLS configuration."))
+        .LoadCertificate(TimeProvider.System)
+    : null;
+if (agentHostClientCert is not null)
+    builder.Services.AddKeyedSingleton("agenthost-client-tls", agentHostClientCert);
 builder.Services.AddHttpClient("casting-generation-host", client => client.Timeout = TimeSpan.FromSeconds(120))
-    .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
+    .ConfigurePrimaryHttpMessageHandler(() =>
+    {
+        var handler = RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler();
+        if (agentHostClientCert is not null)
+        {
+            handler.ClientCertificateOptions = ClientCertificateOption.Manual;
+            handler.ClientCertificates.Add(agentHostClientCert);
+        }
+        return handler;
+    });
+builder.Services.AddHttpClient("maf-execution-host", client => client.Timeout = TimeSpan.FromSeconds(120))
+    .ConfigurePrimaryHttpMessageHandler(() =>
+    {
+        var handler = RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler();
+        if (agentHostClientCert is not null)
+        {
+            handler.ClientCertificateOptions = ClientCertificateOption.Manual;
+            handler.ClientCertificates.Add(agentHostClientCert);
+        }
+        return handler;
+    });
 builder.Services.AddSingleton(secretRedemptionOptions);
 builder.Services.AddHttpClient<SourceControlSecretRedemptionClient>()
     .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);

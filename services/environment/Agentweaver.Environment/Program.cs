@@ -249,10 +249,27 @@ if (runtimeBootstrapEnabled)
     };
     builder.Services.AddSingleton(runtimeDeliveryOptions);
     builder.Services.AddScoped<IEnvironmentRuntimeResumeBootstrapStore, EnvironmentRuntimeResumeBootstrapStore>();
+    var agentHostClientTlsSection = builder.Configuration.GetSection("Environment:RuntimeBootstrap:AgentHostClientTls");
+    var agentHostClientCert = agentHostClientTlsSection.Exists()
+        ? (agentHostClientTlsSection.Get<RuntimeServiceTlsClientOptions>()
+            ?? throw new InvalidOperationException("Invalid AgentHost client TLS configuration."))
+            .LoadCertificate(TimeProvider.System)
+        : null;
+    if (agentHostClientCert is not null)
+        builder.Services.AddSingleton(agentHostClientCert);
     // Bootstrap calls share backend-CA validation with direct-Pod sandbox traffic.
     builder.Services.AddHttpClient<EnvironmentRuntimeBootstrapDelivery>(client =>
         client.Timeout = TimeSpan.FromSeconds(20))
-        .ConfigurePrimaryHttpMessageHandler(RuntimeSandboxHttpTransport.CreateHandler);
+        .ConfigurePrimaryHttpMessageHandler(() =>
+        {
+            var handler = RuntimeSandboxHttpTransport.CreateHandler();
+            if (agentHostClientCert is not null)
+            {
+                handler.SslOptions.ClientCertificates ??= new System.Security.Cryptography.X509Certificates.X509CertificateCollection();
+                handler.SslOptions.ClientCertificates.Add(agentHostClientCert);
+            }
+            return handler;
+        });
     builder.Services.AddScoped<EnvironmentRuntimeWorkspaceResumeManager>();
     builder.Services.AddHttpClient<EnvironmentRuntimeSuspendReleaseAuthority>(client =>
         client.Timeout = TimeSpan.FromSeconds(15))

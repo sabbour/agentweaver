@@ -226,6 +226,7 @@ function runDeploy(fixture, registry = 'ghcr.io/sabbour', registryAwareHelper = 
       DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: providerHostRequestAwareHelper,
       DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: providerRateCardAwareHelper,
       DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: providerRemovalAwareHelper,
+      DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
       DEPLOY_KUSTOMIZE_TARGET_OPTION: targetAwareHelper,
       DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
       DEPLOY_KUSTOMIZE_AUDIT_OPTION: auditAwareHelper,
@@ -667,6 +668,7 @@ test('settled successor resume CLI parses, enforces mutual exclusion, verifies o
     DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
+    DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
     DEPLOY_KUSTOMIZE_TARGET_OPTION: true,
     DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
     DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
@@ -1299,6 +1301,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
           DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
+    DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         },
       }),
@@ -1357,6 +1360,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
         DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
         DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
+    DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
         DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
       },
     });
@@ -1648,6 +1652,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
           DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
+    DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         },
       }),
@@ -1744,6 +1749,7 @@ test('deployFromCommit parses and forwards --egress-mode canonical and --canonic
         DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
         DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
+    DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
         DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         DEPLOY_KUSTOMIZE_CANONICAL_EGRESS_EXECUTE_OPTION: true,
       },
@@ -1775,6 +1781,7 @@ test('deployFromCommit parses and forwards --egress-mode canonical and --canonic
           DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
+    DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         },
       }),
@@ -1835,6 +1842,7 @@ test('core owner upgrade dry-run opts in to unmerged operator commit only after 
     DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
+    DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
     DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
   };
 
@@ -1990,5 +1998,66 @@ test('core owner upgrade dry-run opts in to unmerged operator commit only after 
     assert.equal(liveFixture.deployment.execute, true);
   } finally {
     rmSync(liveFixture.testRoot, { recursive: true, force: true });
+  }
+});
+
+test('protects an already enabled AgentHost mTLS deployment before invoking an older deployer even without flag', async () => {
+  const fixture = setup();
+  let calledOlderDeployer = false;
+  try {
+    await assert.rejects(
+      () => deployFromCommit({
+        sourceSha,
+        registry: 'ghcr.io/sabbour',
+        agentHostEgressAudit: 'off',
+      }, {
+        root,
+        worktreePath: fixture.worktreePath,
+        exec: (name, args, options) => {
+          if (name === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' &&
+              args[2] === 'agenthost-runtime-v1') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver' },
+                data: {
+                  'appsettings.json': JSON.stringify({
+                    AgentHost: {
+                      Authentication: {
+                        ClientCertificateSha256Pins: ['1'.repeat(64), '2'.repeat(64)],
+                      },
+                    },
+                  }),
+                },
+              }),
+              stderr: '',
+            };
+          }
+          return fixture.exec(name, args, options);
+        },
+        verifyImage: fixture.verifyImage,
+        deployKustomize: async () => {
+          calledOlderDeployer = true;
+          return {};
+        },
+        deployModule: {
+          DEPLOY_KUSTOMIZE_REGISTRY_OPTION: true,
+          DEPLOY_KUSTOMIZE_MODEL_BINDINGS_OPTION: true,
+          DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
+          DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+          DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
+    DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: false,
+          DEPLOY_KUSTOMIZE_TARGET_OPTION: true,
+          DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
+          DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
+          DEPLOY_KUSTOMIZE_LOG_ANALYTICS_WORKSPACE_OPTION: true,
+          DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
+        },
+      }),
+      /live cluster has AgentHost mTLS enabled.*predates AgentHost mTLS overlay support/);
+    assert.equal(calledOlderDeployer, false);
+  } finally {
+    rmSync(fixture.testRoot, { recursive: true, force: true });
   }
 });

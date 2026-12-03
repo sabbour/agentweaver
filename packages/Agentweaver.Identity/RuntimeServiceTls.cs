@@ -42,10 +42,33 @@ public sealed record RuntimeServiceTlsOptions
     }
 
     /// <summary>Returns true only for 64 ASCII hexadecimal characters; false otherwise.</summary>
-    internal static bool IsPin(string? value) =>
+    public static bool IsPin(string? value) =>
         value is { Length: 64 } && value.All(char.IsAsciiHexDigit);
 
     public override string ToString() => nameof(RuntimeServiceTlsOptions) + " [REDACTED]";
+}
+
+/// <summary>Optional client certificate settings for outbound mTLS calls to AgentHost.</summary>
+public sealed record RuntimeServiceTlsClientOptions
+{
+    public string? CertificatePemPath { get; init; }
+    public string? PrivateKeyPemPath { get; init; }
+    public string? CertificateSha256 { get; init; }
+
+    public X509Certificate2 LoadCertificate(TimeProvider timeProvider)
+    {
+        if (CertificatePemPath is not { Length: > 0 } certPath ||
+            PrivateKeyPemPath is not { Length: > 0 } keyPath ||
+            !Path.IsPathFullyQualified(certPath) || !Path.IsPathFullyQualified(keyPath) ||
+            certPath == keyPath ||
+            CertificateSha256 is not null && !RuntimeServiceTlsOptions.IsPin(CertificateSha256))
+            throw new InvalidOperationException("The AgentHost client TLS profile is invalid.");
+
+        return RuntimeServiceTlsIdentity.LoadClientCertificate(
+            certPath, keyPath, timeProvider, CertificateSha256);
+    }
+
+    public override string ToString() => nameof(RuntimeServiceTlsClientOptions) + " [REDACTED]";
 }
 
 /// <summary>
@@ -114,6 +137,46 @@ public sealed class RuntimeServiceTlsIdentity : IDisposable
     }
 
     public X509Certificate2 Certificate { get; }
+
+    /// <summary>Loads and validates a PEM client-auth certificate and optional SHA-256 pin.</summary>
+    public static X509Certificate2 LoadClientCertificate(
+        string certificatePemPath,
+        string privateKeyPemPath,
+        TimeProvider timeProvider,
+        string? expectedSha256 = null)
+    {
+        var loaded = X509Certificate2.CreateFromPemFile(certificatePemPath, privateKeyPemPath);
+        X509Certificate2 certificate;
+        if (OperatingSystem.IsWindows())
+        {
+            var pkcs12 = loaded.Export(X509ContentType.Pkcs12);
+            loaded.Dispose();
+            try
+            {
+                certificate = X509CertificateLoader.LoadPkcs12(
+                    pkcs12, null, X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pkcs12);
+            }
+        }
+        else
+        {
+            certificate = loaded;
+        }
+
+        if (!certificate.HasPrivateKey ||
+            !HasCertificatePurpose(certificate, ClientAuthentication, timeProvider.GetUtcNow()) ||
+            expectedSha256 is not null &&
+            !CryptographicOperations.FixedTimeEquals(
+                SHA256.HashData(certificate.RawData), Convert.FromHexString(expectedSha256)))
+        {
+            certificate.Dispose();
+            throw new InvalidOperationException("The runtime client certificate does not match its TLS profile.");
+        }
+        return certificate;
+    }
     public int ListenerPort => _options.ListenerPort;
     public string LocalServiceName => _options.LocalServiceName!;
     public string PeerServiceName => _options.PeerServiceName!;

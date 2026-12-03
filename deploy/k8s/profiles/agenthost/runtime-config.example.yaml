@@ -21,7 +21,7 @@ data:
         },
         "Authentication": {
           "Authority": "https://agentweaver.6ad4aaa13923a30001c83518.eastus2euap.aksapp.io/",
-          "Audience": "https://agenthost-runtime.agentweaver.svc.cluster.local:8443/runtime/v1/configure"
+          "Audience": "https://agentweaver.6ad4aaa13923a30001c83518.eastus2euap.aksapp.io/"
         },
         "MaximumPendingTurns": 4,
         "ModelBindingsRevision": "p1-v1.0.1",

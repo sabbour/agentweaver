@@ -15,7 +15,7 @@ namespace Agentweaver.Identity;
 /// </summary>
 public static class RuntimeOwnerHttpTransport
 {
-    internal const string ServiceBackendCaFile = "/var/run/service-backend-ca/ca.crt";
+    public const string ServiceBackendCaFile = "/var/run/service-backend-ca/ca.crt";
     private const string ServerAuthenticationOid = "1.3.6.1.5.5.7.3.1";
     private static readonly HashSet<string> RuntimeRunStartFailureCodes = new(StringComparer.Ordinal)
     {
