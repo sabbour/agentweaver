@@ -74,6 +74,13 @@ const brokerMigrationTenantId =
   brokerMigrationServiceAccount.metadata.annotations['azure.workload.identity/tenant-id'];
 const agentHostRuntimeConfig = readYaml('deploy/k8s/profiles/agenthost/runtime-config.example.yaml');
 const resourceQuota = readYaml('deploy/k8s/base/resourcequota.yaml');
+const renderedResourceQuota = {
+  ...resourceQuota,
+  metadata: {
+    ...resourceQuota.metadata,
+    labels: { 'agentweaver.io/environment': 'v1-p0' },
+  },
+};
 const agentHostModelEgress = readYaml('deploy/k8s/base/agenthost-model-egress.yaml');
 const copilotModelHosts = [
   'api.business.githubcopilot.com',
@@ -422,7 +429,7 @@ function renderedRoot(kustomizationPath, {
     stringify(orchestratorRuntimeConfig),
     stringify(agentHostRuntimeConfig),
     stringify(eventsRuntimeConfig),
-    stringify(resourceQuota),
+    stringify(renderedResourceQuota),
     stringify(agentHostModelEgress),
     ...resources.map(stringify),
   ].join('---\n');
@@ -450,7 +457,7 @@ function fakeExec(calls, {
     numberReady: 3, numberAvailable: 3, updatedNumberScheduled: 3 } },
   amaLogsPods, denyKubeSystemPodList = false,
   liveQuota = {
-    ...structuredClone(resourceQuota),
+    ...structuredClone(renderedResourceQuota),
     status: {
       hard: { persistentvolumeclaims: '10' },
       used: { persistentvolumeclaims: '0' },
@@ -9637,8 +9644,11 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
     const seededMaps = new Map();
     const seededDeps = new Map();
 
+    const NO_LABELS = Symbol('no-labels');
     const makeQuota = ({
       uid = 'quota-uid-11',
+      labels = { 'agentweaver.io/environment': 'v1-p0' },
+      annotations = { 'kubectl.kubernetes.io/last-applied-configuration': '{}' },
       specHard = { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' },
       statusHard = { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' },
       used = '10',
@@ -9647,7 +9657,13 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
     } = {}) => ({
       apiVersion: 'v1',
       kind: 'ResourceQuota',
-      metadata: { name: 'agentweaver-quota', namespace: 'agentweaver', ...(uid ? { uid } : {}) },
+      metadata: {
+        name: 'agentweaver-quota',
+        namespace: 'agentweaver',
+        ...(uid ? { uid } : {}),
+        ...(labels !== NO_LABELS ? { labels } : {}),
+        ...(annotations !== undefined ? { annotations } : {}),
+      },
       spec: {
         ...(scopes !== undefined ? { scopes } : {}),
         ...(scopeSelector !== undefined ? { scopeSelector } : {}),
@@ -9664,10 +9680,14 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
       spawnSync('kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')], { encoding: 'utf8' }).stdout,
       targetValuePairs(root, 'awwus2np01'),
     );
-    const awwus2BrokerMap = awwus2Rendered
-      .split(/^---\s*$/m)
-      .map(doc => parse(doc))
-      .find(item => item?.kind === 'ConfigMap' && item?.metadata?.name === 'identity-broker-runtime-config-v4');
+    const awwus2Docs = awwus2Rendered.split(/^---\s*$/m).map(doc => parse(doc));
+    const awwus2Quota = awwus2Docs.find(
+      item => item?.kind === 'ResourceQuota' && item?.metadata?.name === 'agentweaver-quota',
+    );
+    assert.deepEqual(awwus2Quota, renderedResourceQuota);
+    const awwus2BrokerMap = awwus2Docs.find(
+      item => item?.kind === 'ConfigMap' && item?.metadata?.name === 'identity-broker-runtime-config-v4',
+    );
     seededMaps.set('identity-broker-runtime-config-v4', {
       ...awwus2BrokerMap,
       metadata: { ...awwus2BrokerMap.metadata, namespace: 'agentweaver', uid: 'uid-broker-base-map' },
@@ -10092,21 +10112,40 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
     assert.equal(pos.wasSmokeCalled(), true);
     assert.equal(pos.state['ownerUpgrade.phase'], 'closed');
 
-    // 1b. Rendered quota shape checks reject extra top-level, metadata, or spec fields on omission path.
+    // 1b. Rendered quota shape checks reject extra top-level, annotations, invalid labels, or spec fields on omission path,
+    //     and require live labels to match rendered labels exactly.
     const live11 = makeQuota();
     const quota11Exec = () => ({ status: 0, stdout: JSON.stringify(live11), stderr: '' });
     for (const malformedRendered of [
-      { ...resourceQuota, status: { hard: resourceQuota.spec.hard } },
-      { ...resourceQuota, metadata: { ...resourceQuota.metadata, labels: { extra: '1' } } },
-      { ...resourceQuota, spec: { ...resourceQuota.spec, extraField: true } },
+      { ...awwus2Quota, status: { hard: awwus2Quota.spec.hard } },
+      { ...awwus2Quota, metadata: { ...awwus2Quota.metadata, annotations: { extra: '1' } } },
+      { ...awwus2Quota, metadata: { ...awwus2Quota.metadata, labels: null } },
+      { ...awwus2Quota, metadata: { ...awwus2Quota.metadata, labels: ['agentweaver.io/environment'] } },
+      { ...awwus2Quota, metadata: { ...awwus2Quota.metadata, labels: { 'agentweaver.io/environment': 123 } } },
+      { ...awwus2Quota, metadata: { ...awwus2Quota.metadata, labels: { 'agentweaver.io/environment': null } } },
+      { ...awwus2Quota, spec: { ...awwus2Quota.spec, extraField: true } },
     ]) {
       assert.throws(() => assertInstallSmokeQuota(
         quota11Exec, 'selected-context', root, [malformedRendered],
         { eligibleForTestQuotaOmission: true },
       ), /does not match the expected unscoped quota shape/);
     }
+    const unlabelledLive = makeQuota({ labels: NO_LABELS });
+    assert.deepEqual(assertInstallSmokeQuota(
+      () => ({ status: 0, stdout: JSON.stringify(unlabelledLive), stderr: '' }),
+      'selected-context', root, [resourceQuota],
+      { eligibleForTestQuotaOmission: true },
+    ).renderedLabels, {});
+    for (const badLiveLabels of [NO_LABELS, { 'agentweaver.io/environment': 'v1-p1' }, { 'agentweaver.io/environment': 'v1-p0', extra: '1' }]) {
+      const badLive = makeQuota({ labels: badLiveLabels });
+      assert.throws(() => assertInstallSmokeQuota(
+        () => ({ status: 0, stdout: JSON.stringify(badLive), stderr: '' }),
+        'selected-context', root, [awwus2Quota],
+        { eligibleForTestQuotaOmission: true },
+      ), /labels differ from rendered quota/);
+    }
 
-    // 2. Wrong target, canonical target, replicas, state, successor, hash, images, current quota, other hard fields, or spec/status mismatch fail before admission/maintenance/writes.
+    // 2. Wrong target, canonical target, replicas, state, successor, hash, images, current quota, labels, other hard fields, or spec/status mismatch fail before admission/maintenance/writes.
     for (const [label, opts, scenarioOpts, pattern] of [
       ['wrong target', { resourceGroup: 'agentweaver' }, {}, /needs one persistentvolumeclaim/],
       ['short canonical target', {}, { maintenanceState: { 'ownerUpgrade.target': 'awwus2np01' } }, /needs one persistentvolumeclaim/],
@@ -10120,6 +10159,9 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
       ['wrong images', {}, { maintenanceState: { 'ownerUpgrade.finalImages': JSON.stringify({ ...expectedFinalImages, 'agentweaver.environment': `sha256:${'9'.repeat(64)}` }) } }, /needs one persistentvolumeclaim/],
       ['current quota 10/10', {}, { liveQuota: makeQuota({ specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' }, statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' }, used: '10' }) }, /needs one persistentvolumeclaim/],
       ['current quota 11/11', {}, { liveQuota: makeQuota({ used: '11' }) }, /needs one persistentvolumeclaim/],
+      ['missing live label', {}, { liveQuota: makeQuota({ labels: NO_LABELS }) }, /labels differ from rendered quota/],
+      ['different live label', {}, { liveQuota: makeQuota({ labels: { 'agentweaver.io/environment': 'v1-p1' } }) }, /labels differ from rendered quota/],
+      ['extra live label', {}, { liveQuota: makeQuota({ labels: { 'agentweaver.io/environment': 'v1-p0', extra: '1' } }) }, /labels differ from rendered quota/],
       ['other hard field changed', {}, { liveQuota: makeQuota({ specHard: { ...resourceQuota.spec.hard, pods: '41', persistentvolumeclaims: '11' }, statusHard: { ...resourceQuota.spec.hard, pods: '41', persistentvolumeclaims: '11' } }) }, /differs from rendered quota outside persistentvolumeclaims/],
       ['spec/status disagree', {}, { liveQuota: makeQuota({ specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' }, statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '11', pods: '99' } }) }, /spec\.hard and status\.hard do not agree/],
     ]) {
@@ -10161,16 +10203,16 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
       assert.equal(kubernetesWriteCalls(bad.calls).length, 0, `${label} must make zero cluster writes`);
     }
 
-    // 3. Late drift right before real apply leaves BOTH identity-broker and projects-config stopped with restore annotations;
-    //    corrected quota then completes through the existing guarded same-original stopped handoff.
-    const lateDrift = makeScenario({
-      driftProjectsConfigMap: true,
+    // 2b. Label drift at pre-quiesce recheck stops before scaling or any cluster writes.
+    const preQuiesceLabelDrift = makeScenario({
       mutateQuotaAtCall: {
-        at: 3, // immediately before real apply
-        mutate: q => ({ ...q, metadata: { ...q.metadata, uid: 'quota-uid-drifted' } }),
+        at: 2,
+        mutate: q => ({
+          ...q,
+          metadata: { ...q.metadata, labels: { 'agentweaver.io/environment': 'drifted' } },
+        }),
       },
     });
-    let lateDriftNow = Date.now();
     await assert.rejects(
       realDeployKustomize({
         agentHostEgressAudit: 'off',
@@ -10183,10 +10225,9 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
         execute: true,
       }, {
         root: directory,
-        exec: lateDrift.exec,
-        fetchImpl: lateDrift.exec.fetchImpl,
-        now: () => lateDriftNow,
-        sleep: async ms => { lateDriftNow += ms; },
+        exec: preQuiesceLabelDrift.exec,
+        fetchImpl: preQuiesceLabelDrift.exec.fetchImpl,
+        sleep: async () => {},
         deleteMaintenanceLease: async () => {},
         verifyImageCapability: async () => {},
         runDbMaintenance: async () => ({
@@ -10198,60 +10239,120 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
         }),
         log() {},
       }),
-      /UID changed from quota-uid-11 to quota-uid-drifted/,
+      /ResourceQuota\/agentweaver-quota labels changed/,
     );
-    assert.equal(lateDrift.getAppliedWorkloadsYaml(), undefined);
-    assert.equal(lateDrift.seedDep('identity-broker').spec.replicas, 0);
-    assert.equal(lateDrift.seedDep('identity-broker').metadata.annotations['agentweaver.io/local-deploy-restore-replicas'], '1');
-    assert.equal(lateDrift.seedDep('projects-config').spec.replicas, 0);
-    assert.equal(lateDrift.seedDep('projects-config').metadata.annotations['agentweaver.io/local-deploy-restore-replicas'], '1');
-    assert.equal(lateDrift.state['ownerUpgrade.phase'], 'owners-ready');
+    assert.equal(preQuiesceLabelDrift.seedDep('identity-broker').spec.replicas, 1);
+    assert.equal(preQuiesceLabelDrift.seedDep('projects-config').spec.replicas, 1);
+    assert.equal(preQuiesceLabelDrift.getAppliedWorkloadsYaml(), undefined);
 
-    // Retry after operator restores the raised quota (same UID, 10/11) and ConfigMap matches:
-    // enters existing guarded same-original stopped handoff, omits quota, runs smoke, and closes.
-    lateDrift.setQuota(makeQuota());
-    // Clear the simulated ConfigMap drift since activation already replaced it on the prior run.
-    const retryExec = (cmd, args, opts) => {
-      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'projects-config-runtime-config') {
-        return { status: 0, stdout: JSON.stringify(seededMaps.get('projects-config-runtime-config')), stderr: '' };
-      }
-      return lateDrift.exec(cmd, args, opts);
-    };
-    let retryMaintOpts;
-    let retryNow = Date.now();
-    await realDeployKustomize({
-      agentHostEgressAudit: 'off',
-      imageManifest: manifestPath,
-      resourceGroup: 'awwus2np01',
-      coreOwnerUpgrade: true,
-      resumeCoreOwnerUpgrade: true,
-      candidateSha,
-      candidateTree,
-      execute: true,
-    }, {
-      root: directory,
-      exec: retryExec,
-      fetchImpl: lateDrift.exec.fetchImpl,
-      now: () => retryNow,
-      sleep: async ms => { retryNow += ms; },
-      deleteMaintenanceLease: async () => {},
-      verifyImageCapability: async () => {},
-      runDbMaintenance: async mOpts => {
-        retryMaintOpts = mOpts;
-        return {
-          ownerUpgrade: {
-            operationId: originalOpId,
-            leaseHolder: leaseRunId,
-            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
-          },
+    // 3. Late UID or label drift right before real apply leaves BOTH identity-broker and projects-config stopped with restore annotations;
+    //    corrected quota then completes through the existing guarded same-original stopped handoff.
+    for (const [driftLabel, mutate, pattern, runRetry] of [
+      [
+        'UID drift',
+        q => ({ ...q, metadata: { ...q.metadata, uid: 'quota-uid-drifted' } }),
+        /UID changed from quota-uid-11 to quota-uid-drifted/,
+        false,
+      ],
+      [
+        'label drift',
+        q => ({
+          ...q,
+          metadata: { ...q.metadata, labels: { 'agentweaver.io/environment': 'drifted' } },
+        }),
+        /ResourceQuota\/agentweaver-quota labels changed/,
+        true,
+      ],
+    ]) {
+      const lateDrift = makeScenario({
+        driftProjectsConfigMap: true,
+        mutateQuotaAtCall: { at: 3, mutate }, // immediately before real apply
+      });
+      let lateDriftNow = Date.now();
+      await assert.rejects(
+        realDeployKustomize({
+          agentHostEgressAudit: 'off',
+          imageManifest: manifestPath,
+          resourceGroup: 'awwus2np01',
+          coreOwnerUpgrade: true,
+          resumeCoreOwnerUpgrade: true,
+          candidateSha,
+          candidateTree,
+          execute: true,
+        }, {
+          root: directory,
+          exec: lateDrift.exec,
+          fetchImpl: lateDrift.exec.fetchImpl,
+          now: () => lateDriftNow,
+          sleep: async ms => { lateDriftNow += ms; },
+          deleteMaintenanceLease: async () => {},
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async () => ({
+            ownerUpgrade: {
+              operationId: originalOpId,
+              leaseHolder: leaseRunId,
+              originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+            },
+          }),
+          log() {},
+        }),
+        pattern,
+        `Expected late ${driftLabel} refusal before apply`,
+      );
+      assert.equal(lateDrift.getAppliedWorkloadsYaml(), undefined, `${driftLabel}: must not apply workloads`);
+      assert.equal(lateDrift.seedDep('identity-broker').spec.replicas, 0, `${driftLabel}: identity-broker must stay stopped`);
+      assert.equal(lateDrift.seedDep('identity-broker').metadata.annotations['agentweaver.io/local-deploy-restore-replicas'], '1');
+      assert.equal(lateDrift.seedDep('projects-config').spec.replicas, 0, `${driftLabel}: projects-config must stay stopped`);
+      assert.equal(lateDrift.seedDep('projects-config').metadata.annotations['agentweaver.io/local-deploy-restore-replicas'], '1');
+      assert.equal(lateDrift.state['ownerUpgrade.phase'], 'owners-ready');
+
+      if (runRetry) {
+        // Retry after operator restores the raised quota (same UID and labels, 10/11) and ConfigMap matches:
+        // enters existing guarded same-original stopped handoff, omits quota, runs smoke, and closes.
+        lateDrift.setQuota(makeQuota());
+        const retryExec = (cmd, args, opts) => {
+          if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'projects-config-runtime-config') {
+            return { status: 0, stdout: JSON.stringify(seededMaps.get('projects-config-runtime-config')), stderr: '' };
+          }
+          return lateDrift.exec(cmd, args, opts);
         };
-      },
-      log() {},
-    });
-    assert.equal(retryMaintOpts.ownerUpgrade.sameOriginalFinalHandoff, true);
-    assert.equal(parse(lateDrift.getAppliedWorkloadsYaml()).items.some(item => item.kind === 'ResourceQuota'), false);
-    assert.equal(lateDrift.wasSmokeCalled(), true);
-    assert.equal(lateDrift.state['ownerUpgrade.phase'], 'closed');
+        let retryMaintOpts;
+        let retryNow = Date.now();
+        await realDeployKustomize({
+          agentHostEgressAudit: 'off',
+          imageManifest: manifestPath,
+          resourceGroup: 'awwus2np01',
+          coreOwnerUpgrade: true,
+          resumeCoreOwnerUpgrade: true,
+          candidateSha,
+          candidateTree,
+          execute: true,
+        }, {
+          root: directory,
+          exec: retryExec,
+          fetchImpl: lateDrift.exec.fetchImpl,
+          now: () => retryNow,
+          sleep: async ms => { retryNow += ms; },
+          deleteMaintenanceLease: async () => {},
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async mOpts => {
+            retryMaintOpts = mOpts;
+            return {
+              ownerUpgrade: {
+                operationId: originalOpId,
+                leaseHolder: leaseRunId,
+                originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+              },
+            };
+          },
+          log() {},
+        });
+        assert.equal(retryMaintOpts.ownerUpgrade.sameOriginalFinalHandoff, true);
+        assert.equal(parse(lateDrift.getAppliedWorkloadsYaml()).items.some(item => item.kind === 'ResourceQuota'), false);
+        assert.equal(lateDrift.wasSmokeCalled(), true);
+        assert.equal(lateDrift.state['ownerUpgrade.phase'], 'closed');
+      }
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

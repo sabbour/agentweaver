@@ -867,6 +867,15 @@ function quotaHardWithoutPvc(hard) {
   return copy;
 }
 
+function quotaLabelsObject(metadata) {
+  if (!Object.hasOwn(metadata, 'labels')) return {};
+  if (!isPlainObject(metadata.labels) ||
+      !Object.values(metadata.labels).every(value => typeof value === 'string')) {
+    return undefined;
+  }
+  return metadata.labels;
+}
+
 function readLiveSmokeQuota(exec, context, root) {
   const read = exec('kubectl', [
     'get', 'resourcequota', SMOKE_QUOTA_NAME, '--output=json',
@@ -916,14 +925,20 @@ export function assertInstallSmokeQuota(exec, context, root, resources, { eligib
 
   const { live, liveHard, used } = readLiveSmokeQuota(exec, context, root);
   if (eligibleForTestQuotaOmission && liveHard > renderedHard) {
+    const renderedLabels = isPlainObject(rendered.metadata) ? quotaLabelsObject(rendered.metadata) : undefined;
     if (!Object.keys(rendered).every(key =>
           key === 'apiVersion' || key === 'kind' || key === 'metadata' || key === 'spec') ||
         !isPlainObject(rendered.metadata) ||
-        !Object.keys(rendered.metadata).every(key => key === 'name' || key === 'namespace') ||
+        !Object.keys(rendered.metadata).every(key => key === 'name' || key === 'namespace' || key === 'labels') ||
+        renderedLabels === undefined ||
         !isPlainObject(rendered.spec) ||
         !Object.keys(rendered.spec).every(key => key === 'hard' || key === 'scopes') ||
         !isPlainObject(rendered.spec.hard)) {
       fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} does not match the expected unscoped quota shape.`);
+    }
+    const liveLabels = quotaLabelsObject(live.metadata);
+    if (liveLabels === undefined || !isDeepStrictEqual(liveLabels, renderedLabels)) {
+      fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} labels differ from rendered quota.`);
     }
     if (!isPlainObject(live.spec?.hard) || !isPlainObject(live.status?.hard) ||
         !isDeepStrictEqual(live.spec.hard, live.status.hard)) {
@@ -943,7 +958,7 @@ export function assertInstallSmokeQuota(exec, context, root, resources, { eligib
         `has ${used} in use and an effective hard limit of ${liveHard} (live ${liveHard}, rendered ${renderedHard}). ` +
         'Retained workspaces still count. Obtain approved capacity or owner-authorized workspace cleanup, then rerun.');
     }
-    return { used, liveHard, renderedHard, omitQuota: true, uid, renderedOtherHard };
+    return { used, liveHard, renderedHard, omitQuota: true, uid, renderedOtherHard, renderedLabels };
   }
   if (used + 1 > liveHard || used + 1 > renderedHard) {
     const limit = Math.min(liveHard, renderedHard);
@@ -958,6 +973,10 @@ function verifyPreservedTestQuota(exec, context, root, preserved) {
   const { live, liveHard, used } = readLiveSmokeQuota(exec, context, root);
   if (live.metadata?.uid !== preserved.uid) {
     fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} UID changed from ${preserved.uid} to ${live.metadata?.uid ?? 'none'}; refusing workload apply.`);
+  }
+  const liveLabels = quotaLabelsObject(live.metadata);
+  if (liveLabels === undefined || !isDeepStrictEqual(liveLabels, preserved.renderedLabels)) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} labels changed; refusing workload apply.`);
   }
   if (!isPlainObject(live.spec?.hard) || !isPlainObject(live.status?.hard) ||
       !isDeepStrictEqual(live.spec.hard, live.status.hard)) {
