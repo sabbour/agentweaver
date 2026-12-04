@@ -30,6 +30,19 @@ authentication, add provider actions, or change later startup phase limits.
   performs a fresh exact placement comparison before success.
 - Cancellation reaches provisioning, lock acquisition, reads, waits, probes, and
   the final comparison.
+- Endpoint-bearing fresh-start bootstrap and profile reads
+  (`GetBootstrapContextAsync` and `ResolveCurrentProfileAsync` without
+  checkpoint recovery or workspace resume) opt in to `AllowPodStatusReread` on
+  `SandboxDescribeRequest`.
+- When the final Pod read during an opted-in read shows a changed
+  `resourceVersion` while the Pod UID, positive generation, specification,
+  ownership, Service selector labels, deletion state, and IP address remain
+  unchanged, the provider discards the old observation and repeats the full
+  check within the existing five-second wait and caller cancellation.
+- Across status-reread retries, the provider pins the original Sandbox UID, Pod
+  UID, positive generation, Pod specification, and verified runtime endpoint
+  (including Service UID), and returns evidence only from the successful full
+  reread.
 
 ## Contracts and boundaries
 
@@ -42,13 +55,22 @@ New leases use a 100-second scheduling budget. Existing leases keep the saved
 options snapshot and deadlines. A reused operation key with changed options still
 returns `sandbox_idempotency_conflict`.
 
+Default provider reads, strict reads without `AllowPodStatusReread`, the
+existing missing-address wait, checkpoint recovery reads, and workspace resume
+reads remain unchanged.
+
 ## Failure and recovery
 
 Placement deadline expiry reaches Orchestrator as
 `runtime_startup_time_budget_exceeded`. Other owner failure classifications stay
 unchanged. Do not retry an identity or authorization mismatch, changed Sandbox or
 Pod identity, failed or overdue phase, invalid endpoint, invalid health response,
-or TLS failure.
+or TLS failure. During an opted-in status reread, reject any missing or
+ambiguous Pod, deletion, ownership or label mismatch, specification or
+generation change, address change, or replacement Service (including a valid one)
+without extending deadlines, changing failure codes, or retrying Configure
+delivery. Wait expiry during status reread keeps
+`sandbox_runtime_endpoint_unavailable`.
 
 Before a rollout changes provider options, inspect rendered and effective
 overrides. Drain or settle every unfinished startup, including one whose Sandbox
@@ -82,6 +104,9 @@ state and lock.
 | Expiry and caller cancellation stop placement | Focused orchestration and Environment tests |
 | Changed Pod identity and invalid placement stop startup | Focused Environment tests |
 | Configured scheduling budget is `100` for new leases | Runtime configuration test and release manifest test |
+| Status-only Pod churn returns the new `resourceVersion` only after a full reread | Focused `AgentSandboxProvider` test |
+| Drift between retries (including replacement Service), expiry, and cancellation fail as specified | Focused `AgentSandboxProvider` tests |
+| Strict, checkpoint-recovery, readiness, and static reads stay opted out | Focused `EnvironmentRuntimePlacementReader` and `AgentSandboxProvider` tests |
 
 ## Rollout and compatibility
 
@@ -92,6 +117,8 @@ saved budget and fingerprint. `v1.1.1-rc1` stays unchanged.
 ## Decisions
 
 The reviewed design is recorded in
-[#3211](https://github.com/sabbour/agentweaver/issues/3211#issuecomment-7404804808)
-and the guarded startup cutover check design is recorded in
-[#3213](https://github.com/sabbour/agentweaver/issues/3213#issuecomment-7408777678).
+[#3211](https://github.com/sabbour/agentweaver/issues/3211#issuecomment-7404804808),
+the guarded startup cutover check design is recorded in
+[#3213](https://github.com/sabbour/agentweaver/issues/3213#issuecomment-7408777678),
+and the fresh-start bootstrap Pod status reread design is recorded in
+[#3223](https://github.com/sabbour/agentweaver/issues/3223#issuecomment-7419239250).

@@ -341,6 +341,14 @@ public sealed record SandboxDescribeRequest(
         Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool RequireRuntimeEndpoint { get; init; }
 
+    /// <summary>
+    /// When true with <see cref="RequireRuntimeEndpoint"/> on a fresh-start bootstrap read,
+    /// retries a status-only Pod resourceVersion change within the endpoint wait.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AllowPodStatusReread { get; init; }
+
     /// <summary>Validates the owner fence, resource generation, provider binding, and lease timestamp.</summary>
     /// <exception cref="ArgumentOutOfRangeException">A fencing/resource generation or lease time is invalid.</exception>
     public SandboxDescribeRequest Validate()

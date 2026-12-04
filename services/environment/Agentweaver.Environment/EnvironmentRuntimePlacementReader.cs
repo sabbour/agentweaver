@@ -78,7 +78,8 @@ public sealed class EnvironmentRuntimePlacementReader(
                     actor, placement, sessionId, profileId, profiles, profileReplacements, token,
                     checkpointRecoveryOperationId),
             cancellationToken, requireEndpointWhen: projection =>
-                RequiresReplacementEndpoint(projection, profileId, profiles));
+                RequiresReplacementEndpoint(projection, profileId, profiles),
+            allowPodStatusReread: checkpointRecoveryOperationId is null);
     }
 
     /// <summary>Combines the current bootstrap context with host readiness evidence for one session.</summary>
@@ -335,7 +336,8 @@ public sealed class EnvironmentRuntimePlacementReader(
                     1, sourceProfileId, saved.Registration.Profile.ProfileId).ValidateFor(sourceProfileId);
             },
             cancellationToken,
-            includeRuntimeEndpoint: true);
+            includeRuntimeEndpoint: true,
+            allowPodStatusReread: checkpointRecoveryOperationId is null);
     }
 
     private async Task<EnvironmentRuntimeBootstrapContext?> ProjectBootstrapAsync(
