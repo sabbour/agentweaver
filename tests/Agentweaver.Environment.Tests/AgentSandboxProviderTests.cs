@@ -1322,6 +1322,326 @@ public sealed partial class AgentSandboxProviderTests
         return (handler, provider, fence, request);
     }
 
+    private static (
+        FakeKubernetesHandler Handler,
+        AgentSandboxProvider Provider,
+        EnvironmentGenerationFence Fence,
+        SandboxProvisionRequest Request) CreateStatusRereadContext(DateTimeOffset leaseCreatedAt)
+    {
+        var (_, _, fence, request) = CreateConfirmAbsentContext(Guid.NewGuid());
+        var options = new AgentSandboxOptions(
+            AgentSandboxOptions.CurrentOptionsSchemaVersion,
+            "options-1",
+            "agentweaver",
+            "azure-files-csi",
+            "ghcr.io/agentweaver/agenthost@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "linux/amd64",
+            1,
+            "kata-vm",
+            "kata-qemu",
+            "500m",
+            "512Mi",
+            1,
+            1,
+            new(30, 30, 30, 30, 30, 120))
+        {
+            AgentHost = new("agenthost-runtime-v1", "agenthost-runtime-tls")
+        };
+        var handler = new FakeKubernetesHandler();
+        var provider = new AgentSandboxProvider(
+            options,
+            new KubernetesAgentSandboxClient(
+                new HttpClient(handler) { BaseAddress = new Uri("https://kubernetes.example/") },
+                KubernetesTestCaCertificate.Primary),
+            new FixedTimeProvider(leaseCreatedAt.AddSeconds(2)));
+        var registration = AgentSandboxProviderMetadata.CreateRegistration(options);
+        var catalog = ProviderCatalog.Create(
+            [registration],
+            [new ProviderSelection(ProviderSeam.Sandbox, registration.Descriptor.Id)],
+            []);
+        var candidate = new ProviderResolver(catalog.Value!).Resolve(new ProviderResolutionRequest(
+            ProviderSeam.Sandbox,
+            null,
+            AgentSandboxProviderMetadata.AdapterVersion,
+            options.OptionsSchemaVersion,
+            registration.Descriptor.AdvertisedCapabilities)).Value!.Candidate!;
+        return (handler, provider, fence, request with { Candidate = candidate });
+    }
+
+    [Fact]
+    public async Task DescribeAsyncWithAllowPodStatusRereadRetriesStatusChurnAndKeepsStrictReadsUntouched()
+    {
+        var leaseCreatedAt = DateTimeOffset.Parse("2026-10-06T12:00:00Z");
+        var (handler, provider, fence, request) = CreateStatusRereadContext(leaseCreatedAt);
+        var provisioned = await provider.ProvisionAsync(request);
+        handler.AddReadySandbox(provisioned.Resource.ResourceId, leaseCreatedAt);
+        handler.EnableRuntimeEndpoint();
+        handler.SetPodAddressText("10.2.3.4");
+        handler.SetResourceVersion("1");
+
+        var strictRequest = new SandboxDescribeRequest(
+            fence, provisioned.Resource, 1, provisioned.ProviderBinding, leaseCreatedAt)
+        {
+            RequireRuntimeEndpoint = true
+        };
+        handler.OnPodRead = read =>
+        {
+            if (read != "readback") return;
+            handler.SetResourceVersion("2");
+            handler.OnPodRead = null;
+        };
+        var strictFailure = await Assert.ThrowsAsync<SandboxProviderException>(
+            () => provider.DescribeAsync(strictRequest));
+        Assert.Equal("provider_resource_mismatch", strictFailure.Code);
+
+        handler.SetResourceVersion("1");
+        var claimReads = 0;
+        var readbackReads = 0;
+        handler.OnPodRead = read =>
+        {
+            if (read == "claim") claimReads++;
+            if (read != "readback") return;
+            readbackReads++;
+            if (readbackReads == 1)
+                handler.SetResourceVersion("2");
+        };
+        var optInRequest = strictRequest with { AllowPodStatusReread = true };
+        var observation = await provider.DescribeAsync(optInRequest);
+        Assert.Equal(2, claimReads);
+        Assert.Equal(2, readbackReads);
+        Assert.Equal("2", observation.PodObservation!.PodResourceVersion);
+        Assert.Equal("pod-uid", observation.RuntimeEndpoint!.PodUid);
+        Assert.Equal("service-uid", observation.RuntimeEndpoint.ServiceUid);
+        Assert.Equal("10.2.3.4", observation.RuntimeEndpoint.PodAddress);
+    }
+
+    [Theory]
+    [InlineData("replacement-service")]
+    [InlineData("service-selector")]
+    [InlineData("pod-spec")]
+    [InlineData("pod-generation")]
+    [InlineData("missing-claim")]
+    [InlineData("missing-sandbox")]
+    [InlineData("missing-pod")]
+    [InlineData("ambiguous-pod")]
+    public async Task DescribeAsyncWithAllowPodStatusRereadRejectsDriftBetweenRetries(string drift)
+    {
+        var leaseCreatedAt = DateTimeOffset.Parse("2026-10-06T12:00:00Z");
+        var (handler, provider, fence, request) = CreateStatusRereadContext(leaseCreatedAt);
+        var provisioned = await provider.ProvisionAsync(request);
+        handler.AddReadySandbox(provisioned.Resource.ResourceId, leaseCreatedAt);
+        handler.EnableRuntimeEndpoint();
+        handler.SetPodAddressText("10.2.3.4");
+        handler.SetResourceVersion("1");
+
+        var optInRequest = new SandboxDescribeRequest(
+            fence, provisioned.Resource, 1, provisioned.ProviderBinding, leaseCreatedAt)
+        {
+            RequireRuntimeEndpoint = true,
+            AllowPodStatusReread = true
+        };
+        var claimReads = 0;
+        handler.OnPodRead = read =>
+        {
+            if (read == "readback" && claimReads == 1)
+            {
+                handler.SetResourceVersion("2");
+                if (drift == "missing-claim")
+                {
+                    handler.RemoveClaim();
+                    handler.OnPodRead = null;
+                }
+                else if (drift == "missing-sandbox")
+                {
+                    handler.RemoveSandbox();
+                    handler.OnPodRead = null;
+                }
+                return;
+            }
+            if (read != "claim") return;
+            claimReads++;
+            if (claimReads != 2) return;
+            switch (drift)
+            {
+                case "replacement-service":
+                    handler.SetServiceUid("replacement-service-uid");
+                    break;
+                case "service-selector":
+                    handler.SetPodLabel("service.example/alt", "v1");
+                    handler.SetServiceSelector("service.example/alt", "v1");
+                    break;
+                case "pod-spec":
+                    handler.PodSpec["activeDeadlineSeconds"] = 600;
+                    break;
+                case "pod-generation":
+                    handler.SetPodGeneration(2);
+                    break;
+                case "missing-pod":
+                    handler.SetPodList(new JsonObject { ["items"] = new JsonArray() });
+                    break;
+                case "ambiguous-pod":
+                    var pods = handler.PodList();
+                    pods["items"]!.AsArray().Add(pods["items"]![0]!.DeepClone());
+                    handler.SetPodList(pods);
+                    break;
+            }
+            handler.OnPodRead = null;
+        };
+
+        var failure = await Assert.ThrowsAsync<SandboxProviderException>(
+            () => provider.DescribeAsync(optInRequest));
+        Assert.Equal("provider_resource_mismatch", failure.Code);
+    }
+
+    [Theory]
+    [InlineData("missing-pod", SandboxObservedState.Pending)]
+    [InlineData("ambiguous-pod", SandboxObservedState.Pending)]
+    [InlineData("missing-sandbox", SandboxObservedState.Pending)]
+    [InlineData("missing-claim", SandboxObservedState.Pending)]
+    public async Task DescribeAsyncPreservesPendingAndAbsentBehaviorAfterAddressPendingWithoutStatusRereadPin(
+        string transition, SandboxObservedState expectedState)
+    {
+        var leaseCreatedAt = DateTimeOffset.Parse("2026-10-06T12:00:00Z");
+        var (handler, provider, fence, request) = CreateStatusRereadContext(leaseCreatedAt);
+        var provisioned = await provider.ProvisionAsync(request);
+        handler.AddReadySandbox(provisioned.Resource.ResourceId, leaseCreatedAt);
+        handler.EnableRuntimeEndpoint();
+        handler.SetPodAddress(null);
+
+        var optInRequest = new SandboxDescribeRequest(
+            fence, provisioned.Resource, 1, provisioned.ProviderBinding, leaseCreatedAt)
+        {
+            RequireRuntimeEndpoint = true,
+            AllowPodStatusReread = true
+        };
+        var claimReads = 0;
+        handler.OnPodRead = read =>
+        {
+            if (read == "readback" && claimReads == 1)
+            {
+                if (transition == "missing-claim")
+                {
+                    handler.RemoveClaim();
+                    handler.OnPodRead = null;
+                }
+                else if (transition == "missing-sandbox")
+                {
+                    handler.RemoveSandbox();
+                    handler.OnPodRead = null;
+                }
+                return;
+            }
+            if (read != "claim") return;
+            claimReads++;
+            if (claimReads != 2) return;
+            switch (transition)
+            {
+                case "missing-pod":
+                    handler.SetPodList(new JsonObject { ["items"] = new JsonArray() });
+                    break;
+                case "ambiguous-pod":
+                    var pods = handler.PodList();
+                    pods["items"]!.AsArray().Add(pods["items"]![0]!.DeepClone());
+                    handler.SetPodList(pods);
+                    break;
+            }
+            handler.OnPodRead = null;
+        };
+
+        var observation = await provider.DescribeAsync(optInRequest);
+        Assert.Equal(expectedState, observation.State);
+    }
+
+    [Theory]
+    [InlineData("deleting")]
+    [InlineData("selector-label")]
+    [InlineData("address-changed")]
+    [InlineData("missing-generation")]
+    [InlineData("spec-changed")]
+    public async Task DescribeAsyncWithAllowPodStatusRereadRejectsDisqualifiedLastRead(string fault)
+    {
+        var leaseCreatedAt = DateTimeOffset.Parse("2026-10-06T12:00:00Z");
+        var (handler, provider, fence, request) = CreateStatusRereadContext(leaseCreatedAt);
+        var provisioned = await provider.ProvisionAsync(request);
+        handler.AddReadySandbox(provisioned.Resource.ResourceId, leaseCreatedAt);
+        handler.EnableRuntimeEndpoint();
+        handler.SetPodAddressText("10.2.3.4");
+        handler.SetResourceVersion("1");
+
+        var optInRequest = new SandboxDescribeRequest(
+            fence, provisioned.Resource, 1, provisioned.ProviderBinding, leaseCreatedAt)
+        {
+            RequireRuntimeEndpoint = true,
+            AllowPodStatusReread = true
+        };
+        handler.OnPodRead = read =>
+        {
+            if (read != "readback") return;
+            handler.SetResourceVersion("2");
+            switch (fault)
+            {
+                case "deleting":
+                    handler.SetPodDeletionTimestamp("2026-10-06T12:00:05Z");
+                    break;
+                case "selector-label":
+                    handler.SetPodLabel("egress.example/selector", "other");
+                    break;
+                case "address-changed":
+                    handler.SetPodAddressText("10.2.3.99");
+                    break;
+                case "missing-generation":
+                    handler.RemovePodGeneration();
+                    break;
+                case "spec-changed":
+                    handler.PodSpec["activeDeadlineSeconds"] = 600;
+                    break;
+            }
+            handler.OnPodRead = null;
+        };
+
+        var failure = await Assert.ThrowsAsync<SandboxProviderException>(
+            () => provider.DescribeAsync(optInRequest));
+        Assert.Equal("provider_resource_mismatch", failure.Code);
+    }
+
+    [Fact]
+    public async Task DescribeAsyncWithAllowPodStatusRereadExpiresWaitAndHonorsCallerCancellation()
+    {
+        var leaseCreatedAt = DateTimeOffset.Parse("2026-10-06T12:00:00Z");
+        var (handler, provider, fence, request) = CreateStatusRereadContext(leaseCreatedAt);
+        var provisioned = await provider.ProvisionAsync(request);
+        handler.AddReadySandbox(provisioned.Resource.ResourceId, leaseCreatedAt);
+        handler.EnableRuntimeEndpoint();
+        handler.SetPodAddressText("10.2.3.4");
+
+        var optInRequest = new SandboxDescribeRequest(
+            fence, provisioned.Resource, 1, provisioned.ProviderBinding, leaseCreatedAt)
+        {
+            RequireRuntimeEndpoint = true,
+            AllowPodStatusReread = true
+        };
+
+        var version = 1;
+        handler.SetResourceVersion("1");
+        handler.OnPodRead = read =>
+        {
+            if (read == "readback")
+                handler.SetResourceVersion((++version).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        };
+        using (var cancelSource = new CancellationTokenSource(TimeSpan.FromMilliseconds(150)))
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => provider.DescribeAsync(optInRequest, cancelSource.Token));
+        }
+
+        version = 1;
+        handler.SetResourceVersion("1");
+        var expired = await Assert.ThrowsAsync<SandboxProviderException>(
+            () => provider.DescribeAsync(optInRequest));
+        Assert.Equal("sandbox_runtime_endpoint_unavailable", expired.Code);
+        Assert.True(version >= 3);
+    }
+
     private static JsonSerializerOptions RecoveryJsonOptions()
     {
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
@@ -1493,6 +1813,28 @@ public sealed partial class AgentSandboxProviderTests
         }
 
         public void SetPodUid(string uid) => _podList!["items"]![0]!["metadata"]!["uid"] = uid;
+
+        public void SetServiceUid(string uid) =>
+            _resources["api/v1/namespaces/agentweaver/services/sandbox-a"]!["metadata"]!["uid"] = uid;
+
+        public void SetServiceSelector(string key, string value) =>
+            _resources["api/v1/namespaces/agentweaver/services/sandbox-a"]!["spec"]!["selector"]![key] = value;
+
+        public void RemoveSandbox() =>
+            _resources.Remove("apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes/sandbox-a");
+
+        public void RemoveClaim()
+        {
+            var claimPath = _resources.Keys.Single(path =>
+                path.Contains("/sandboxclaims/", StringComparison.Ordinal));
+            _resources.Remove(claimPath);
+        }
+
+        public void SetPodDeletionTimestamp(string timestamp) =>
+            _podList!["items"]![0]!["metadata"]!["deletionTimestamp"] = timestamp;
+
+        public void SetPodLabel(string key, string value) =>
+            _podList!["items"]![0]!["metadata"]!["labels"]![key] = value;
 
         public void SetReceiverEndpoint(string endpoint) =>
             _resources["api/v1/namespaces/agentweaver/configmaps/agenthost-runtime-v1"]["data"]!["appsettings.json"] =
@@ -1742,7 +2084,6 @@ public sealed partial class AgentSandboxProviderTests
                 }
                 if (path == "api/v1/namespaces/agentweaver/pods")
                 {
-                    var podList = _podList ?? new JsonObject { ["items"] = new JsonArray() };
                     var labelSelector = request.RequestUri.Query.TrimStart('?')
                         .Split('&', StringSplitOptions.RemoveEmptyEntries)
                         .Select(part => part.Split('=', 2))
@@ -1751,6 +2092,7 @@ public sealed partial class AgentSandboxProviderTests
                         .SingleOrDefault();
                     OnPodRead?.Invoke(labelSelector?.Contains("agents.x-k8s.io/claim-uid", StringComparison.Ordinal) == true
                         ? "claim" : "selected");
+                    var podList = _podList ?? new JsonObject { ["items"] = new JsonArray() };
                     if (labelSelector is null)
                         return JsonResponse(HttpStatusCode.OK, podList);
 

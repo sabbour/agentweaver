@@ -159,6 +159,69 @@ public sealed partial class EnvironmentRuntimeBootstrapProfileRegistryTests
         Assert.Single(first.Replacements.Values);
     }
 
+    [Fact]
+    public async Task PlacementReaderOptsInPodStatusRereadOnlyForFreshStartBootstrapAndProfileReads()
+    {
+        using var fixture = await DefaultSourceFixture.CreateAsync();
+
+        var resolvedId = (await fixture.ResolveAsync("agenthost-default")).ProfileId;
+        Assert.True(fixture.Provider.LastDescribeRequest!.RequireRuntimeEndpoint);
+        Assert.True(fixture.Provider.LastDescribeRequest.AllowPodStatusReread);
+
+        _ = await fixture.ReadAsync(resolvedId);
+        Assert.True(fixture.Provider.LastDescribeRequest.RequireRuntimeEndpoint);
+        Assert.True(fixture.Provider.LastDescribeRequest.AllowPodStatusReread);
+
+        var recoveryOperationId = Guid.NewGuid();
+        _ = await fixture.Reader.ResolveCurrentProfileAsync(
+            fixture.Actor, fixture.Owner.ProjectId, fixture.Owner.RunId, "session",
+            fixture.Owner.EnvironmentId, "agenthost-default", fixture.Profiles,
+            fixture.Replacements, new(fixture.Client), default, recoveryOperationId);
+        Assert.True(fixture.Provider.LastDescribeRequest.RequireRuntimeEndpoint);
+        Assert.False(fixture.Provider.LastDescribeRequest.AllowPodStatusReread);
+
+        _ = await fixture.Reader.GetBootstrapContextAsync(
+            fixture.Actor, fixture.Owner.ProjectId, fixture.Owner.RunId, "session",
+            fixture.Owner.EnvironmentId, resolvedId, fixture.Profiles, default,
+            fixture.Replacements, recoveryOperationId);
+        Assert.True(fixture.Provider.LastDescribeRequest.RequireRuntimeEndpoint);
+        Assert.False(fixture.Provider.LastDescribeRequest.AllowPodStatusReread);
+
+        _ = await fixture.Reader.GetReadinessContextAsync(
+            fixture.Actor, fixture.Owner.ProjectId, fixture.Owner.RunId, "session",
+            fixture.Owner.EnvironmentId, resolvedId, fixture.Profiles, default,
+            fixture.Replacements);
+        Assert.True(fixture.Provider.LastDescribeRequest.RequireRuntimeEndpoint);
+        Assert.False(fixture.Provider.LastDescribeRequest.AllowPodStatusReread);
+
+        fixture.Provider.ResetDescribeTracking();
+        var staticProfile = new EnvironmentRuntimeBootstrapProfile(
+            "static-profile",
+            new("https://static.test:8443/runtime/v1/configure"),
+            new("https://orchestrator.test/observe"));
+        fixture.Profiles = new([new(fixture.Owner, staticProfile, fixture.Lease.ProvisionedResource!.Resource)]);
+        _ = await fixture.ReadAsync("static-profile");
+        Assert.Equal(0, fixture.Provider.DescribeCalls);
+        Assert.Null(fixture.Provider.LastDescribeRequest);
+    }
+
+    [Fact]
+    public async Task PlacementReaderKeepsPodStatusRereadDisabledForWorkspaceResume()
+    {
+        var resume = RuntimeWorkspaceResumeTests.Request();
+        using var fixture = await DefaultSourceFixture.CreateAsync(runtimeResume: resume);
+        var resolvedId = (await fixture.ResolveAsync("agenthost-default")).ProfileId;
+        Assert.Equal(1, fixture.Provider.DescribeCalls);
+        Assert.True(fixture.Provider.LastDescribeRequest!.RequireRuntimeEndpoint);
+        Assert.False(fixture.Provider.LastDescribeRequest.AllowPodStatusReread);
+
+        fixture.Provider.ResetDescribeTracking();
+        await Assert.ThrowsAsync<RuntimeAuthorizationException>(() => fixture.ReadAsync(resolvedId));
+        Assert.Equal(1, fixture.Provider.DescribeCalls);
+        Assert.True(fixture.Provider.LastDescribeRequest!.RequireRuntimeEndpoint);
+        Assert.False(fixture.Provider.LastDescribeRequest.AllowPodStatusReread);
+    }
+
     [Theory]
     [InlineData(SandboxLeaseState.Released)]
     [InlineData(SandboxLeaseState.Releasing)]
@@ -350,13 +413,20 @@ public sealed partial class EnvironmentRuntimeBootstrapProfileRegistryTests
         };
 
         public static async Task<DefaultSourceFixture> CreateAsync(
-            string environmentId = "environment", SandboxLeaseState state = SandboxLeaseState.Active)
+            string environmentId = "environment", SandboxLeaseState state = SandboxLeaseState.Active,
+            RuntimeWorkspaceResumeRequest? runtimeResume = null)
         {
             var original = RuntimeSuspendPlacementReleaseTests.Create();
             var originalOwner = original.Lease.Fence.Owner;
-            var owner = new EnvironmentOwnerIdentity(
-                originalOwner.TenantId, originalOwner.ProjectId, originalOwner.RunId, environmentId);
-            var fence = new EnvironmentGenerationFence(owner, 1);
+            var owner = runtimeResume is null
+                ? new EnvironmentOwnerIdentity(
+                    originalOwner.TenantId, originalOwner.ProjectId, originalOwner.RunId, environmentId)
+                : runtimeResume.SourceManifest.EnvironmentFence!.Owner;
+            var fence = new EnvironmentGenerationFence(
+                owner,
+                runtimeResume is null
+                    ? 1
+                    : checked(runtimeResume.SourceManifest.EnvironmentFence!.LifecycleGeneration + 1));
             var selection = EnvironmentEgressManagerTests.Selection() with { ProjectId = owner.ProjectId, RunId = owner.RunId };
             var context = new RuntimeOwnerContext(1, "https://issuer.test/", Guid.NewGuid().ToString("D"),
                 owner.TenantId, owner.ProjectId, owner.RunId, "session", "agent", "model", "turn",
@@ -379,6 +449,8 @@ public sealed partial class EnvironmentRuntimeBootstrapProfileRegistryTests
                 Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
             };
             var recovery = JsonNode.Parse(original.Lease.ProvisionIntent.ProviderRequest.GetRawText())!;
+            if (runtimeResume is not null)
+                recovery["runtimeResume"] = JsonSerializer.SerializeToNode(runtimeResume, json);
             var lease = original.Lease with
             {
                 Fence = fence, State = state, CurrentFencingGeneration = 1,
@@ -457,6 +529,13 @@ public sealed partial class EnvironmentRuntimeBootstrapProfileRegistryTests
     private sealed class DefaultSandboxProvider(SandboxRuntimeHttpsEndpoint endpoint) : ISandboxProvider
     {
         public SandboxRuntimeHttpsEndpoint Endpoint { get; set; } = endpoint;
+        public SandboxDescribeRequest? LastDescribeRequest { get; private set; }
+        public int DescribeCalls { get; private set; }
+        public void ResetDescribeTracking()
+        {
+            LastDescribeRequest = null;
+            DescribeCalls = 0;
+        }
         public SandboxObservation Observation(ProviderResourceRef resource, long fence) =>
             new(resource, SandboxObservedState.Pending, fence, true, true, null,
                 [new(SandboxStartupPhase.Scheduled, 1, DateTimeOffset.UtcNow),
@@ -464,6 +543,8 @@ public sealed partial class EnvironmentRuntimeBootstrapProfileRegistryTests
                  new(SandboxStartupPhase.Started, 1, DateTimeOffset.UtcNow)]) { RuntimeEndpoint = Endpoint };
         public Task<SandboxObservation> DescribeAsync(SandboxDescribeRequest request, CancellationToken cancellationToken = default)
         {
+            DescribeCalls++;
+            LastDescribeRequest = request;
             Assert.True(request.RequireRuntimeEndpoint);
             return Task.FromResult(Observation(request.Resource, request.FencingGeneration));
         }

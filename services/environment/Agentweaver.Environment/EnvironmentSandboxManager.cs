@@ -819,7 +819,8 @@ public sealed class EnvironmentSandboxManager(
         Func<EnvironmentSandboxPlacementProjectionV1, bool>? requireEndpointWhen = null,
         RuntimeOwnerContext? firstStartOwner = null,
         bool isChildFirstStart = false,
-        Func<SandboxDescribeRequest, CancellationToken, Task<SandboxObservation>>? observe = null)
+        Func<SandboxDescribeRequest, CancellationToken, Task<SandboxObservation>>? observe = null,
+        bool allowPodStatusReread = false)
     {
         if ((includeRuntimeReadiness || includeRuntimeWorkspace || includeRuntimeEndpoint ||
                 requireEndpointWhen is not null) && !runBoundRead)
@@ -908,7 +909,10 @@ public sealed class EnvironmentSandboxManager(
                     .ConfigureAwait(false);
                 var describe = CreateDescribeRequest(pinnedLease) with
                 {
-                    RequireRuntimeEndpoint = requireRuntimeEndpoint
+                    RequireRuntimeEndpoint = requireRuntimeEndpoint,
+                    AllowPodStatusReread = allowPodStatusReread &&
+                        requireRuntimeEndpoint &&
+                        projection.RuntimeResume is null
                 };
                 var observation = ((observe is null
                         ? await sandboxProvider.DescribeAsync(describe, callbackCancellationToken)

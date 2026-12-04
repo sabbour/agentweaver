@@ -16,9 +16,9 @@ public sealed partial class AgentSandboxProvider
     /// <param name="namespace">Kubernetes namespace containing the resources.</param>
     /// <param name="options">The pinned provider options and AgentHost profile.</param>
     /// <param name="cancellationToken">Cancels Kubernetes reads.</param>
-    /// <returns>A validated endpoint and whether the exact Pod has no IP yet.</returns>
+    /// <returns>A validated endpoint, whether the exact Pod has no IP yet, and the Service selector labels.</returns>
     /// <exception cref="SandboxProviderException">The profile, service, selector, or endpoint configuration is unavailable or invalid.</exception>
-    private async Task<(SandboxRuntimeHttpsEndpoint Endpoint, bool AddressPending)> ReadRuntimeEndpointAsync(
+    private async Task<(SandboxRuntimeHttpsEndpoint Endpoint, bool AddressPending, IReadOnlyDictionary<string, string> ServiceSelector)> ReadRuntimeEndpointAsync(
         JsonElement sandbox,
         JsonElement pod,
         string @namespace,
@@ -83,7 +83,7 @@ public sealed partial class AgentSandboxProvider
             {
                 ReceiverConfigureEndpoint = configureEndpoint
             };
-            return (endpoint.ValidateForConfigureEndpoint(configureEndpoint), addressPending);
+            return (endpoint.ValidateForConfigureEndpoint(configureEndpoint), addressPending, selector);
         }
         catch (ArgumentException exception)
         {
