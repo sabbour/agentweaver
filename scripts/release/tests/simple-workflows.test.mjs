@@ -9,6 +9,11 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { parse, stringify } from 'yaml';
 import {
+  coreOwnerOperationId,
+  DB_MAINTENANCE_TARGET,
+  REVIEWED_PLAN_SHA256,
+} from '../../azure/lib/db-maintenance.mjs';
+import {
   assertTargetContext,
   BYOK_SMOKE_LOOP,
   deleteContainerNetworkLog,
@@ -7571,6 +7576,403 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
         log() {},
       }),
       /An unfinished successor core owner upgrade is already bound/,
+    );
+
+    // 3. replaceFailedSuccessor accepts matching active failed bound successor, renders only original + new, requires different Environment digest, and forwards receipt.
+    const targetStr = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+    const failedImagesMap = {
+      environment: `${REGISTRY}/agentweaver.environment@${oldSuccessorFinalImages['agentweaver.environment']}`,
+      orchestrator: `${REGISTRY}/agentweaver.orchestrator@${oldSuccessorFinalImages['agentweaver.orchestrator']}`,
+      'events-and-sessions': `${REGISTRY}/agentweaver.eventsandsessions@${oldSuccessorFinalImages['agentweaver.eventsandsessions']}`,
+    };
+    const exactFailedOpId = coreOwnerOperationId({
+      candidateSha: oldSuccessorSha,
+      candidateTree: oldSuccessorTree,
+      target: targetStr,
+      planSha256: REVIEWED_PLAN_SHA256,
+      images: failedImagesMap,
+    });
+    const failedHolder = `${staleState['ownerUpgrade.operationId']}-f11111111111`;
+    const activeFailedState = {
+      'ownerUpgrade.operationId': staleState['ownerUpgrade.operationId'],
+      'ownerUpgrade.candidateSha': originalSha,
+      'ownerUpgrade.candidateTree': originalTree,
+      'ownerUpgrade.startedAt': '2026-10-21T09:00:00.000Z',
+      'ownerUpgrade.phase': 'migrations-settled',
+      'ownerUpgrade.holder': failedHolder,
+      'ownerUpgrade.finalSpecSha256': capturedOriginalFinalSpecSha256,
+      'ownerUpgrade.finalImages': JSON.stringify(capturedOriginalFinalImages),
+      'ownerUpgrade.successorOperationId': exactFailedOpId,
+      'ownerUpgrade.successorSha': oldSuccessorSha,
+      'ownerUpgrade.successorTree': oldSuccessorTree,
+      'ownerUpgrade.successorImages': JSON.stringify(failedImagesMap),
+      'ownerUpgrade.successorFinalImages': JSON.stringify(oldSuccessorFinalImages),
+      'ownerUpgrade.successorFinalSpecSha256': '3'.repeat(64),
+      'ownerUpgrade.successorBoundAt': '2026-10-21T09:30:00.000Z',
+    };
+    const failedReceiptObj = {
+      runId: 'f11111111111',
+      mode: 'execute',
+      sourceSha: '9'.repeat(40),
+      planSha256: REVIEWED_PLAN_SHA256,
+      target: { resourceGroup: 'agentweaver' },
+      result: 'failed',
+      ownerUpgrade: {
+        operationId: staleState['ownerUpgrade.operationId'],
+        successorOperationId: exactFailedOpId,
+        candidateSha: oldSuccessorSha,
+        candidateTree: oldSuccessorTree,
+        target: targetStr,
+        planSha256: REVIEWED_PLAN_SHA256,
+        images: failedImagesMap,
+        finalImages: oldSuccessorFinalImages,
+        finalSpecSha256: '3'.repeat(64),
+        leaseHolder: failedHolder,
+      },
+      steps: [
+        { name: 'owner-upgrade-successor-bound', at: '2026-10-21T09:35:00.000Z', operationId: staleState['ownerUpgrade.operationId'], successorOperationId: exactFailedOpId },
+      ],
+    };
+    const newEnvManifestPath = path.join(directory, 'new-env-images.json');
+    const parsedManifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    parsedManifest.images['agentweaver.environment'] = `sha256:${'f'.repeat(64)}`;
+    writeFileSync(newEnvManifestPath, JSON.stringify(parsedManifest));
+
+    const activeFailedExec = makeStateExec(activeFailedState);
+    let kustomizeCalls = 0;
+    const countingExec = (cmd, args, opts) => {
+      if (cmd === 'kubectl' && args[0] === 'kustomize' && !String(args[1] ?? '').includes('migrations')) {
+        kustomizeCalls += 1;
+      }
+      return activeFailedExec(cmd, args, opts);
+    };
+    let capturedReplaceOpts;
+    const replaceDryRes = await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: newEnvManifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      originalSha,
+      originalTree,
+      originalRoot: directory,
+      originalImageManifest: manifestPath,
+      replaceFailedSuccessor: failedReceiptObj,
+      execute: false,
+    }, {
+      root: directory,
+      exec: countingExec,
+      fetchImpl: activeFailedExec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        capturedReplaceOpts = mOpts;
+        return { ownerUpgrade: { originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 } } };
+      },
+      log() {},
+    });
+    assert.equal(replaceDryRes.coreOwnerUpgrade, true);
+    assert.equal(kustomizeCalls, 2);
+    assert.equal(capturedReplaceOpts.ownerUpgrade.replaceFailedSuccessor.ownerUpgrade.successorOperationId, exactFailedOpId);
+
+    // Execute with activateEnvironment: guarded JSON-Patch on deployment/environment carries resulting RV, rejects drift, and final apply excludes owner Deployments.
+    let appliedWorkloadsYaml = '';
+    const appliedDeps = new Map();
+    const guardedEnvPatches = [];
+    const unguardedEnvWrites = [];
+    let simulateActivationDrift = false;
+    let simulatePostScaleDrift = false;
+    let postPatchEnv = null;
+    let leaseRv = '7';
+    let envMap = {
+      apiVersion: 'v1', kind: 'ConfigMap', immutable: true,
+      metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver', uid: 'ah-uid', resourceVersion: '9' },
+      data: { 'appsettings.json': '{"AgentHost":{"Drifted":true}}' },
+    };
+    const execExecute = (cmd, args, opts) => {
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'agenthost-runtime-v1') {
+        if (!envMap) return { status: 1, stdout: '', stderr: 'NotFound' };
+        if (args.includes('--output=name')) {
+          return { status: 0, stdout: 'configmap/agenthost-runtime-v1\n', stderr: '' };
+        }
+        const nsIdx = args.indexOf('--namespace');
+        const ns = nsIdx !== -1 ? args[nsIdx + 1] : 'agentweaver';
+        const rawMap = { ...envMap, metadata: { ...envMap.metadata, namespace: ns } };
+        return {
+          status: 0,
+          stdout: JSON.stringify(typeof opts?.projectJson === 'function' ? opts.projectJson(rawMap) : rawMap),
+          stderr: '',
+        };
+      }
+      if (cmd === 'kubectl' && args[0] === 'delete' &&
+          (args.some(a => String(a).includes('agenthost-runtime-v1')) ||
+           opts?.input?.includes('agenthost-runtime-v1'))) {
+        envMap = null;
+        return { status: 0, stdout: 'deleted', stderr: '' };
+      }
+      if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('"agenthost-runtime-v1"')) {
+        envMap = JSON.parse(opts.input);
+        return { status: 0, stdout: 'created', stderr: '' };
+      }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods') {
+        return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+      }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease') {
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            apiVersion: 'coordination.k8s.io/v1', kind: 'Lease',
+            metadata: {
+              name: 'p1-db-maintenance-lock',
+              uid: 'lease-uid',
+              resourceVersion: leaseRv,
+              labels: { 'agentweaver.io/db-maintenance-run': `${staleState['ownerUpgrade.operationId']}-run123` },
+            },
+            spec: { holderIdentity: `${staleState['ownerUpgrade.operationId']}-run123` },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'kubectl' && args[0] === 'delete' &&
+          args.some(a => String(a).includes('p1-db-maintenance-lock'))) {
+        return { status: 0, stdout: 'deleted', stderr: '' };
+      }
+      if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease') {
+        leaseRv = String(Number(leaseRv) + 1);
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            apiVersion: 'coordination.k8s.io/v1', kind: 'Lease',
+            metadata: { name: 'p1-db-maintenance-lock', resourceVersion: leaseRv },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'deployment/environment') {
+        const patchOps = JSON.parse(args[args.indexOf('--patch') + 1]);
+        guardedEnvPatches.push(patchOps);
+        if (simulateActivationDrift) {
+          return { status: 1, stdout: '', stderr: 'Conflict: resourceVersion mismatch' };
+        }
+        const patched = {
+          apiVersion: 'apps/v1', kind: 'Deployment',
+          metadata: {
+            name: 'environment',
+            uid: 'uid-environment',
+            generation: 4,
+            resourceVersion: '2',
+            annotations: { 'agentweaver.io/local-deploy-restore-replicas': '1' },
+          },
+          spec: { replicas: 0 },
+        };
+        postPatchEnv = {
+          ...structuredClone(patched),
+          metadata: {
+            ...structuredClone(patched.metadata),
+            resourceVersion: '3',
+            managedFields: [{ manager: 'kube-controller-manager' }],
+          },
+          ...(simulatePostScaleDrift ? { spec: { replicas: 2 } } : {}),
+          status: { observedGeneration: 4, replicas: 0 },
+        };
+        return { status: 0, stdout: JSON.stringify(patched), stderr: '' };
+      }
+      if (cmd === 'kubectl' && ['annotate', 'scale'].includes(args[0]) && args[1] === 'deployment/environment') {
+        unguardedEnvWrites.push(args);
+      }
+      if (cmd === 'kubectl' && args[0] === 'apply' && !args.includes('--dry-run=server')) {
+        appliedWorkloadsYaml = opts?.input ?? '';
+        for (const item of parse(appliedWorkloadsYaml).items ?? []) {
+          if (item.kind === 'Deployment') appliedDeps.set(item.metadata.name, item);
+        }
+        return { status: 0, stdout: 'applied', stderr: '' };
+      }
+      if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'deployment/identity-broker') {
+        const res = activeFailedExec(cmd, args, opts);
+        if (res.status === 0) {
+          const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+          const replaceSpec = patch.find(op => op.op === 'replace' && op.path === '/spec');
+          if (replaceSpec) {
+            appliedDeps.set('identity-broker', {
+              apiVersion: 'apps/v1', kind: 'Deployment',
+              metadata: { name: 'identity-broker', uid: 'uid-identity-broker', resourceVersion: '2' },
+              spec: replaceSpec.value,
+            });
+          }
+        }
+        return res;
+      }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && args[2] === 'environment' && postPatchEnv) {
+        return { status: 0, stdout: JSON.stringify(postPatchEnv), stderr: '' };
+      }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && appliedDeps.has(args[2])) {
+        const dep = structuredClone(appliedDeps.get(args[2]));
+        dep.metadata = { ...(dep.metadata ?? {}), uid: dep.metadata?.uid ?? `uid-${args[2]}`, resourceVersion: '2' };
+        dep.spec = { ...(dep.spec ?? {}), replicas: Number.isInteger(dep.spec?.replicas) ? dep.spec.replicas : 1 };
+        return { status: 0, stdout: JSON.stringify(dep), stderr: '' };
+      }
+      return activeFailedExec(cmd, args, opts);
+    };
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: newEnvManifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      originalSha,
+      originalTree,
+      originalRoot: directory,
+      originalImageManifest: manifestPath,
+      replaceFailedSuccessor: failedReceiptObj,
+      execute: true,
+    }, {
+      root: directory,
+      exec: execExecute,
+      fetchImpl: activeFailedExec.fetchImpl,
+      sleep: async () => {},
+      deleteMaintenanceLease: async () => {},
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        const prepResult = await mOpts.ownerUpgrade.prepareOwnerRuntime({
+          validatedOwnerDeployments: { environment: { uid: 'uid-environment', resourceVersion: '1' } },
+        });
+        assert.deepEqual(prepResult.updatedOwnerDeployments.environment, { uid: 'uid-environment', resourceVersion: '3' });
+        postPatchEnv = null;
+        for (const [name, dep] of Object.entries(mOpts.ownerUpgrade.deployments)) {
+          appliedDeps.set(name, structuredClone(dep));
+        }
+        simulateActivationDrift = true;
+        return {
+          ownerUpgrade: {
+            leaseHolder: `${staleState['ownerUpgrade.operationId']}-run123`,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    });
+    assert.equal(
+      unguardedEnvWrites.filter(w => !(w[0] === 'annotate' && w[2]?.endsWith('-'))).length,
+      0,
+    );
+    assert.equal(guardedEnvPatches.length, 1);
+    assert.deepEqual(guardedEnvPatches[0].slice(0, 2), [
+      { op: 'test', path: '/metadata/uid', value: 'uid-environment' },
+      { op: 'test', path: '/metadata/resourceVersion', value: '1' },
+    ]);
+    const appliedList = parse(appliedWorkloadsYaml);
+    const appliedDeployments = appliedList.items
+      .filter(item => item.kind === 'Deployment')
+      .map(item => item.metadata.name);
+    assert.equal(appliedDeployments.includes('environment'), false);
+    assert.equal(appliedDeployments.includes('orchestrator'), false);
+    assert.equal(appliedDeployments.includes('events-and-sessions'), false);
+
+    // Activation drift rejects before ConfigMap writes when guarded patch fails.
+    appliedDeps.clear();
+    envMap = {
+      apiVersion: 'v1', kind: 'ConfigMap', immutable: true,
+      metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver', uid: 'ah-uid', resourceVersion: '9' },
+      data: { 'appsettings.json': '{"AgentHost":{"Drifted":true}}' },
+    };
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: newEnvManifestPath,
+        coreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        resumeCoreOwnerUpgradeFrom: originalSha,
+        originalSha,
+        originalTree,
+        originalRoot: directory,
+        originalImageManifest: manifestPath,
+        replaceFailedSuccessor: failedReceiptObj,
+        execute: true,
+      }, {
+        root: directory,
+        exec: execExecute,
+        fetchImpl: activeFailedExec.fetchImpl,
+        sleep: async () => {},
+        deleteMaintenanceLease: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async mOpts => {
+          await mOpts.ownerUpgrade.prepareOwnerRuntime({
+            validatedOwnerDeployments: { environment: { uid: 'uid-environment', resourceVersion: '1' } },
+          });
+          return { ownerUpgrade: { leaseHolder: `${staleState['ownerUpgrade.operationId']}-run123`, originalReplicas: {} } };
+        },
+        log() {},
+      }),
+      /Could not stop deployment\/environment with validated preconditions/,
+    );
+
+    // Concurrent spec drift after successful guarded scale-to-zero rejects on post-drain reread.
+    appliedDeps.clear();
+    postPatchEnv = null;
+    simulateActivationDrift = false;
+    simulatePostScaleDrift = true;
+    envMap = {
+      apiVersion: 'v1', kind: 'ConfigMap', immutable: true,
+      metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver', uid: 'ah-uid', resourceVersion: '9' },
+      data: { 'appsettings.json': '{"AgentHost":{"Drifted":true}}' },
+    };
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: newEnvManifestPath,
+        coreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        resumeCoreOwnerUpgradeFrom: originalSha,
+        originalSha,
+        originalTree,
+        originalRoot: directory,
+        originalImageManifest: manifestPath,
+        replaceFailedSuccessor: failedReceiptObj,
+        execute: true,
+      }, {
+        root: directory,
+        exec: execExecute,
+        fetchImpl: activeFailedExec.fetchImpl,
+        sleep: async () => {},
+        deleteMaintenanceLease: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async mOpts => {
+          await mOpts.ownerUpgrade.prepareOwnerRuntime({
+            validatedOwnerDeployments: { environment: { uid: 'uid-environment', resourceVersion: '1' } },
+          });
+          return { ownerUpgrade: { leaseHolder: `${staleState['ownerUpgrade.operationId']}-run123`, originalReplicas: {} } };
+        },
+        log() {},
+      }),
+      /Deployment environment drifted after guarded scale-to-zero/,
+    );
+
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        coreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        resumeCoreOwnerUpgradeFrom: originalSha,
+        originalSha,
+        originalTree,
+        originalRoot: directory,
+        originalImageManifest: manifestPath,
+        replaceFailedSuccessor: failedReceiptObj,
+        execute: false,
+      }, {
+        root: directory,
+        exec: activeFailedExec,
+        fetchImpl: activeFailedExec.fetchImpl,
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async () => { throw new Error('runDbMaintenance must not run'); },
+        log() {},
+      }),
+      /requires a new Environment image digest different from the failed successor/,
     );
   } finally {
     rmSync(directory, { recursive: true, force: true });
