@@ -7232,6 +7232,21 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
       ['phase migrations-settled', { maintenanceState: { ...validState, 'ownerUpgrade.phase': 'migrations-settled' } }],
       ['missing successor binding', { maintenanceState: { ...validState, 'ownerUpgrade.successorOperationId': undefined } }],
       ['changed successor sha', { maintenanceState: { ...validState, 'ownerUpgrade.successorSha': 'f'.repeat(40) } }],
+      ['stale successor closure', {
+        maintenanceState: {
+          ...validState,
+          'ownerUpgrade.startedAt': '2026-10-21T09:00:00.000Z',
+          'ownerUpgrade.successorImages': JSON.stringify({
+            environment: `${REGISTRY}/agentweaver.environment@${normalFinalImages['agentweaver.environment']}`,
+            orchestrator: `${REGISTRY}/agentweaver.orchestrator@${normalFinalImages['agentweaver.orchestrator']}`,
+            'events-and-sessions': `${REGISTRY}/agentweaver.eventsandsessions@${normalFinalImages['agentweaver.eventsandsessions']}`,
+          }),
+          'ownerUpgrade.successorBoundAt': '2026-10-20T08:00:00.000Z',
+          'ownerUpgrade.completedAt': '2026-10-20T09:00:00.000Z',
+          'ownerUpgrade.finalSourceSha': candidateSha,
+          'ownerUpgrade.finalSourceTree': candidateTree,
+        },
+      }],
       ['missing restore annotation', { maintenanceState: validState, restoreAnnotation: null }],
       ['invalid restore annotation 01', { maintenanceState: validState, restoreAnnotation: '01' }],
       ['mismatched restore annotation 2', { maintenanceState: validState, restoreAnnotation: '2' }],
@@ -7384,6 +7399,179 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
     assert.equal(deferredCalls.some((c, idx) => idx > deferredApplyIdx &&
       c.command === 'kubectl' && (c.args[0] === 'scale' || c.args[0] === 'annotate') &&
       c.args[1] === 'deployment/identity-broker'), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('deployKustomize treats a proven stale successor binding as absent in preflight, excludes it from stopped-Broker projection, and rejects active mismatches', async () => {
+  const directory = scratch();
+  try {
+    mkdirSync(path.join(directory, 'scripts', 'azure', 'lib'), { recursive: true });
+    writeFileSync(
+      path.join(directory, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+      readFileSync(path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'), 'utf8'),
+    );
+    const manifestPath = path.join(directory, 'all-images.json');
+    writeFileSync(manifestPath, JSON.stringify({
+      images: Object.fromEntries(IMAGE_REPOSITORIES.map((repo, index) => [
+        repo,
+        repo === 'agentweaver-agenthost'
+          ? selectedAgentHostRegistry.childDigest
+          : `sha256:${(index + 1).toString(16).padStart(64, '0')}`,
+      ])),
+    }));
+
+    const originalSha = 'a'.repeat(40);
+    const originalTree = 'b'.repeat(40);
+    const oldSuccessorSha = '1'.repeat(40);
+    const oldSuccessorTree = '2'.repeat(40);
+    const candidateSha = 'c'.repeat(40);
+    const candidateTree = 'd'.repeat(40);
+    const oldSuccessorOpId = `upgrade-${'e'.repeat(20)}`;
+    const oldSuccessorFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, index) => [
+      repo,
+      `sha256:${(index + 1).toString(16).padStart(64, '0')}`,
+    ]));
+    const staleStateBase = {
+      'ownerUpgrade.operationId': `upgrade-${'f'.repeat(20)}`,
+      'ownerUpgrade.candidateSha': originalSha,
+      'ownerUpgrade.candidateTree': originalTree,
+      'ownerUpgrade.startedAt': '2026-10-21T09:00:00.000Z',
+      'ownerUpgrade.phase': 'migrations-settled',
+      'ownerUpgrade.successorOperationId': oldSuccessorOpId,
+      'ownerUpgrade.successorSha': oldSuccessorSha,
+      'ownerUpgrade.successorTree': oldSuccessorTree,
+      'ownerUpgrade.successorImages': JSON.stringify({
+        environment: `${REGISTRY}/agentweaver.environment@${oldSuccessorFinalImages['agentweaver.environment']}`,
+        orchestrator: `${REGISTRY}/agentweaver.orchestrator@${oldSuccessorFinalImages['agentweaver.orchestrator']}`,
+        'events-and-sessions': `${REGISTRY}/agentweaver.eventsandsessions@${oldSuccessorFinalImages['agentweaver.eventsandsessions']}`,
+      }),
+      'ownerUpgrade.successorFinalImages': JSON.stringify(oldSuccessorFinalImages),
+      'ownerUpgrade.successorFinalSpecSha256': '3'.repeat(64),
+      'ownerUpgrade.successorBoundAt': '2026-10-20T08:00:00.000Z',
+      'ownerUpgrade.completedAt': '2026-10-20T09:00:00.000Z',
+      'ownerUpgrade.finalSourceSha': oldSuccessorSha,
+      'ownerUpgrade.finalSourceTree': oldSuccessorTree,
+    };
+
+    const makeStateExec = stateData => {
+      const calls = [];
+      const baseExec = fakeExec(calls, { distinctDigests: true });
+      const exec = (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') {
+          calls.push({ command: cmd, args, options: opts });
+          return {
+            status: 0,
+            stdout: JSON.stringify({ apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'p1-db-maintenance-state', resourceVersion: '12' }, data: stateData }),
+            stderr: '',
+          };
+        }
+        const res = baseExec(cmd, args, opts);
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && res.status === 0) {
+          const dep = res.stdout ? JSON.parse(res.stdout) : {
+            apiVersion: 'apps/v1',
+            kind: 'Deployment',
+            metadata: { name: args[2] },
+            spec: { template: { spec: { containers: [{ name: args[2], image: `${REGISTRY}/${args[2]}@sha256:${'1'.repeat(64)}` }] } } },
+          };
+          dep.metadata = { ...(dep.metadata ?? {}), name: args[2], uid: dep.metadata?.uid ?? `uid-${args[2]}`, resourceVersion: '1' };
+          dep.spec = { ...(dep.spec ?? {}), replicas: Number.isInteger(dep.spec?.replicas) ? dep.spec.replicas : 1 };
+          return { status: 0, stdout: JSON.stringify(dep), stderr: '' };
+        }
+        return res;
+      };
+      exec.fetchImpl = baseExec.fetchImpl;
+      return exec;
+    };
+
+    let capturedOriginalFinalSpecSha256;
+    let capturedOriginalFinalImages;
+    const origExec = makeStateExec({});
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha: originalSha,
+      candidateTree: originalTree,
+      execute: false,
+    }, {
+      root: directory,
+      exec: origExec,
+      fetchImpl: origExec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        capturedOriginalFinalSpecSha256 = mOpts.ownerUpgrade.finalSpecSha256;
+        capturedOriginalFinalImages = mOpts.ownerUpgrade.finalImages;
+        return { ownerUpgrade: { originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 } } };
+      },
+      log() {},
+    });
+
+    // 1. Valid stale successor binding is treated as absent in preflight (validates original settings & forwards originalFinalSpecSha256).
+    const staleState = {
+      ...staleStateBase,
+      'ownerUpgrade.finalSpecSha256': capturedOriginalFinalSpecSha256,
+      'ownerUpgrade.finalImages': JSON.stringify(capturedOriginalFinalImages),
+    };
+    const staleExec = makeStateExec(staleState);
+    let capturedResumeOpts;
+    const dryRes = await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      originalSha,
+      originalTree,
+      originalRoot: directory,
+      originalImageManifest: manifestPath,
+      execute: false,
+    }, {
+      root: directory,
+      exec: staleExec,
+      fetchImpl: staleExec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        capturedResumeOpts = mOpts;
+        return { ownerUpgrade: { originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 } } };
+      },
+      log() {},
+    });
+    assert.equal(dryRes.coreOwnerUpgrade, true);
+    assert.equal(capturedResumeOpts.ownerUpgrade.originalFinalSpecSha256, capturedOriginalFinalSpecSha256);
+    assert.equal(capturedResumeOpts.ownerUpgrade.preflightSuccessorEvidence['ownerUpgrade.completedAt'], '2026-10-20T09:00:00.000Z');
+    assert.equal(capturedResumeOpts.ownerUpgrade.preflightSuccessorEvidence['ownerUpgrade.finalSourceSha'], oldSuccessorSha);
+
+    // 2. Non-stale active different successor is rejected in preflight.
+    const activeDifferentExec = makeStateExec({
+      ...staleState,
+      'ownerUpgrade.finalSourceSha': '9'.repeat(40),
+    });
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        coreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        resumeCoreOwnerUpgradeFrom: originalSha,
+        originalSha,
+        originalTree,
+        originalRoot: directory,
+        originalImageManifest: manifestPath,
+        execute: false,
+      }, {
+        root: directory,
+        exec: activeDifferentExec,
+        fetchImpl: activeDifferentExec.fetchImpl,
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async () => { throw new Error('runDbMaintenance must not run'); },
+        log() {},
+      }),
+      /An unfinished successor core owner upgrade is already bound/,
+    );
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
