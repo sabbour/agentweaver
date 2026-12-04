@@ -338,7 +338,14 @@ preflight and under the Lease, the runner checks the failed receipt, original
 `rollForward.*` records, absent closure keys, owner UIDs, replica counts, failed
 images, `environment` `ProgressDeadlineExceeded`, healthy `orchestrator`,
 `events-and-sessions`, `projects-config`, and `identity-broker`, and active work
-across both the receipt holder and any expired same-operation Lease holder. It
+across both the receipt holder and any expired same-operation Lease holder. If
+`projectsConfig.consumeGuardPending` is `true` without
+`projectsConfig.consumeGuardRequired=true`, replacement stops. When both
+`projectsConfig.consumeGuardPending` and `projectsConfig.consumeGuardRequired`
+are `true`, the runner also verifies before and under the Lease that no
+non-terminal Projects & Config migration or credential-settlement Job or Job Pod
+exists in the namespace across any run ID, rejects unreadable or malformed
+inventory, and preserves both keys. It
 rebinds the seven `ownerUpgrade.successor*` fields and `ownerUpgrade.holder`
 atomically with a `resourceVersion` check before any workload write, preserves `rollForward.*`
 and retained Job proofs, and replaces owner Deployments with their validated

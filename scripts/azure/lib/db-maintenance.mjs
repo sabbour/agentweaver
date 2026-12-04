@@ -728,8 +728,8 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
   return { ...binding, operationId: coreOwnerOperationId(binding) };
 }
 
-function readStrictItems(kubectl, args, description) {
-  const result = kubectl(args);
+function readStrictItems(kubectl, args, description, options) {
+  const result = kubectl(args, options);
   if (result.status !== 0) {
     throw new Error(`Could not inspect ${description}: ${redact((result.stderr || result.stdout || '').trim())}`);
   }
@@ -1004,9 +1004,181 @@ function isDeploymentHealthyAtObservedGeneration(deployment, name) {
   }
 }
 
+const PROJECTS_CONSUME_GUARD_JOB_PREFIXES = [
+  'projects-config-migration-',
+  'projects-config-credential-settlement-',
+];
+
+const PROJECTS_INVENTORY_LABEL_KEYS = [
+  'agentweaver.io/migration',
+  'agentweaver.io/service',
+  'agentweaver.io/workload',
+  'app.kubernetes.io/name',
+  'job-name',
+  'batch.kubernetes.io/job-name',
+];
+
+function projectClassificationLabels(labels, entryDescription) {
+  if (labels === undefined) return undefined;
+  if (labels === null || typeof labels !== 'object' || Array.isArray(labels)) {
+    throw new Error(`Malformed labels on ${entryDescription}.`);
+  }
+  const projected = {};
+  for (const key of PROJECTS_INVENTORY_LABEL_KEYS) {
+    if (labels[key] !== undefined) projected[key] = labels[key];
+  }
+  return projected;
+}
+
+function projectNamespaceJobInventory(inventory) {
+  if (!inventory || typeof inventory !== 'object' || Array.isArray(inventory) || !Array.isArray(inventory.items)) {
+    throw new Error('Could not read namespace Jobs items array.');
+  }
+  return {
+    items: inventory.items.map(item => {
+      const name = item?.metadata?.name;
+      if (typeof name !== 'string' || !name.trim()) {
+        throw new Error('Could not identify Job entry in namespace Jobs inventory.');
+      }
+      const labels = projectClassificationLabels(item.metadata.labels, `Job ${name} in namespace Jobs inventory`);
+      const status = item.status;
+      if (status !== undefined && (status === null || typeof status !== 'object' || Array.isArray(status))) {
+        throw new Error(`Malformed status on Job ${name} in namespace Jobs inventory.`);
+      }
+      if (status?.conditions !== undefined && !Array.isArray(status.conditions)) {
+        throw new Error(`Malformed conditions on Job ${name} in namespace Jobs inventory.`);
+      }
+      return {
+        metadata: {
+          name,
+          ...(labels ? { labels } : {}),
+        },
+        ...(status ? {
+          status: {
+            ...(status.active !== undefined ? { active: status.active } : {}),
+            ...(status.startTime !== undefined ? { startTime: status.startTime } : {}),
+            ...(status.conditions !== undefined ? {
+              conditions: status.conditions.map(c => (c && typeof c === 'object' ? { type: c.type, status: c.status } : c)),
+            } : {}),
+          },
+        } : {}),
+      };
+    }),
+  };
+}
+
+function projectNamespacePodInventory(inventory) {
+  if (!inventory || typeof inventory !== 'object' || Array.isArray(inventory) || !Array.isArray(inventory.items)) {
+    throw new Error('Could not read namespace Pods items array.');
+  }
+  return {
+    items: inventory.items.map(pod => {
+      const name = pod?.metadata?.name;
+      if (typeof name !== 'string' || !name.trim()) {
+        throw new Error('Could not identify Pod entry in namespace Pods inventory.');
+      }
+      const labels = projectClassificationLabels(pod.metadata.labels, `Pod ${name} in namespace Pods inventory`);
+      const ownerRefs = pod.metadata.ownerReferences;
+      if (ownerRefs !== undefined && !Array.isArray(ownerRefs)) {
+        throw new Error(`Malformed ownerReferences on Pod ${name} in namespace Pods inventory.`);
+      }
+      const status = pod.status;
+      if (status !== undefined && (status === null || typeof status !== 'object' || Array.isArray(status))) {
+        throw new Error(`Malformed status on Pod ${name} in namespace Pods inventory.`);
+      }
+      return {
+        metadata: {
+          name,
+          ...(labels ? { labels } : {}),
+          ...(ownerRefs ? {
+            ownerReferences: ownerRefs.map(ref => (ref && typeof ref === 'object' ? { kind: ref.kind, name: ref.name } : ref)),
+          } : {}),
+        },
+        ...(status ? { status: { phase: status.phase } } : {}),
+      };
+    }),
+  };
+}
+
+function verifyNoActiveProjectsConsumeGuardWork(kubectl) {
+  const jobs = readStrictItems(kubectl, ['get', 'jobs', '-o', 'json'], 'namespace Jobs', {
+    projectJson: projectNamespaceJobInventory,
+    preserveProjectedJson: true,
+  });
+  for (const item of jobs) {
+    const name = item?.metadata?.name;
+    if (typeof name !== 'string' || !name.trim()) {
+      throw new Error('Could not identify Job entry in namespace Jobs inventory.');
+    }
+    const labels = item.metadata.labels;
+    if (labels !== undefined && (labels === null || typeof labels !== 'object' || Array.isArray(labels))) {
+      throw new Error(`Malformed labels on Job ${name} in namespace Jobs inventory.`);
+    }
+    const isProjectsJob =
+      PROJECTS_CONSUME_GUARD_JOB_PREFIXES.some(prefix => name.startsWith(prefix)) ||
+      labels?.['agentweaver.io/migration'] === 'projects-config';
+    if (!isProjectsJob) continue;
+    if (!['Complete', 'Failed'].includes(jobState(item))) {
+      throw new Error(`Cannot replace a failed successor while Projects & Config Job ${name} is active or unsettled.`);
+    }
+  }
+  const pods = readStrictItems(kubectl, ['get', 'pods', '-o', 'json'], 'namespace Pods', {
+    projectJson: projectNamespacePodInventory,
+    preserveProjectedJson: true,
+  });
+  for (const pod of pods) {
+    const name = pod?.metadata?.name;
+    if (typeof name !== 'string' || !name.trim()) {
+      throw new Error('Could not identify Pod entry in namespace Pods inventory.');
+    }
+    const labels = pod.metadata.labels;
+    if (labels !== undefined && (labels === null || typeof labels !== 'object' || Array.isArray(labels))) {
+      throw new Error(`Malformed labels on Pod ${name} in namespace Pods inventory.`);
+    }
+    const ownerRefs = pod.metadata.ownerReferences;
+    if (ownerRefs !== undefined && !Array.isArray(ownerRefs)) {
+      throw new Error(`Malformed ownerReferences on Pod ${name} in namespace Pods inventory.`);
+    }
+    const jobNames = [];
+    if (typeof labels?.['job-name'] === 'string' && labels['job-name'].trim()) {
+      jobNames.push(labels['job-name'].trim());
+    }
+    if (typeof labels?.['batch.kubernetes.io/job-name'] === 'string' && labels['batch.kubernetes.io/job-name'].trim()) {
+      jobNames.push(labels['batch.kubernetes.io/job-name'].trim());
+    }
+    for (const ref of ownerRefs ?? []) {
+      if (ref?.kind === 'Job' && typeof ref?.name === 'string' && ref.name.trim()) {
+        jobNames.push(ref.name.trim());
+      }
+    }
+    const hasJobLink = jobNames.length > 0;
+    const hasProjectsJobName = jobNames.some(jobName =>
+      PROJECTS_CONSUME_GUARD_JOB_PREFIXES.some(prefix => jobName.startsWith(prefix)));
+    const hasProjectsLabel =
+      labels?.['agentweaver.io/migration'] === 'projects-config' ||
+      labels?.['agentweaver.io/service'] === 'projects-config' ||
+      labels?.['agentweaver.io/workload'] === 'projects-config' ||
+      labels?.['app.kubernetes.io/name'] === 'projects-config';
+    const isProjectsJobPod =
+      (hasJobLink && (hasProjectsLabel || hasProjectsJobName)) ||
+      labels?.['agentweaver.io/migration'] === 'projects-config';
+    if (!isProjectsJobPod) continue;
+    if (!['Succeeded', 'Failed'].includes(pod.status?.phase)) {
+      throw new Error(`Cannot replace a failed successor while Projects & Config Pod ${name} is active or unsettled.`);
+    }
+  }
+}
+
 function verifyFailedSuccessorClusterState(kubectl, stateData, ownerBinding) {
-  if (stateData['projectsConfig.consumeGuardPending'] === 'true') {
-    throw new Error('Cannot replace a failed successor while projectsConfig.consumeGuardPending is active.');
+  const consumeGuardPending = stateData['projectsConfig.consumeGuardPending'] === 'true';
+  const consumeGuardRequired = stateData['projectsConfig.consumeGuardRequired'] === 'true';
+  if (consumeGuardPending) {
+    if (!consumeGuardRequired) {
+      throw new Error(
+        'Cannot replace a failed successor while projectsConfig.consumeGuardPending is active without projectsConfig.consumeGuardRequired=true.',
+      );
+    }
+    verifyNoActiveProjectsConsumeGuardWork(kubectl);
   }
   const failedImages = ownerBinding.replaceFailedSuccessor.ownerUpgrade.images;
   const validatedOwnerDeployments = {};
