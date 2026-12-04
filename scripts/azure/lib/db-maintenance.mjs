@@ -743,7 +743,20 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
   if (ownerUpgrade.requireBoundSuccessor) {
     throw new Error('Stopped-Broker bound successor requirement requires --resume-core-owner-upgrade-from.');
   }
-  return { ...binding, operationId: coreOwnerOperationId(binding) };
+  if (ownerUpgrade.sameOriginalFinalHandoff && !ownerUpgrade.resumeOwnerUpgrade) {
+    throw new Error('Same-original final handoff requires --resume-core-owner-upgrade.');
+  }
+  return {
+    ...binding,
+    operationId: coreOwnerOperationId(binding),
+    ...(ownerUpgrade.resumeOwnerUpgrade ? { resumeOwnerUpgrade: true } : {}),
+    ...(ownerUpgrade.sameOriginalFinalHandoff ? { sameOriginalFinalHandoff: true } : {}),
+    ...(ownerUpgrade.stoppedWorkloadsGuard &&
+        typeof ownerUpgrade.stoppedWorkloadsGuard === 'object' &&
+        !Array.isArray(ownerUpgrade.stoppedWorkloadsGuard)
+      ? { stoppedWorkloadsGuard: ownerUpgrade.stoppedWorkloadsGuard }
+      : {}),
+  };
 }
 
 function readStrictItems(kubectl, args, description, options) {
@@ -1001,6 +1014,156 @@ function verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan) {
         'retry with that exact successor.',
       );
     }
+  }
+}
+
+function verifySameOriginalFinalHandoffState(stateData, ownerBinding, committedPlan, expectedHolder) {
+  const phase = stateData['ownerUpgrade.phase'];
+  if (phase !== 'owners-ready') {
+    throw new Error(
+      `Same-original final handoff requires ownerUpgrade.phase=owners-ready, found ${phase ?? 'none'}.`,
+    );
+  }
+  if (stateData['identityBroker.disableFenceRequired'] !== 'true') {
+    throw new Error('Same-original final handoff requires identityBroker.disableFenceRequired=true.');
+  }
+  if (stateData['ownerUpgrade.successorOperationId'] || hasPartialSuccessorBindingWithoutId(stateData)) {
+    throw new Error('Same-original final handoff cannot run when a successor binding is present.');
+  }
+  if (['ownerUpgrade.finalSourceSha', 'ownerUpgrade.finalSourceTree', 'ownerUpgrade.refusalReason']
+      .some(key => Object.hasOwn(stateData, key) && stateData[key] !== undefined)) {
+    throw new Error('Same-original final handoff cannot run on a closed or refused core owner upgrade.');
+  }
+  const fields = {
+    operationId: 'ownerUpgrade.operationId',
+    candidateSha: 'ownerUpgrade.candidateSha',
+    candidateTree: 'ownerUpgrade.candidateTree',
+    target: 'ownerUpgrade.target',
+    planSha256: 'ownerUpgrade.planSha256',
+    finalSpecSha256: 'ownerUpgrade.finalSpecSha256',
+  };
+  for (const [field, key] of Object.entries(fields)) {
+    if (stateData[key] !== ownerBinding[field]) {
+      throw new Error(`Recorded core owner upgrade does not match ${field} for same-original final handoff.`);
+    }
+  }
+  if (stateData['ownerUpgrade.finalImages'] !== JSON.stringify(ownerBinding.finalImages)) {
+    throw new Error('Recorded core owner upgrade does not match final image digests for same-original final handoff.');
+  }
+  if (expectedHolder !== undefined && stateData['ownerUpgrade.holder'] !== expectedHolder) {
+    throw new Error(
+      `Recorded core owner upgrade holder (${stateData['ownerUpgrade.holder'] ?? 'none'}) does not match ` +
+      `the expired lease holder (${expectedHolder}).`,
+    );
+  }
+  for (const job of P1_JOBS) {
+    if (stateData[`ownerUpgrade.image.${job.key}`] !== ownerBinding.images[job.key]) {
+      throw new Error(`Recorded core owner upgrade does not match ${job.key} image for same-original final handoff.`);
+    }
+    const expectedSchema = String(Math.max(...committedPlan[job.planVersions]));
+    if (stateData[`${job.key}.schema`] !== expectedSchema) {
+      throw new Error(
+        `Recorded ${job.key} schema (${stateData[`${job.key}.schema`] ?? 'missing'}) does not match reviewed plan (${expectedSchema}).`,
+      );
+    }
+    if (!stateData[`ownerUpgrade.deployment.${job.key}.uid`] ||
+        !/^\d+$/.test(stateData[`ownerUpgrade.deployment.${job.key}.replicas`] ?? '')) {
+      throw new Error(`Recorded deployment/${job.key} UID or original replicas are missing.`);
+    }
+  }
+}
+
+const HISTORICAL_MIGRATION_JOB_NAME =
+  /^(?:identity-broker-migration|environment-migration|orchestrator-migration|events-and-sessions-migration|projects-config-migration|projects-config-credential-settlement)-/;
+
+function isSameOriginalOperationHolder(holder, operationId) {
+  return typeof holder === 'string' &&
+    typeof operationId === 'string' &&
+    operationId.length > 0 &&
+    holder.startsWith(`${operationId}-`) &&
+    holder.length > operationId.length + 1;
+}
+
+function verifyNoActiveManagedMigrations(kubectl) {
+  const allJobs = readStrictItems(kubectl, ['get', 'jobs', '-o', 'json'], 'namespace migration Jobs')
+    .filter(job =>
+      HISTORICAL_MIGRATION_JOB_NAME.test(job.metadata?.name ?? '') ||
+      Boolean(job.metadata?.labels?.['agentweaver.io/migration']) ||
+      Boolean(job.metadata?.labels?.[RUN_LABEL]));
+  for (const job of allJobs) {
+    if (!['Complete', 'Failed'].includes(jobState(job))) {
+      throw new Error(`Active or unsettled managed migration Job ${job.metadata?.name ?? 'unknown'} exists in the namespace.`);
+    }
+  }
+  const allPods = readStrictItems(kubectl, ['get', 'pods', '-o', 'json'], 'namespace migration Pods')
+    .filter(pod =>
+      HISTORICAL_MIGRATION_JOB_NAME.test(pod.metadata?.labels?.['job-name'] ?? '') ||
+      Boolean(pod.metadata?.labels?.['agentweaver.io/migration']) ||
+      Boolean(pod.metadata?.labels?.[RUN_LABEL]));
+  for (const pod of allPods) {
+    if (!['Succeeded', 'Failed'].includes(pod.status?.phase)) {
+      throw new Error(`Active or unsettled managed migration Pod ${pod.metadata?.name ?? 'unknown'} exists in the namespace.`);
+    }
+  }
+}
+
+function verifySettledOwnerDeploymentsMatch(kubectl, stateData, ownerBinding) {
+  for (const job of P1_JOBS) {
+    const live = readOwnerDeployment(kubectl, job.key);
+    const expectedUid = stateData[`ownerUpgrade.deployment.${job.key}.uid`];
+    const expectedReplicas = Number(stateData[`ownerUpgrade.deployment.${job.key}.replicas`]);
+    const container = live.spec?.template?.spec?.containers?.find(item => item.name === job.key);
+    if (live.metadata?.uid !== expectedUid ||
+        live.spec?.replicas !== expectedReplicas ||
+        container?.image !== ownerBinding.images[job.key]) {
+      throw new Error(
+        `Core owner deployment/${job.key} does not match the settled original UID, replicas, or image.`,
+      );
+    }
+    if (expectedReplicas === 0) {
+      if (readOwnerPods(kubectl, job.key).length !== 0) {
+        throw new Error(`Core owner deployment/${job.key} has active pods at 0 replicas.`);
+      }
+    } else {
+      const generation = live.metadata?.generation;
+      const observedGeneration = live.status?.observedGeneration;
+      const readyReplicas = Number(live.status?.readyReplicas ?? 0);
+      const availableReplicas = Number(live.status?.availableReplicas ?? 0);
+      const updatedReplicas = Number(live.status?.updatedReplicas ?? 0);
+      if ((generation !== undefined && observedGeneration !== generation) ||
+          readyReplicas < expectedReplicas ||
+          availableReplicas < expectedReplicas ||
+          updatedReplicas < expectedReplicas) {
+        throw new Error(
+          `Core owner deployment/${job.key} is not ready (${readyReplicas}/${expectedReplicas} ready).`,
+        );
+      }
+    }
+  }
+}
+
+function verifyStoppedWorkloadForFinalHandoff(kubectl, name, guard) {
+  const res = kubectl(['get', 'deployment', name, '-o', 'json']);
+  if (res.status !== 0) {
+    throw new Error(`Same-original final handoff could not read deployment/${name}: ${redact((res.stderr || res.stdout || '').trim())}`);
+  }
+  let dep;
+  try { dep = JSON.parse(res.stdout || ''); } catch { dep = undefined; }
+  const restore = dep?.metadata?.annotations?.['agentweaver.io/local-deploy-restore-replicas'];
+  if (!dep?.metadata?.uid ||
+      !dep?.metadata?.resourceVersion ||
+      dep.spec?.replicas !== 0 ||
+      typeof restore !== 'string' || !/^(?:0|[1-9]\d*)$/.test(restore)) {
+    throw new Error(
+      `Same-original final handoff requires stopped deployment/${name} at 0 replicas with a valid restore annotation.`,
+    );
+  }
+  if (guard && (dep.metadata.uid !== guard.uid ||
+      dep.metadata.resourceVersion !== guard.resourceVersion ||
+      restore !== guard.restoreReplicas)) {
+    throw new Error(
+      `Stopped deployment/${name} drifted after preflight during same-original final handoff.`,
+    );
   }
 }
 
@@ -1687,6 +1850,8 @@ export async function runDbMaintenance(options, overrides = {}) {
     return result;
   };
   let lockHeld = false;
+  let isSameOriginalFinalHandoff = false;
+  let sameOriginalHolderCommitted = false;
   let adoptedOwnerLock = false;
   let displacedLeaseHolder;
   const createdJobs = [];
@@ -1844,6 +2009,12 @@ export async function runDbMaintenance(options, overrides = {}) {
     const priorOwnerPhase = stateData['ownerUpgrade.phase'];
     const isClosedRefused = priorOwnerPhase === 'closed' && Boolean(stateData['ownerUpgrade.refusalReason']);
     const isSuccessorResume = Boolean(ownerBinding?.resumeOwnerUpgradeFrom);
+    isSameOriginalFinalHandoff = Boolean(
+      ownerBinding &&
+      !isSuccessorResume &&
+      ownerBinding.resumeOwnerUpgrade &&
+      ownerBinding.sameOriginalFinalHandoff === true,
+    );
     previousOwnerHolder = stateData['ownerUpgrade.holder'];
     if (ownerBinding && receipt.ownerUpgrade && typeof previousOwnerHolder === 'string') {
       receipt.ownerUpgrade.previousLeaseHolder = previousOwnerHolder;
@@ -1852,15 +2023,53 @@ export async function runDbMaintenance(options, overrides = {}) {
       stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
       !isClosedRefused &&
       ['migrations-settled', 'owners-ready', 'closed'].includes(priorOwnerPhase);
-    const priorOwnerOpen = !isSuccessorResume && ownerBinding &&
+    const priorOwnerOpen = !isSuccessorResume && !isSameOriginalFinalHandoff && ownerBinding &&
       stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
       priorOwnerPhase !== 'closed';
-    if (isSuccessorResume && ownerBinding?.startupCutoverCheck?.required) {
+    if ((isSuccessorResume || isSameOriginalFinalHandoff) && ownerBinding?.startupCutoverCheck?.required) {
       throw new Error(
-        'Settled-origin successor resume cannot change the effective scheduling budget without a fresh guarded rollout; ' +
+        `${isSuccessorResume ? 'Settled-origin successor resume' : 'Same-original final handoff'} cannot change the effective scheduling budget without a fresh guarded rollout; ` +
         'complete or close the settled owner upgrade first, then run a fresh --core-owner-upgrade.');
     }
-    if (isSuccessorResume) {
+    if (isSameOriginalFinalHandoff) {
+      verifySameOriginalFinalHandoffState(stateData, ownerBinding, committedPlan);
+      const held = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+      if (held.status !== 0) {
+        throw new Error(`Same-original final handoff requires an existing expired ${LOCK_NAME} lease.`);
+      }
+      let existingLease;
+      try { existingLease = JSON.parse(held.stdout || '{}'); } catch { existingLease = {}; }
+      const observedHolder = existingLease.spec?.holderIdentity;
+      const duration = Number(existingLease.spec?.leaseDurationSeconds ?? 3600) * 1000;
+      const renewed = Date.parse(existingLease.spec?.renewTime ?? existingLease.spec?.acquireTime ?? '');
+      const expired = Number.isFinite(renewed) && deps.now().getTime() >= renewed + duration;
+      if (!expired || !existingLease.metadata?.resourceVersion ||
+          !isSameOriginalOperationHolder(observedHolder, ownerBinding.operationId) ||
+          !isSameOriginalOperationHolder(stateData['ownerUpgrade.holder'], ownerBinding.operationId)) {
+        throw new Error(
+          `Cannot take over ${LOCK_NAME} (${observedHolder ?? 'unknown holder'}). ` +
+          'Wait for the existing lease to expire and confirm the same original operation holder is inactive.',
+        );
+      }
+      verifyNoActiveManagedMigrations(kubectl);
+      verifySettledOwnerWorkAndProof(kubectl, {
+        originalOperationId: ownerBinding.operationId,
+        observedHolder,
+        originalOwnerImages: ownerBinding.images,
+        committedPlan,
+        expectedPlanSha256,
+        stateData,
+        extraScopes: [
+          stateData['ownerUpgrade.holder'],
+          runIdFromHolder(stateData['ownerUpgrade.holder'], ownerBinding.operationId),
+        ],
+      });
+      verifySettledOwnerDeploymentsMatch(kubectl, stateData, ownerBinding);
+      verifyStoppedWorkloadForFinalHandoff(kubectl, 'identity-broker', ownerBinding.stoppedWorkloadsGuard?.['identity-broker']);
+      verifyStoppedWorkloadForFinalHandoff(kubectl, 'projects-config', ownerBinding.stoppedWorkloadsGuard?.['projects-config']);
+      receipt.ownerUpgrade.resume = true;
+      step('owner-upgrade-final-handoff-verified', { operationId: ownerBinding.operationId });
+    } else if (isSuccessorResume) {
       if (ownerBinding.preflightSuccessorEvidence) {
         for (const key of SUCCESSOR_PREFLIGHT_EVIDENCE_KEYS) {
           if ((stateData[key] ?? undefined) !== (ownerBinding.preflightSuccessorEvidence[key] ?? undefined)) {
@@ -1941,11 +2150,11 @@ export async function runDbMaintenance(options, overrides = {}) {
         throw new Error('An unfinished core owner upgrade is bound to different final settings or image digests.');
       receipt.ownerUpgrade.resume = true;
       step('owner-upgrade-resume-verified', { operationId: ownerBinding.operationId });
-    } else if (!isSuccessorResume && ownerBinding && stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
+    } else if (!isSameOriginalFinalHandoff && !isSuccessorResume && ownerBinding && stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
         priorOwnerPhase === 'closed') {
       receipt.ownerUpgrade.resume = true;
       step('owner-upgrade-replay-verified', { operationId: ownerBinding.operationId });
-    } else if (!isSuccessorResume && ownerBinding && stateData['ownerUpgrade.operationId'] &&
+    } else if (!isSameOriginalFinalHandoff && !isSuccessorResume && ownerBinding && stateData['ownerUpgrade.operationId'] &&
         stateData['ownerUpgrade.operationId'] !== ownerBinding.operationId &&
         stateData['ownerUpgrade.phase'] !== 'closed') {
       throw new Error(`Another unfinished core owner upgrade ${stateData['ownerUpgrade.operationId']} blocks this operation.`);
@@ -1958,7 +2167,7 @@ export async function runDbMaintenance(options, overrides = {}) {
     // and is not signed in as a user stops here, before the lock, and names the setup command.
     let identityState;
     let handoverNeeded = false;
-    if (!options.appsOnly && !isSuccessorResume) {
+    if (!options.appsOnly && !isSuccessorResume && !isSameOriginalFinalHandoff) {
       identityState = readMigrationIdentity(exec, target);
       const recorded = stateData.handoverPrincipalObjectId;
       handoverNeeded = options.handover === 'always' ||
@@ -2077,12 +2286,14 @@ export async function runDbMaintenance(options, overrides = {}) {
             throw new Error(`Core owner upgrade cannot resume deployment/${job.key}; its UID drifted.`);
           }
         }
-        const staged = structuredClone(desired[job.key]);
-        staged.spec.replicas = 0;
-        staged.metadata.uid = ownerPreflightDeployments[job.key].metadata.uid;
-        staged.metadata.resourceVersion = ownerPreflightDeployments[job.key].metadata.resourceVersion;
-        must(kubectl(['replace', '--dry-run=server', '-f', '-'], { input: JSON.stringify(staged) }),
-          `Candidate Deployment ${job.key} cannot be applied to the target`);
+        if (!isSameOriginalFinalHandoff) {
+          const staged = structuredClone(desired[job.key]);
+          staged.spec.replicas = 0;
+          staged.metadata.uid = ownerPreflightDeployments[job.key].metadata.uid;
+          staged.metadata.resourceVersion = ownerPreflightDeployments[job.key].metadata.resourceVersion;
+          must(kubectl(['replace', '--dry-run=server', '-f', '-'], { input: JSON.stringify(staged) }),
+            `Candidate Deployment ${job.key} cannot be applied to the target`);
+        }
       }
       receipt.ownerUpgrade.originalReplicas = Object.fromEntries(P1_JOBS.map(job => [
         job.key, Number(stateData[`ownerUpgrade.deployment.${job.key}.replicas`] ??
@@ -2225,7 +2436,10 @@ export async function runDbMaintenance(options, overrides = {}) {
           ? ['lock', `migration-identity-${identityState.ready ? 'verified' : 'deploy'}`, 'serviceaccount-and-egress',
             ...(receipt.brokerEgressDrift && options.reconcileBrokerEgress ? ['broker-egress-reconcile'] : []),
             `handover-${handoverNeeded ? 'run' : 'skip'}`, 'cleanup', 'receipt']
-          : isSuccessorResume ? [
+          : isSameOriginalFinalHandoff ? [
+          'takeover-lease', 'read-back-runtime-maps', 'readiness',
+          'final-partial-handoff', 'cleanup', 'receipt',
+        ] : isSuccessorResume ? [
           'takeover-lease', 'bind-successor', 'restore-original-replicas', 'readiness',
           'final-partial-handoff', 'cleanup', 'receipt',
         ] : ownerBinding ? [
@@ -2265,9 +2479,14 @@ export async function runDbMaintenance(options, overrides = {}) {
         leaseDurationSeconds: 3600,
       },
     };
-    const lock = isSuccessorResume ? { status: 1 } : kubectl(['create', '-f', '-'], { input: JSON.stringify(lease) });
+    const lock = (isSuccessorResume || isSameOriginalFinalHandoff)
+      ? { status: 1 }
+      : kubectl(['create', '-f', '-'], { input: JSON.stringify(lease) });
     if (lock.status !== 0) {
       const held = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+      if (isSameOriginalFinalHandoff && held.status !== 0) {
+        throw new Error(`Same-original final handoff requires an existing expired ${LOCK_NAME} lease.`);
+      }
       if (isSuccessorResume && held.status !== 0) {
         throw new Error(`Successor core owner upgrade requires an existing expired ${LOCK_NAME} lease.`);
       }
@@ -2277,7 +2496,42 @@ export async function runDbMaintenance(options, overrides = {}) {
       const duration = Number(existingLease.spec?.leaseDurationSeconds ?? 3600) * 1000;
       const renewed = Date.parse(existingLease.spec?.renewTime ?? existingLease.spec?.acquireTime ?? '');
       const expired = Number.isFinite(renewed) && deps.now().getTime() >= renewed + duration;
-      if (isSuccessorResume) {
+      if (isSameOriginalFinalHandoff) {
+        if (!expired || !existingLease.metadata?.resourceVersion ||
+            !isSameOriginalOperationHolder(holder, ownerBinding.operationId) ||
+            !isSameOriginalOperationHolder(stateData['ownerUpgrade.holder'], ownerBinding.operationId)) {
+          throw new Error(
+            `Cannot take over ${LOCK_NAME} (${holder ?? 'unknown holder'}). ` +
+            'Wait for the existing lease to expire and confirm the same original operation holder is inactive.',
+          );
+        }
+        verifyNoActiveManagedMigrations(kubectl);
+        verifySettledOwnerWorkAndProof(kubectl, {
+          originalOperationId: ownerBinding.operationId,
+          observedHolder: holder,
+          originalOwnerImages: ownerBinding.images,
+          committedPlan,
+          expectedPlanSha256,
+          stateData,
+          extraScopes: [
+            stateData['ownerUpgrade.holder'],
+            runIdFromHolder(stateData['ownerUpgrade.holder'], ownerBinding.operationId),
+            leaseHolder,
+            runId,
+          ],
+        });
+        const takeover = kubectl(['patch', 'lease', LOCK_NAME, '--type=json', '-p', JSON.stringify([
+          { op: 'test', path: '/metadata/resourceVersion', value: existingLease.metadata.resourceVersion },
+          { op: 'test', path: '/spec/holderIdentity', value: holder },
+          { op: 'replace', path: '/spec/holderIdentity', value: leaseHolder },
+          { op: 'replace', path: '/spec/renewTime', value: lease.spec.renewTime },
+          { op: 'replace', path: '/spec/acquireTime', value: lease.spec.acquireTime },
+          { op: 'replace', path: '/spec/leaseDurationSeconds', value: 3600 },
+        ])]);
+        must(takeover, `Could not take over expired lease ${LOCK_NAME}`);
+        adoptedOwnerLock = true;
+        displacedLeaseHolder = holder;
+      } else if (isSuccessorResume) {
         const expectedPrefix = `${ownerBinding.operationId}-`;
         if (!expired || !existingLease.metadata?.resourceVersion ||
             !String(holder ?? '').startsWith(expectedPrefix)) {
@@ -2424,7 +2678,44 @@ export async function runDbMaintenance(options, overrides = {}) {
         if (live.metadata.uid !== ownerPreflightDeployments[job.key].metadata.uid)
           throw new Error(`Deployment ${job.key} was replaced after preflight; rerun the core owner upgrade.`);
       }
-      if (isSuccessorResume) {
+      if (isSameOriginalFinalHandoff) {
+        if (!liveStateResourceVersion) {
+          throw new Error(`ConfigMap ${STATE_NAME} is missing metadata.resourceVersion under lock.`);
+        }
+        verifySameOriginalFinalHandoffState(liveStateData, ownerBinding, committedPlan, stateData['ownerUpgrade.holder']);
+        verifyNoActiveManagedMigrations(kubectl);
+        verifySettledOwnerWorkAndProof(kubectl, {
+          originalOperationId: ownerBinding.operationId,
+          observedHolder: leaseHolder,
+          originalOwnerImages: ownerBinding.images,
+          committedPlan,
+          expectedPlanSha256,
+          stateData: liveStateData,
+          extraScopes: [
+            liveStateData['ownerUpgrade.holder'],
+            runIdFromHolder(liveStateData['ownerUpgrade.holder'], ownerBinding.operationId),
+            displacedLeaseHolder,
+            runIdFromHolder(displacedLeaseHolder, ownerBinding.operationId),
+            runId,
+          ],
+        });
+        verifySettledOwnerDeploymentsMatch(kubectl, liveStateData, ownerBinding);
+        verifyStoppedWorkloadForFinalHandoff(kubectl, 'identity-broker', ownerBinding.stoppedWorkloadsGuard?.['identity-broker']);
+        verifyStoppedWorkloadForFinalHandoff(kubectl, 'projects-config', ownerBinding.stoppedWorkloadsGuard?.['projects-config']);
+        const holderPatch = [
+          { op: 'test', path: '/metadata/resourceVersion', value: liveStateResourceVersion },
+          { op: 'test', path: jsonPatchPointer('ownerUpgrade.holder'), value: stateData['ownerUpgrade.holder'] },
+          { op: 'replace', path: jsonPatchPointer('ownerUpgrade.holder'), value: leaseHolder },
+        ];
+        must(kubectl(['patch', 'configmap', STATE_NAME, '--type=json', '-p', JSON.stringify(holderPatch)]),
+          'Could not record the active same-original final handoff holder');
+        sameOriginalHolderCommitted = true;
+        ownerOperationState = {
+          ...Object.fromEntries(Object.entries(liveStateData).filter(([key]) => key.startsWith('ownerUpgrade.'))),
+          'ownerUpgrade.holder': leaseHolder,
+        };
+        step('owner-upgrade-resumed', { operationId: ownerBinding.operationId });
+      } else if (isSuccessorResume) {
         if (!liveStateResourceVersion) {
           throw new Error(`ConfigMap ${STATE_NAME} is missing metadata.resourceVersion under lock.`);
         }
@@ -2625,7 +2916,7 @@ export async function runDbMaintenance(options, overrides = {}) {
     // federated credential needs time before AKS tokens are accepted.
     let wroteRollForward = false;
     let envPriorReplicas;
-    if (!isSuccessorResume) {
+    if (!isSuccessorResume && !isSameOriginalFinalHandoff) {
     let deployment;
     if (identityState.ready) {
       deployment = { name: migrationIdentityName(target), clientId: identityState.clientId,
@@ -3359,6 +3650,12 @@ export async function runDbMaintenance(options, overrides = {}) {
     }
 
     if (ownerBinding) {
+      if (isSameOriginalFinalHandoff) {
+        verifySettledOwnerDeploymentsMatch(kubectl, ownerOperationState, ownerBinding);
+        const ownerEnvReplicas = Number(ownerOperationState['ownerUpgrade.deployment.environment.replicas']);
+        waitReady({ afterMigration: true, envPriorReplicas: ownerEnvReplicas });
+        step('core-owners-ready', { operationId: ownerBinding.operationId });
+      } else {
       if (options.ownerUpgrade.prepareOwnerRuntime) {
         heartbeatLease();
         prepareRuntimeResult = await options.ownerUpgrade.prepareOwnerRuntime({
@@ -3412,6 +3709,7 @@ export async function runDbMaintenance(options, overrides = {}) {
         operationId: ownerBinding.operationId,
         ...(isSuccessorResume ? { successorOperationId: ownerBinding.successorOperationId } : {}),
       });
+      }
     }
 
     // Services that follow the migration: those whose running image already accepts the new
@@ -3499,8 +3797,24 @@ export async function runDbMaintenance(options, overrides = {}) {
       if (earlyRefusalCleaned) {
         receipt.cleanup.lock = true;
       } else if (ownerBinding) {
+        let rolledBack = false;
         let yielded = false;
-        if (primaryError) {
+        if (primaryError && isSameOriginalFinalHandoff && adoptedOwnerLock && !sameOriginalHolderCommitted && displacedLeaseHolder) {
+          try {
+            const expiredRollback = new Date(deps.now().getTime() - 3_601_000)
+              .toISOString().replace(/\.\d+Z$/, '.000000Z');
+            const rollback = kubectl(['patch', 'lease', LOCK_NAME, '--type=json', '-p', JSON.stringify([
+              { op: 'test', path: '/metadata/resourceVersion', value: leaseResourceVersion },
+              { op: 'test', path: '/spec/holderIdentity', value: leaseHolder },
+              { op: 'replace', path: '/spec/holderIdentity', value: displacedLeaseHolder },
+              { op: 'replace', path: '/spec/renewTime', value: expiredRollback },
+            ])]);
+            rolledBack = rollback.status === 0;
+          } catch {
+            rolledBack = false;
+          }
+        }
+        if (primaryError && !rolledBack) {
           try {
             yielded = yieldSettledOwnerLock(kubectl, {
               leaseHolder,
@@ -3514,9 +3828,11 @@ export async function runDbMaintenance(options, overrides = {}) {
             yielded = false;
           }
         }
-        receipt.cleanup.lock = yielded
-          ? 'ready-for-takeover'
-          : primaryError ? 'retained-for-resume' : 'retained-for-final-handoff';
+        receipt.cleanup.lock = rolledBack
+          ? 'rolled-back-to-prior-holder'
+          : yielded
+            ? 'ready-for-takeover'
+            : primaryError ? 'retained-for-resume' : 'retained-for-final-handoff';
       } else {
         const holder = kubectl(['get', 'lease', LOCK_NAME, '-o', 'jsonpath={.spec.holderIdentity}']).stdout?.trim();
         const released = holder === (leaseHolder ?? runId) &&
