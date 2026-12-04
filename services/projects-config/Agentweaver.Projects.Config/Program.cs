@@ -464,6 +464,11 @@ builder.Services.ConfigureHttpJsonOptions(options =>
         new System.Text.Json.Serialization.JsonStringEnumConverter(System.Text.Json.JsonNamingPolicy.CamelCase));
 });
 
+Agentweaver.Identity.KestrelEndpointComposition.AddHostingUrlFallback(
+    builder,
+    providerHostRequestEnabled ? [HttpEnvironmentHostRequestClient.ChannelKey] : [],
+    hasLoopbackListener: loopbackCrl is not null);
+
 var app = builder.Build();
 var dataSource = app.Services.GetRequiredService<NpgsqlDataSource>();
 var dbOptions = app.Services.GetRequiredService<DbContextOptions<ProjectsConfigDbContext>>();
