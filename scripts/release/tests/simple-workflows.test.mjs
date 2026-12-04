@@ -19,6 +19,7 @@ import {
   deleteContainerNetworkLog,
   deleteKubernetesResourceWithPreconditions,
   deployKustomize as realDeployKustomize,
+  effectiveSchedulingBudgetSeconds,
   ENVIRONMENT_RBAC_REQUIREMENTS,
   verifyImageCapability,
   ensureAgentHostPlatformEgressSeed,
@@ -7977,4 +7978,52 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('effectiveSchedulingBudgetSeconds resolves direct env or ConfigMap and rejects unknown inputs', () => {
+  assert.equal(effectiveSchedulingBudgetSeconds(
+    undefined,
+    { data: { Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds: '30' } },
+    'live environment',
+  ), 30);
+  assert.equal(effectiveSchedulingBudgetSeconds(
+    {
+      spec: {
+        template: {
+          spec: {
+            containers: [{
+              name: 'environment',
+              env: [{ name: 'Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds', value: '100' }],
+            }],
+          },
+        },
+      },
+    },
+    { data: { Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds: '30' } },
+    'candidate environment',
+  ), 100);
+  assert.throws(() => effectiveSchedulingBudgetSeconds(
+    {
+      spec: {
+        template: {
+          spec: {
+            containers: [{
+              name: 'environment',
+              env: [{
+                name: 'Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds',
+                valueFrom: { configMapKeyRef: { name: 'other', key: 'k' } },
+              }],
+            }],
+          },
+        },
+      },
+    },
+    undefined,
+    'live environment',
+  ), /cannot be resolved from env valueFrom/);
+  assert.throws(() => effectiveSchedulingBudgetSeconds(
+    undefined,
+    { data: {} },
+    'live environment',
+  ), /missing or invalid/);
 });

@@ -182,6 +182,11 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
             if ((object.metadata?.resourceVersion ?? '1') !== operation.value) {
               return fail('Conflict: ConfigMap resourceVersion mismatch');
             }
+          } else if (operation.op === 'test' && operation.path.startsWith('/data/')) {
+            const dataKey = operation.path.slice('/data/'.length).replaceAll('~1', '/').replaceAll('~0', '~');
+            if (data[dataKey] !== operation.value) {
+              return fail(`Conflict: ConfigMap data.${dataKey} mismatch`);
+            }
           } else if ((operation.op === 'add' || operation.op === 'replace') && operation.path.startsWith('/data/')) {
             const dataKey = operation.path.slice('/data/'.length).replaceAll('~1', '/').replaceAll('~0', '~');
             data[dataKey] = operation.value;
@@ -239,6 +244,13 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
             pod.metadata?.labels?.['agentweaver.io/db-maintenance-run'] === runId);
           return ok(JSON.stringify({ items }));
         }
+        const jobLabel = rest.find(value => value.startsWith('job-name='));
+        if (jobLabel) {
+          const jobName = jobLabel.split('=')[1];
+          const items = Object.values(ownerPods).flat().filter(pod =>
+            pod.metadata?.labels?.['job-name'] === jobName);
+          return ok(JSON.stringify({ items }));
+        }
         const label = rest.find(value => value.startsWith('agentweaver.io/workload='));
         if (label) {
           const workload = label.split('=')[1];
@@ -251,7 +263,10 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
         return ok(JSON.stringify({ items }));
       }
       const object = cluster.get(`${kind}/${name}`);
-      if (!object) return fail(`NotFound: ${kind}/${name}`);
+      if (!object) {
+        if (rest.includes('--ignore-not-found')) return ok('');
+        return fail(`NotFound: ${kind}/${name}`);
+      }
       if (kind === 'job') {
         const type = jobOutcome(name);
         return ok(JSON.stringify({ ...object, status: { conditions: [{ type, status: 'True' }] } }));
@@ -268,6 +283,9 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
       if (name.includes('-probe-')) return ok(probeLog ?? `Name: ${DB_MAINTENANCE_TARGET.postgresHost}\n` +
         'agentweaver-pg.postgres.database.azure.com canonical name = agentweaver-pg.privatelink.postgres.database.azure.com\n' +
         `${CONNECTIVITY_MARKER} host=${DB_MAINTENANCE_TARGET.postgresHost} port=5432\n`);
+      if (name.startsWith('orchestrator-startup-cutover-') && logs['orchestrator-startup-cutover']) {
+        return ok(logs['orchestrator-startup-cutover']);
+      }
       const key = Object.keys(logs).find(prefix => name.startsWith(`${prefix}-migration-`));
       return ok(key ? logs[key] : 'broker migrated\n');
     }
@@ -4942,5 +4960,661 @@ test('replaceFailedSuccessor: failure guards, drift/race, and CAS conflict stop 
       return fake.deps.exec(c, a, s);
     },
   }), /JSON output could not be safely projected/);
+});
+
+test('startup cutover check runs ordered after drain, before candidate staging, and does not reuse stale proof on pre-mutation resume', async () => {
+  const candidateSha = 'a'.repeat(40);
+  const candidateTree = 'b'.repeat(40);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const images = {
+    environment: imageReference('Agentweaver.Environment', digest('d')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+  };
+  const finalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('c')])),
+    'agentweaver.environment': digest('d'),
+    'agentweaver.orchestrator': digest('a'),
+    'agentweaver.eventsandsessions': digest('b'),
+  };
+  const opId = coreOwnerOperationId({
+    candidateSha, candidateTree, target: targetId, planSha256: REVIEWED_PLAN_SHA256, images,
+  });
+  const ownerDeployment = (name, img, replicas = 2) => ({
+    apiVersion: 'apps/v1', kind: 'Deployment',
+    metadata: { name, namespace: 'agentweaver', uid: `${name}-uid`, resourceVersion: '1' },
+    spec: { replicas, template: { spec: { containers: [{ name, image: img }] } } },
+  });
+  const oldOrch = imageReference('Agentweaver.Orchestrator', digest('a'));
+  const oldEnv = imageReference('Agentweaver.Environment', digest('d'));
+  const oldEvents = imageReference('Agentweaver.EventsAndSessions', digest('b'));
+  const readyMarker =
+    'STARTUP_CUTOVER_CHECK_RESULT status=ready orchestratorSchema=orchestrator environmentSchema=environment ' +
+    'unresolvedRootContinuations=0 unresolvedChildContinuations=0 unresolvedProviderAttempts=0 ' +
+    'unresolvedLateCleanups=0 unresolvedNonReadyLeases=0 healthyReadyPlacements=1 settledHistory=2';
+  const fake = world({
+    appImages: { environment: oldEnv, orchestrator: oldOrch, 'events-and-sessions': oldEvents },
+    appReplicas: { environment: 2, orchestrator: 1, 'events-and-sessions': 1 },
+    logs: { ...goodLogs, 'orchestrator-startup-cutover': readyMarker },
+    // Pre-mutation resume state with stale proof from an earlier run/target.
+    state: {
+      kind: 'ConfigMap',
+      metadata: { name: STATE_NAME, resourceVersion: '1' },
+      data: {
+        handoverPrincipalObjectId: PRINCIPAL_ID,
+        'ownerUpgrade.operationId': opId,
+        'ownerUpgrade.candidateSha': candidateSha,
+        'ownerUpgrade.candidateTree': candidateTree,
+        'ownerUpgrade.target': targetId,
+        'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+        'ownerUpgrade.finalSpecSha256': 'f'.repeat(64),
+        'ownerUpgrade.finalImages': JSON.stringify(finalImages),
+        'ownerUpgrade.phase': 'draining',
+        'ownerUpgrade.runId': 'oldrun123456',
+        'ownerUpgrade.holder': `${opId}-oldrun123456`,
+        'ownerUpgrade.image.environment': images.environment,
+        'ownerUpgrade.image.orchestrator': images.orchestrator,
+        'ownerUpgrade.image.events-and-sessions': images['events-and-sessions'],
+        'ownerUpgrade.deployment.environment.uid': 'environment-uid',
+        'ownerUpgrade.deployment.environment.replicas': '2',
+        'ownerUpgrade.deployment.orchestrator.uid': 'orchestrator-uid',
+        'ownerUpgrade.deployment.orchestrator.replicas': '1',
+        'ownerUpgrade.deployment.events-and-sessions.uid': 'events-and-sessions-uid',
+        'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+        'ownerUpgrade.startupCutoverVerifiedOperationId': 'upgrade-stale0000000000000',
+        'ownerUpgrade.startupCutoverVerifiedAt': '2026-01-01T00:00:00.000Z',
+      },
+    },
+  });
+  let prepareRuntimeCalled = false;
+  try {
+    const receipt = await runDbMaintenance({
+      ...parseDbMaintenanceArgs([
+        '--execute', '--deploy-apps',
+        '--environment-digest', digest('d'),
+        '--orchestrator-digest', digest('a'),
+        '--events-digest', digest('b'),
+      ]),
+      receiptDir: fake.receiptDir,
+      ownerUpgrade: {
+        candidateSha,
+        candidateTree,
+        resumeOwnerUpgrade: true,
+        startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+        finalImages,
+        finalSpecSha256: 'f'.repeat(64),
+        deployments: {
+          environment: ownerDeployment('environment', images.environment, 2),
+          orchestrator: ownerDeployment('orchestrator', images.orchestrator, 1),
+          'events-and-sessions': ownerDeployment('events-and-sessions', images['events-and-sessions'], 1),
+        },
+        prepareOwnerRuntime: async () => { prepareRuntimeCalled = true; },
+      },
+    }, { ...fake.deps, readPlan: () => plan });
+    assert.equal(receipt.result, 'succeeded');
+    assert.equal(prepareRuntimeCalled, true);
+    const stepNames = receipt.steps.map(s => s.name);
+    const drainIdx = stepNames.indexOf('core-owners-drained');
+    const checkIdx = stepNames.indexOf('startup-cutover-verified');
+    const stageIdx = stepNames.indexOf('candidate-owner-templates-staged');
+    const runtimeIdx = stepNames.indexOf('owner-runtime-configs-ready');
+    assert.ok(drainIdx >= 0 && checkIdx > drainIdx && stageIdx > checkIdx && runtimeIdx > stageIdx);
+    const state = fake.cluster.get(`configmap/${STATE_NAME}`).data;
+    assert.equal(state['ownerUpgrade.startupCutoverVerifiedOperationId'], opId);
+    assert.equal(state['ownerUpgrade.startupCutoverVerifiedRunId'], receipt.runId);
+    assert.equal(state['ownerUpgrade.startupCutoverVerifiedBudgets'], '30->100');
+  } finally {
+    fake.done();
+  }
+});
+
+test('startup cutover early refusal cleans check Job, verifies unchanged owners, restores replicas, closes only same operation with CAS, and releases lock', async () => {
+  const candidateSha = 'a'.repeat(40);
+  const candidateTree = 'b'.repeat(40);
+  const images = {
+    environment: imageReference('Agentweaver.Environment', digest('d')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+  };
+  const finalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('c')])),
+    'agentweaver.environment': digest('d'),
+    'agentweaver.orchestrator': digest('a'),
+    'agentweaver.eventsandsessions': digest('b'),
+  };
+  const ownerDeployment = (name, img, replicas = 2) => ({
+    apiVersion: 'apps/v1', kind: 'Deployment',
+    metadata: { name, namespace: 'agentweaver', uid: `${name}-uid`, resourceVersion: '1' },
+    spec: { replicas, template: { spec: { containers: [{ name, image: img }] } } },
+  });
+  const oldOrch = imageReference('Agentweaver.Orchestrator', digest('a'));
+  const oldEnv = imageReference('Agentweaver.Environment', digest('d'));
+  const oldEvents = imageReference('Agentweaver.EventsAndSessions', digest('b'));
+  const blockedMarker =
+    'STARTUP_CUTOVER_CHECK_RESULT status=blocked orchestratorSchema=orchestrator environmentSchema=environment ' +
+    'unresolvedRootContinuations=0 unresolvedChildContinuations=1 unresolvedProviderAttempts=0 ' +
+    'unresolvedLateCleanups=0 unresolvedNonReadyLeases=1 healthyReadyPlacements=0 settledHistory=0';
+  const fake = world({
+    appImages: { environment: oldEnv, orchestrator: oldOrch, 'events-and-sessions': oldEvents },
+    appReplicas: { environment: 2, orchestrator: 1, 'events-and-sessions': 1 },
+    jobOutcome: name => (name.startsWith('orchestrator-startup-cutover-') ? 'Failed' : 'Complete'),
+    logs: { ...goodLogs, 'orchestrator-startup-cutover': blockedMarker },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '1' }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+  });
+  let prepareRuntimeCalled = false;
+  try {
+    await assert.rejects(runDbMaintenance({
+      ...parseDbMaintenanceArgs([
+        '--execute', '--deploy-apps',
+        '--environment-digest', digest('d'),
+        '--orchestrator-digest', digest('a'),
+        '--events-digest', digest('b'),
+      ]),
+      receiptDir: fake.receiptDir,
+      ownerUpgrade: {
+        candidateSha,
+        candidateTree,
+        startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+        finalImages,
+        finalSpecSha256: 'f'.repeat(64),
+        deployments: {
+          environment: ownerDeployment('environment', images.environment, 2),
+          orchestrator: ownerDeployment('orchestrator', images.orchestrator, 1),
+          'events-and-sessions': ownerDeployment('events-and-sessions', images['events-and-sessions'], 1),
+        },
+        prepareOwnerRuntime: async () => { prepareRuntimeCalled = true; },
+      },
+    }, { ...fake.deps, readPlan: () => plan }), err => {
+      assert.match(err.message, /Startup cutover check refused rollout/);
+      assert.doesNotMatch(err.message, /early-refusal recovery kept state and lock/);
+      return true;
+    });
+
+    assert.equal(prepareRuntimeCalled, false);
+    assert.equal(fake.calls.some(c => c.command === 'kubectl' && c.args[4] === 'replace' && !c.args.includes('--dry-run=server')), false);
+    const envDep = JSON.parse(fake.deps.exec('kubectl', ['', '', '', '', 'get', 'deployment', 'environment', '-o', 'json']).stdout);
+    const orchDep = JSON.parse(fake.deps.exec('kubectl', ['', '', '', '', 'get', 'deployment', 'orchestrator', '-o', 'json']).stdout);
+    assert.equal(envDep.spec.replicas, 2);
+    assert.equal(orchDep.spec.replicas, 1);
+    assert.equal(fake.cluster.has(`lease/${LOCK_NAME}`), false);
+    const state = fake.cluster.get(`configmap/${STATE_NAME}`).data;
+    assert.equal(state['ownerUpgrade.phase'], 'closed');
+    assert.equal(state['ownerUpgrade.refusalReason'], 'startup-cutover-unresolved');
+  } finally {
+    fake.done();
+  }
+});
+
+test('startup cutover refusal keeps state and lock on empty kubectl pod inventory or CAS target change', async () => {
+  const candidateSha = 'a'.repeat(40);
+  const candidateTree = 'b'.repeat(40);
+  const images = {
+    environment: imageReference('Agentweaver.Environment', digest('d')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+  };
+  const finalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('c')])),
+    'agentweaver.environment': digest('d'),
+    'agentweaver.orchestrator': digest('a'),
+    'agentweaver.eventsandsessions': digest('b'),
+  };
+  const ownerDeployment = (name, img, replicas = 2) => ({
+    apiVersion: 'apps/v1', kind: 'Deployment',
+    metadata: { name, namespace: 'agentweaver', uid: `${name}-uid`, resourceVersion: '1' },
+    spec: { replicas, template: { spec: { containers: [{ name, image: img }] } } },
+  });
+  const blockedMarker =
+    'STARTUP_CUTOVER_CHECK_RESULT status=blocked orchestratorSchema=orchestrator environmentSchema=environment ' +
+    'unresolvedRootContinuations=1 unresolvedChildContinuations=0 unresolvedProviderAttempts=0 ' +
+    'unresolvedLateCleanups=0 unresolvedNonReadyLeases=0 healthyReadyPlacements=0 settledHistory=0';
+
+  // Case 1: empty stdout from kubectl get pods must NOT be inferred as zero pods.
+  const fakeEmptyPods = world({
+    appImages: {
+      environment: imageReference('Agentweaver.Environment', digest('d')),
+      orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+      'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+    },
+    appReplicas: { environment: 2, orchestrator: 1, 'events-and-sessions': 1 },
+    jobOutcome: name => (name.startsWith('orchestrator-startup-cutover-') ? 'Failed' : 'Complete'),
+    logs: { ...goodLogs, 'orchestrator-startup-cutover': blockedMarker },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '1' }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+  });
+  const emptyPodsExec = (c, a, s) => {
+    if (c === 'kubectl' && a[4] === 'get' && a[5] === 'pods' && a.some(x => x.startsWith('job-name='))) {
+      return ok('');
+    }
+    return fakeEmptyPods.deps.exec(c, a, s);
+  };
+  try {
+    await assert.rejects(runDbMaintenance({
+      ...parseDbMaintenanceArgs([
+        '--execute', '--deploy-apps',
+        '--environment-digest', digest('d'),
+        '--orchestrator-digest', digest('a'),
+        '--events-digest', digest('b'),
+      ]),
+      receiptDir: fakeEmptyPods.receiptDir,
+      ownerUpgrade: {
+        candidateSha, candidateTree,
+        startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+        finalImages, finalSpecSha256: 'f'.repeat(64),
+        deployments: {
+          environment: ownerDeployment('environment', images.environment, 2),
+          orchestrator: ownerDeployment('orchestrator', images.orchestrator, 1),
+          'events-and-sessions': ownerDeployment('events-and-sessions', images['events-and-sessions'], 1),
+        },
+      },
+    }, { ...fakeEmptyPods.deps, exec: emptyPodsExec, readPlan: () => plan }), /early-refusal recovery kept state and lock/);
+    assert.equal(fakeEmptyPods.cluster.has(`lease/${LOCK_NAME}`), true);
+    assert.equal(fakeEmptyPods.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.phase'], 'draining');
+  } finally {
+    fakeEmptyPods.done();
+  }
+
+  // Case 2: concurrent target change in p1-db-maintenance-state before CAS close must NOT clear new state or release lock.
+  const fakeTargetChange = world({
+    appImages: {
+      environment: imageReference('Agentweaver.Environment', digest('d')),
+      orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+      'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+    },
+    appReplicas: { environment: 2, orchestrator: 1, 'events-and-sessions': 1 },
+    jobOutcome: name => (name.startsWith('orchestrator-startup-cutover-') ? 'Failed' : 'Complete'),
+    logs: { ...goodLogs, 'orchestrator-startup-cutover': blockedMarker },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '1' }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+  });
+  let mutatedTarget = false;
+  const targetChangeExec = (c, a, s) => {
+    const res = fakeTargetChange.deps.exec(c, a, s);
+    if (!mutatedTarget && c === 'kubectl' && a[4] === 'patch' && a[5] === 'deployment' && a[6] === 'orchestrator') {
+      mutatedTarget = true;
+      const cm = fakeTargetChange.cluster.get(`configmap/${STATE_NAME}`);
+      cm.data['ownerUpgrade.target'] = 'other-target';
+      cm.metadata.resourceVersion = '999';
+    }
+    return res;
+  };
+  try {
+    await assert.rejects(runDbMaintenance({
+      ...parseDbMaintenanceArgs([
+        '--execute', '--deploy-apps',
+        '--environment-digest', digest('d'),
+        '--orchestrator-digest', digest('a'),
+        '--events-digest', digest('b'),
+      ]),
+      receiptDir: fakeTargetChange.receiptDir,
+      ownerUpgrade: {
+        candidateSha, candidateTree,
+        startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+        finalImages, finalSpecSha256: 'f'.repeat(64),
+        deployments: {
+          environment: ownerDeployment('environment', images.environment, 2),
+          orchestrator: ownerDeployment('orchestrator', images.orchestrator, 1),
+          'events-and-sessions': ownerDeployment('events-and-sessions', images['events-and-sessions'], 1),
+        },
+      },
+    }, { ...fakeTargetChange.deps, exec: targetChangeExec, readPlan: () => plan }), /early-refusal recovery kept state and lock/);
+    assert.equal(fakeTargetChange.cluster.has(`lease/${LOCK_NAME}`), true);
+    const cm = fakeTargetChange.cluster.get(`configmap/${STATE_NAME}`);
+    assert.equal(cm.data['ownerUpgrade.target'], 'other-target');
+    assert.equal(cm.data['ownerUpgrade.phase'], 'draining');
+  } finally {
+    fakeTargetChange.done();
+  }
+});
+
+test('same-candidate retry after early refusal starts a fresh attempt (never settled), blocks again while unresolved, and succeeds once settled', async () => {
+  const candidateSha = 'a'.repeat(40);
+  const candidateTree = 'b'.repeat(40);
+  const images = {
+    environment: imageReference('Agentweaver.Environment', digest('d')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+  };
+  const finalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('c')])),
+    'agentweaver.environment': digest('d'),
+    'agentweaver.orchestrator': digest('a'),
+    'agentweaver.eventsandsessions': digest('b'),
+  };
+  const ownerDeployment = (name, img, replicas = 2) => ({
+    apiVersion: 'apps/v1', kind: 'Deployment',
+    metadata: { name, namespace: 'agentweaver', uid: `${name}-uid`, resourceVersion: '1' },
+    spec: { replicas, template: { spec: { containers: [{ name, image: img }] } } },
+  });
+  const blockedMarker =
+    'STARTUP_CUTOVER_CHECK_RESULT status=blocked orchestratorSchema=orchestrator environmentSchema=environment ' +
+    'unresolvedRootContinuations=1 unresolvedChildContinuations=0 unresolvedProviderAttempts=0 ' +
+    'unresolvedLateCleanups=0 unresolvedNonReadyLeases=0 healthyReadyPlacements=0 settledHistory=0';
+  const readyMarker =
+    'STARTUP_CUTOVER_CHECK_RESULT status=ready orchestratorSchema=orchestrator environmentSchema=environment ' +
+    'unresolvedRootContinuations=0 unresolvedChildContinuations=0 unresolvedProviderAttempts=0 ' +
+    'unresolvedLateCleanups=0 unresolvedNonReadyLeases=0 healthyReadyPlacements=1 settledHistory=1';
+
+  let checkResolved = false;
+  const fake = world({
+    appImages: {
+      environment: imageReference('Agentweaver.Environment', digest('d')),
+      orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+      'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+    },
+    appReplicas: { environment: 2, orchestrator: 1, 'events-and-sessions': 1 },
+    jobOutcome: name => (name.startsWith('orchestrator-startup-cutover-') && !checkResolved ? 'Failed' : 'Complete'),
+    logs: { ...goodLogs, 'orchestrator-startup-cutover': blockedMarker },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '1' }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+  });
+  const dynamicExec = (c, a, s) => {
+    if (c === 'kubectl' && a[4] === 'logs' && a[5]?.startsWith('job/orchestrator-startup-cutover-')) {
+      return ok(checkResolved ? readyMarker : blockedMarker);
+    }
+    return fake.deps.exec(c, a, s);
+  };
+  const makeOpts = () => ({
+    ...parseDbMaintenanceArgs([
+      '--execute', '--deploy-apps',
+      '--environment-digest', digest('d'),
+      '--orchestrator-digest', digest('a'),
+      '--events-digest', digest('b'),
+    ]),
+    receiptDir: fake.receiptDir,
+    ownerUpgrade: {
+      candidateSha, candidateTree,
+      startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+      finalImages, finalSpecSha256: 'f'.repeat(64),
+      deployments: {
+        environment: ownerDeployment('environment', images.environment, 2),
+        orchestrator: ownerDeployment('orchestrator', images.orchestrator, 1),
+        'events-and-sessions': ownerDeployment('events-and-sessions', images['events-and-sessions'], 1),
+      },
+      prepareOwnerRuntime: async () => {},
+    },
+  });
+  try {
+    // Attempt 1: blocked -> early refusal closes with refusalReason and releases lock.
+    await assert.rejects(
+      runDbMaintenance(makeOpts(), { ...fake.deps, exec: dynamicExec, readPlan: () => plan }),
+      /Startup cutover check refused rollout/);
+    assert.equal(fake.cluster.has(`lease/${LOCK_NAME}`), false);
+    assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.refusalReason'], 'startup-cutover-unresolved');
+
+    // Attempt 2: same candidate while still blocked -> must NOT treat closed-refused as settled; blocks again.
+    await assert.rejects(
+      runDbMaintenance(makeOpts(), { ...fake.deps, exec: dynamicExec, readPlan: () => plan }),
+      /Startup cutover check refused rollout/);
+    assert.equal(fake.cluster.has(`lease/${LOCK_NAME}`), false);
+
+    // Attempt 3: work settled -> starts fresh attempt, clears refusalReason, passes check, and completes.
+    checkResolved = true;
+    const receipt = await runDbMaintenance(makeOpts(), { ...fake.deps, exec: dynamicExec, readPlan: () => plan });
+    assert.equal(receipt.result, 'succeeded');
+    const stepNames = receipt.steps.map(s => s.name);
+    assert.ok(stepNames.includes('owner-upgrade-recorded'));
+    assert.ok(stepNames.includes('startup-cutover-verified'));
+    assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.refusalReason'], undefined);
+  } finally {
+    fake.done();
+  }
+});
+
+test('settled-origin successor resume refuses before mutation when effective scheduling budget changes', async () => {
+  const originalSha = '1'.repeat(40);
+  const originalTree = '2'.repeat(40);
+  const successorSha = 'a'.repeat(40);
+  const successorTree = 'b'.repeat(40);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const originalImages = {
+    environment: imageReference('Agentweaver.Environment', digest('1')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('2')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('3')),
+  };
+  const successorImages = {
+    environment: imageReference('Agentweaver.Environment', digest('4')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('5')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('6')),
+  };
+  const originalFinalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('a')])),
+    'agentweaver.environment': digest('1'),
+    'agentweaver.orchestrator': digest('2'),
+    'agentweaver.eventsandsessions': digest('3'),
+  };
+  const successorFinalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('b')])),
+    'agentweaver.environment': digest('4'),
+    'agentweaver.orchestrator': digest('5'),
+    'agentweaver.eventsandsessions': digest('6'),
+  };
+  const originalOpId = coreOwnerOperationId({
+    candidateSha: originalSha, candidateTree: originalTree, target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256, images: originalImages,
+  });
+  const ownerDeployment = (name, img, replicas = 0) => ({
+    apiVersion: 'apps/v1', kind: 'Deployment',
+    metadata: { name, namespace: 'agentweaver', uid: `${name}-uid`, resourceVersion: '1' },
+    spec: { replicas, template: { spec: { containers: [{ name, image: img }] } } },
+  });
+  const fake = world({
+    appImages: {
+      environment: originalImages.environment,
+      orchestrator: originalImages.orchestrator,
+      'events-and-sessions': originalImages['events-and-sessions'],
+    },
+    appReplicas: { environment: 0, orchestrator: 0, 'events-and-sessions': 0 },
+    lease: {
+      apiVersion: 'coordination.k8s.io/v1', kind: 'Lease',
+      metadata: { name: LOCK_NAME, namespace: 'agentweaver', resourceVersion: '1' },
+      spec: {
+        holderIdentity: `${originalOpId}-oldrun123456`,
+        acquireTime: '2026-01-01T00:00:00.000000Z',
+        renewTime: '2026-01-01T00:00:00.000000Z',
+        leaseDurationSeconds: 3600,
+      },
+    },
+    state: {
+      kind: 'ConfigMap',
+      metadata: { name: STATE_NAME, resourceVersion: '1' },
+      data: {
+        handoverPrincipalObjectId: PRINCIPAL_ID,
+        'ownerUpgrade.operationId': originalOpId,
+        'ownerUpgrade.candidateSha': originalSha,
+        'ownerUpgrade.candidateTree': originalTree,
+        'ownerUpgrade.target': targetId,
+        'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+        'ownerUpgrade.finalSpecSha256': 'e'.repeat(64),
+        'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
+        'ownerUpgrade.phase': 'migrations-settled',
+        'ownerUpgrade.runId': 'oldrun123456',
+        'ownerUpgrade.holder': `${originalOpId}-oldrun123456`,
+        'ownerUpgrade.image.environment': originalImages.environment,
+        'ownerUpgrade.image.orchestrator': originalImages.orchestrator,
+        'ownerUpgrade.image.events-and-sessions': originalImages['events-and-sessions'],
+        'ownerUpgrade.deployment.environment.uid': 'environment-uid',
+        'ownerUpgrade.deployment.environment.replicas': '2',
+        'ownerUpgrade.deployment.orchestrator.uid': 'orchestrator-uid',
+        'ownerUpgrade.deployment.orchestrator.replicas': '1',
+        'ownerUpgrade.deployment.events-and-sessions.uid': 'events-and-sessions-uid',
+        'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+      },
+    },
+  });
+  let prepareRuntimeCalled = false;
+  try {
+    await assert.rejects(runDbMaintenance({
+      ...parseDbMaintenanceArgs([
+        '--execute', '--deploy-apps',
+        '--environment-digest', digest('4'),
+        '--orchestrator-digest', digest('5'),
+        '--events-digest', digest('6'),
+      ]),
+      receiptDir: fake.receiptDir,
+      ownerUpgrade: {
+        candidateSha: successorSha,
+        candidateTree: successorTree,
+        resumeOwnerUpgradeFrom: originalSha,
+        originalSha,
+        originalTree,
+        originalImages: originalFinalImages,
+        originalFinalSpecSha256: 'e'.repeat(64),
+        startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+        finalImages: successorFinalImages,
+        finalSpecSha256: 'f'.repeat(64),
+        deployments: {
+          environment: ownerDeployment('environment', successorImages.environment),
+          orchestrator: ownerDeployment('orchestrator', successorImages.orchestrator),
+          'events-and-sessions': ownerDeployment('events-and-sessions', successorImages['events-and-sessions']),
+        },
+        prepareOwnerRuntime: async () => { prepareRuntimeCalled = true; },
+      },
+    }, { ...fake.deps, readPlan: () => plan }), /Settled-origin successor resume cannot change the effective scheduling budget/);
+    assert.equal(prepareRuntimeCalled, false);
+    assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.successorOperationId'], undefined);
+  } finally {
+    fake.done();
+  }
+});
+
+test('post-stage failure never runs early-refusal replica restore on candidate templates, and owner drift during check Job fails closed retaining state and lock', async () => {
+  const candidateSha = 'a'.repeat(40);
+  const candidateTree = 'b'.repeat(40);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const images = {
+    environment: imageReference('Agentweaver.Environment', digest('d')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+  };
+  const finalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('c')])),
+    'agentweaver.environment': digest('d'),
+    'agentweaver.orchestrator': digest('a'),
+    'agentweaver.eventsandsessions': digest('b'),
+  };
+  const opId = coreOwnerOperationId({
+    candidateSha, candidateTree, target: targetId, planSha256: REVIEWED_PLAN_SHA256, images,
+  });
+  const ownerDeployment = (name, img, replicas = 2) => ({
+    apiVersion: 'apps/v1', kind: 'Deployment',
+    metadata: { name, namespace: 'agentweaver', uid: `${name}-uid`, resourceVersion: '1' },
+    spec: { replicas, template: { spec: { containers: [{ name, image: img }] } } },
+  });
+
+  // Case 1: staging-candidates phase without startupCutoverVerified* must fail closed without restoring replicas.
+  const fakePostStage = world({
+    appImages: {
+      environment: images.environment,
+      orchestrator: images.orchestrator,
+      'events-and-sessions': images['events-and-sessions'],
+    },
+    appReplicas: { environment: 0, orchestrator: 0, 'events-and-sessions': 0 },
+    state: {
+      kind: 'ConfigMap',
+      metadata: { name: STATE_NAME, resourceVersion: '1' },
+      data: {
+        handoverPrincipalObjectId: PRINCIPAL_ID,
+        'ownerUpgrade.operationId': opId,
+        'ownerUpgrade.candidateSha': candidateSha,
+        'ownerUpgrade.candidateTree': candidateTree,
+        'ownerUpgrade.target': targetId,
+        'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+        'ownerUpgrade.finalSpecSha256': 'f'.repeat(64),
+        'ownerUpgrade.finalImages': JSON.stringify(finalImages),
+        'ownerUpgrade.phase': 'staging-candidates',
+        'ownerUpgrade.candidateMutationStartedAt': '2026-12-04T00:00:00.000Z',
+        'ownerUpgrade.runId': 'oldrun123456',
+        'ownerUpgrade.holder': `${opId}-oldrun123456`,
+        'ownerUpgrade.image.environment': images.environment,
+        'ownerUpgrade.image.orchestrator': images.orchestrator,
+        'ownerUpgrade.image.events-and-sessions': images['events-and-sessions'],
+        'ownerUpgrade.deployment.environment.uid': 'environment-uid',
+        'ownerUpgrade.deployment.environment.replicas': '2',
+        'ownerUpgrade.deployment.orchestrator.uid': 'orchestrator-uid',
+        'ownerUpgrade.deployment.orchestrator.replicas': '1',
+        'ownerUpgrade.deployment.events-and-sessions.uid': 'events-and-sessions-uid',
+        'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+      },
+    },
+  });
+  try {
+    await assert.rejects(runDbMaintenance({
+      ...parseDbMaintenanceArgs([
+        '--execute', '--deploy-apps',
+        '--environment-digest', digest('d'),
+        '--orchestrator-digest', digest('a'),
+        '--events-digest', digest('b'),
+      ]),
+      receiptDir: fakePostStage.receiptDir,
+      ownerUpgrade: {
+        candidateSha, candidateTree,
+        resumeOwnerUpgrade: true,
+        startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+        finalImages, finalSpecSha256: 'f'.repeat(64),
+        deployments: {
+          environment: ownerDeployment('environment', images.environment, 2),
+          orchestrator: ownerDeployment('orchestrator', images.orchestrator, 1),
+          'events-and-sessions': ownerDeployment('events-and-sessions', images['events-and-sessions'], 1),
+        },
+      },
+    }, { ...fakePostStage.deps, readPlan: () => plan }), /already entered candidate mutation without matching startup cutover proof/);
+    assert.equal(fakePostStage.cluster.has(`lease/${LOCK_NAME}`), true);
+    const envDep = JSON.parse(fakePostStage.deps.exec('kubectl', ['', '', '', '', 'get', 'deployment', 'environment', '-o', 'json']).stdout);
+    assert.equal(envDep.spec.replicas, 0);
+  } finally {
+    fakePostStage.done();
+  }
+
+  // Case 2: environment deployment scaled back up DURING the check Job -> fails closed before staging, retains state and lock.
+  const readyMarker =
+    'STARTUP_CUTOVER_CHECK_RESULT status=ready orchestratorSchema=orchestrator environmentSchema=environment ' +
+    'unresolvedRootContinuations=0 unresolvedChildContinuations=0 unresolvedProviderAttempts=0 ' +
+    'unresolvedLateCleanups=0 unresolvedNonReadyLeases=0 healthyReadyPlacements=1 settledHistory=0';
+  const fakeDriftDuringJob = world({
+    appImages: {
+      environment: imageReference('Agentweaver.Environment', digest('d')),
+      orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+      'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+    },
+    appReplicas: { environment: 2, orchestrator: 1, 'events-and-sessions': 1 },
+    logs: { ...goodLogs, 'orchestrator-startup-cutover': readyMarker },
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '1' }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
+  });
+  let driftedDuringJob = false;
+  const driftExec = (c, a, s) => {
+    const res = fakeDriftDuringJob.deps.exec(c, a, s);
+    if (!driftedDuringJob && c === 'kubectl' && a[4] === 'logs' && a[5]?.startsWith('job/orchestrator-startup-cutover-')) {
+      driftedDuringJob = true;
+      // Simulate external scale-up of environment while the check Job was running.
+      fakeDriftDuringJob.deps.exec('kubectl', ['', '', '', '', 'scale', 'deployment/environment', '--replicas=2']);
+    }
+    return res;
+  };
+  try {
+    await assert.rejects(runDbMaintenance({
+      ...parseDbMaintenanceArgs([
+        '--execute', '--deploy-apps',
+        '--environment-digest', digest('d'),
+        '--orchestrator-digest', digest('a'),
+        '--events-digest', digest('b'),
+      ]),
+      receiptDir: fakeDriftDuringJob.receiptDir,
+      ownerUpgrade: {
+        candidateSha, candidateTree,
+        startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+        finalImages, finalSpecSha256: 'f'.repeat(64),
+        deployments: {
+          environment: ownerDeployment('environment', images.environment, 2),
+          orchestrator: ownerDeployment('orchestrator', images.orchestrator, 1),
+          'events-and-sessions': ownerDeployment('events-and-sessions', images['events-and-sessions'], 1),
+        },
+      },
+    }, { ...fakeDriftDuringJob.deps, exec: driftExec, readPlan: () => plan }), /did not remain stopped at zero after startup cutover check/);
+    assert.equal(fakeDriftDuringJob.cluster.has(`lease/${LOCK_NAME}`), true);
+    assert.equal(fakeDriftDuringJob.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.phase'], 'draining');
+  } finally {
+    fakeDriftDuringJob.done();
+  }
 });
 

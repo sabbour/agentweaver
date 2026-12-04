@@ -55,6 +55,24 @@ overrides. Drain or settle every unfinished startup, including one whose Sandbox
 lease is already `Active`. Reconcile its provider observations and cleanup. The
 existing immutable Environment ConfigMap requires a replacement handoff.
 
+When a guarded core owner rollout changes the effective
+`Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds` value,
+the maintenance runner executes `Agentweaver.Orchestrator.dll --check-startup-cutover`
+as a read-only Job under the existing `p1-postgres-migration` ServiceAccount
+after `environment` and `orchestrator` stop and before staging candidate
+templates, replacing runtime ConfigMaps, or running migrations. The Job reads
+both the `orchestrator` and `environment` schemas in one
+`REPEATABLE READ READ ONLY` snapshot and reports aggregate counts only. If any
+unresolved root or child continuation (including one with an `Active` lease),
+unresolved startup provider attempt, unresolved late cleanup, or non-ready
+lease remains—or if required schemas or reads fail—the runner stops before
+candidate changes, removes the check Job and verifies zero active Job pods,
+verifies unchanged owner Deployment identities and templates, restores and reads
+back the original replicas, closes only that operation in
+`p1-db-maintenance-state` with CAS preconditions, and releases
+`p1-db-maintenance-lock`. On any recovery uncertainty, the runner keeps the
+state and lock.
+
 ## Acceptance and validation
 
 | Criterion | Verification |
@@ -74,4 +92,6 @@ saved budget and fingerprint. `v1.1.1-rc1` stays unchanged.
 ## Decisions
 
 The reviewed design is recorded in
-[#3211](https://github.com/sabbour/agentweaver/issues/3211#issuecomment-7404804808).
+[#3211](https://github.com/sabbour/agentweaver/issues/3211#issuecomment-7404804808)
+and the guarded startup cutover check design is recorded in
+[#3213](https://github.com/sabbour/agentweaver/issues/3213#issuecomment-7408777678).
