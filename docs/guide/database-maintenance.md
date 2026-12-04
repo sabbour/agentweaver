@@ -240,7 +240,20 @@ identical between preflight and execution.
 The execute path takes the shared maintenance Lease and records the candidate,
 target, plan, image digests, Deployment UIDs, and original replica counts in
 `p1-db-maintenance-state`. It stops Environment and Orchestrator, waits for all
-non-terminal owner pods to exit, and stages the three candidate owner
+non-terminal owner pods to exit, and—when the rollout changes the effective
+`Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds` value—runs
+`Agentweaver.Orchestrator.dll --check-startup-cutover` under the
+`p1-postgres-migration` ServiceAccount. That Job reads both the `orchestrator`
+and `environment` schemas in one `REPEATABLE READ READ ONLY` snapshot and
+prints aggregate counts only. If any unresolved root or child start (including
+one with an `Active` lease), startup provider attempt, or startup cleanup
+remains, the runner stops before staging candidate templates or changing runtime
+ConfigMaps: it removes the check Job, verifies zero active Job pods and
+unchanged owner Deployments, restores and reads back original replicas, closes
+only that operation in `p1-db-maintenance-state`, and releases
+`p1-db-maintenance-lock` (keeping state and lock if any recovery check is
+uncertain). Once the current owners settle the unfinished work, start a fresh
+run. When the check passes, the runner stages the three candidate owner
 templates at zero replicas. It then verifies or repairs the approved immutable
 AgentHost, Environment, and Orchestrator runtime ConfigMaps while their owners
 are stopped. Orchestrator replacement requires zero replicas, no non-terminal

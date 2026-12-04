@@ -15,14 +15,33 @@ using WorkloadIdentityCredential =
     AzureIdentity::Azure.Identity.WorkloadIdentityCredential;
 
 // Configure the orchestrator's database, owner clients, authentication, and endpoints.
-// The standalone migration path exits before registering or starting the web application.
+// The standalone migration and startup-cutover check paths exit before registering or starting the web application.
 var migrate = args.SequenceEqual(["--migrate"], StringComparer.Ordinal);
 if (args.Contains("--migrate", StringComparer.Ordinal) && !migrate)
     throw new ArgumentException("The --migrate command must be used by itself.", nameof(args));
+var checkStartupCutover = args.SequenceEqual(["--check-startup-cutover"], StringComparer.Ordinal);
+if (args.Contains("--check-startup-cutover", StringComparer.Ordinal) && !checkStartupCutover)
+    throw new ArgumentException("The --check-startup-cutover command must be used by itself.", nameof(args));
 
-var builder = WebApplication.CreateBuilder(migrate ? [] : args);
+var builder = WebApplication.CreateBuilder(migrate || checkStartupCutover ? [] : args);
 builder.WebHost.ConfigureKestrel(server => server.Limits.MaxRequestBodySize = 64 * 1024);
 var schema = builder.Configuration["Orchestrator:Schema"] ?? "orchestrator";
+if (checkStartupCutover)
+{
+    var environmentSchema = builder.Configuration["Environment:Schema"] ?? "environment";
+    var migration = CoordinationPostgresDataSource.ReadConnection(
+        builder.Configuration,
+        "OrchestratorMigration",
+        "Orchestrator:Migration:WorkloadIdentity");
+    var migrationCredential = new WorkloadIdentityCredential(migration.Identity);
+    await using var migrationDataSource = CoordinationPostgresDataSource.Create(
+        migration.ConnectionString, migrationCredential);
+    var census = await StartupCutoverCheck.RunAsync(migrationDataSource, schema, environmentSchema);
+    Console.WriteLine(census.FormatMarker());
+    if (!census.IsReady)
+        Environment.ExitCode = 1;
+    return;
+}
 if (migrate)
 {
     var migration = CoordinationPostgresDataSource.ReadConnection(

@@ -72,6 +72,26 @@ const ORCHESTRATOR_RUNTIME_CONFIG = 'orchestrator-runtime-config';
 const PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION = 'agentweaver.io/local-deploy-restore-replicas';
 const AGENTHOST_RUNTIME_CONFIG = 'agenthost-runtime-v1';
 const ENVIRONMENT_RUNTIME_CONFIG = 'environment-runtime-config';
+const SCHEDULING_BUDGET_KEY = 'Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds';
+
+export function effectiveSchedulingBudgetSeconds(deployment, runtimeConfigMap, label = 'environment') {
+  const container = deployment?.spec?.template?.spec?.containers?.find(c => c.name === 'environment')
+    ?? deployment?.spec?.template?.spec?.containers?.[0];
+  const envEntry = container?.env?.find(entry => entry.name === SCHEDULING_BUDGET_KEY);
+  let rawValue;
+  if (envEntry) {
+    if (envEntry.valueFrom !== undefined || typeof envEntry.value !== 'string') {
+      fail(`Effective ${label} ${SCHEDULING_BUDGET_KEY} cannot be resolved from env valueFrom.`);
+    }
+    rawValue = envEntry.value;
+  } else {
+    rawValue = runtimeConfigMap?.data?.[SCHEDULING_BUDGET_KEY];
+  }
+  if (typeof rawValue !== 'string' || !/^[1-9]\d*$/.test(rawValue)) {
+    fail(`Effective ${label} ${SCHEDULING_BUDGET_KEY} is missing or invalid ("${rawValue ?? ''}").`);
+  }
+  return Number(rawValue);
+}
 const EVENTS_RUNTIME_CONFIG = 'events-and-sessions-runtime-config';
 const RUNTIME_CONFIG_MAPS = new Set([AGENTHOST_RUNTIME_CONFIG, ENVIRONMENT_RUNTIME_CONFIG]);
 const AGENTHOST_CONFIGURATION_ENDPOINT =
@@ -5483,6 +5503,20 @@ export async function deployKustomize(options, overrides = {}) {
           });
         }
       }
+      const desiredEnvironmentConfig = desiredRuntimeMaps.find(
+        resource => resource.metadata.name === ENVIRONMENT_RUNTIME_CONFIG);
+      const desiredScheduledSeconds = effectiveSchedulingBudgetSeconds(
+        ownerDeployments.environment, desiredEnvironmentConfig, 'candidate environment');
+      let startupCutoverCheck;
+      if (environmentDeployment !== undefined || liveEnvironmentConfig !== undefined) {
+        const liveScheduledSeconds = effectiveSchedulingBudgetSeconds(
+          environmentDeployment, liveEnvironmentConfig, 'live environment');
+        startupCutoverCheck = liveScheduledSeconds !== desiredScheduledSeconds
+          ? { required: true, oldScheduledSeconds: liveScheduledSeconds, newScheduledSeconds: desiredScheduledSeconds }
+          : { required: false, oldScheduledSeconds: liveScheduledSeconds, newScheduledSeconds: desiredScheduledSeconds };
+      } else {
+        startupCutoverCheck = { required: false };
+      }
       const maintenanceOptions = {
         execute: options.execute !== false,
         handover: 'auto',
@@ -5501,6 +5535,7 @@ export async function deployKustomize(options, overrides = {}) {
         ownerUpgrade: {
           candidateSha: options.candidateSha,
           candidateTree: options.candidateTree,
+          startupCutoverCheck,
           resumeOwnerUpgrade: options.resumeCoreOwnerUpgrade === true,
           ...(options.resumeCoreOwnerUpgradeFrom ? {
             resumeOwnerUpgradeFrom: options.resumeCoreOwnerUpgradeFrom,

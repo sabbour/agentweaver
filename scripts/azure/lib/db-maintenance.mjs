@@ -45,6 +45,7 @@ export const LOCK_NAME = 'p1-db-maintenance-lock';
 export const STATE_NAME = 'p1-db-maintenance-state';
 export const MIGRATION_IDENTITY = 'agentweaver-id-p1-postgres-migration';
 export const GRANTS_MARKER = 'P1_POSTGRES_RUNTIME_GRANTS_VERIFIED';
+export const STARTUP_CUTOVER_MARKER = 'STARTUP_CUTOVER_CHECK_RESULT';
 export const CONNECTIVITY_MARKER = 'DB_MAINTENANCE_CONNECTIVITY_OK';
 // Small Microsoft-published busybox image for the connectivity probe, pinned by digest.
 export const PROBE_IMAGE = 'mcr.microsoft.com/azurelinux/busybox:1.36.1-azl3.0.20261015@sha256:7c62d6f72fa83c79971a75c923af642701e46b3405b1a0b2002fd066d63a531b';
@@ -150,6 +151,22 @@ const OWNER_CLOSURE_KEYS = [
   'ownerUpgrade.finalSourceSha',
   'ownerUpgrade.finalSourceTree',
 ];
+const STARTUP_CUTOVER_PROOF_KEYS = [
+  'ownerUpgrade.startupCutoverVerifiedOperationId',
+  'ownerUpgrade.startupCutoverVerifiedRunId',
+  'ownerUpgrade.startupCutoverVerifiedTarget',
+  'ownerUpgrade.startupCutoverVerifiedCandidateSha',
+  'ownerUpgrade.startupCutoverVerifiedCandidateTree',
+  'ownerUpgrade.startupCutoverVerifiedOrchestratorDigest',
+  'ownerUpgrade.startupCutoverVerifiedBudgets',
+  'ownerUpgrade.startupCutoverVerifiedAt',
+  'ownerUpgrade.refusalReason',
+  'ownerUpgrade.candidateMutationStartedAt',
+];
+
+function templateSha256(deployment) {
+  return createHash('sha256').update(JSON.stringify(deployment?.spec?.template ?? null)).digest('hex');
+}
 const SUCCESSOR_PREFLIGHT_EVIDENCE_KEYS = [
   ...SUCCESSOR_BINDING_KEYS,
   ...OWNER_CLOSURE_KEYS,
@@ -647,6 +664,7 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
     images,
     finalImages: ownerUpgrade.finalImages,
     finalSpecSha256: ownerUpgrade.finalSpecSha256,
+    ...(ownerUpgrade.startupCutoverCheck !== undefined ? { startupCutoverCheck: ownerUpgrade.startupCutoverCheck } : {}),
   };
   if (ownerUpgrade.resumeOwnerUpgradeFrom !== undefined) {
     if (ownerUpgrade.resumeOwnerUpgrade) {
@@ -1523,6 +1541,97 @@ export function prepareJob(template, { name, image, runId, clientId }) {
   return job;
 }
 
+export function prepareStartupCutoverCheckJob(template, { image, runId, clientId }) {
+  const job = prepareJob(template, {
+    name: `orchestrator-startup-cutover-${runId}`,
+    image,
+    runId,
+    clientId,
+  });
+  job.metadata.labels = {
+    ...job.metadata.labels,
+    'agentweaver.io/migration': 'orchestrator-startup-cutover',
+  };
+  job.spec.template.metadata.labels = {
+    ...job.spec.template.metadata.labels,
+    'agentweaver.io/migration': 'orchestrator-startup-cutover',
+  };
+  const container = job.spec.template.spec.containers[0];
+  container.command = ['dotnet', 'Agentweaver.Orchestrator.dll', '--check-startup-cutover'];
+  container.env = (container.env ?? []).filter(entry =>
+    entry.name !== 'Orchestrator__Migration__RuntimeRole' &&
+    entry.name !== 'Orchestrator__Migration__PlanSha256');
+  return job;
+}
+
+export function parseStartupCutoverMarker(logs) {
+  const lines = String(logs ?? '').split(/\r?\n/).filter(line => line.startsWith(`${STARTUP_CUTOVER_MARKER} `));
+  if (lines.length !== 1) {
+    throw new Error(`Startup cutover check did not print a single ${STARTUP_CUTOVER_MARKER} line.`);
+  }
+  const fields = new Map();
+  for (const token of lines[0].slice(STARTUP_CUTOVER_MARKER.length + 1).trim().split(/\s+/)) {
+    const eq = token.indexOf('=');
+    if (eq <= 0) throw new Error(`Malformed ${STARTUP_CUTOVER_MARKER} token.`);
+    const key = token.slice(0, eq);
+    const value = token.slice(eq + 1);
+    if (fields.has(key)) throw new Error(`Duplicate ${STARTUP_CUTOVER_MARKER} field ${key}.`);
+    fields.set(key, value);
+  }
+  const status = fields.get('status');
+  if (status !== 'ready' && status !== 'blocked') {
+    throw new Error(`Startup cutover check returned invalid status "${status ?? ''}".`);
+  }
+  if (fields.get('orchestratorSchema') !== 'orchestrator' || fields.get('environmentSchema') !== 'environment') {
+    throw new Error('Startup cutover check returned unexpected schema names.');
+  }
+  const countKeys = [
+    'unresolvedRootContinuations',
+    'unresolvedChildContinuations',
+    'unresolvedProviderAttempts',
+    'unresolvedLateCleanups',
+    'unresolvedNonReadyLeases',
+    'healthyReadyPlacements',
+    'settledHistory',
+  ];
+  const counts = {};
+  for (const key of countKeys) {
+    const raw = fields.get(key);
+    if (!/^(?:0|[1-9]\d*)$/.test(raw ?? '')) {
+      throw new Error(`Startup cutover check returned invalid count for ${key}.`);
+    }
+    counts[key] = Number(raw);
+  }
+  const unresolvedTotal =
+    counts.unresolvedRootContinuations +
+    counts.unresolvedChildContinuations +
+    counts.unresolvedProviderAttempts +
+    counts.unresolvedLateCleanups +
+    counts.unresolvedNonReadyLeases;
+  if ((status === 'ready') !== (unresolvedTotal === 0)) {
+    throw new Error(`Startup cutover check status=${status} disagrees with unresolvedTotal=${unresolvedTotal}.`);
+  }
+  return { status, ...counts };
+}
+
+function readActiveJobPods(kubectl, jobName) {
+  const result = kubectl(['get', 'pods', '-l', `job-name=${jobName}`, '-o', 'json']);
+  if (result.status !== 0)
+    throw new Error(`Could not list pods for Job ${jobName}: ${redact((result.stderr || result.stdout || '').trim())}`);
+  let pods;
+  try {
+    pods = JSON.parse(result.stdout);
+  } catch {
+    throw new Error(`Could not parse pod list for Job ${jobName}.`);
+  }
+  if (!Array.isArray(pods?.items)) throw new Error(`Could not parse pod list for Job ${jobName}.`);
+  return pods.items.filter(pod => !['Succeeded', 'Failed'].includes(pod.status?.phase));
+}
+
+function jsonPatchPointer(key) {
+  return `/data/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`;
+}
+
 /** Creates the default dependencies. Tests replace them to run fully offline. */
 function defaultDependencies() {
   return {
@@ -1590,6 +1699,7 @@ export async function runDbMaintenance(options, overrides = {}) {
   let ownerMigrationsSettled = false;
   let leaseHolder;
   let leaseResourceVersion;
+  let earlyRefusalCleaned = false;
   let previousOwnerHolder;
 
   try {
@@ -1732,6 +1842,7 @@ export async function runDbMaintenance(options, overrides = {}) {
       throw new Error(`Could not read ${STATE_NAME}: ${redact((stateRead.stderr ?? '').trim())}`);
     const stateData = stateRead.status === 0 ? JSON.parse(stateRead.stdout).data ?? {} : {};
     const priorOwnerPhase = stateData['ownerUpgrade.phase'];
+    const isClosedRefused = priorOwnerPhase === 'closed' && Boolean(stateData['ownerUpgrade.refusalReason']);
     const isSuccessorResume = Boolean(ownerBinding?.resumeOwnerUpgradeFrom);
     previousOwnerHolder = stateData['ownerUpgrade.holder'];
     if (ownerBinding && receipt.ownerUpgrade && typeof previousOwnerHolder === 'string') {
@@ -1739,10 +1850,16 @@ export async function runDbMaintenance(options, overrides = {}) {
     }
     ownerMigrationsSettled = ownerBinding &&
       stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
+      !isClosedRefused &&
       ['migrations-settled', 'owners-ready', 'closed'].includes(priorOwnerPhase);
     const priorOwnerOpen = !isSuccessorResume && ownerBinding &&
       stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
       priorOwnerPhase !== 'closed';
+    if (isSuccessorResume && ownerBinding?.startupCutoverCheck?.required) {
+      throw new Error(
+        'Settled-origin successor resume cannot change the effective scheduling budget without a fresh guarded rollout; ' +
+        'complete or close the settled owner upgrade first, then run a fresh --core-owner-upgrade.');
+    }
     if (isSuccessorResume) {
       if (ownerBinding.preflightSuccessorEvidence) {
         for (const key of SUCCESSOR_PREFLIGHT_EVIDENCE_KEYS) {
@@ -2076,6 +2193,22 @@ export async function runDbMaintenance(options, overrides = {}) {
 
     const envNeedsOutage = readOnlyLedgerCutover && !options.migrationsOnly && !options.appsOnly &&
       receipt.appImages.some(app => app.deployment === 'environment' && app.status !== 'absent');
+    const startupCutoverCheck = ownerBinding?.startupCutoverCheck;
+    if (startupCutoverCheck !== undefined) {
+      if (!startupCutoverCheck || typeof startupCutoverCheck !== 'object' ||
+          typeof startupCutoverCheck.required !== 'boolean') {
+        throw new Error('Core owner upgrade startupCutoverCheck configuration is invalid.');
+      }
+      if (startupCutoverCheck.required) {
+        if (!Number.isInteger(startupCutoverCheck.oldScheduledSeconds) ||
+            startupCutoverCheck.oldScheduledSeconds <= 0 ||
+            !Number.isInteger(startupCutoverCheck.newScheduledSeconds) ||
+            startupCutoverCheck.newScheduledSeconds <= 0 ||
+            startupCutoverCheck.oldScheduledSeconds === startupCutoverCheck.newScheduledSeconds) {
+          throw new Error('Startup cutover check requires distinct positive oldScheduledSeconds and newScheduledSeconds.');
+        }
+      }
+    }
     if (!options.execute) {
       // Dry run ends here, with the plan of record for an execute run.
       const mismatched = receipt.appImages.filter(entry => entry.status === 'mismatch');
@@ -2096,7 +2229,9 @@ export async function runDbMaintenance(options, overrides = {}) {
           'takeover-lease', 'bind-successor', 'restore-original-replicas', 'readiness',
           'final-partial-handoff', 'cleanup', 'receipt',
         ] : ownerBinding ? [
-          'lock', 'record-owner-upgrade', 'drain-environment-and-orchestrator', 'stage-candidate-owners-at-zero',
+          'lock', 'record-owner-upgrade', 'drain-environment-and-orchestrator',
+          ...(startupCutoverCheck?.required ? ['startup-cutover-check'] : []),
+          'stage-candidate-owners-at-zero',
           'activate-runtime-configs', 'connectivity-probes', 'environment-job', 'orchestrator-job',
           'events-and-sessions-job', 'restore-original-replicas', 'readiness', 'final-partial-handoff',
           'cleanup', 'receipt',
@@ -2371,8 +2506,10 @@ export async function runDbMaintenance(options, overrides = {}) {
           successorOperationId: ownerBinding.successorOperationId,
         });
       } else {
-        const existing = stateData['ownerUpgrade.operationId'] === ownerBinding.operationId
-          ? stateData['ownerUpgrade.operationId']
+        const liveIsClosedRefused = liveStateData['ownerUpgrade.phase'] === 'closed' &&
+          Boolean(liveStateData['ownerUpgrade.refusalReason']);
+        const existing = liveStateData['ownerUpgrade.operationId'] === ownerBinding.operationId && !liveIsClosedRefused
+          ? liveStateData['ownerUpgrade.operationId']
           : undefined;
         if (!existing) {
           ownerOperationState = {
@@ -2390,6 +2527,7 @@ export async function runDbMaintenance(options, overrides = {}) {
             ...Object.fromEntries([
               ...SUCCESSOR_BINDING_KEYS,
               ...OWNER_CLOSURE_KEYS,
+              ...STARTUP_CUTOVER_PROOF_KEYS,
             ].map(key => [key, null])),
             ...Object.fromEntries(P1_JOBS.flatMap(job => [
               [`ownerUpgrade.job.${job.key}`, null],
@@ -2401,6 +2539,7 @@ export async function runDbMaintenance(options, overrides = {}) {
                 [`ownerUpgrade.image.${job.key}`, ownerBinding.images[job.key]],
                 [`ownerUpgrade.deployment.${job.key}.uid`, live.metadata.uid],
                 [`ownerUpgrade.deployment.${job.key}.replicas`, String(live.spec.replicas)],
+                [`ownerUpgrade.deployment.${job.key}.originalTemplateSha256`, templateSha256(live)],
               ];
             })),
           };
@@ -2577,6 +2716,161 @@ export async function runDbMaintenance(options, overrides = {}) {
     }
 
     if (ownerBinding && !ownerMigrationsSettled) {
+      const preDrainDeployments = Object.fromEntries(P1_JOBS.map(job => [job.key, readOwnerDeployment(kubectl, job.key)]));
+      const readStateWithVersion = () => {
+        const res = kubectl(['get', 'configmap', STATE_NAME, '-o', 'json'], MAINTENANCE_STATE_READ_OPTIONS);
+        if (res.status !== 0) {
+          throw new Error(`Could not read ${STATE_NAME}: ${redact((res.stderr || res.stdout || '').trim())}`);
+        }
+        const parsed = JSON.parse(res.stdout || '{}');
+        const rv = parsed?.metadata?.resourceVersion;
+        if (typeof rv !== 'string' || !rv.length) {
+          throw new Error(`ConfigMap ${STATE_NAME} is missing metadata.resourceVersion.`);
+        }
+        return { data: parsed.data ?? {}, resourceVersion: rv };
+      };
+      const requirePreMutationAuthority = stateObj => {
+        const d = stateObj.data;
+        if (d['ownerUpgrade.operationId'] !== ownerBinding.operationId ||
+            d['ownerUpgrade.holder'] !== leaseHolder ||
+            d['ownerUpgrade.phase'] !== 'draining' ||
+            d['ownerUpgrade.target'] !== ownerBinding.target ||
+            d['ownerUpgrade.candidateSha'] !== ownerBinding.candidateSha ||
+            d['ownerUpgrade.candidateTree'] !== ownerBinding.candidateTree ||
+            d['ownerUpgrade.candidateMutationStartedAt'] !== undefined) {
+          throw new Error(`Core owner upgrade state changed before candidate staging; retaining state and lock.`);
+        }
+        for (const job of P1_JOBS) {
+          if (d[`ownerUpgrade.job.${job.key}`] || d[`ownerUpgrade.completed.${job.key}`]) {
+            throw new Error(`Core owner upgrade already recorded migration progress for ${job.key}; retaining state and lock.`);
+          }
+          const live = readOwnerDeployment(kubectl, job.key);
+          const expectedUid = d[`ownerUpgrade.deployment.${job.key}.uid`];
+          const expectedTemplateHash = d[`ownerUpgrade.deployment.${job.key}.originalTemplateSha256`];
+          if (live.metadata.uid !== expectedUid ||
+              (expectedTemplateHash && templateSha256(live) !== expectedTemplateHash)) {
+            throw new Error(`Deployment ${job.key} identity or original template changed before candidate staging; retaining state and lock.`);
+          }
+        }
+        if (ROLL_FORWARD_KEYS.some(key => Object.hasOwn(d, key) && d[key] !== undefined)) {
+          throw new Error(`Core owner upgrade has pending rollForward keys; retaining state and lock.`);
+        }
+        const leaseRead = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+        if (leaseRead.status !== 0) {
+          throw new Error(`Could not verify ${LOCK_NAME} ownership before candidate changes.`);
+        }
+        const heldLease = JSON.parse(leaseRead.stdout || '{}');
+        if (heldLease?.spec?.holderIdentity !== leaseHolder) {
+          throw new Error(`Maintenance lock ${LOCK_NAME} is held by ${heldLease?.spec?.holderIdentity ?? 'unknown'}, not ${leaseHolder}.`);
+        }
+      };
+      const refuseStartupCutoverBeforeCandidateChanges = (reason, checkJobName) => {
+        const recoveryErrors = [];
+        try {
+          if (checkJobName) {
+            const deleted = kubectl(['delete', 'job', checkJobName, '--cascade=foreground', '--ignore-not-found', '--wait=true', '--timeout=120s']);
+            receipt.cleanup[`job/${checkJobName}`] = deleted.status === 0;
+            if (deleted.status !== 0) {
+              throw new Error(`Could not delete startup cutover check Job ${checkJobName}.`);
+            }
+            const jobCheck = kubectl(['get', 'job', checkJobName, '--ignore-not-found', '-o', 'json']);
+            if (jobCheck.status !== 0 || (jobCheck.stdout ?? '').trim().length > 0) {
+              throw new Error(`Startup cutover check Job ${checkJobName} is still present after deletion.`);
+            }
+            const activePods = readActiveJobPods(kubectl, checkJobName);
+            if (activePods.length > 0) {
+              throw new Error(`Startup cutover check Job ${checkJobName} still has active pods.`);
+            }
+          }
+          const initialState = readStateWithVersion();
+          requirePreMutationAuthority(initialState);
+          for (const job of P1_JOBS) {
+            const prior = preDrainDeployments[job.key];
+            const live = readOwnerDeployment(kubectl, job.key);
+            if (live.metadata.uid !== prior.metadata.uid ||
+                JSON.stringify(live.spec?.template) !== JSON.stringify(prior.spec?.template)) {
+              throw new Error(`Deployment ${job.key} identity or template changed before candidate staging; retaining state and lock.`);
+            }
+          }
+          for (const workload of ['environment', 'orchestrator']) {
+            const expectedReplicas = Number(ownerOperationState[`ownerUpgrade.deployment.${workload}.replicas`]);
+            const prior = preDrainDeployments[workload];
+            must(kubectl(['patch', 'deployment', workload, '--type', 'merge', '-p',
+              JSON.stringify({ spec: { replicas: expectedReplicas } })]),
+            `Could not restore deployment/${workload} replicas to ${expectedReplicas}`);
+            const restored = readOwnerDeployment(kubectl, workload);
+            if (restored.spec.replicas !== expectedReplicas ||
+                restored.metadata.uid !== prior.metadata.uid ||
+                JSON.stringify(restored.spec?.template) !== JSON.stringify(prior.spec?.template)) {
+              throw new Error(`Deployment ${workload} did not read back at ${expectedReplicas} replicas with unchanged template.`);
+            }
+          }
+          const closeState = readStateWithVersion();
+          requirePreMutationAuthority(closeState);
+          const closedAt = deps.now().toISOString();
+          const patchOps = [
+            { op: 'test', path: '/metadata/resourceVersion', value: closeState.resourceVersion },
+            { op: 'test', path: jsonPatchPointer('ownerUpgrade.operationId'), value: ownerBinding.operationId },
+            { op: 'test', path: jsonPatchPointer('ownerUpgrade.holder'), value: leaseHolder },
+            { op: 'test', path: jsonPatchPointer('ownerUpgrade.phase'), value: 'draining' },
+            { op: 'replace', path: jsonPatchPointer('ownerUpgrade.phase'), value: 'closed' },
+            { op: Object.hasOwn(closeState.data, 'ownerUpgrade.completedAt') ? 'replace' : 'add', path: jsonPatchPointer('ownerUpgrade.completedAt'), value: closedAt },
+            { op: Object.hasOwn(closeState.data, 'ownerUpgrade.refusalReason') ? 'replace' : 'add', path: jsonPatchPointer('ownerUpgrade.refusalReason'), value: 'startup-cutover-unresolved' },
+          ];
+          must(kubectl(['patch', 'configmap', STATE_NAME, '--type=json', '-p', JSON.stringify(patchOps)]),
+            'Could not close guarded operation state after early refusal');
+          const leaseRead = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+          if (leaseRead.status !== 0) {
+            throw new Error(`Could not verify ${LOCK_NAME} before release.`);
+          }
+          const heldLease = JSON.parse(leaseRead.stdout || '{}');
+          if (heldLease?.spec?.holderIdentity !== leaseHolder) {
+            throw new Error(`Maintenance lock ${LOCK_NAME} holder changed before release.`);
+          }
+          must(kubectl(['delete', 'lease', LOCK_NAME]), `Could not release ${LOCK_NAME} after early refusal`);
+          earlyRefusalCleaned = true;
+          receipt.ownerUpgrade.refusalCleaned = true;
+          step('startup-cutover-refusal-recovered', { operationId: ownerBinding.operationId });
+        } catch (recoveryError) {
+          earlyRefusalCleaned = false;
+          receipt.ownerUpgrade.refusalCleaned = false;
+          recoveryErrors.push(redact(recoveryError.message));
+        }
+        if (recoveryErrors.length > 0) {
+          throw new Error(`${reason}; early-refusal recovery kept state and lock: ${recoveryErrors.join('; ')}`);
+        }
+        throw new Error(reason);
+      };
+
+      const candidateMutationStarted =
+        ['staging-candidates', 'owners-staged-at-zero', 'runtime-configs-ready'].includes(
+          ownerOperationState['ownerUpgrade.phase']) ||
+        Boolean(ownerOperationState['ownerUpgrade.candidateMutationStartedAt']) ||
+        P1_JOBS.some(job => Boolean(ownerOperationState[`ownerUpgrade.job.${job.key}`]) ||
+          Boolean(ownerOperationState[`ownerUpgrade.completed.${job.key}`]));
+
+      if (candidateMutationStarted) {
+        if (startupCutoverCheck?.required) {
+          const expectedBudgets = `${startupCutoverCheck.oldScheduledSeconds}->${startupCutoverCheck.newScheduledSeconds}`;
+          if (ownerOperationState['ownerUpgrade.startupCutoverVerifiedOperationId'] !== ownerBinding.operationId ||
+              ownerOperationState['ownerUpgrade.startupCutoverVerifiedTarget'] !== ownerBinding.target ||
+              ownerOperationState['ownerUpgrade.startupCutoverVerifiedCandidateSha'] !== ownerBinding.candidateSha ||
+              ownerOperationState['ownerUpgrade.startupCutoverVerifiedCandidateTree'] !== ownerBinding.candidateTree ||
+              ownerOperationState['ownerUpgrade.startupCutoverVerifiedOrchestratorDigest'] !== options.orchestratorDigest ||
+              ownerOperationState['ownerUpgrade.startupCutoverVerifiedBudgets'] !== expectedBudgets) {
+            throw new Error(
+              'Core owner upgrade already entered candidate mutation without matching startup cutover proof; retaining state and lock.');
+          }
+        }
+      } else {
+        for (const job of P1_JOBS) {
+          const expectedTemplateHash = ownerOperationState[`ownerUpgrade.deployment.${job.key}.originalTemplateSha256`];
+          if (expectedTemplateHash && templateSha256(preDrainDeployments[job.key]) !== expectedTemplateHash) {
+            throw new Error(`Deployment ${job.key} template changed before drain; retaining state and lock.`);
+          }
+        }
+      }
+
       for (const workload of ['environment', 'orchestrator']) {
         const desired = readOwnerDeployment(kubectl, workload);
         if (desired.spec.replicas !== 0) {
@@ -2585,7 +2879,9 @@ export async function runDbMaintenance(options, overrides = {}) {
           `Could not stop deployment/${workload}`);
         }
       }
-      updateState({ 'ownerUpgrade.phase': 'draining' }, 'Could not record the owner drain phase');
+      if (!candidateMutationStarted) {
+        updateState({ 'ownerUpgrade.phase': 'draining' }, 'Could not record the owner drain phase');
+      }
       const drainDeadline = deps.now().getTime() + options.readinessTimeoutSeconds * 1000;
       for (;;) {
         const active = ['environment', 'orchestrator'].flatMap(workload =>
@@ -2597,6 +2893,96 @@ export async function runDbMaintenance(options, overrides = {}) {
         await deps.sleep(5_000);
       }
       step('core-owners-drained');
+      if (startupCutoverCheck?.required && !candidateMutationStarted) {
+        const orchestratorJobTemplate = pick(p1Resources, 'Job', 'orchestrator-migration');
+        const checkJob = prepareStartupCutoverCheckJob(orchestratorJobTemplate, {
+          image: imageReference('Agentweaver.Orchestrator', options.orchestratorDigest),
+          runId,
+          clientId: deployment.clientId,
+        });
+        const checkJobName = checkJob.metadata.name;
+        try {
+          requirePreMutationAuthority(readStateWithVersion());
+        } catch (error) {
+          refuseStartupCutoverBeforeCandidateChanges(redact(error.message), null);
+        }
+        must(kubectl(['create', '-f', '-'], { input: JSON.stringify(checkJob) }),
+          `Could not create startup cutover check Job ${checkJobName}`);
+        createdJobs.push(checkJobName);
+        const outcome = await waitForJob(kubectl, deps, checkJobName, options.jobTimeoutSeconds);
+        const checkLogs = kubectl(['logs', `job/${checkJobName}`, '--tail=-1']).stdout ?? '';
+        let parsedCheck;
+        try {
+          parsedCheck = parseStartupCutoverMarker(checkLogs);
+        } catch (parseError) {
+          refuseStartupCutoverBeforeCandidateChanges(
+            `Startup cutover check failed (${outcome}): ${parseError.message}`,
+            checkJobName);
+        }
+        receipt.ownerUpgrade.startupCutoverCheck = {
+          ...parsedCheck,
+          oldScheduledSeconds: startupCutoverCheck.oldScheduledSeconds,
+          newScheduledSeconds: startupCutoverCheck.newScheduledSeconds,
+        };
+        if (outcome !== 'complete' || parsedCheck.status !== 'ready') {
+          refuseStartupCutoverBeforeCandidateChanges(
+            `Startup cutover check refused rollout (${outcome}): ` +
+            `unresolvedRootContinuations=${parsedCheck.unresolvedRootContinuations}, ` +
+            `unresolvedChildContinuations=${parsedCheck.unresolvedChildContinuations}, ` +
+            `unresolvedProviderAttempts=${parsedCheck.unresolvedProviderAttempts}, ` +
+            `unresolvedLateCleanups=${parsedCheck.unresolvedLateCleanups}, ` +
+            `unresolvedNonReadyLeases=${parsedCheck.unresolvedNonReadyLeases}, ` +
+            `healthyReadyPlacements=${parsedCheck.healthyReadyPlacements}, ` +
+            `settledHistory=${parsedCheck.settledHistory}`,
+            checkJobName);
+        }
+        const removedCheckJob = kubectl(['delete', 'job', checkJobName, '--cascade=foreground', '--ignore-not-found', '--wait=true', '--timeout=120s']);
+        receipt.cleanup[`job/${checkJobName}`] = removedCheckJob.status === 0;
+        if (removedCheckJob.status !== 0 || readActiveJobPods(kubectl, checkJobName).length > 0) {
+          refuseStartupCutoverBeforeCandidateChanges(
+            `Could not confirm cleanup of startup cutover check Job ${checkJobName}.`,
+            checkJobName);
+        }
+        const verifiedState = readStateWithVersion();
+        requirePreMutationAuthority(verifiedState);
+        for (const workload of ['environment', 'orchestrator']) {
+          const live = readOwnerDeployment(kubectl, workload);
+          if (live.spec.replicas !== 0 || readOwnerPods(kubectl, workload).length !== 0) {
+            throw new Error(`Deployment ${workload} did not remain stopped at zero after startup cutover check.`);
+          }
+        }
+        const proofEntries = {
+          'ownerUpgrade.startupCutoverVerifiedOperationId': ownerBinding.operationId,
+          'ownerUpgrade.startupCutoverVerifiedRunId': runId,
+          'ownerUpgrade.startupCutoverVerifiedTarget': ownerBinding.target,
+          'ownerUpgrade.startupCutoverVerifiedCandidateSha': ownerBinding.candidateSha,
+          'ownerUpgrade.startupCutoverVerifiedCandidateTree': ownerBinding.candidateTree,
+          'ownerUpgrade.startupCutoverVerifiedOrchestratorDigest': options.orchestratorDigest,
+          'ownerUpgrade.startupCutoverVerifiedBudgets':
+            `${startupCutoverCheck.oldScheduledSeconds}->${startupCutoverCheck.newScheduledSeconds}`,
+          'ownerUpgrade.startupCutoverVerifiedAt': deps.now().toISOString(),
+        };
+        const proofPatch = [
+          { op: 'test', path: '/metadata/resourceVersion', value: verifiedState.resourceVersion },
+          { op: 'test', path: jsonPatchPointer('ownerUpgrade.operationId'), value: ownerBinding.operationId },
+          { op: 'test', path: jsonPatchPointer('ownerUpgrade.holder'), value: leaseHolder },
+          { op: 'test', path: jsonPatchPointer('ownerUpgrade.phase'), value: 'draining' },
+          ...Object.entries(proofEntries).map(([key, value]) => ({
+            op: Object.hasOwn(verifiedState.data, key) ? 'replace' : 'add',
+            path: jsonPatchPointer(key),
+            value,
+          })),
+        ];
+        must(kubectl(['patch', 'configmap', STATE_NAME, '--type=json', '-p', JSON.stringify(proofPatch)]),
+          'Could not record the startup cutover verification proof');
+        step('startup-cutover-verified', receipt.ownerUpgrade.startupCutoverCheck);
+      }
+      if (!candidateMutationStarted) {
+        updateState({
+          'ownerUpgrade.phase': 'staging-candidates',
+          'ownerUpgrade.candidateMutationStartedAt': deps.now().toISOString(),
+        }, 'Could not record candidate mutation boundary');
+      }
       for (const job of P1_JOBS) {
         const desired = structuredClone(options.ownerUpgrade.deployments[job.key]);
         desired.spec.replicas = 0;
@@ -3110,7 +3496,9 @@ export async function runDbMaintenance(options, overrides = {}) {
       if (removed.status !== 0) cleanupErrors.push(`job ${name}`);
     }
     if (lockHeld) {
-      if (ownerBinding) {
+      if (earlyRefusalCleaned) {
+        receipt.cleanup.lock = true;
+      } else if (ownerBinding) {
         let yielded = false;
         if (primaryError) {
           try {
