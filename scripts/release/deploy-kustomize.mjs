@@ -19,11 +19,14 @@ import { IMAGE_REPOSITORIES } from './image-repositories.mjs';
 import { DEFAULT_REGISTRY, measureAgentHostRegistryImage, parseRegistryTarget, verifyServiceRegistryImage } from './registry.mjs';
 import { run, redact } from '../azure/lib/exec.mjs';
 import {
+  dbMaintenanceTarget,
   hasPartialSuccessorBindingWithoutId,
   isStaleSuccessorBinding,
   MAINTENANCE_STATE_READ_OPTIONS,
+  parseFailedSuccessorReceipt,
   pickSuccessorPreflightEvidence,
   runDbMaintenance,
+  validateFailedSuccessorReceipt,
 } from '../azure/lib/db-maintenance.mjs';
 import { preserveIdentityBrokerProviderSetup } from '../azure/lib/identity-broker-provider-setup.mjs';
 import { p1PostgresTarget } from '../azure/lib/p1-postgres-plan.mjs';
@@ -1950,21 +1953,51 @@ async function activateRuntimeConfig(exec, context, root, runtimeConfig, deploym
 
 async function activateEnvironmentRuntimeConfigs(
   exec, context, root, desiredMaps, replacements, missingNames, deployment, sleep, log, mapRun,
-  { restoreReplicas = true } = {},
+  { restoreReplicas = true, guardedTarget = undefined } = {},
 ) {
   const replicas = deploymentReplicas(deployment, 'environment');
   const selector = deploymentSelector(deployment, 'environment');
   const marker = deployment.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
-  if (marker === undefined) {
-    kubectl(exec, context, [
-      'annotate', 'deployment/environment',
-      `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}=${replicas}`, '--overwrite',
-    ], root, 'Could not save deployment/environment replicas for AgentHost ConfigMap recovery');
+  let patchedDeployment;
+  if (guardedTarget) {
+    const escapedKey = PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION.replaceAll('~', '~0').replaceAll('/', '~1');
+    const patch = [
+      { op: 'test', path: '/metadata/uid', value: guardedTarget.uid },
+      { op: 'test', path: '/metadata/resourceVersion', value: guardedTarget.resourceVersion },
+      ...(marker === undefined
+        ? [deployment.metadata?.annotations
+          ? { op: 'add', path: `/metadata/annotations/${escapedKey}`, value: String(replicas) }
+          : { op: 'add', path: '/metadata/annotations', value: { [PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION]: String(replicas) } }]
+        : []),
+      { op: 'replace', path: '/spec/replicas', value: 0 },
+    ];
+    const patchedResult = kubectl(exec, context, [
+      'patch', 'deployment/environment', '--type=json', '--patch', JSON.stringify(patch), '--output=json',
+    ], root, 'Could not stop deployment/environment with validated preconditions for AgentHost ConfigMap recovery');
+    try {
+      patchedDeployment = JSON.parse(patchedResult.stdout || '{}');
+    } catch {
+      fail('Kubernetes returned invalid JSON after patching deployment/environment for AgentHost ConfigMap recovery.');
+    }
+    if (patchedDeployment?.metadata?.uid !== guardedTarget.uid ||
+        !Number.isInteger(patchedDeployment?.metadata?.generation) ||
+        patchedDeployment.metadata.generation <= 0 ||
+        !patchedDeployment?.metadata?.resourceVersion) {
+      fail('Patched deployment/environment is missing its validated UID, generation, or resulting resourceVersion.');
+    }
+  } else {
+    if (marker === undefined) {
+      kubectl(exec, context, [
+        'annotate', 'deployment/environment',
+        `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}=${replicas}`, '--overwrite',
+      ], root, 'Could not save deployment/environment replicas for AgentHost ConfigMap recovery');
+    }
+
+    kubectl(exec, context, ['scale', 'deployment/environment', '--replicas=0'], root,
+      'Could not stop deployment/environment for immutable ConfigMap replacement');
   }
 
   try {
-    kubectl(exec, context, ['scale', 'deployment/environment', '--replicas=0'], root,
-      'Could not stop deployment/environment for immutable ConfigMap replacement');
     await waitForDeploymentPodsToStop(exec, context, root, selector, sleep, 'environment');
     await sleep(IMMUTABLE_CONFIGMAP_CACHE_WAIT_MS);
     replaceImmutableRuntimeConfigMaps(replacements, NAMESPACE, { root, run: mapRun, fail });
@@ -1984,7 +2017,26 @@ async function activateEnvironmentRuntimeConfigs(
       kubectl(exec, context, ['scale', 'deployment/environment', `--replicas=${replicas}`], root,
         'Could not restore deployment/environment replicas after ConfigMap replacement');
     }
+    let guardedResult;
+    if (patchedDeployment) {
+      const reread = readExistingDeployment(exec, context, root, 'environment');
+      if (!reread ||
+          reread.metadata?.uid !== guardedTarget.uid ||
+          reread.metadata?.generation !== patchedDeployment.metadata.generation ||
+          !isDeepStrictEqual(reread.spec, patchedDeployment.spec) ||
+          !isDeepStrictEqual(reread.metadata?.labels ?? {}, patchedDeployment.metadata?.labels ?? {}) ||
+          !isDeepStrictEqual(reread.metadata?.annotations ?? {}, patchedDeployment.metadata?.annotations ?? {}) ||
+          typeof reread.metadata?.resourceVersion !== 'string' ||
+          !reread.metadata.resourceVersion) {
+        fail('Deployment environment drifted after guarded scale-to-zero during AgentHost ConfigMap recovery.');
+      }
+      guardedResult = {
+        uid: reread.metadata.uid,
+        resourceVersion: reread.metadata.resourceVersion,
+      };
+    }
     log(`Activated the AgentHost runtime ConfigMaps on deployment/environment${restoreReplicas ? '.' : ' while it remains stopped.'}`);
+    return guardedResult;
   } catch (error) {
     let recoveryFailure;
     try {
@@ -4630,10 +4682,14 @@ export async function deployKustomize(options, overrides = {}) {
           !options.originalRoot || !options.originalImageManifest) {
         fail('Successor core owner upgrade requires exact original commit, tree, worktree, and image manifest.');
       }
+    } else if (options.replaceFailedSuccessor !== undefined) {
+      fail('--replace-failed-successor requires --resume-core-owner-upgrade-from.');
     }
     if (egressMode !== 'legacy') {
       fail('Core owner upgrade currently supports the legacy handoff only.');
     }
+  } else if (options.replaceFailedSuccessor !== undefined) {
+    fail('--replace-failed-successor requires --core-owner-upgrade and --resume-core-owner-upgrade-from.');
   }
   if (!['legacy', 'canonical'].includes(egressMode)) {
     fail('--egress-mode must be legacy or canonical.');
@@ -4655,6 +4711,33 @@ export async function deployKustomize(options, overrides = {}) {
     fail('--canonical-preflight requires --egress-mode canonical.');
   }
   const resourceGroup = options.resourceGroup ?? 'agentweaver';
+  const failedSuccessorReceipt = options.replaceFailedSuccessor === undefined
+    ? undefined
+    : (() => {
+      const parsed = typeof options.replaceFailedSuccessor === 'string'
+        ? parseFailedSuccessorReceipt(
+            readFileSync(path.resolve(root, options.replaceFailedSuccessor), 'utf8'),
+          )
+        : validateFailedSuccessorReceipt(options.replaceFailedSuccessor);
+      const expectedTarget = dbMaintenanceTarget(resourceGroup);
+      const expectedTargetString =
+        `${expectedTarget.subscriptionId}/${expectedTarget.resourceGroup}/` +
+        `${expectedTarget.clusterName}/${expectedTarget.namespace}`;
+      if (parsed.ownerUpgrade.target !== expectedTargetString) {
+        fail('Failed successor maintenance receipt target does not match the selected target.');
+      }
+      if (parsed.ownerUpgrade.candidateSha === options.candidateSha) {
+        fail('--replace-failed-successor requires a new candidate commit different from the failed successor.');
+      }
+      if (parsed.ownerUpgrade.candidateSha === options.originalSha) {
+        fail('Failed successor maintenance receipt candidateSha cannot equal the original commit.');
+      }
+      if (parsed.ownerUpgrade.originalSha !== undefined &&
+          parsed.ownerUpgrade.originalSha !== options.originalSha) {
+        fail('Failed successor maintenance receipt originalSha does not match --resume-core-owner-upgrade-from.');
+      }
+      return parsed;
+    })();
   const approvedPreflight = options.canonicalPreflight === undefined ? undefined
     : parseApprovedCanonicalPreflightInput(
       readFileSync(path.resolve(root, options.canonicalPreflight), 'utf8'),
@@ -5103,7 +5186,26 @@ export async function deployKustomize(options, overrides = {}) {
         if (hasPartialSuccessorBindingWithoutId(priorState)) {
           fail('Incomplete or malformed successor binding in maintenance state.');
         }
-        if (priorState?.['ownerUpgrade.successorOperationId'] &&
+        if (failedSuccessorReceipt) {
+          const failed = failedSuccessorReceipt.ownerUpgrade;
+          if (!priorState?.['ownerUpgrade.successorOperationId'] ||
+              isStaleSuccessorBinding(priorState) ||
+              priorState?.['ownerUpgrade.phase'] !== 'migrations-settled' ||
+              ['ownerUpgrade.completedAt', 'ownerUpgrade.finalSourceSha', 'ownerUpgrade.finalSourceTree']
+                .some(key => Object.hasOwn(priorState ?? {}, key) && priorState[key] !== undefined)) {
+            fail('Failed successor replacement requires an unsettled active bound successor at phase migrations-settled with no closure keys.');
+          }
+          if (priorState['ownerUpgrade.operationId'] !== failed.operationId ||
+              priorState['ownerUpgrade.successorOperationId'] !== failed.successorOperationId ||
+              priorState['ownerUpgrade.successorSha'] !== failed.candidateSha ||
+              priorState['ownerUpgrade.successorTree'] !== failed.candidateTree ||
+              priorState['ownerUpgrade.successorImages'] !== JSON.stringify(failed.images) ||
+              priorState['ownerUpgrade.successorFinalImages'] !== JSON.stringify(failed.finalImages) ||
+              priorState['ownerUpgrade.successorFinalSpecSha256'] !== failed.finalSpecSha256 ||
+              priorState['ownerUpgrade.holder'] !== failed.leaseHolder) {
+            fail(`Failed successor receipt (${failed.successorOperationId}) does not match the recorded bound successor state.`);
+          }
+        } else if (priorState?.['ownerUpgrade.successorOperationId'] &&
             !isStaleSuccessorBinding(priorState) &&
             priorState?.['ownerUpgrade.phase'] !== 'closed' &&
             (priorState['ownerUpgrade.successorSha'] !== options.candidateSha ||
@@ -5221,7 +5323,8 @@ export async function deployKustomize(options, overrides = {}) {
       await reconcileAgentHostEgressCollector(
         exec, context, root, auditMode, log, overrides.deleteCollector, true);
       let ownerRuntimePrepared = false;
-      const prepareOwnerRuntime = async () => {
+      let ownerRuntimeResult = { updatedOwnerDeployments: {} };
+      const prepareOwnerRuntime = async ({ validatedOwnerDeployments } = {}) => {
         if (ownerRuntimePrepared) {
           for (const resource of [...desiredRuntimeMaps, orchestratorRuntimeConfig]) {
             const live = readExistingNamedRuntimeConfigMap(exec, context, root, resource.metadata.name);
@@ -5229,7 +5332,7 @@ export async function deployKustomize(options, overrides = {}) {
               fail(`ConfigMap/${resource.metadata.name} changed after owner runtime activation.`);
             }
           }
-          return;
+          return ownerRuntimeResult;
         }
         await activateOrchestratorRuntimeConfig(
           exec, context, root, orchestratorRuntimeConfig, orchestratorReplacement,
@@ -5237,12 +5340,16 @@ export async function deployKustomize(options, overrides = {}) {
           overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
           log, mapRun, now,
         );
+        let envGuardedResult;
         if (activateEnvironment) {
-          await activateEnvironmentRuntimeConfigs(
+          envGuardedResult = await activateEnvironmentRuntimeConfigs(
             exec, context, root, desiredRuntimeMaps, replacements, missingRuntimeMaps,
             environmentDeployment,
             overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
-            log, mapRun, { restoreReplicas: false });
+            log, mapRun, {
+              restoreReplicas: false,
+              guardedTarget: validatedOwnerDeployments?.environment,
+            });
         } else {
           replaceImmutableRuntimeConfigMaps(replacements, NAMESPACE, { root, run: mapRun, fail });
           for (const resource of desiredRuntimeMaps) {
@@ -5252,6 +5359,12 @@ export async function deployKustomize(options, overrides = {}) {
           }
         }
         ownerRuntimePrepared = true;
+        ownerRuntimeResult = {
+          updatedOwnerDeployments: {
+            ...(envGuardedResult ? { environment: envGuardedResult } : {}),
+          },
+        };
+        return ownerRuntimeResult;
       };
       let originalDigests;
       let originalFinalSpecSha256;
@@ -5271,7 +5384,12 @@ export async function deployKustomize(options, overrides = {}) {
           originalRegistries.set(repository, selectedRegistry);
           originalDigests.set(repository, resolveImageDigest(exec, origRoot, repository, reference, selectedRegistry));
         }
-        const alreadyBoundSuccessor = Boolean(priorState?.['ownerUpgrade.successorOperationId']) &&
+        if (failedSuccessorReceipt &&
+            digests.get('agentweaver.environment') === failedSuccessorReceipt.ownerUpgrade.finalImages['agentweaver.environment']) {
+          fail('--replace-failed-successor requires a new Environment image digest different from the failed successor.');
+        }
+        const alreadyBoundSuccessor = !failedSuccessorReceipt &&
+          Boolean(priorState?.['ownerUpgrade.successorOperationId']) &&
           !isStaleSuccessorBinding(priorState) &&
           priorState?.['ownerUpgrade.phase'] !== 'closed';
         if (alreadyBoundSuccessor) {
@@ -5391,6 +5509,7 @@ export async function deployKustomize(options, overrides = {}) {
             originalImages: Object.fromEntries(originalDigests),
             originalFinalSpecSha256,
             preflightSuccessorEvidence: pickSuccessorPreflightEvidence(priorState),
+            ...(failedSuccessorReceipt ? { replaceFailedSuccessor: failedSuccessorReceipt } : {}),
             ...(providerSetup?.projectedStoppedBroker ? { requireBoundSuccessor: true } : {}),
           } : {}),
           finalImages: Object.fromEntries(digests),
@@ -5822,8 +5941,16 @@ export async function deployKustomize(options, overrides = {}) {
       let brokerPatched = false;
       const applyAndVerifyHandoff = async () => {
         fenceFinalHandoff();
+        const ownerDeploymentNames = new Set(['environment', 'orchestrator', 'events-and-sessions']);
+        const applyWorkloads = failedSuccessorReceipt
+          ? {
+              ...workloads,
+              items: workloads.items.filter(resource =>
+                !(resource.kind === 'Deployment' && ownerDeploymentNames.has(resource.metadata?.name))),
+            }
+          : workloads;
         kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
-          { input: stringify(workloads) });
+          { input: stringify(applyWorkloads) });
         if (providerSetup) {
           const patch = [
             { op: 'test', path: '/metadata/uid', value: providerSetup.deploymentUid },

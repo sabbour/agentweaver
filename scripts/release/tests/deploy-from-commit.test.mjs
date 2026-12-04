@@ -23,6 +23,12 @@ import {
   verifyCoreOwnerUpgradeProjectsQuiesce,
   yieldSettledOwnerLease,
 } from '../deploy-kustomize.mjs';
+import {
+  coreOwnerOperationId,
+  DB_MAINTENANCE_TARGET,
+  REVIEWED_PLAN_SHA256,
+} from '../../azure/lib/db-maintenance.mjs';
+import { componentImageRepository } from '../image-names.mjs';
 import { run } from '../../azure/lib/exec.mjs';
 import {
   parseProjectsConfigMigrationArgs,
@@ -2079,6 +2085,164 @@ test('protects an already enabled AgentHost mTLS deployment before invoking an o
       }),
       /live cluster has AgentHost mTLS enabled.*predates AgentHost mTLS overlay support/);
     assert.equal(calledOlderDeployer, false);
+  } finally {
+    rmSync(fixture.testRoot, { recursive: true, force: true });
+  }
+});
+
+test('--replace-failed-successor parses, checks origin/v1 and descendant ancestry without a third worktree, and forwards receipt path', async () => {
+  const originalSha = '3d0853d9'.padEnd(40, '0');
+  const originalTree = '1'.repeat(40);
+  const failedSha = 'ad611636'.padEnd(40, '0');
+  const failedTree = '2'.repeat(40);
+  const newSha = sourceSha;
+  const receiptPath = path.join(root, 'scripts', 'release', 'tests', '.tmp-3205-receipt.json');
+
+  assert.throws(() => parseDeployFromCommitArgs([
+    newSha, '--core-owner-upgrade', '--replace-failed-successor', receiptPath, '--dry-run',
+  ]), /requires --resume-core-owner-upgrade-from/);
+  assert.throws(() => parseDeployFromCommitArgs([
+    newSha, '--core-owner-upgrade', '--resume-core-owner-upgrade', '--replace-failed-successor', receiptPath, '--dry-run',
+  ]), /cannot be used with --resume-core-owner-upgrade|requires --resume-core-owner-upgrade-from/);
+  assert.deepEqual(parseDeployFromCommitArgs([
+    newSha, '--core-owner-upgrade', '--resume-core-owner-upgrade-from', originalSha,
+    '--replace-failed-successor', receiptPath, '--dry-run',
+  ]), {
+    sourceSha: newSha,
+    coreOwnerUpgrade: true,
+    resumeCoreOwnerUpgradeFrom: originalSha,
+    replaceFailedSuccessor: path.resolve(receiptPath),
+    dryRun: true,
+  });
+
+  const fixture = setup();
+  const originalWorktreePath = path.join(fixture.testRoot, 'original-source');
+  const targetStr = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const failedFinalImages = Object.fromEntries(IMAGE_REPOSITORIES.map((r, i) => [r, digestFor(i + 201)]));
+  const failedImages = Object.fromEntries([
+    ['environment', 'Agentweaver.Environment'],
+    ['orchestrator', 'Agentweaver.Orchestrator'],
+    ['events-and-sessions', 'Agentweaver.EventsAndSessions'],
+  ].map(([k, comp]) => [k, `ghcr.io/sabbour/${componentImageRepository(comp)}@${failedFinalImages[comp.toLowerCase()]}`]));
+  const originalOpId = `upgrade-${'a'.repeat(20)}`;
+  const failedOpId = coreOwnerOperationId({
+    candidateSha: failedSha, candidateTree: failedTree, target: targetStr, planSha256: REVIEWED_PLAN_SHA256, images: failedImages,
+  });
+  const localReceiptPath = path.join(fixture.testRoot, 'failed-receipt.json');
+  const expectedParsedReceipt = {
+    runId: 'f11111111111',
+    mode: 'execute',
+    sourceSha: '9'.repeat(40),
+    planSha256: REVIEWED_PLAN_SHA256,
+    target: { resourceGroup: 'agentweaver' },
+    result: 'failed',
+    ownerUpgrade: {
+      operationId: originalOpId,
+      successorOperationId: failedOpId,
+      candidateSha: failedSha,
+      candidateTree: failedTree,
+      target: targetStr,
+      planSha256: REVIEWED_PLAN_SHA256,
+      images: failedImages,
+      finalImages: failedFinalImages,
+      finalSpecSha256: 'e'.repeat(64),
+      leaseHolder: `${originalOpId}-f11111111111`,
+    },
+    steps: [
+      { name: 'owner-upgrade-successor-bound', at: '2026-10-21T08:05:00.000Z', operationId: originalOpId, successorOperationId: failedOpId },
+    ],
+  };
+  writeFileSync(localReceiptPath, JSON.stringify(expectedParsedReceipt));
+
+  const worktreeAdds = [];
+  let capturedOptions;
+  let failDescendant = false;
+  const exec = (name, args, options = {}) => {
+    if (name === 'git' && args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+      if (args[2] === failedSha && args[3] === newSha && failDescendant) {
+        return { status: 1, stdout: '', stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (name === 'git' && args[0] === 'rev-parse' && args[2] === `${originalSha}^{tree}`) {
+      return { status: 0, stdout: `${originalTree}\n`, stderr: '' };
+    }
+    if (name === 'git' && args[0] === 'rev-parse' && args[2] === `${failedSha}^{tree}`) {
+      return { status: 0, stdout: `${failedTree}\n`, stderr: '' };
+    }
+    if (name === 'git' && args[0] === 'worktree' && args[1] === 'add') {
+      worktreeAdds.push(args[3]);
+      if (args[3] === originalWorktreePath) {
+        mkdirSync(originalWorktreePath);
+        return { status: 0, stdout: '', stderr: '' };
+      }
+    }
+    if (name === 'git' && args[0] === 'worktree' && args[1] === 'remove' && args[3] === originalWorktreePath) {
+      rmSync(originalWorktreePath, { recursive: true, force: true });
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (name === 'docker' && args[0] === 'buildx' && args[3].endsWith(`:sha-${originalSha}`)) {
+      const repository = args[3].slice('ghcr.io/sabbour/'.length).split(':')[0];
+      return { status: 0, stdout: `${digestFor(IMAGE_REPOSITORIES.indexOf(repository) + 101)}\n`, stderr: '' };
+    }
+    return fixture.exec(name, args, options);
+  };
+  const verifyImage = async (reference, fetchImpl, verifyOptions) => {
+    const digest = reference.slice(reference.indexOf('@') + 1);
+    const origIdx = IMAGE_REPOSITORIES.findIndex((_, i) => digestFor(i + 101) === digest);
+    if (origIdx !== -1) return { sourceSha: originalSha, sourceTree: originalTree, digest };
+    return fixture.verifyImage(reference, fetchImpl, verifyOptions);
+  };
+  const deployModule = {
+    DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
+    DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_HOST_REQUEST_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
+    DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
+    DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+  };
+
+  try {
+    await deployFromCommit({
+      sourceSha: newSha,
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      replaceFailedSuccessor: localReceiptPath,
+      agentHostEgressAudit: 'off',
+      dryRun: true,
+    }, {
+      root,
+      worktreePath: fixture.worktreePath,
+      originalWorktreePath,
+      exec,
+      verifyImage,
+      deployKustomize: async opts => {
+        capturedOptions = opts;
+        return { executed: false };
+      },
+      deployModule,
+    });
+    assert.equal(worktreeAdds.length, 2);
+    assert.deepEqual(capturedOptions.replaceFailedSuccessor, expectedParsedReceipt);
+
+    failDescendant = true;
+    await assert.rejects(() => deployFromCommit({
+      sourceSha: newSha,
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgradeFrom: originalSha,
+      replaceFailedSuccessor: localReceiptPath,
+      agentHostEgressAudit: 'off',
+      dryRun: true,
+    }, {
+      root,
+      worktreePath: fixture.worktreePath,
+      originalWorktreePath,
+      exec,
+      verifyImage,
+      deployKustomize: async () => ({}),
+      deployModule,
+    }), /must descend from the failed successor/);
   } finally {
     rmSync(fixture.testRoot, { recursive: true, force: true });
   }

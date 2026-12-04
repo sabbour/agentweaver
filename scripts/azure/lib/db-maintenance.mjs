@@ -512,6 +512,115 @@ export function coreOwnerOperationId({ candidateSha, candidateTree, target, plan
   return `upgrade-${createHash('sha256').update(value).digest('hex').slice(0, 20)}`;
 }
 
+const SHA_40 = /^[0-9a-f]{40}$/;
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function validateFailedSuccessorReceipt(receipt) {
+  if (!isPlainObject(receipt)) {
+    throw new Error('Failed successor maintenance receipt must be a JSON object.');
+  }
+  if (receipt.mode !== 'execute' || receipt.result !== 'failed') {
+    throw new Error('Failed successor maintenance receipt must be a failed execute run.');
+  }
+  if (typeof receipt.sourceSha !== 'string' || !SHA_40.test(receipt.sourceSha)) {
+    throw new Error('Failed successor maintenance receipt is missing a valid operator sourceSha.');
+  }
+  if (receipt.planSha256 !== REVIEWED_PLAN_SHA256) {
+    throw new Error('Failed successor maintenance receipt planSha256 does not match the reviewed plan.');
+  }
+  const ownerUpgrade = receipt.ownerUpgrade;
+  if (!isPlainObject(ownerUpgrade)) {
+    throw new Error('Failed successor maintenance receipt is missing ownerUpgrade metadata.');
+  }
+  const operationId = ownerUpgrade.operationId;
+  const successorOperationId = ownerUpgrade.successorOperationId;
+  if (typeof operationId !== 'string' || !/^upgrade-[0-9a-f]{20}$/.test(operationId) ||
+      typeof successorOperationId !== 'string' || !/^upgrade-[0-9a-f]{20}$/.test(successorOperationId) ||
+      operationId === successorOperationId) {
+    throw new Error('Failed successor maintenance receipt must record distinct original and successor operation IDs.');
+  }
+  if (typeof ownerUpgrade.candidateSha !== 'string' || !SHA_40.test(ownerUpgrade.candidateSha) ||
+      typeof ownerUpgrade.candidateTree !== 'string' || !SHA_40.test(ownerUpgrade.candidateTree)) {
+    throw new Error('Failed successor maintenance receipt is missing valid candidateSha or candidateTree.');
+  }
+  if (typeof ownerUpgrade.target !== 'string' || !ownerUpgrade.target) {
+    throw new Error('Failed successor maintenance receipt is missing ownerUpgrade.target.');
+  }
+  if (receipt.target?.resourceGroup !== undefined) {
+    const targetParts = ownerUpgrade.target.split('/');
+    if (targetParts[1] !== receipt.target.resourceGroup) {
+      throw new Error('Failed successor maintenance receipt target does not match receipt.target.resourceGroup.');
+    }
+  }
+  if (ownerUpgrade.planSha256 !== REVIEWED_PLAN_SHA256) {
+    throw new Error('Failed successor maintenance receipt ownerUpgrade.planSha256 does not match the reviewed plan.');
+  }
+  if (!isPlainObject(ownerUpgrade.finalImages) ||
+      Object.keys(ownerUpgrade.finalImages).length !== IMAGE_REPOSITORIES.length ||
+      IMAGE_REPOSITORIES.some(repository => !DIGEST.test(ownerUpgrade.finalImages[repository] ?? ''))) {
+    throw new Error('Failed successor maintenance receipt is missing valid ownerUpgrade.finalImages.');
+  }
+  if (!isPlainObject(ownerUpgrade.images) ||
+      Object.keys(ownerUpgrade.images).length !== P1_JOBS.length ||
+      P1_JOBS.some(job =>
+        ownerUpgrade.images[job.key] !== imageReference(job.component, ownerUpgrade.finalImages[job.component.toLowerCase()]))) {
+    throw new Error('Failed successor maintenance receipt is missing valid ownerUpgrade.images.');
+  }
+  if (typeof ownerUpgrade.finalSpecSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(ownerUpgrade.finalSpecSha256)) {
+    throw new Error('Failed successor maintenance receipt is missing a valid ownerUpgrade.finalSpecSha256.');
+  }
+  if (typeof ownerUpgrade.leaseHolder !== 'string' ||
+      !ownerUpgrade.leaseHolder.startsWith(`${operationId}-`) ||
+      ownerUpgrade.leaseHolder.length <= operationId.length + 1) {
+    throw new Error('Failed successor maintenance receipt is missing a valid same-operation leaseHolder.');
+  }
+  if (ownerUpgrade.resumeOwnerUpgradeFrom !== undefined &&
+      (typeof ownerUpgrade.resumeOwnerUpgradeFrom !== 'string' || !SHA_40.test(ownerUpgrade.resumeOwnerUpgradeFrom))) {
+    throw new Error('Failed successor maintenance receipt has an invalid resumeOwnerUpgradeFrom.');
+  }
+  if (ownerUpgrade.originalSha !== undefined &&
+      ownerUpgrade.originalSha !== ownerUpgrade.resumeOwnerUpgradeFrom) {
+    throw new Error('Failed successor maintenance receipt originalSha does not match resumeOwnerUpgradeFrom.');
+  }
+  const computedSuccessorOpId = coreOwnerOperationId({
+    candidateSha: ownerUpgrade.candidateSha,
+    candidateTree: ownerUpgrade.candidateTree,
+    target: ownerUpgrade.target,
+    planSha256: ownerUpgrade.planSha256,
+    images: ownerUpgrade.images,
+  });
+  if (computedSuccessorOpId !== successorOperationId) {
+    throw new Error('Failed successor maintenance receipt successorOperationId does not match its recorded inputs.');
+  }
+  if (!Array.isArray(receipt.steps)) {
+    throw new Error('Failed successor maintenance receipt is missing steps.');
+  }
+  const boundStep = receipt.steps.some(step =>
+    step?.name === 'owner-upgrade-successor-bound' &&
+    step.operationId === operationId &&
+    step.successorOperationId === successorOperationId);
+  if (!boundStep) {
+    throw new Error('Failed successor maintenance receipt must record owner-upgrade-successor-bound for the original and successor operation IDs.');
+  }
+  if (receipt.steps.some(step => step?.name === 'core-owners-ready')) {
+    throw new Error('Failed successor maintenance receipt cannot already have reached core-owners-ready.');
+  }
+  return receipt;
+}
+
+export function parseFailedSuccessorReceipt(rawText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error('Failed successor maintenance receipt must be valid JSON.');
+  }
+  return validateFailedSuccessorReceipt(parsed);
+}
+
 function ownerOperationBinding(options, expectedPlanSha256, target, head) {
   const ownerUpgrade = options.ownerUpgrade;
   if (!ownerUpgrade) return undefined;
@@ -565,6 +674,35 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
       images: originalOwnerImages,
     });
     const successorOperationId = coreOwnerOperationId(binding);
+    let replaceFailedSuccessor;
+    if (ownerUpgrade.replaceFailedSuccessor !== undefined) {
+      if (ownerUpgrade.requireBoundSuccessor) {
+        throw new Error('--replace-failed-successor cannot be used with stopped-Broker recovery.');
+      }
+      const failedReceipt = typeof ownerUpgrade.replaceFailedSuccessor === 'string'
+        ? parseFailedSuccessorReceipt(readFileSync(ownerUpgrade.replaceFailedSuccessor, 'utf8'))
+        : validateFailedSuccessorReceipt(ownerUpgrade.replaceFailedSuccessor);
+      const failed = failedReceipt.ownerUpgrade;
+      if (failed.operationId !== originalOperationId) {
+        throw new Error('Failed successor receipt operationId does not match the original core owner upgrade.');
+      }
+      if (failed.target !== binding.target) {
+        throw new Error('Failed successor receipt target does not match the selected target.');
+      }
+      if (failed.planSha256 !== expectedPlanSha256) {
+        throw new Error('Failed successor receipt planSha256 does not match the reviewed plan.');
+      }
+      if (failed.candidateSha === binding.candidateSha) {
+        throw new Error('--replace-failed-successor requires a new candidate commit different from the failed successor.');
+      }
+      if (failed.candidateSha === ownerUpgrade.originalSha) {
+        throw new Error('Failed successor receipt candidateSha cannot equal the original commit.');
+      }
+      if (failed.finalImages['agentweaver.environment'] === binding.finalImages['agentweaver.environment']) {
+        throw new Error('--replace-failed-successor requires a new Environment image digest different from the failed successor.');
+      }
+      replaceFailedSuccessor = failedReceipt;
+    }
     return {
       ...binding,
       operationId: originalOperationId,
@@ -575,6 +713,7 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
       originalOwnerImages,
       originalImages: ownerUpgrade.originalImages,
       originalFinalSpecSha256: ownerUpgrade.originalFinalSpecSha256,
+      ...(replaceFailedSuccessor ? { replaceFailedSuccessor } : {}),
       ...(ownerUpgrade.requireBoundSuccessor ? { requireBoundSuccessor: true } : {}),
       ...(ownerUpgrade.preflightSuccessorEvidence &&
           typeof ownerUpgrade.preflightSuccessorEvidence === 'object' &&
@@ -691,6 +830,11 @@ function yieldSettledOwnerLock(kubectl, {
   return yielded.status === 0;
 }
 
+function runIdFromHolder(holder, operationId) {
+  return String(holder ?? '').startsWith(`${operationId}-`)
+    ? String(holder).slice(operationId.length + 1) : undefined;
+}
+
 function verifySettledOwnerWorkAndProof(kubectl, {
   originalOperationId,
   successorOperationId,
@@ -699,11 +843,11 @@ function verifySettledOwnerWorkAndProof(kubectl, {
   committedPlan,
   expectedPlanSha256,
   stateData,
+  extraScopes = [],
 }) {
-  const observedRunId = String(observedHolder ?? '').startsWith(`${originalOperationId}-`)
-    ? String(observedHolder).slice(originalOperationId.length + 1) : undefined;
+  const observedRunId = runIdFromHolder(observedHolder, originalOperationId);
   verifyNoActiveOwnerWork(kubectl, [
-    originalOperationId, successorOperationId, observedHolder, observedRunId,
+    originalOperationId, successorOperationId, observedHolder, observedRunId, ...extraScopes,
   ]);
   for (const job of P1_JOBS) {
     const expectedJobName = `${job.jobName}-${originalOperationId}`;
@@ -797,6 +941,36 @@ function verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan) {
   if (!boundSuccessor && hasPartialSuccessorBindingWithoutId(stateData)) {
     throw new Error('Incomplete or malformed successor binding in maintenance state.');
   }
+  if (ownerBinding.replaceFailedSuccessor) {
+    if (phase !== 'migrations-settled') {
+      throw new Error(
+        `Failed successor replacement requires ownerUpgrade.phase=migrations-settled, found ${phase ?? 'none'}.`,
+      );
+    }
+    if (OWNER_CLOSURE_KEYS.some(key => Object.hasOwn(stateData, key) && stateData[key] !== undefined)) {
+      throw new Error('Failed successor replacement cannot run when ownerUpgrade closure keys are present.');
+    }
+    if (staleSuccessor) {
+      throw new Error('Failed successor replacement cannot run on a stale successor binding.');
+    }
+    if (!boundSuccessor) {
+      throw new Error('Failed successor replacement requires an existing bound successor.');
+    }
+    const failed = ownerBinding.replaceFailedSuccessor.ownerUpgrade;
+    if (boundSuccessor !== failed.successorOperationId ||
+        stateData['ownerUpgrade.successorSha'] !== failed.candidateSha ||
+        stateData['ownerUpgrade.successorTree'] !== failed.candidateTree ||
+        stateData['ownerUpgrade.successorImages'] !== JSON.stringify(failed.images) ||
+        stateData['ownerUpgrade.successorFinalImages'] !== JSON.stringify(failed.finalImages) ||
+        stateData['ownerUpgrade.successorFinalSpecSha256'] !== failed.finalSpecSha256 ||
+        stateData['ownerUpgrade.holder'] !== failed.leaseHolder ||
+        !Number.isFinite(parseStrictIsoTimestamp(stateData['ownerUpgrade.successorBoundAt']))) {
+      throw new Error(
+        `Failed successor receipt (${failed.successorOperationId}) does not match the recorded bound successor state.`,
+      );
+    }
+    return;
+  }
   if (boundSuccessor) {
     if (boundSuccessor !== ownerBinding.successorOperationId ||
         stateData['ownerUpgrade.successorSha'] !== ownerBinding.candidateSha ||
@@ -810,6 +984,76 @@ function verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan) {
       );
     }
   }
+}
+
+function isDeploymentHealthyAtObservedGeneration(deployment, name) {
+  const replicas = deployment.spec?.replicas;
+  const generation = deployment.metadata?.generation;
+  if (!Number.isInteger(generation) || generation <= 0 || deployment.status?.observedGeneration !== generation) {
+    throw new Error(`Deployment ${name} does not have a current observedGeneration.`);
+  }
+  const conditions = Array.isArray(deployment.status?.conditions) ? deployment.status.conditions : [];
+  if (conditions.some(c => c.type === 'Progressing' && c.status === 'False' && c.reason === 'ProgressDeadlineExceeded')) {
+    throw new Error(`Deployment ${name} is in ProgressDeadlineExceeded.`);
+  }
+  if (deployment.status?.updatedReplicas !== replicas ||
+      deployment.status?.readyReplicas !== replicas ||
+      deployment.status?.availableReplicas !== replicas ||
+      !conditions.some(c => c.type === 'Available' && c.status === 'True')) {
+    throw new Error(`Deployment ${name} is not ready.`);
+  }
+}
+
+function verifyFailedSuccessorClusterState(kubectl, stateData, ownerBinding) {
+  if (stateData['projectsConfig.consumeGuardPending'] === 'true') {
+    throw new Error('Cannot replace a failed successor while projectsConfig.consumeGuardPending is active.');
+  }
+  const failedImages = ownerBinding.replaceFailedSuccessor.ownerUpgrade.images;
+  const validatedOwnerDeployments = {};
+  for (const job of P1_JOBS) {
+    const live = readOwnerDeployment(kubectl, job.key);
+    const expectedUid = stateData[`ownerUpgrade.deployment.${job.key}.uid`];
+    const expectedReplicas = Number(stateData[`ownerUpgrade.deployment.${job.key}.replicas`]);
+    if (live.metadata.uid !== expectedUid) {
+      throw new Error(`Deployment ${job.key} UID (${live.metadata.uid}) does not match recorded ${expectedUid}.`);
+    }
+    if (live.spec.replicas !== expectedReplicas) {
+      throw new Error(`Deployment ${job.key} replicas (${live.spec.replicas}) does not match recorded ${expectedReplicas}.`);
+    }
+    const container = live.spec?.template?.spec?.containers?.find(c => c.name === job.key);
+    if (container?.image !== failedImages[job.key]) {
+      throw new Error(`Deployment ${job.key} image (${container?.image ?? 'missing'}) does not match failed successor image (${failedImages[job.key]}).`);
+    }
+    if (job.key === 'environment') {
+      const generation = live.metadata?.generation;
+      if (!Number.isInteger(generation) || generation <= 0 || live.status?.observedGeneration !== generation) {
+        throw new Error('Deployment environment does not have a current observedGeneration for its failed successor state.');
+      }
+      const conditions = Array.isArray(live.status?.conditions) ? live.status.conditions : [];
+      const hasDeadlineExceeded = conditions.some(c =>
+        c.type === 'Progressing' && c.status === 'False' && c.reason === 'ProgressDeadlineExceeded');
+      if (!hasDeadlineExceeded) {
+        throw new Error('Deployment environment does not show observed ProgressDeadlineExceeded readiness failure.');
+      }
+    } else {
+      isDeploymentHealthyAtObservedGeneration(live, job.key);
+    }
+    validatedOwnerDeployments[job.key] = {
+      uid: live.metadata.uid,
+      resourceVersion: live.metadata.resourceVersion,
+    };
+  }
+  for (const name of ['projects-config', 'identity-broker']) {
+    const dep = readOwnerDeployment(kubectl, name);
+    if (dep.spec.replicas <= 0) {
+      throw new Error(`Deployment ${name} must have positive replicas and no active cutover.`);
+    }
+    if (dep.metadata?.annotations?.['agentweaver.io/local-deploy-restore-replicas'] !== undefined) {
+      throw new Error(`Deployment ${name} has an active cutover restore-replicas annotation.`);
+    }
+    isDeploymentHealthyAtObservedGeneration(dep, name);
+  }
+  return validatedOwnerDeployments;
 }
 
 function verifySuccessorRollForwardRecord(stateData, ownerBinding, expectedPlanSha256) {
@@ -1163,10 +1407,13 @@ export async function runDbMaintenance(options, overrides = {}) {
   };
   let lockHeld = false;
   let adoptedOwnerLock = false;
+  let displacedLeaseHolder;
   const createdJobs = [];
   let primaryError;
   let ownerBinding;
   let ownerPreflightDeployments;
+  let validatedOwnerDeployments;
+  let prepareRuntimeResult;
   let ownerOperationState;
   let ownerMigrationsSettled = false;
   let leaseHolder;
@@ -1359,7 +1606,15 @@ export async function runDbMaintenance(options, overrides = {}) {
         committedPlan,
         expectedPlanSha256,
         stateData,
+        extraScopes: [
+          ownerBinding.replaceFailedSuccessor?.ownerUpgrade?.successorOperationId,
+          stateData['ownerUpgrade.holder'],
+          runIdFromHolder(stateData['ownerUpgrade.holder'], ownerBinding.operationId),
+        ],
       });
+      if (ownerBinding.replaceFailedSuccessor) {
+        verifyFailedSuccessorClusterState(kubectl, stateData, ownerBinding);
+      }
       receipt.ownerUpgrade.resume = true;
       receipt.ownerUpgrade.successorOperationId = ownerBinding.successorOperationId;
       step('owner-upgrade-successor-verified', {
@@ -1732,6 +1987,13 @@ export async function runDbMaintenance(options, overrides = {}) {
           committedPlan,
           expectedPlanSha256,
           stateData,
+          extraScopes: [
+            ownerBinding.replaceFailedSuccessor?.ownerUpgrade?.successorOperationId,
+            stateData['ownerUpgrade.holder'],
+            runIdFromHolder(stateData['ownerUpgrade.holder'], ownerBinding.operationId),
+            leaseHolder,
+            runId,
+          ],
         });
         const takeover = kubectl(['patch', 'lease', LOCK_NAME, '--type=json', '-p', JSON.stringify([
           { op: 'test', path: '/metadata/resourceVersion', value: existingLease.metadata.resourceVersion },
@@ -1743,6 +2005,7 @@ export async function runDbMaintenance(options, overrides = {}) {
         ])]);
         must(takeover, `Could not take over expired lease ${LOCK_NAME}`);
         adoptedOwnerLock = true;
+        displacedLeaseHolder = holder;
       } else {
         const sameOperation = ownerBinding && stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
           String(holder).startsWith(`${ownerBinding.operationId}-`);
@@ -1877,9 +2140,22 @@ export async function runDbMaintenance(options, overrides = {}) {
           committedPlan,
           expectedPlanSha256,
           stateData: liveStateData,
+          extraScopes: [
+            ownerBinding.replaceFailedSuccessor?.ownerUpgrade?.successorOperationId,
+            liveStateData['ownerUpgrade.holder'],
+            runIdFromHolder(liveStateData['ownerUpgrade.holder'], ownerBinding.operationId),
+            displacedLeaseHolder,
+            runIdFromHolder(displacedLeaseHolder, ownerBinding.operationId),
+            runId,
+          ],
         });
+        if (ownerBinding.replaceFailedSuccessor) {
+          validatedOwnerDeployments = verifyFailedSuccessorClusterState(kubectl, liveStateData, ownerBinding);
+        }
         const liveStaleSuccessor = isStaleSuccessorBinding(liveStateData);
-        const shouldBindSuccessor = !liveStateData['ownerUpgrade.successorOperationId'] || liveStaleSuccessor;
+        const shouldBindSuccessor = Boolean(ownerBinding.replaceFailedSuccessor) ||
+          !liveStateData['ownerUpgrade.successorOperationId'] ||
+          liveStaleSuccessor;
         const successorBindEntries = {
           'ownerUpgrade.holder': leaseHolder,
           ...(shouldBindSuccessor ? {
@@ -2527,7 +2803,18 @@ export async function runDbMaintenance(options, overrides = {}) {
     if (ownerBinding) {
       if (options.ownerUpgrade.prepareOwnerRuntime) {
         heartbeatLease();
-        await options.ownerUpgrade.prepareOwnerRuntime();
+        prepareRuntimeResult = await options.ownerUpgrade.prepareOwnerRuntime({
+          ...(validatedOwnerDeployments ? { validatedOwnerDeployments } : {}),
+        });
+        if (validatedOwnerDeployments && prepareRuntimeResult?.updatedOwnerDeployments) {
+          for (const [key, updated] of Object.entries(prepareRuntimeResult.updatedOwnerDeployments)) {
+            if (!validatedOwnerDeployments[key] || !updated?.uid || !updated?.resourceVersion ||
+                updated.uid !== validatedOwnerDeployments[key].uid) {
+              throw new Error(`Deployment ${key} identity changed during owner runtime preparation.`);
+            }
+            validatedOwnerDeployments[key] = { uid: updated.uid, resourceVersion: updated.resourceVersion };
+          }
+        }
         heartbeatLease();
       }
       if (!isSuccessorResume || ownerOperationState['ownerUpgrade.phase'] !== 'owners-ready') {
@@ -2538,9 +2825,14 @@ export async function runDbMaintenance(options, overrides = {}) {
         const replicas = Number(ownerOperationState[`ownerUpgrade.deployment.${job.key}.replicas`]);
         const desired = structuredClone(options.ownerUpgrade.deployments[job.key]);
         desired.spec.replicas = replicas;
-        const live = readOwnerDeployment(kubectl, job.key);
-        desired.metadata.uid = live.metadata.uid;
-        desired.metadata.resourceVersion = live.metadata.resourceVersion;
+        if (validatedOwnerDeployments?.[job.key]) {
+          desired.metadata.uid = validatedOwnerDeployments[job.key].uid;
+          desired.metadata.resourceVersion = validatedOwnerDeployments[job.key].resourceVersion;
+        } else {
+          const live = readOwnerDeployment(kubectl, job.key);
+          desired.metadata.uid = live.metadata.uid;
+          desired.metadata.resourceVersion = live.metadata.resourceVersion;
+        }
         must(kubectl(['replace', '-f', '-'], { input: JSON.stringify(desired) }),
           `Could not restore candidate deployment/${job.key}`);
         const app = receipt.appImages.find(entry => entry.deployment === job.key);
@@ -2583,7 +2875,11 @@ export async function runDbMaintenance(options, overrides = {}) {
             throw new Error(`Cluster state (${key}) changed during core owner readiness; leaving roll-forward record intact.`);
           }
         }
-        verifySuccessorStateEvidence(freshStateData, ownerBinding, committedPlan);
+        verifySuccessorStateEvidence(
+          freshStateData,
+          ownerBinding.replaceFailedSuccessor ? { ...ownerBinding, replaceFailedSuccessor: undefined } : ownerBinding,
+          committedPlan,
+        );
         verifySuccessorRollForwardRecord(freshStateData, ownerBinding, expectedPlanSha256);
         const removeOps = ROLL_FORWARD_KEYS
           .filter(key => Object.hasOwn(freshStateData, key))

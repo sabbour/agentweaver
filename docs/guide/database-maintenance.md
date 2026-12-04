@@ -315,6 +315,39 @@ npm run azure:deploy-from-commit -- `
 Use the same approved deployment settings as the original run, including any
 model bindings. Run the same command with `--execute` after the dry run passes.
 
+If a bound successor fails owner readiness before `owners-ready` (for example,
+`deployment/environment` hits `ProgressDeadlineExceeded` while `orchestrator`,
+`events-and-sessions`, `projects-config`, and `identity-broker` remain healthy
+with no cutover), replace the failed successor with a newer `origin/v1`
+descendant of both commits using its failed execution receipt:
+
+```powershell
+npm run azure:deploy-from-commit -- `
+  <new-successor-sha> `
+  --core-owner-upgrade `
+  --resume-core-owner-upgrade-from <original-sha> `
+  --replace-failed-successor <maintenance-receipt-path> `
+  --resource-group <approved-target> `
+  --agenthost-egress-audit off `
+  --dry-run
+```
+
+Run the same command with `--execute` after the dry run passes. The new
+candidate must use a different `agentweaver.environment` image digest. At both
+preflight and under the Lease, the runner checks the failed receipt, original
+`rollForward.*` records, absent closure keys, owner UIDs, replica counts, failed
+images, `environment` `ProgressDeadlineExceeded`, healthy `orchestrator`,
+`events-and-sessions`, `projects-config`, and `identity-broker`, and active work
+across both the receipt holder and any expired same-operation Lease holder. It
+rebinds the seven `ownerUpgrade.successor*` fields and `ownerUpgrade.holder`
+atomically with a `resourceVersion` check before any workload write, preserves `rollForward.*`
+and retained Job proofs, and replaces owner Deployments with their validated
+`uid` and `resourceVersion`. If the replacement run fails or its outcome is
+uncertain, read back `p1-db-maintenance-state` before retrying: if the new
+successor is already bound, retry that exact commit without
+`--replace-failed-successor`; if the old failed successor is still bound, retry
+with `--replace-failed-successor`.
+
 This mode is mutually exclusive with `--resume-core-owner-upgrade`. It verifies
 the original commit, tree, pinned images, schema versions, Deployment UIDs,
 recorded replica counts, and all three retained migration Jobs and grants

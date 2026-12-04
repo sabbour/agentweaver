@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { IMAGE_REPOSITORIES } from './image-repositories.mjs';
@@ -22,6 +22,7 @@ import {
   hasRateCardKeys,
   PROJECTS_RATE_CARD_KEYS,
 } from './provider-rate-card-overlay.mjs';
+import { parseFailedSuccessorReceipt } from '../azure/lib/db-maintenance.mjs';
 import { run } from '../azure/lib/exec.mjs';
 import { installTarget } from '../azure/lib/targets.mjs';
 
@@ -36,7 +37,8 @@ export const DEPLOY_FROM_COMMIT_USAGE =
   '[--provider-rate-card <file.json>] [--provider-removal <file.json>] [--agenthost-mtls <file.json>] [--egress-mode <legacy|canonical>] ' +
   '[--canonical-preflight <file.json>] [--agenthost-egress-audit <mode>] ' +
   '[--log-analytics-workspace-id <customer-id>] [--core-owner-upgrade] ' +
-  '[--resume-core-owner-upgrade | --resume-core-owner-upgrade-from <original-full-sha>] (--execute|--dry-run)\n' +
+  '[--resume-core-owner-upgrade | --resume-core-owner-upgrade-from <original-full-sha>] ' +
+  '[--replace-failed-successor <maintenance-receipt-path>] (--execute|--dry-run)\n' +
   'Audit mode: off, allowed, or denied. Default: allowed (off for --projects-config-only).';
 
 function fail(message) {
@@ -54,6 +56,7 @@ export function parseDeployFromCommitArgs(argv) {
   let coreOwnerUpgrade = false;
   let resumeCoreOwnerUpgrade = false;
   let resumeCoreOwnerUpgradeFrom;
+  let replaceFailedSuccessor;
   let modelBindings;
   let providerHostRequest;
   let providerRateCard;
@@ -87,6 +90,13 @@ export function parseDeployFromCommitArgs(argv) {
         fail(DEPLOY_FROM_COMMIT_USAGE);
       }
       resumeCoreOwnerUpgradeFrom = value;
+      index += 1;
+    } else if (argv[index] === '--replace-failed-successor') {
+      const value = argv[index + 1];
+      if (replaceFailedSuccessor !== undefined || value === undefined || value.startsWith('--')) {
+        fail(DEPLOY_FROM_COMMIT_USAGE);
+      }
+      replaceFailedSuccessor = path.resolve(value);
       index += 1;
     } else if (argv[index] === '--projects-config-only') {
       if (projectsConfigOnly) fail(DEPLOY_FROM_COMMIT_USAGE);
@@ -175,6 +185,9 @@ export function parseDeployFromCommitArgs(argv) {
   if (resumeCoreOwnerUpgradeFrom !== undefined && resumeCoreOwnerUpgrade) {
     fail('--resume-core-owner-upgrade-from cannot be used with --resume-core-owner-upgrade.');
   }
+  if (replaceFailedSuccessor !== undefined && resumeCoreOwnerUpgradeFrom === undefined) {
+    fail('--replace-failed-successor requires --resume-core-owner-upgrade-from.');
+  }
   if (egressMode === 'canonical' && projectsConfigOnly) {
     fail('--projects-config-only cannot be used with --egress-mode canonical.');
   }
@@ -193,6 +206,7 @@ export function parseDeployFromCommitArgs(argv) {
     ...(coreOwnerUpgrade ? { coreOwnerUpgrade: true } : {}),
     ...(resumeCoreOwnerUpgrade ? { resumeCoreOwnerUpgrade: true } : {}),
     ...(resumeCoreOwnerUpgradeFrom === undefined ? {} : { resumeCoreOwnerUpgradeFrom }),
+    ...(replaceFailedSuccessor === undefined ? {} : { replaceFailedSuccessor }),
     ...(registry === DEFAULT_REGISTRY ? {} : { registry }),
     ...(modelBindings === undefined ? {} : { modelBindings }),
     ...(providerHostRequest === undefined ? {} : { providerHostRequest }),
@@ -527,7 +541,8 @@ export async function deployFromCommit({
   sourceSha, registry = DEFAULT_REGISTRY, modelBindings, removeModelBindings, providerHostRequest,
   providerRateCard, providerRemoval, agentHostMtls, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
   logAnalyticsWorkspaceId, egressMode = 'legacy', canonicalPreflight,
-  coreOwnerUpgrade = false, resumeCoreOwnerUpgrade = false, resumeCoreOwnerUpgradeFrom, dryRun = false,
+  coreOwnerUpgrade = false, resumeCoreOwnerUpgrade = false, resumeCoreOwnerUpgradeFrom, replaceFailedSuccessor,
+  dryRun = false,
 }, overrides = {}) {
   if (!SHA.test(sourceSha ?? '')) fail('source SHA must be a lowercase full 40-character commit SHA.');
   if (resumeCoreOwnerUpgradeFrom !== undefined) {
@@ -542,7 +557,18 @@ export async function deployFromCommit({
       fail('--resume-core-owner-upgrade-from requires a successor commit different from the original commit; ' +
         'use --resume-core-owner-upgrade for the same commit.');
     }
+  } else if (replaceFailedSuccessor !== undefined) {
+    fail('--replace-failed-successor requires --resume-core-owner-upgrade-from.');
   }
+  const replaceFailedSuccessorPath = replaceFailedSuccessor === undefined
+    ? undefined
+    : path.resolve(replaceFailedSuccessor);
+  if (replaceFailedSuccessorPath !== undefined && !existsSync(replaceFailedSuccessorPath)) {
+    fail(`failed successor maintenance receipt file does not exist: ${replaceFailedSuccessorPath}`);
+  }
+  const failedSuccessorReceipt = replaceFailedSuccessorPath === undefined
+    ? undefined
+    : parseFailedSuccessorReceipt(readFileSync(replaceFailedSuccessorPath, 'utf8'));
   if (!['legacy', 'canonical'].includes(egressMode)) fail('--egress-mode must be legacy or canonical.');
   if (egressMode === 'canonical' && projectsConfigOnly) {
     fail('--projects-config-only cannot be used with --egress-mode canonical.');
@@ -650,6 +676,34 @@ export async function deployFromCommit({
     ], root, 'Could not read the original source tree');
     originalTree = origTreeRes.stdout.trim();
     if (!SHA.test(originalTree)) fail('Git returned an invalid original source tree SHA.');
+    if (failedSuccessorReceipt) {
+      const failedSha = failedSuccessorReceipt.ownerUpgrade.candidateSha;
+      const failedTree = failedSuccessorReceipt.ownerUpgrade.candidateTree;
+      if (failedSha === sourceSha) {
+        fail('--replace-failed-successor requires a new candidate commit different from the failed successor.');
+      }
+      if (failedSha === resumeCoreOwnerUpgradeFrom) {
+        fail('Failed successor receipt candidateSha cannot equal the original commit.');
+      }
+      const failedOnV1 = exec('git', [
+        'merge-base', '--is-ancestor', failedSha, 'refs/remotes/origin/v1',
+      ], { cwd: root, check: false });
+      if (failedOnV1.status !== 0) {
+        fail('failed successor commit must be an ancestor of the current origin/v1.');
+      }
+      const newDescendsFromFailed = exec('git', [
+        'merge-base', '--is-ancestor', failedSha, sourceSha,
+      ], { cwd: root, check: false });
+      if (newDescendsFromFailed.status !== 0) {
+        fail('selected new candidate commit must descend from the failed successor commit.');
+      }
+      const failedTreeRes = command(exec, 'git', [
+        'rev-parse', '--verify', `${failedSha}^{tree}`,
+      ], root, 'Could not read the failed successor source tree');
+      if (failedTreeRes.stdout.trim() !== failedTree) {
+        fail('Failed successor maintenance receipt candidateTree does not match Git tree.');
+      }
+    }
   }
 
   const targetResourceGroup = resourceGroup ?? 'agentweaver';
@@ -872,6 +926,7 @@ export async function deployFromCommit({
               originalTree,
               originalRoot: originalWorktreePath,
               originalImageManifest,
+              ...(failedSuccessorReceipt === undefined ? {} : { replaceFailedSuccessor: failedSuccessorReceipt }),
             } : {}),
             candidateSha: sourceSha, candidateTree: sourceTree, execute: !dryRun,
           } : {}) },
