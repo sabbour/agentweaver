@@ -136,6 +136,26 @@ const P1_JOBS = [
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const GUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const CANONICAL_REPLICAS = /^(?:0|[1-9]\d*)$/;
+const SUCCESSOR_BINDING_KEYS = [
+  'ownerUpgrade.successorOperationId',
+  'ownerUpgrade.successorSha',
+  'ownerUpgrade.successorTree',
+  'ownerUpgrade.successorImages',
+  'ownerUpgrade.successorFinalImages',
+  'ownerUpgrade.successorFinalSpecSha256',
+  'ownerUpgrade.successorBoundAt',
+];
+const OWNER_CLOSURE_KEYS = [
+  'ownerUpgrade.completedAt',
+  'ownerUpgrade.finalSourceSha',
+  'ownerUpgrade.finalSourceTree',
+];
+const SUCCESSOR_PREFLIGHT_EVIDENCE_KEYS = [
+  ...SUCCESSOR_BINDING_KEYS,
+  ...OWNER_CLOSURE_KEYS,
+  'ownerUpgrade.startedAt',
+  'ownerUpgrade.phase',
+];
 const ROLL_FORWARD_KEYS = [
   ...P1_JOBS.map(job => `rollForward.${job.key}`),
   'rollForward.runId',
@@ -144,6 +164,67 @@ const ROLL_FORWARD_KEYS = [
   'rollForward.environmentPriorReplicas',
 ];
 const FAILED_PULL = new Set(['ErrImagePull', 'ImagePullBackOff', 'InvalidImageName', 'CreateContainerConfigError']);
+
+function parseStrictIsoTimestamp(value) {
+  const timestamp = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value ? timestamp : NaN;
+}
+
+function parseJsonObject(value) {
+  if (typeof value !== 'string' || !value) return undefined;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function pickSuccessorPreflightEvidence(stateData) {
+  return Object.fromEntries(
+    SUCCESSOR_PREFLIGHT_EVIDENCE_KEYS.map(key => [key, stateData?.[key] ?? undefined]),
+  );
+}
+
+export function isStaleSuccessorBinding(stateData) {
+  if (!stateData || typeof stateData !== 'object') return false;
+  const successorOperationId = stateData['ownerUpgrade.successorOperationId'];
+  const successorSha = stateData['ownerUpgrade.successorSha'];
+  const successorTree = stateData['ownerUpgrade.successorTree'];
+  const successorImages = parseJsonObject(stateData['ownerUpgrade.successorImages']);
+  const successorFinalImages = parseJsonObject(stateData['ownerUpgrade.successorFinalImages']);
+  if (typeof successorOperationId !== 'string' || !/^upgrade-[0-9a-f]{20}$/.test(successorOperationId) ||
+      typeof successorSha !== 'string' || !/^[0-9a-f]{40}$/.test(successorSha) ||
+      typeof successorTree !== 'string' || !/^[0-9a-f]{40}$/.test(successorTree) ||
+      !successorFinalImages ||
+      Object.keys(successorFinalImages).length !== IMAGE_REPOSITORIES.length ||
+      IMAGE_REPOSITORIES.some(repository => !DIGEST.test(successorFinalImages[repository] ?? '')) ||
+      !successorImages ||
+      Object.keys(successorImages).length !== P1_JOBS.length ||
+      P1_JOBS.some(job =>
+        successorImages[job.key] !== imageReference(job.component, successorFinalImages[job.component.toLowerCase()])) ||
+      typeof stateData['ownerUpgrade.successorFinalSpecSha256'] !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(stateData['ownerUpgrade.successorFinalSpecSha256'])) {
+    return false;
+  }
+  const boundAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.successorBoundAt']);
+  const completedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.completedAt']);
+  const startedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.startedAt']);
+  if (!Number.isFinite(boundAtMs) || !Number.isFinite(completedAtMs) || !Number.isFinite(startedAtMs)) {
+    return false;
+  }
+  if (stateData['ownerUpgrade.finalSourceSha'] !== successorSha ||
+      stateData['ownerUpgrade.finalSourceTree'] !== successorTree) {
+    return false;
+  }
+  return boundAtMs <= completedAtMs && completedAtMs < startedAtMs;
+}
+
+export function hasPartialSuccessorBindingWithoutId(stateData) {
+  if (!stateData || typeof stateData !== 'object') return false;
+  return !stateData['ownerUpgrade.successorOperationId'] &&
+    SUCCESSOR_BINDING_KEYS.some(key => Object.hasOwn(stateData, key) && stateData[key] !== undefined);
+}
 
 /**
  * Projects p1-db-maintenance-state to redacted state data plus metadata.resourceVersion,
@@ -495,6 +576,11 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
       originalImages: ownerUpgrade.originalImages,
       originalFinalSpecSha256: ownerUpgrade.originalFinalSpecSha256,
       ...(ownerUpgrade.requireBoundSuccessor ? { requireBoundSuccessor: true } : {}),
+      ...(ownerUpgrade.preflightSuccessorEvidence &&
+          typeof ownerUpgrade.preflightSuccessorEvidence === 'object' &&
+          !Array.isArray(ownerUpgrade.preflightSuccessorEvidence)
+        ? { preflightSuccessorEvidence: ownerUpgrade.preflightSuccessorEvidence }
+        : {}),
     };
   }
   if (ownerUpgrade.requireBoundSuccessor) {
@@ -689,7 +775,8 @@ function verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan) {
       throw new Error(`Recorded deployment/${job.key} UID or original replicas are missing.`);
     }
   }
-  const boundSuccessor = stateData['ownerUpgrade.successorOperationId'];
+  const staleSuccessor = isStaleSuccessorBinding(stateData);
+  const boundSuccessor = staleSuccessor ? undefined : stateData['ownerUpgrade.successorOperationId'];
   if (ownerBinding.requireBoundSuccessor) {
     if (phase !== 'owners-ready') {
       throw new Error(
@@ -706,6 +793,9 @@ function verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan) {
         `Stopped-Broker successor recovery requires an existing bound successor (${ownerBinding.successorOperationId}).`,
       );
     }
+  }
+  if (!boundSuccessor && hasPartialSuccessorBindingWithoutId(stateData)) {
+    throw new Error('Incomplete or malformed successor binding in maintenance state.');
   }
   if (boundSuccessor) {
     if (boundSuccessor !== ownerBinding.successorOperationId ||
@@ -1235,6 +1325,13 @@ export async function runDbMaintenance(options, overrides = {}) {
       stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
       priorOwnerPhase !== 'closed';
     if (isSuccessorResume) {
+      if (ownerBinding.preflightSuccessorEvidence) {
+        for (const key of SUCCESSOR_PREFLIGHT_EVIDENCE_KEYS) {
+          if ((stateData[key] ?? undefined) !== (ownerBinding.preflightSuccessorEvidence[key] ?? undefined)) {
+            throw new Error(`Cluster state (${key}) changed after deploy-kustomize preflight; rerun maintenance.`);
+          }
+        }
+      }
       verifySuccessorStateEvidence(stateData, ownerBinding, committedPlan);
       const held = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
       if (held.status !== 0) {
@@ -1762,6 +1859,15 @@ export async function runDbMaintenance(options, overrides = {}) {
           throw new Error(`ConfigMap ${STATE_NAME} is missing metadata.resourceVersion under lock.`);
         }
         verifySuccessorStateEvidence(liveStateData, ownerBinding, committedPlan);
+        for (const key of SUCCESSOR_PREFLIGHT_EVIDENCE_KEYS) {
+          if ((liveStateData[key] ?? undefined) !== (stateData[key] ?? undefined)) {
+            throw new Error(`Cluster state (${key}) changed before acquiring the maintenance lock; rerun maintenance.`);
+          }
+          if (ownerBinding.preflightSuccessorEvidence &&
+              (liveStateData[key] ?? undefined) !== (ownerBinding.preflightSuccessorEvidence[key] ?? undefined)) {
+            throw new Error(`Cluster state (${key}) changed after deploy-kustomize preflight; rerun maintenance.`);
+          }
+        }
         if (hasPendingRecovery) verifySuccessorRollForwardRecord(liveStateData, ownerBinding, expectedPlanSha256);
         verifySettledOwnerWorkAndProof(kubectl, {
           originalOperationId: ownerBinding.operationId,
@@ -1772,9 +1878,11 @@ export async function runDbMaintenance(options, overrides = {}) {
           expectedPlanSha256,
           stateData: liveStateData,
         });
+        const liveStaleSuccessor = isStaleSuccessorBinding(liveStateData);
+        const shouldBindSuccessor = !liveStateData['ownerUpgrade.successorOperationId'] || liveStaleSuccessor;
         const successorBindEntries = {
           'ownerUpgrade.holder': leaseHolder,
-          ...(!liveStateData['ownerUpgrade.successorOperationId'] ? {
+          ...(shouldBindSuccessor ? {
             'ownerUpgrade.successorOperationId': ownerBinding.successorOperationId,
             'ownerUpgrade.successorSha': ownerBinding.candidateSha,
             'ownerUpgrade.successorTree': ownerBinding.candidateTree,
@@ -1791,11 +1899,23 @@ export async function runDbMaintenance(options, overrides = {}) {
             path: `/data/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`,
             value,
           })),
+          ...(liveStaleSuccessor
+            ? OWNER_CLOSURE_KEYS
+              .filter(key => Object.hasOwn(liveStateData, key))
+              .map(key => ({
+                op: 'remove',
+                path: `/data/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`,
+              }))
+            : []),
         ];
         must(kubectl(['patch', 'configmap', STATE_NAME, '--type=json', '-p', JSON.stringify(bindPatch)]),
           'Could not persist the successor core owner upgrade binding');
         ownerOperationState = {
-          ...Object.fromEntries(Object.entries(liveStateData).filter(([key]) => key.startsWith('ownerUpgrade.'))),
+          ...Object.fromEntries(
+            Object.entries(liveStateData).filter(([key]) =>
+              key.startsWith('ownerUpgrade.') &&
+              !(liveStaleSuccessor && OWNER_CLOSURE_KEYS.includes(key))),
+          ),
           ...successorBindEntries,
         };
         step('owner-upgrade-successor-bound', {
@@ -1819,6 +1939,10 @@ export async function runDbMaintenance(options, overrides = {}) {
             'ownerUpgrade.phase': 'recorded',
             'ownerUpgrade.runId': runId,
             'ownerUpgrade.holder': leaseHolder,
+            ...Object.fromEntries([
+              ...SUCCESSOR_BINDING_KEYS,
+              ...OWNER_CLOSURE_KEYS,
+            ].map(key => [key, null])),
             ...Object.fromEntries(P1_JOBS.flatMap(job => [
               [`ownerUpgrade.job.${job.key}`, null],
               [`ownerUpgrade.completed.${job.key}`, null],

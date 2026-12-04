@@ -3560,6 +3560,13 @@ test('stopped-Broker requireBoundSuccessor requires exact bound successor, owner
     ['mismatched successor binding', d => { d['ownerUpgrade.successorOperationId'] = `upgrade-${'0'.repeat(20)}`; }, /already bound to successor/],
     ['migrations-settled phase', d => { d['ownerUpgrade.phase'] = 'migrations-settled'; }, /requires ownerUpgrade\.phase=owners-ready/],
     ['missing Broker fence', d => { delete d['identityBroker.disableFenceRequired']; }, /requires identityBroker\.disableFenceRequired=true/],
+    ['stale successor binding', d => {
+      d['ownerUpgrade.successorBoundAt'] = '2026-10-20T08:00:00.000Z';
+      d['ownerUpgrade.completedAt'] = '2026-10-20T09:00:00.000Z';
+      d['ownerUpgrade.startedAt'] = '2026-10-21T09:00:00.000Z';
+      d['ownerUpgrade.finalSourceSha'] = successorSha;
+      d['ownerUpgrade.finalSourceTree'] = successorTree;
+    }, /requires an existing bound successor/],
   ]) {
     const preflight = makeFixture(mutate);
     try {
@@ -3586,5 +3593,464 @@ test('stopped-Broker requireBoundSuccessor requires exact bound successor, owner
   } finally {
     valid.fake.done();
   }
+});
+
+test('stale successor binding is replaced atomically with CAS, clears closure keys, and skips owner migration Jobs', async () => {
+  const originalSha = 'a'.repeat(40);
+  const originalTree = 'b'.repeat(40);
+  const oldSuccessorSha = '1'.repeat(40);
+  const oldSuccessorTree = '2'.repeat(40);
+  const newSuccessorSha = 'c'.repeat(40);
+  const newSuccessorTree = 'd'.repeat(40);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const originalImages = {
+    environment: imageReference('Agentweaver.Environment', digest('1')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('2')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('3')),
+  };
+  const oldSuccessorImages = {
+    environment: imageReference('Agentweaver.Environment', digest('4')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('5')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('6')),
+  };
+  const newSuccessorImages = {
+    environment: imageReference('Agentweaver.Environment', digest('7')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('8')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('9')),
+  };
+  const originalFinalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('a')])),
+    'agentweaver.environment': digest('1'),
+    'agentweaver.orchestrator': digest('2'),
+    'agentweaver.eventsandsessions': digest('3'),
+  };
+  const oldSuccessorFinalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('b')])),
+    'agentweaver.environment': digest('4'),
+    'agentweaver.orchestrator': digest('5'),
+    'agentweaver.eventsandsessions': digest('6'),
+  };
+  const newSuccessorFinalImages = {
+    ...Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('c')])),
+    'agentweaver.environment': digest('7'),
+    'agentweaver.orchestrator': digest('8'),
+    'agentweaver.eventsandsessions': digest('9'),
+  };
+  const originalFinalSpecSha256 = 'e'.repeat(64);
+  const oldSuccessorFinalSpecSha256 = 'd'.repeat(64);
+  const newSuccessorFinalSpecSha256 = 'f'.repeat(64);
+  const originalOpId = coreOwnerOperationId({
+    candidateSha: originalSha, candidateTree: originalTree, target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256, images: originalImages,
+  });
+  const oldSuccessorOpId = coreOwnerOperationId({
+    candidateSha: oldSuccessorSha, candidateTree: oldSuccessorTree, target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256, images: oldSuccessorImages,
+  });
+  const newSuccessorOpId = coreOwnerOperationId({
+    candidateSha: newSuccessorSha, candidateTree: newSuccessorTree, target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256, images: newSuccessorImages,
+  });
+  const baseStaleState = {
+    handoverPrincipalObjectId: PRINCIPAL_ID,
+    'environment.schema': String(Math.max(...plan.environmentVersions)),
+    'orchestrator.schema': String(Math.max(...plan.coreVersions)),
+    'events-and-sessions.schema': String(Math.max(...plan.eventsVersions)),
+    'ownerUpgrade.operationId': originalOpId,
+    'ownerUpgrade.candidateSha': originalSha,
+    'ownerUpgrade.candidateTree': originalTree,
+    'ownerUpgrade.target': targetId,
+    'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+    'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
+    'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
+    'ownerUpgrade.startedAt': '2026-10-21T09:00:00.000Z',
+    'ownerUpgrade.phase': 'migrations-settled',
+    'ownerUpgrade.holder': `${originalOpId}-prevrun`,
+    'ownerUpgrade.image.environment': originalImages.environment,
+    'ownerUpgrade.image.orchestrator': originalImages.orchestrator,
+    'ownerUpgrade.image.events-and-sessions': originalImages['events-and-sessions'],
+    'ownerUpgrade.completed.environment': 'true',
+    'ownerUpgrade.completed.orchestrator': 'true',
+    'ownerUpgrade.completed.events-and-sessions': 'true',
+    'ownerUpgrade.job.environment': `environment-migration-${originalOpId}`,
+    'ownerUpgrade.job.orchestrator': `orchestrator-migration-${originalOpId}`,
+    'ownerUpgrade.job.events-and-sessions': `events-and-sessions-migration-${originalOpId}`,
+    'ownerUpgrade.deployment.environment.uid': 'environment-uid',
+    'ownerUpgrade.deployment.orchestrator.uid': 'orchestrator-uid',
+    'ownerUpgrade.deployment.events-and-sessions.uid': 'events-and-sessions-uid',
+    'ownerUpgrade.deployment.environment.replicas': '1',
+    'ownerUpgrade.deployment.orchestrator.replicas': '1',
+    'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+    'ownerUpgrade.successorOperationId': oldSuccessorOpId,
+    'ownerUpgrade.successorSha': oldSuccessorSha,
+    'ownerUpgrade.successorTree': oldSuccessorTree,
+    'ownerUpgrade.successorImages': JSON.stringify(oldSuccessorImages),
+    'ownerUpgrade.successorFinalImages': JSON.stringify(oldSuccessorFinalImages),
+    'ownerUpgrade.successorFinalSpecSha256': oldSuccessorFinalSpecSha256,
+    'ownerUpgrade.successorBoundAt': '2026-10-20T08:00:00.000Z',
+    'ownerUpgrade.completedAt': '2026-10-20T09:00:00.000Z',
+    'ownerUpgrade.finalSourceSha': oldSuccessorSha,
+    'ownerUpgrade.finalSourceTree': oldSuccessorTree,
+  };
+  const makeFixture = (mutateState, { execute = true, execOverride } = {}) => {
+    const stateData = { ...baseStaleState };
+    mutateState?.(stateData);
+    const fake = world({
+      appImages: { ...originalImages },
+      appReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+      schemaRanges: {
+        [digest('7')]: range(22, 22),
+        [digest('8')]: coreRange(),
+        [digest('9')]: range(13, 13),
+      },
+      state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '42' }, data: stateData },
+      logs: {
+        environment: goodLogs.environment,
+        orchestrator: goodLogs.orchestrator,
+        'events-and-sessions': goodLogs['events-and-sessions'],
+      },
+    });
+    for (const [key, jobPrefix] of [
+      ['environment', 'environment-migration'],
+      ['orchestrator', 'orchestrator-migration'],
+      ['events-and-sessions', 'events-and-sessions-migration'],
+    ]) {
+      fake.cluster.set(`job/${jobPrefix}-${originalOpId}`, {
+        apiVersion: 'batch/v1',
+        kind: 'Job',
+        metadata: { name: `${jobPrefix}-${originalOpId}`, labels: { 'agentweaver.io/db-maintenance-run': originalOpId } },
+        spec: { template: { spec: { containers: [{ name: jobPrefix, image: originalImages[key] }] } } },
+        status: { succeeded: 1, conditions: [{ type: 'Complete', status: 'True' }] },
+      });
+      fake.cluster.set(`pod/${jobPrefix}-${originalOpId}-pod`, {
+        apiVersion: 'v1',
+        kind: 'Pod',
+        metadata: { name: `${jobPrefix}-${originalOpId}-pod`, labels: { 'job-name': `${jobPrefix}-${originalOpId}` } },
+        status: { phase: 'Succeeded' },
+      });
+    }
+    fake.cluster.set(`lease/${LOCK_NAME}`, {
+      apiVersion: 'coordination.k8s.io/v1',
+      kind: 'Lease',
+      metadata: { name: LOCK_NAME, resourceVersion: '5' },
+      spec: {
+        holderIdentity: `${originalOpId}-prevrun`,
+        acquireTime: '2026-10-21T09:00:00.000000Z',
+        renewTime: '2026-10-21T09:00:00.000000Z',
+        leaseDurationSeconds: 3600,
+      },
+    });
+    const deployments = Object.fromEntries(Object.entries(newSuccessorImages).map(([name, image]) => [name, {
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name },
+      spec: { replicas: 1, template: { spec: { containers: [{ name, image }] } } },
+    }]));
+    const opts = {
+      ...parseDbMaintenanceArgs([
+        ...(execute ? ['--execute'] : []),
+        '--environment-digest', digest('7'),
+        '--orchestrator-digest', digest('8'),
+        '--events-digest', digest('9'),
+        '--deploy-apps',
+        '--receipt-dir', fake.receiptDir,
+      ]),
+      ownerUpgrade: {
+        candidateSha: newSuccessorSha,
+        candidateTree: newSuccessorTree,
+        resumeOwnerUpgradeFrom: originalSha,
+        originalSha,
+        originalTree,
+        originalImages: originalFinalImages,
+        originalFinalSpecSha256,
+        finalImages: newSuccessorFinalImages,
+        finalSpecSha256: newSuccessorFinalSpecSha256,
+        deployments,
+      },
+    };
+    const deps = {
+      ...fake.deps,
+      candidateRoot: fake.receiptDir,
+      readPlan: () => plan,
+      readImage: async image => ({
+        digest: image.slice(image.indexOf('@') + 1),
+        sourceSha: Object.values(originalImages).some(ref => ref === image) ? originalSha : newSuccessorSha,
+      }),
+      now: () => new Date('2026-10-22T10:00:00.000Z'),
+      exec: (c, a, s = {}) => {
+        if (c === 'git' && a[0] === 'rev-parse' && a[1] === 'HEAD' && s.cwd === fake.receiptDir) return ok(newSuccessorSha);
+        if (c === 'git' && a[0] === 'rev-parse' && a[1]?.endsWith('^{tree}')) return ok(newSuccessorTree);
+        return execOverride ? execOverride(c, a, s) : fake.deps.exec(c, a, s);
+      },
+      log() {},
+    };
+    return { fake, opts, deps };
+  };
+
+  // 1. Valid stale closure: dry-run passes and execute atomically replaces all 7 successor keys, removes closure keys, and skips migration Jobs.
+  const dry = makeFixture(undefined, { execute: false });
+  try {
+    const dryReceipt = await runDbMaintenance(dry.opts, dry.deps);
+    assert.equal(dryReceipt.result, 'dry-run-passed');
+    assert.equal(dryReceipt.ownerUpgrade.successorOperationId, newSuccessorOpId);
+  } finally {
+    dry.fake.done();
+  }
+
+  const execOk = makeFixture();
+  try {
+    const receipt = await runDbMaintenance(execOk.opts, execOk.deps);
+    assert.equal(receipt.result, 'succeeded');
+    assert.equal(receipt.ownerUpgrade.successorOperationId, newSuccessorOpId);
+    const saved = execOk.fake.cluster.get(`configmap/${STATE_NAME}`).data;
+    assert.equal(saved['ownerUpgrade.successorOperationId'], newSuccessorOpId);
+    assert.equal(saved['ownerUpgrade.successorSha'], newSuccessorSha);
+    assert.equal(saved['ownerUpgrade.successorTree'], newSuccessorTree);
+    assert.equal(saved['ownerUpgrade.successorImages'], JSON.stringify(newSuccessorImages));
+    assert.equal(saved['ownerUpgrade.successorFinalImages'], JSON.stringify(newSuccessorFinalImages));
+    assert.equal(saved['ownerUpgrade.successorFinalSpecSha256'], newSuccessorFinalSpecSha256);
+    assert.equal(saved['ownerUpgrade.successorBoundAt'], '2026-10-22T10:00:00.000Z');
+    assert.equal(Object.hasOwn(saved, 'ownerUpgrade.finalSourceSha'), false);
+    assert.equal(Object.hasOwn(saved, 'ownerUpgrade.finalSourceTree'), false);
+    assert.equal(saved['ownerUpgrade.phase'], 'owners-ready');
+    assert.equal(execOk.fake.calls.some(c => c.command === 'kubectl' && c.args[4] === 'create' && c.args[5] === '-f'), false,
+      'must not submit new owner migration Jobs');
+    const bindPatchCall = execOk.fake.calls.find(
+      c => c.command === 'kubectl' && c.args[4] === 'patch' && c.args[5] === 'configmap' && c.args.includes('--type=json'),
+    );
+    assert.ok(bindPatchCall, 'expected atomic JSON patch');
+    const patchOps = JSON.parse(bindPatchCall.args[bindPatchCall.args.indexOf('-p') + 1]);
+    assert.deepEqual(patchOps[0], { op: 'test', path: '/metadata/resourceVersion', value: '42' });
+    assert.ok(patchOps.some(op => op.op === 'remove' && op.path === '/data/ownerUpgrade.finalSourceSha'));
+    assert.ok(patchOps.some(op => op.op === 'remove' && op.path === '/data/ownerUpgrade.finalSourceTree'));
+    assert.ok(patchOps.some(op => op.op === 'remove' && op.path === '/data/ownerUpgrade.completedAt'));
+  } finally {
+    execOk.fake.done();
+  }
+
+  // 2. Incomplete, malformed, closure-mismatched, and out-of-order proofs do not authorize replacement.
+  for (const [label, mutate, pattern] of [
+    ['missing successorBoundAt', d => { delete d['ownerUpgrade.successorBoundAt']; }, /already bound to successor/],
+    ['missing successorImages', d => { delete d['ownerUpgrade.successorImages']; }, /already bound to successor/],
+    ['empty successorImages', d => { d['ownerUpgrade.successorImages'] = '{}'; }, /already bound to successor/],
+    ['empty successorFinalImages', d => { d['ownerUpgrade.successorFinalImages'] = '{}'; }, /already bound to successor/],
+    ['successorImages digest mismatch', d => {
+      d['ownerUpgrade.successorImages'] = JSON.stringify({
+        ...oldSuccessorImages,
+        environment: imageReference('Agentweaver.Environment', digest('f')),
+      });
+    }, /already bound to successor/],
+    ['missing finalSourceSha', d => { delete d['ownerUpgrade.finalSourceSha']; }, /already bound to successor/],
+    ['closure sha mismatch', d => { d['ownerUpgrade.finalSourceSha'] = '9'.repeat(40); }, /already bound to successor/],
+    ['closure tree mismatch', d => { d['ownerUpgrade.finalSourceTree'] = '9'.repeat(40); }, /already bound to successor/],
+    ['malformed completedAt', d => { d['ownerUpgrade.completedAt'] = 'not-a-date'; }, /already bound to successor/],
+    ['completedAt before successorBoundAt', d => { d['ownerUpgrade.completedAt'] = '2026-10-20T07:00:00.000Z'; }, /already bound to successor/],
+    ['completedAt equal to startedAt', d => { d['ownerUpgrade.completedAt'] = d['ownerUpgrade.startedAt']; }, /already bound to successor/],
+    ['completedAt after startedAt', d => { d['ownerUpgrade.completedAt'] = '2026-10-21T10:00:00.000Z'; }, /already bound to successor/],
+    ['partial successor without id', d => { delete d['ownerUpgrade.successorOperationId']; }, /Incomplete or malformed successor binding/],
+  ]) {
+    const bad = makeFixture(mutate);
+    try {
+      await assert.rejects(runDbMaintenance(bad.opts, bad.deps), pattern, label);
+    } finally {
+      bad.fake.done();
+    }
+  }
+
+  // 3. Race before locked read and ConfigMap resourceVersion patch conflict stop before workload changes.
+  let preflightReads = 0;
+  const raceBeforeLock = makeFixture(undefined, {
+    execOverride: (c, a, s) => {
+      if (c === 'kubectl' && a[4] === 'get' && a[5] === 'configmap' && a[6] === STATE_NAME) {
+        preflightReads += 1;
+        if (preflightReads === 2) {
+          const cm = structuredClone(raceBeforeLock.fake.cluster.get(`configmap/${STATE_NAME}`));
+          cm.data['ownerUpgrade.completedAt'] = '2026-10-20T09:30:00.000Z';
+          return ok(JSON.stringify(cm));
+        }
+      }
+      return raceBeforeLock.fake.deps.exec(c, a, s);
+    },
+  });
+  try {
+    await assert.rejects(runDbMaintenance(raceBeforeLock.opts, raceBeforeLock.deps),
+      /Cluster state \(ownerUpgrade\.completedAt\) changed before acquiring the maintenance lock/);
+    assert.equal(raceBeforeLock.fake.calls.some(c => c.command === 'kubectl' && c.args[4] === 'scale'), false);
+  } finally {
+    raceBeforeLock.fake.done();
+  }
+
+  const patchConflict = makeFixture(undefined, {
+    execOverride: (c, a, s) => {
+      if (c === 'kubectl' && a[4] === 'patch' && a[5] === 'configmap' && a.includes('--type=json')) {
+        return fail('Error from server: the object has been modified (resourceVersion 42)');
+      }
+      return patchConflict.fake.deps.exec(c, a, s);
+    },
+  });
+  try {
+    await assert.rejects(runDbMaintenance(patchConflict.opts, patchConflict.deps),
+      /Could not persist the successor core owner upgrade binding/);
+    assert.equal(patchConflict.fake.calls.some(c => c.command === 'kubectl' && c.args[4] === 'scale'), false);
+  } finally {
+    patchConflict.fake.done();
+  }
+
+  // 4. Wrapper preflight snapshot A followed by both maintenance reads B (both valid stale) stops before binding patch or workload mutation.
+  const wrapperDrift = makeFixture(d => { d['ownerUpgrade.completedAt'] = '2026-10-20T09:30:00.000Z'; });
+  wrapperDrift.opts.ownerUpgrade.preflightSuccessorEvidence = {
+    ...Object.fromEntries(
+      Object.entries(baseStaleState).filter(([k]) =>
+        k.startsWith('ownerUpgrade.successor') || k === 'ownerUpgrade.completedAt' ||
+        k === 'ownerUpgrade.finalSourceSha' || k === 'ownerUpgrade.finalSourceTree' ||
+        k === 'ownerUpgrade.startedAt' || k === 'ownerUpgrade.phase'),
+    ),
+  };
+  try {
+    await assert.rejects(runDbMaintenance(wrapperDrift.opts, wrapperDrift.deps),
+      /Cluster state \(ownerUpgrade\.completedAt\) changed after deploy-kustomize preflight/);
+    assert.equal(wrapperDrift.fake.calls.some(c => c.command === 'kubectl' && c.args[4] === 'patch' && c.args[5] === 'configmap'), false);
+    assert.equal(wrapperDrift.fake.calls.some(c => c.command === 'kubectl' && c.args[4] === 'scale'), false);
+  } finally {
+    wrapperDrift.fake.done();
+  }
+});
+
+test('genuinely new owner upgrade clears prior successor and closure keys while same-operation replay preserves them', async () => {
+  const prevSha = '1'.repeat(40);
+  const prevTree = '2'.repeat(40);
+  const newSha = 'a'.repeat(40);
+  const newTree = 'b'.repeat(40);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const prevImages = {
+    environment: imageReference('Agentweaver.Environment', digest('1')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('2')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('3')),
+  };
+  const newImages = {
+    environment: imageReference('Agentweaver.Environment', digest('4')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('5')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('6')),
+  };
+  const prevOpId = coreOwnerOperationId({
+    candidateSha: prevSha, candidateTree: prevTree, target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256, images: prevImages,
+  });
+  const newOpId = coreOwnerOperationId({
+    candidateSha: newSha, candidateTree: newTree, target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256, images: newImages,
+  });
+  const runNewUpgrade = async (opId, sha, tree, images, digests) => {
+    const fake = world({
+      appImages: { ...prevImages },
+      appReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+      schemaRanges: {
+        [digests[0]]: range(22, 22),
+        [digests[1]]: coreRange(),
+        [digests[2]]: range(13, 13),
+      },
+      state: {
+        kind: 'ConfigMap',
+        metadata: { name: STATE_NAME, resourceVersion: '10' },
+        data: {
+          handoverPrincipalObjectId: PRINCIPAL_ID,
+          'environment.schema': String(Math.max(...plan.environmentVersions)),
+          'orchestrator.schema': String(Math.max(...plan.coreVersions)),
+          'events-and-sessions.schema': String(Math.max(...plan.eventsVersions)),
+          'ownerUpgrade.operationId': prevOpId,
+          'ownerUpgrade.candidateSha': prevSha,
+          'ownerUpgrade.candidateTree': prevTree,
+          'ownerUpgrade.target': targetId,
+          'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+          'ownerUpgrade.finalSpecSha256': 'c'.repeat(64),
+          'ownerUpgrade.finalImages': JSON.stringify(Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('a')]))),
+          'ownerUpgrade.startedAt': '2026-10-20T08:00:00.000Z',
+          'ownerUpgrade.phase': 'closed',
+          'ownerUpgrade.completedAt': '2026-10-20T09:00:00.000Z',
+          'ownerUpgrade.finalSourceSha': prevSha,
+          'ownerUpgrade.finalSourceTree': prevTree,
+          'ownerUpgrade.completed.environment': 'true',
+          'ownerUpgrade.completed.orchestrator': 'true',
+          'ownerUpgrade.completed.events-and-sessions': 'true',
+          'ownerUpgrade.job.environment': `environment-migration-${prevOpId}`,
+          'ownerUpgrade.job.orchestrator': `orchestrator-migration-${prevOpId}`,
+          'ownerUpgrade.job.events-and-sessions': `events-and-sessions-migration-${prevOpId}`,
+          'ownerUpgrade.deployment.environment.uid': 'environment-uid',
+          'ownerUpgrade.deployment.orchestrator.uid': 'orchestrator-uid',
+          'ownerUpgrade.deployment.events-and-sessions.uid': 'events-and-sessions-uid',
+          'ownerUpgrade.deployment.environment.replicas': '1',
+          'ownerUpgrade.deployment.orchestrator.replicas': '1',
+          'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+          'ownerUpgrade.successorOperationId': `upgrade-${'f'.repeat(20)}`,
+          'ownerUpgrade.successorSha': prevSha,
+          'ownerUpgrade.successorTree': prevTree,
+          'ownerUpgrade.successorImages': JSON.stringify(prevImages),
+          'ownerUpgrade.successorFinalImages': JSON.stringify(Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('a')]))),
+          'ownerUpgrade.successorFinalSpecSha256': 'c'.repeat(64),
+          'ownerUpgrade.successorBoundAt': '2026-10-20T08:30:00.000Z',
+        },
+      },
+      logs: {
+        environment: goodLogs.environment,
+        orchestrator: goodLogs.orchestrator,
+        'events-and-sessions': goodLogs['events-and-sessions'],
+      },
+    });
+    const deployments = Object.fromEntries(Object.entries(images).map(([name, image]) => [name, {
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name },
+      spec: { replicas: 1, template: { spec: { containers: [{ name, image }] } } },
+    }]));
+    try {
+      const receipt = await runDbMaintenance({
+        ...parseDbMaintenanceArgs([
+          '--execute',
+          '--environment-digest', digests[0],
+          '--orchestrator-digest', digests[1],
+          '--events-digest', digests[2],
+          '--deploy-apps',
+          '--receipt-dir', fake.receiptDir,
+        ]),
+        ownerUpgrade: {
+          candidateSha: sha,
+          candidateTree: tree,
+          finalImages: Object.fromEntries(IMAGE_REPOSITORIES.map(r => [r, digest('b')])),
+          finalSpecSha256: 'd'.repeat(64),
+          deployments,
+        },
+      }, {
+        ...fake.deps,
+        candidateRoot: fake.receiptDir,
+        readPlan: () => plan,
+        readImage: async image => ({ digest: image.slice(image.indexOf('@') + 1), sourceSha: sha }),
+        now: () => new Date('2026-10-22T10:00:00.000Z'),
+        exec: (c, a, s = {}) => {
+          if (c === 'git' && a[0] === 'rev-parse' && a[1] === 'HEAD' && s.cwd === fake.receiptDir) return ok(sha);
+          if (c === 'git' && a[0] === 'rev-parse' && a[1]?.endsWith('^{tree}')) return ok(tree);
+          return fake.deps.exec(c, a, s);
+        },
+        log() {},
+      });
+      return { receipt, state: fake.cluster.get(`configmap/${STATE_NAME}`).data };
+    } finally {
+      fake.done();
+    }
+  };
+
+  const fresh = await runNewUpgrade(newOpId, newSha, newTree, newImages, [digest('4'), digest('5'), digest('6')]);
+  assert.equal(fresh.receipt.ownerUpgrade.operationId, newOpId);
+  assert.equal(Object.hasOwn(fresh.state, 'ownerUpgrade.successorOperationId'), false);
+  assert.equal(Object.hasOwn(fresh.state, 'ownerUpgrade.successorSha'), false);
+  assert.equal(Object.hasOwn(fresh.state, 'ownerUpgrade.successorBoundAt'), false);
+  assert.equal(Object.hasOwn(fresh.state, 'ownerUpgrade.finalSourceSha'), false);
+  assert.equal(Object.hasOwn(fresh.state, 'ownerUpgrade.finalSourceTree'), false);
+
+  const replay = await runNewUpgrade(prevOpId, prevSha, prevTree, prevImages, [digest('1'), digest('2'), digest('3')]);
+  assert.equal(replay.receipt.ownerUpgrade.resume, true);
+  assert.equal(replay.state['ownerUpgrade.successorOperationId'], `upgrade-${'f'.repeat(20)}`);
+  assert.equal(replay.state['ownerUpgrade.finalSourceSha'], prevSha);
 });
 

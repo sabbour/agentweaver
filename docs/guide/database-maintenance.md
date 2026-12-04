@@ -323,7 +323,16 @@ except for verified image references and values derived directly from those
 images, including Identity Broker settings.
 
 On `--execute`, the installer takes over the expired Lease and records the
-exact successor before changing workloads. It checks the runtime ConfigMaps
+exact successor before changing workloads. If a prior complete successor binding
+has matching closure fields (`ownerUpgrade.finalSourceSha` and
+`ownerUpgrade.finalSourceTree`) and ordered timestamps
+(`ownerUpgrade.successorBoundAt <= ownerUpgrade.completedAt < ownerUpgrade.startedAt`),
+the installer treats that binding as stale, replaces all successor fields
+atomically with a resource-version check, and removes the old closure fields.
+Incomplete, malformed, or conflicting successor or closure evidence does not
+authorize replacement, and a stale binding does not qualify for stopped
+Identity Broker recovery. A genuinely new core owner upgrade clears prior
+successor and closure fields when it records the new operation. It checks the runtime ConfigMaps
 before owner restoration. An unchanged map creates no outage. A changed or
 missing Environment or Orchestrator map is repaired while its owner is
 stopped. The installer never scales Orchestrator down for this repair; a drifted

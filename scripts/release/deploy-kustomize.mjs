@@ -18,7 +18,13 @@ import {
 import { IMAGE_REPOSITORIES } from './image-repositories.mjs';
 import { DEFAULT_REGISTRY, measureAgentHostRegistryImage, parseRegistryTarget, verifyServiceRegistryImage } from './registry.mjs';
 import { run, redact } from '../azure/lib/exec.mjs';
-import { MAINTENANCE_STATE_READ_OPTIONS, runDbMaintenance } from '../azure/lib/db-maintenance.mjs';
+import {
+  hasPartialSuccessorBindingWithoutId,
+  isStaleSuccessorBinding,
+  MAINTENANCE_STATE_READ_OPTIONS,
+  pickSuccessorPreflightEvidence,
+  runDbMaintenance,
+} from '../azure/lib/db-maintenance.mjs';
 import { preserveIdentityBrokerProviderSetup } from '../azure/lib/identity-broker-provider-setup.mjs';
 import { p1PostgresTarget } from '../azure/lib/p1-postgres-plan.mjs';
 import { INSTALL_TARGETS, installTarget } from '../azure/lib/targets.mjs';
@@ -1626,7 +1632,8 @@ function canProjectStoppedBrokerForPreservation(liveDeployment, candidateDeploym
       typeof priorState !== 'object') {
     return undefined;
   }
-  if (priorState['ownerUpgrade.candidateSha'] !== options.originalSha ||
+  if (isStaleSuccessorBinding(priorState) ||
+      priorState['ownerUpgrade.candidateSha'] !== options.originalSha ||
       priorState['ownerUpgrade.candidateTree'] !== options.originalTree ||
       !/^upgrade-[0-9a-f]{20}$/.test(priorState['ownerUpgrade.successorOperationId'] ?? '') ||
       priorState['ownerUpgrade.successorSha'] !== options.candidateSha ||
@@ -5092,12 +5099,17 @@ export async function deployKustomize(options, overrides = {}) {
         resource !== brokerRuntimeConfig && resource !== brokerDeployment),
     };
     if (options.coreOwnerUpgrade) {
-      if (options.resumeCoreOwnerUpgradeFrom &&
-          priorState?.['ownerUpgrade.successorOperationId'] &&
-          priorState?.['ownerUpgrade.phase'] !== 'closed' &&
-          (priorState['ownerUpgrade.successorSha'] !== options.candidateSha ||
-           priorState['ownerUpgrade.successorTree'] !== options.candidateTree)) {
-        fail(`An unfinished successor core owner upgrade is already bound to ${priorState['ownerUpgrade.successorOperationId']}.`);
+      if (options.resumeCoreOwnerUpgradeFrom) {
+        if (hasPartialSuccessorBindingWithoutId(priorState)) {
+          fail('Incomplete or malformed successor binding in maintenance state.');
+        }
+        if (priorState?.['ownerUpgrade.successorOperationId'] &&
+            !isStaleSuccessorBinding(priorState) &&
+            priorState?.['ownerUpgrade.phase'] !== 'closed' &&
+            (priorState['ownerUpgrade.successorSha'] !== options.candidateSha ||
+             priorState['ownerUpgrade.successorTree'] !== options.candidateTree)) {
+          fail(`An unfinished successor core owner upgrade is already bound to ${priorState['ownerUpgrade.successorOperationId']}.`);
+        }
       }
       const liveOwnerReplicas = Object.fromEntries(
         ['environment', 'orchestrator', 'events-and-sessions'].map(name => [
@@ -5260,6 +5272,7 @@ export async function deployKustomize(options, overrides = {}) {
           originalDigests.set(repository, resolveImageDigest(exec, origRoot, repository, reference, selectedRegistry));
         }
         const alreadyBoundSuccessor = Boolean(priorState?.['ownerUpgrade.successorOperationId']) &&
+          !isStaleSuccessorBinding(priorState) &&
           priorState?.['ownerUpgrade.phase'] !== 'closed';
         if (alreadyBoundSuccessor) {
           if (priorState['ownerUpgrade.successorFinalImages'] !== JSON.stringify(Object.fromEntries(digests)) ||
@@ -5377,6 +5390,7 @@ export async function deployKustomize(options, overrides = {}) {
             originalTree: options.originalTree,
             originalImages: Object.fromEntries(originalDigests),
             originalFinalSpecSha256,
+            preflightSuccessorEvidence: pickSuccessorPreflightEvidence(priorState),
             ...(providerSetup?.projectedStoppedBroker ? { requireBoundSuccessor: true } : {}),
           } : {}),
           finalImages: Object.fromEntries(digests),
