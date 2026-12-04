@@ -219,14 +219,14 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
     }
     if (action === 'get') {
       const [kind, name] = rest;
-      if (kind === 'jobs' && rest.includes('-l')) {
-        const selector = rest[rest.indexOf('-l') + 1];
+      if (kind === 'jobs') {
+        const selector = rest.includes('-l') ? rest[rest.indexOf('-l') + 1] : null;
         const [labelKey, labelVal] = selector?.includes('=') ? selector.split('=') : [];
         const items = [...cluster.values()]
           .filter(item => item.kind === 'Job' && (!labelKey || item.metadata?.labels?.[labelKey] === labelVal))
           .map(item => ({
             ...item,
-            status: { conditions: [{ type: jobOutcome(item.metadata.name), status: 'True' }] },
+            status: item.status ?? { conditions: [{ type: jobOutcome(item.metadata.name), status: 'True' }] },
           }));
         return ok(JSON.stringify({ items }));
       }
@@ -240,8 +240,15 @@ function world({ lease, drift = false, state, jobOutcome = () => 'Complete', log
           return ok(JSON.stringify({ items }));
         }
         const label = rest.find(value => value.startsWith('agentweaver.io/workload='));
-        const workload = label?.split('=')[1];
-        return ok(JSON.stringify({ items: ownerPods[workload] ?? [] }));
+        if (label) {
+          const workload = label.split('=')[1];
+          return ok(JSON.stringify({ items: ownerPods[workload] ?? [] }));
+        }
+        const items = [
+          ...[...cluster.values()].filter(item => item.kind === 'Pod'),
+          ...Object.values(ownerPods).flat(),
+        ];
+        return ok(JSON.stringify({ items }));
       }
       const object = cluster.get(`${kind}/${name}`);
       if (!object) return fail(`NotFound: ${kind}/${name}`);
@@ -4742,5 +4749,198 @@ test('replaceFailedSuccessor: failure guards, drift/race, and CAS conflict stop 
       return fake.deps.exec(c, a, s);
     },
   }), /Could not restore candidate deployment\/environment.*Conflict/);
+
+  // Retained projectsConfig.consumeGuardPending=true with consumeGuardRequired=true succeeds when no active Projects Job/Pod exists and preserves both keys,
+  // even when unrelated Jobs/Pods carry secret-shaped strings in last-applied annotations (projected via real run() before redaction).
+  await runCase({
+    execute: true,
+    mutateState: d => {
+      d['projectsConfig.consumeGuardPending'] = 'true';
+      d['projectsConfig.consumeGuardRequired'] = 'true';
+    },
+    execWrapper: (fake, c, a, s) => {
+      if (c === 'kubectl' && !a.includes('auth') && a.includes('get') && a.includes('jobs') && !a.includes('-l')) {
+        const payload = JSON.stringify({
+          items: [
+            {
+              apiVersion: 'batch/v1',
+              kind: 'Job',
+              metadata: {
+                name: 'unrelated-maintenance-job',
+                annotations: {
+                  'kubectl.kubernetes.io/last-applied-configuration': JSON.stringify({ args: ['--key=cache-key'] }),
+                },
+              },
+              status: { active: 1 },
+            },
+            {
+              apiVersion: 'batch/v1',
+              kind: 'Job',
+              metadata: {
+                name: 'projects-config-migration-other999',
+                labels: { 'agentweaver.io/migration': 'projects-config', 'agentweaver.io/db-maintenance-run': 'other999' },
+              },
+              status: { succeeded: 1, conditions: [{ type: 'Complete', status: 'True' }] },
+            },
+            {
+              apiVersion: 'batch/v1',
+              kind: 'Job',
+              metadata: { name: 'projects-config-credential-settlement-other999' },
+              status: { failed: 1, conditions: [{ type: 'Failed', status: 'True' }] },
+            },
+          ],
+        });
+        return run(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', payload], { check: false, ...s });
+      }
+      if (c === 'kubectl' && !a.includes('auth') && a.includes('get') && a.includes('pods') && !a.includes('-l')) {
+        const payload = JSON.stringify({
+          items: [
+            {
+              apiVersion: 'v1',
+              kind: 'Pod',
+              metadata: {
+                name: 'projects-config-7f9b-dep',
+                annotations: {
+                  'kubectl.kubernetes.io/last-applied-configuration': JSON.stringify({ env: [{ value: 'password=secret-val' }] }),
+                },
+                labels: { 'app.kubernetes.io/name': 'projects-config', 'agentweaver.io/workload': 'projects-config' },
+                ownerReferences: [{ kind: 'ReplicaSet', name: 'projects-config-7f9b' }],
+              },
+              status: { phase: 'Running' },
+            },
+            {
+              apiVersion: 'v1',
+              kind: 'Pod',
+              metadata: {
+                name: 'projects-config-migration-other999-pod',
+                labels: { 'job-name': 'projects-config-migration-other999', 'agentweaver.io/migration': 'projects-config' },
+              },
+              status: { phase: 'Succeeded' },
+            },
+          ],
+        });
+        return run(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', payload], { check: false, ...s });
+      }
+      const res = fake.deps.exec(c, a, s);
+      if (c === 'kubectl' && a.includes('replace') && !a.includes('--dry-run=server') && s.input?.includes('"name":"events-and-sessions"')) {
+        const stateAfter = fake.cluster.get(`configmap/${STATE_NAME}`)?.data ?? {};
+        assert.equal(stateAfter['projectsConfig.consumeGuardPending'], 'true');
+        assert.equal(stateAfter['projectsConfig.consumeGuardRequired'], 'true');
+      }
+      return res;
+    },
+  });
+
+  // Active independent Projects migration or credential-settlement Job blocks replacement even when both consumeGuard keys are true.
+  for (const activeJobName of ['projects-config-migration-other123', 'projects-config-credential-settlement-other456']) {
+    await assert.rejects(() => runCase({
+      mutateState: d => {
+        d['projectsConfig.consumeGuardPending'] = 'true';
+        d['projectsConfig.consumeGuardRequired'] = 'true';
+      },
+      execWrapper: (fake, c, a, s) => {
+        if (c === 'kubectl' && !a.includes('auth') && a.includes('get') && a.includes('jobs') && !a.includes('-l')) {
+          return ok(JSON.stringify({
+            items: [{
+              apiVersion: 'batch/v1',
+              kind: 'Job',
+              metadata: { name: activeJobName },
+              status: { active: 1 },
+            }],
+          }));
+        }
+        return fake.deps.exec(c, a, s);
+      },
+    }), new RegExp(`Projects & Config Job ${activeJobName} is active or unsettled`));
+  }
+
+  // Active independent Projects Job Pod without Projects labels is still caught when a conflicting label or earlier ownerRef is present.
+  await assert.rejects(() => runCase({
+    mutateState: d => {
+      d['projectsConfig.consumeGuardPending'] = 'true';
+      d['projectsConfig.consumeGuardRequired'] = 'true';
+    },
+    execWrapper: (fake, c, a, s) => {
+      if (c === 'kubectl' && !a.includes('auth') && a.includes('get') && a.includes('pods') && !a.includes('-l')) {
+        return ok(JSON.stringify({
+          items: [{
+            apiVersion: 'v1',
+            kind: 'Pod',
+            metadata: {
+              name: 'projects-config-settlement-pod',
+              labels: { 'job-name': 'unrelated-job-name', 'batch.kubernetes.io/job-name': 'unrelated-batch-job' },
+              ownerReferences: [
+                { kind: 'Job', name: 'unrelated-owner-job' },
+                { kind: 'Job', name: 'projects-config-credential-settlement-other789' },
+              ],
+            },
+            status: { phase: 'Running' },
+          }],
+        }));
+      }
+      return fake.deps.exec(c, a, s);
+    },
+  }), /Projects & Config Pod projects-config-settlement-pod is active or unsettled/);
+
+  // Under-Lease race: active Projects Job appearing after Lease takeover fails closed before state patch or workload writes.
+  let leaseTakenOverForProjectsGuard = false;
+  let statePatchedOnProjectsRace = false;
+  await assert.rejects(() => runCase({
+    execute: true,
+    mutateState: d => {
+      d['projectsConfig.consumeGuardPending'] = 'true';
+      d['projectsConfig.consumeGuardRequired'] = 'true';
+    },
+    execWrapper: (fake, c, a, s) => {
+      if (c === 'kubectl' && a.includes('patch') && a.includes('configmap') && a.includes(STATE_NAME)) {
+        statePatchedOnProjectsRace = true;
+      }
+      if (leaseTakenOverForProjectsGuard && c === 'kubectl' && !a.includes('auth') && a.includes('get') && a.includes('jobs') && !a.includes('-l')) {
+        return ok(JSON.stringify({
+          items: [{
+            apiVersion: 'batch/v1',
+            kind: 'Job',
+            metadata: { name: 'projects-config-migration-race999', labels: { 'agentweaver.io/migration': 'projects-config' } },
+            status: { active: 1 },
+          }],
+        }));
+      }
+      if (c === 'kubectl' && a.includes('patch') && a.includes('lease') && a.includes(LOCK_NAME)) {
+        const res = fake.deps.exec(c, a, s);
+        if (res.status === 0) leaseTakenOverForProjectsGuard = true;
+        return res;
+      }
+      return fake.deps.exec(c, a, s);
+    },
+  }), /Projects & Config Job projects-config-migration-race999 is active or unsettled/);
+  assert.equal(statePatchedOnProjectsRace, false);
+
+  // Unidentifiable or malformed Projects guard inventory is rejected before filtering (both direct and via real run() projection).
+  await assert.rejects(() => runCase({
+    mutateState: d => {
+      d['projectsConfig.consumeGuardPending'] = 'true';
+      d['projectsConfig.consumeGuardRequired'] = 'true';
+    },
+    execWrapper: (fake, c, a, s) => {
+      if (c === 'kubectl' && !a.includes('auth') && a.includes('get') && a.includes('jobs') && !a.includes('-l')) {
+        return ok(JSON.stringify({ items: [{ apiVersion: 'batch/v1', kind: 'Job', metadata: {} }] }));
+      }
+      return fake.deps.exec(c, a, s);
+    },
+  }), /Could not identify Job entry in namespace Jobs inventory/);
+
+  await assert.rejects(() => runCase({
+    mutateState: d => {
+      d['projectsConfig.consumeGuardPending'] = 'true';
+      d['projectsConfig.consumeGuardRequired'] = 'true';
+    },
+    execWrapper: (fake, c, a, s) => {
+      if (c === 'kubectl' && !a.includes('auth') && a.includes('get') && a.includes('jobs') && !a.includes('-l')) {
+        const payload = JSON.stringify({ items: [{ apiVersion: 'batch/v1', kind: 'Job', metadata: {} }] });
+        return run(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', payload], { check: false, ...s });
+      }
+      return fake.deps.exec(c, a, s);
+    },
+  }), /JSON output could not be safely projected/);
 });
 
