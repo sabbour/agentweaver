@@ -742,6 +742,190 @@ public sealed class RuntimeRunStartOrchestrationTests
         Assert.True(saved.RootElement.TryGetProperty("registration", out _));
     }
 
+    [Theory]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded")]
+    [InlineData(true, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded")]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied")]
+    [InlineData(true, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied")]
+    [InlineData(false, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed")]
+    [InlineData(true, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed")]
+    public async Task PlacementSchedulingBudgetExceededPersistsReasonAndStopsBeforeRegistration(
+        bool isChild,
+        HttpStatusCode statusCode,
+        string returnedCode,
+        string expectedCode)
+    {
+        const string issuer = "https://identity.example/";
+        const string actorId = "owner-actor";
+        const string tenant = "tenant-1";
+        const string project = "project-1";
+        const string run = "run-1";
+        const string root = "root";
+        const string child = "child-1";
+        var selectionHash = new string('a', 64);
+        var connectionString = await _postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        const string schema = "runtime_placement_timeout_test";
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, schema);
+        var sessionId = isChild ? child : root;
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var seed = new NpgsqlCommand($"""
+            INSERT INTO {schema}.accepted_runs
+                (project_id, run_id, tenant_id, accepted_selection, accepted_selection_hash,
+                 accepted_by_issuer, accepted_by_subject)
+            VALUES (@project, @run, @tenant, '{"{}"}'::jsonb, @selection, @issuer, @actor);
+            INSERT INTO {schema}.coordination_sessions
+                (project_id, run_id, session_id, root_session_id, node_kind,
+                 writer_issuer, writer_subject, execution_fence)
+            VALUES (@project, @run, @root, @root, 'coordinator', @issuer, @actor, 1);
+            """, connection))
+        {
+            seed.Parameters.AddWithValue("project", project);
+            seed.Parameters.AddWithValue("run", run);
+            seed.Parameters.AddWithValue("tenant", tenant);
+            seed.Parameters.AddWithValue("selection", selectionHash);
+            seed.Parameters.AddWithValue("issuer", issuer);
+            seed.Parameters.AddWithValue("actor", actorId);
+            seed.Parameters.AddWithValue("root", root);
+            await seed.ExecuteNonQueryAsync();
+        }
+        if (isChild)
+        {
+            var binding = new RuntimeChildStartBinding(
+                root, child, "plan-1", "association-1", null, "step-1", "worker", "model-ref",
+                issuer, actorId, "context-1", 1, 2, Guid.NewGuid(), Guid.NewGuid(), new string('b', 64));
+            var links = JsonSerializer.Serialize(new { childStart = binding }, JsonOptions);
+            await using var connection = await dataSource.OpenConnectionAsync();
+            await using var seedChild = new NpgsqlCommand($"""
+                INSERT INTO {schema}.coordination_sessions
+                    (project_id, run_id, session_id, parent_session_id, root_session_id, node_kind,
+                     writer_issuer, writer_subject, execution_fence, logical_turn_ordinal, turn_state, state_version)
+                VALUES (@project, @run, @child, @root, @root, 'child_work', @issuer, @actor, 1, 1, 'active', 2);
+                INSERT INTO {schema}.coordinator_decisions
+                    (project_id, run_id, session_id, request_id, decision_id, actor_issuer, actor_subject,
+                     execution_fence, state_version, action_kind, idempotency_key, command_hash,
+                     decision_state, decision)
+                VALUES (@project, @run, @root, 'request-1', @decision, @issuer, @actor, 1, 1, 'spawn',
+                        'decision-1', repeat('c', 64), 'accepted', '{"{}"}'::jsonb);
+                INSERT INTO {schema}.runtime_run_start_intents
+                    (tenant_id, project_id, run_id, root_session_id, accepted_selection_hash,
+                     execution_fence, intent_id, bootstrap_operation_id, consume_operation_id,
+                     exchange_operation_id, state, current_step, receipt_links)
+                VALUES (@tenant, @project, @run, @child, @selection, 1, @intent, @bootstrap, @consume,
+                        @exchange, 'pending', 'placement', @links);
+                """, connection);
+            seedChild.Parameters.AddWithValue("project", project);
+            seedChild.Parameters.AddWithValue("run", run);
+            seedChild.Parameters.AddWithValue("tenant", tenant);
+            seedChild.Parameters.AddWithValue("selection", selectionHash);
+            seedChild.Parameters.AddWithValue("issuer", issuer);
+            seedChild.Parameters.AddWithValue("actor", actorId);
+            seedChild.Parameters.AddWithValue("root", root);
+            seedChild.Parameters.AddWithValue("child", child);
+            seedChild.Parameters.AddWithValue("decision", Guid.NewGuid());
+            seedChild.Parameters.AddWithValue("intent", Guid.NewGuid());
+            seedChild.Parameters.AddWithValue("bootstrap", Guid.NewGuid());
+            seedChild.Parameters.AddWithValue("consume", Guid.NewGuid());
+            seedChild.Parameters.AddWithValue("exchange", Guid.NewGuid());
+            seedChild.Parameters.AddWithValue("links", NpgsqlTypes.NpgsqlDbType.Jsonb, links);
+            await seedChild.ExecuteNonQueryAsync();
+        }
+        var owner = new RuntimeOwnerContext(
+            1, issuer, actorId, tenant, project, run, sessionId,
+            isChild ? "worker" : CoordinationEndpoints.CoordinatorRuntimeAgentId,
+            "model-ref", "turn-1", 1, 1, 1,
+            "context-1", selectionHash, 1, isChild ? 1 : 0, isChild ? 2 : 1, 1)
+        {
+            WorkflowStepId = isChild ? "step-1" : null
+        };
+        var store = new CoordinationRuntimeRunStartStore(dataSource, schema);
+        var requests = new List<string>();
+        using var handler = new PlacementStatusHandler(statusCode, returnedCode, requests);
+        using var httpClient = new HttpClient(handler);
+        using var clients = new SingleClientFactory(httpClient);
+        var continuation = new RuntimeRunStartContinuation(
+            store, null!, null!,
+            new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/")),
+            clients, TimeProvider.System);
+        var credential = new SecretCredential("placement-timeout-actor", DateTimeOffset.UtcNow.AddMinutes(1));
+        try
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() => isChild
+                ? continuation.ContinueChildAsync(
+                    owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None)
+                : continuation.ContinueAsync(
+                    owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None));
+            Assert.Equal(expectedCode, failure.Code);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+
+        var expectedPath = isChild
+            ? "/internal/runtime/run-start/child-placement"
+            : "/internal/runtime/run-start/placement";
+        Assert.Equal([$"POST {expectedPath}"], requests);
+        var savedIntent = await store.ReadIntentForStatusAsync(project, run, sessionId, CancellationToken.None);
+        Assert.NotNull(savedIntent);
+        Assert.Equal("pending", savedIntent.State);
+        Assert.Equal("placement", savedIntent.CurrentStep);
+        Assert.Equal(expectedCode, savedIntent.FailureCode);
+    }
+
+    [Fact]
+    public async Task NonPlacementCallsDoNotAllowSchedulingBudgetExceededCode()
+    {
+        var requests = new List<string>();
+        using var handler = new PlacementStatusHandler(
+            HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", requests);
+        using var client = new HttpClient(handler);
+        var credential = new SecretCredential("non-placement-actor", DateTimeOffset.UtcNow.AddMinutes(1));
+        try
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                RuntimeOwnerHttpTransport.SendRuntimeRunStartAsync<RuntimeHostReadinessReceipt>(
+                    client,
+                    new Uri("https://environment.test/"),
+                    "/internal/runtime/v1/activate",
+                    new RuntimeActorAuthorization(credential, "tenant-1"),
+                    new { marker = "activate" },
+                    CancellationToken.None));
+            Assert.Equal("runtime_owner_denied", failure.Code);
+            Assert.Equal(["POST /internal/runtime/v1/activate"], requests);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    private sealed class PlacementStatusHandler(
+        HttpStatusCode statusCode,
+        string code,
+        List<string> requests) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            requests.Add($"{request.Method.Method} {request.RequestUri?.AbsolutePath}");
+            var response = new HttpResponseMessage(statusCode)
+            {
+                Content = JsonContent.Create(new { code }, options: JsonOptions),
+                RequestMessage = request
+            };
+            response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+            return Task.FromResult(response);
+        }
+    }
+
+    private sealed class SingleClientFactory(HttpClient client) : IHttpClientFactory, IDisposable
+    {
+        public HttpClient CreateClient(string name) => client;
+        public void Dispose() { }
+    }
+
     private static (
         RuntimeRunStartContinuation Continuation,
         RuntimeRunStartIntent Intent,

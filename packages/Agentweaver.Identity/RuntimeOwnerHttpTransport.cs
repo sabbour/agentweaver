@@ -130,6 +130,18 @@ public static class RuntimeOwnerHttpTransport
         SendRuntimeRunStartAsync<TResponse>(
             client, ownerAddress, path, actor, body, cancellationToken, null);
 
+    public static Task<TResponse> SendRuntimeRunStartAsync<TResponse>(
+        HttpClient client,
+        Uri ownerAddress,
+        string path,
+        RuntimeActorAuthorization actor,
+        object? body,
+        CancellationToken cancellationToken,
+        IReadOnlySet<string>? additionalFailureCodes) where TResponse : class =>
+        SendRuntimeRunStartAsync<TResponse>(
+            client, ownerAddress, path, actor, body, cancellationToken,
+            additionalFailureCodes, null);
+
     public static async Task<TResponse> SendRuntimeRunStartAsync<TResponse>(
         HttpClient client,
         Uri ownerAddress,
@@ -137,7 +149,8 @@ public static class RuntimeOwnerHttpTransport
         RuntimeActorAuthorization actor,
         object? body,
         CancellationToken cancellationToken,
-        IReadOnlySet<string>? additionalFailureCodes) where TResponse : class
+        IReadOnlySet<string>? additionalFailureCodes,
+        IReadOnlySet<string>? forbiddenFailureCodes) where TResponse : class
     {
         IReadOnlySet<string> allowedFailureCodes = RuntimeRunStartFailureCodes;
         if (additionalFailureCodes is not null)
@@ -148,7 +161,8 @@ public static class RuntimeOwnerHttpTransport
         }
         return await SendCoreAsync<TResponse>(
             client, ownerAddress, path, actor, body, allowNotFound: false, cancellationToken,
-            allowedFailureCodes: allowedFailureCodes).ConfigureAwait(false)
+            allowedFailureCodes: allowedFailureCodes,
+            forbiddenFailureCodes: forbiddenFailureCodes).ConfigureAwait(false)
             ?? throw new RuntimeAuthorizationException("runtime_owner_contract_invalid");
     }
 
@@ -438,7 +452,8 @@ public static class RuntimeOwnerHttpTransport
         HttpClient client, Uri ownerAddress, string path, RuntimeActorAuthorization actor,
         object? body, bool allowNotFound, CancellationToken cancellationToken,
         int runtimeRunStartCleanupVersion = 0,
-        IReadOnlySet<string>? allowedFailureCodes = null) where TResponse : class
+        IReadOnlySet<string>? allowedFailureCodes = null,
+        IReadOnlySet<string>? forbiddenFailureCodes = null) where TResponse : class
     {
         var endpoint = new Uri(RequireOwnerAddress(ownerAddress), path);
         using var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, endpoint);
@@ -468,9 +483,18 @@ public static class RuntimeOwnerHttpTransport
             throw new RuntimeAuthorizationException("runtime_model_turn_limit_exhausted");
         if (!response.IsSuccessStatusCode)
         {
-            if (allowedFailureCodes is not null &&
+            var effectiveFailureCodes = allowedFailureCodes;
+            if (response.StatusCode == System.Net.HttpStatusCode.Forbidden &&
+                forbiddenFailureCodes is not null)
+            {
+                var combined = new HashSet<string>(forbiddenFailureCodes, StringComparer.Ordinal);
+                if (allowedFailureCodes is not null)
+                    combined.UnionWith(allowedFailureCodes);
+                effectiveFailureCodes = combined;
+            }
+            if (effectiveFailureCodes is not null &&
                 response.Headers.CacheControl?.NoStore == true &&
-                await ReadAllowedFailureCodeAsync(response, allowedFailureCodes, cancellationToken)
+                await ReadAllowedFailureCodeAsync(response, effectiveFailureCodes, cancellationToken)
                     .ConfigureAwait(false) is { } failureCode)
                 throw new RuntimeAuthorizationException(failureCode);
             throw new RuntimeAuthorizationException(
