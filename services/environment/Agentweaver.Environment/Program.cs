@@ -204,7 +204,9 @@ var providerHostRequestEnabled = IssueSyncServiceTransport.AddChannel(
     HttpProjectsHostRequestProofClient.SectionName,
     "Environment",
     "Projects",
-    true);
+    true,
+    backendCaFile: null,
+    allowWildcardBind: true);
 var loopbackCrl = LoopbackCrlEndpoint.AddLoopbackCrl(builder);
 if (providerHostRequestEnabled)
 {
