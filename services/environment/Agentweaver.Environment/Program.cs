@@ -383,6 +383,11 @@ builder.Services.ConfigureHttpJsonOptions(options =>
             System.Text.Json.JsonNamingPolicy.CamelCase));
 });
 
+KestrelEndpointComposition.AddHostingUrlFallback(
+    builder,
+    providerHostRequestEnabled ? [HttpProjectsHostRequestProofClient.ChannelKey] : [],
+    hasLoopbackListener: loopbackCrl is not null);
+
 var app = builder.Build();
 if (runtimeBootstrapEnabled)
     app.MapEnvironmentRuntimeBootstrap();

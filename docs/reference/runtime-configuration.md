@@ -190,8 +190,19 @@ overlay is enabled, it also mounts the mutable `service-backend-crl` ConfigMap
 at `/var/run/service-backend-crl` (without `subPath`) and sets
 `ServiceBackendCrl__LoopbackPort` (`8445`) and `ServiceBackendCrl__FilePath`
 (`/var/run/service-backend-crl/ca.crl`) on both services so Kestrel serves the
-signed DER CRL on loopback HTTP only. Once enabled on a cluster, omitting
-`--provider-host-request` on a later deploy stops before writes.
+signed DER CRL on loopback HTTP only.
+
+When `ProviderHostRequest` or `ServiceBackendCrl` is registered on Environment
+or Projects & Config and would hide `ASPNETCORE_URLS`, the host promotes a
+single valid HTTPS hosting URL (such as `https://+:8443`, with no path base,
+query, fragment, or user information) into `Kestrel:Endpoints:MainHttps:Url`
+so the main HTTPS port remains bound with the default server certificate and
+without client certificates. Unrelated or explicit `Kestrel:Endpoints` entries
+(such as `IssueSyncIdentity` or Remote MCP endpoints),
+`preferHostingUrls=true`, and multi-URL or non-HTTPS hosting URLs are left
+unchanged; same-port conflicts with `ProviderHostRequest` or
+`ServiceBackendCrl:LoopbackPort` fail startup. Once enabled on a cluster,
+omitting `--provider-host-request` on a later deploy stops before writes.
 
 ## Native ACS policy
 

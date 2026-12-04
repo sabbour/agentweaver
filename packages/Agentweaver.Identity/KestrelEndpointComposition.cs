@@ -12,6 +12,7 @@ namespace Agentweaver.Identity;
 /// <summary>Loads the configured Kestrel endpoints once and composes service-owned endpoint settings.</summary>
 public static class KestrelEndpointComposition
 {
+    private const string MainHttpsEndpointName = "MainHttps";
     private static readonly ConditionalWeakTable<IWebHostBuilder, EndpointComposition> Compositions = new();
 
     /// <summary>
@@ -122,6 +123,81 @@ public static class KestrelEndpointComposition
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(configure);
         Compositions.GetValue(builder.WebHost, _ => new EndpointComposition(builder)).Add(configure);
+    }
+
+    /// <summary>
+    /// Promotes a single valid HTTPS hosting URL into <c>Kestrel:Endpoints</c>
+    /// when a registered <c>ProviderHostRequest</c> or loopback CRL listener would otherwise hide it
+    /// and no unrelated or explicit endpoint is configured.
+    /// </summary>
+    public static bool AddHostingUrlFallback(
+        WebApplicationBuilder builder,
+        IReadOnlyCollection<string> knownProviderListenerNames,
+        bool hasLoopbackListener)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(knownProviderListenerNames);
+
+        if (knownProviderListenerNames.Count == 0 && !hasLoopbackListener)
+            return false;
+
+        if (bool.TryParse(builder.Configuration[WebHostDefaults.PreferHostingUrlsKey], out var preferHostingUrls) &&
+            preferHostingUrls)
+            return false;
+
+        var endpoints = builder.Configuration.GetSection("Kestrel:Endpoints").GetChildren().ToArray();
+        var knownNames = new HashSet<string>(knownProviderListenerNames, StringComparer.OrdinalIgnoreCase);
+        if (endpoints.Any(endpoint => !knownNames.Contains(endpoint.Key)))
+            return false;
+
+        var rawUrls = builder.Configuration[WebHostDefaults.ServerUrlsKey];
+        if (string.IsNullOrWhiteSpace(rawUrls))
+            return false;
+
+        var urlEntries = rawUrls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (urlEntries.Length != 1)
+            return false;
+
+        var hostingUrl = urlEntries[0];
+        BindingAddress binding;
+        try
+        {
+            binding = BindingAddress.Parse(hostingUrl);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        if (!string.Equals(binding.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            binding.Port is < 1 or > 65535 ||
+            !string.IsNullOrEmpty(binding.PathBase) ||
+            !TryParseBindUri(hostingUrl, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps ||
+            uri.Port != binding.Port ||
+            uri.AbsolutePath != "/" ||
+            !string.IsNullOrEmpty(uri.Query) ||
+            !string.IsNullOrEmpty(uri.Fragment) ||
+            !string.IsNullOrEmpty(uri.UserInfo))
+            return false;
+
+        foreach (var endpoint in endpoints)
+        {
+            if (TryParseSiblingBindPort(endpoint["Url"], out var otherPort) && otherPort == binding.Port)
+                throw new InvalidOperationException(
+                    $"Main HTTPS listener port {binding.Port} conflicts with configured endpoint '{endpoint.Key}'.");
+        }
+
+        if (hasLoopbackListener &&
+            int.TryParse(builder.Configuration[$"{LoopbackCrlEndpoint.SectionName}:LoopbackPort"], out var crlPort) &&
+            crlPort == binding.Port)
+        {
+            throw new InvalidOperationException(
+                $"Main HTTPS listener port {binding.Port} conflicts with {LoopbackCrlEndpoint.SectionName} LoopbackPort.");
+        }
+
+        builder.Configuration[$"Kestrel:Endpoints:{MainHttpsEndpointName}:Url"] = hostingUrl;
+        return true;
     }
 
     private sealed class EndpointComposition
