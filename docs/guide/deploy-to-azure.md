@@ -1476,15 +1476,28 @@ replacement process.
 
 The local `deploy:kustomize` helper follows this stop/wait/cache-expiry
 procedure for `projects-config-runtime-config` and the AgentHost
-`environment-runtime-config` pair. For an Environment map change, it records
-the current replica count on `deployment/environment`, stops that Deployment,
-waits for its Pods to terminate and waits 70 seconds before replacing the
-exact map. It uses the live map's UID and resource version as delete
-preconditions and verifies the replacement data before it resumes the
-Deployment. A change to only `agenthost-runtime-v1` does not stop Environment.
+`environment-runtime-config` pair. A core-owner upgrade also guards
+`orchestrator-runtime-config`. Before an Orchestrator map replacement, the
+installer verifies that `deployment/orchestrator` is at zero replicas and that
+no non-terminal Pod references the map. It waits 70 seconds, repeats both
+checks, and then uses the live map UID and resource version as delete
+preconditions. The helper never scales Orchestrator down for this repair. It
+verifies the replacement data before owner restoration. If the create fails,
+Orchestrator remains stopped; retry the exact deployment command to recreate
+a missing map.
+
+For an Environment map change, the helper records the current replica count on
+`deployment/environment`, stops that Deployment, waits for its Pods to
+terminate, and waits 70 seconds before replacing the exact map. It uses the
+live map's UID and resource version as delete preconditions and verifies the
+replacement data before it resumes the Deployment. A change to only
+`agenthost-runtime-v1` does not stop Environment.
 For Projects & Config runtime activation, it ignores a retained Succeeded Pod
 from a migration or credential settlement Job. Active, failed, and unrelated
-Pods remain blockers.
+Pods remain blockers. A changed or missing map requires
+`deployment/projects-config` to exist. The helper keeps its restore-replica
+annotation through final smoke verification so an exact retry restores the
+original replica count after a late failure.
 
 The helper checks the caller's exact map and Deployment permissions before
 writing. It also checks the effective Agent Sandbox permissions of the

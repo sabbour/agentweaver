@@ -75,6 +75,9 @@ const copilotModelHosts = [
 const environmentRuntimeConfig = JSON.parse(readFileSync(
   path.join(root, 'deploy', 'k8s', 'runtime-configs', 'environment-runtime-config.json'), 'utf8',
 ));
+const orchestratorRuntimeConfig = JSON.parse(readFileSync(
+  path.join(root, 'deploy', 'k8s', 'runtime-configs', 'orchestrator-runtime-config.json'), 'utf8',
+));
 const eventsRuntimeConfig = JSON.parse(readFileSync(
   path.join(root, 'deploy', 'k8s', 'runtime-configs', 'events-and-sessions-runtime-config.json'), 'utf8',
 ));
@@ -406,6 +409,7 @@ function renderedRoot(kustomizationPath, {
     ...Array.from({ length: brokerConfigMapCount }, () => stringify(brokerRuntimeConfig)),
     stringify(runtimeConfig),
     stringify(environmentRuntimeConfig),
+    stringify(orchestratorRuntimeConfig),
     stringify(agentHostRuntimeConfig),
     stringify(eventsRuntimeConfig),
     stringify(agentHostModelEgress),
@@ -476,6 +480,7 @@ function fakeExec(calls, {
   }
   live.configMaps['agenthost-runtime-v1'] ??= withIdentity(agentHostRuntimeConfig);
   live.configMaps['environment-runtime-config'] ??= withIdentity(environmentRuntimeConfig);
+  live.configMaps['orchestrator-runtime-config'] ??= withIdentity(orchestratorRuntimeConfig);
   if (!missingBrokerRuntimeConfig) {
     live.configMaps[brokerRuntimeConfigName] ??= withIdentity(liveBrokerRuntimeConfig);
   }
@@ -5970,7 +5975,11 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
       'Npgsql.PostgresException (0x80004005): 42P01: relation "projects_config.model_provider_credential_operations" does not exist';
 
     const makeCoreOwnerExec = (calls, handlers = {}) => {
-      const baseExec = fakeExec(calls, { distinctDigests: true });
+      const baseExec = fakeExec(calls, {
+        distinctDigests: true,
+        smokePod: handlers.smokePod,
+        smokeLogs: handlers.smokeLogs,
+      });
       let maintenanceState = handlers.initialMaintenanceState ?? {};
       let leaseRv = 10;
       const liveDeployments = new Map();
@@ -5989,7 +5998,8 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
             ...(!handlers.skipStopAnnotation && (name === 'identity-broker' || name === 'projects-config') ? {
               annotations: {
                 ...(parsed.metadata?.annotations ?? {}),
-                'agentweaver.io/local-deploy-restore-replicas': '1',
+                'agentweaver.io/local-deploy-restore-replicas':
+                  name === 'projects-config' ? String(handlers.projectsRestoreReplicas ?? 1) : '1',
               },
             } : {}),
           };
@@ -6008,7 +6018,8 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
             uid: `${name}-uid-1`,
             resourceVersion: '1',
             ...(!handlers.skipStopAnnotation && (name === 'identity-broker' || name === 'projects-config')
-              ? { annotations: { 'agentweaver.io/local-deploy-restore-replicas': '1' } }
+                ? { annotations: { 'agentweaver.io/local-deploy-restore-replicas':
+                  name === 'projects-config' ? String(handlers.projectsRestoreReplicas ?? 1) : '1' } }
               : {}),
           },
           spec: {
@@ -6133,6 +6144,13 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
           }
           return baseExec(cmd, args, opts);
         }
+        if (cmd === 'kubectl' && args[0] === 'annotate' &&
+            args[1]?.startsWith('deployment/') &&
+            args.includes(`${restoreReplicasAnnotation}-`)) {
+          const name = args[1].slice('deployment/'.length);
+          delete seedDeployment(name).metadata.annotations?.[restoreReplicasAnnotation];
+          return baseExec(cmd, args, opts);
+        }
         if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods' && args.includes('--selector')) {
           calls.push({ command: cmd, args, options: opts });
           const selector = args[args.indexOf('--selector') + 1] ?? '';
@@ -6170,6 +6188,7 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
       };
       exec.fetchImpl = baseExec.fetchImpl;
       exec.getMaintenanceState = () => maintenanceState;
+      exec.getDeployment = name => structuredClone(seedDeployment(name));
       return exec;
     };
 
@@ -6264,6 +6283,22 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
       ...extraOverrides,
     });
 
+    const missingDeploymentCalls = [];
+    await assert.rejects(runBoundSuccessor(
+      missingDeploymentCalls,
+      makeCoreOwnerExec(missingDeploymentCalls, {
+        initialMaintenanceState: boundInitialState(),
+        missingProjectsRuntimeConfig: true,
+        before: (cmd, args) => cmd === 'kubectl' && args[0] === 'get' &&
+          args[1] === 'deployment' && args[2] === 'projects-config'
+          ? { status: 0, stdout: '', stderr: '' }
+          : undefined,
+      }),
+      { log() {} },
+    ), /requires deployment\/projects-config/);
+    assert.equal(missingDeploymentCalls.some(call => call.command === 'kubectl' &&
+      ['scale', 'delete', 'apply', 'patch', 'replace'].includes(call.args[0])), false);
+
     // 1. Normal order succeeds without a second settlement Job.
     const normalCalls = [];
     await runBoundSuccessor(normalCalls, makeCoreOwnerExec(normalCalls, { initialMaintenanceState: boundInitialState() }), {
@@ -6277,6 +6312,55 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
       'projects-config-credential-settlement',
       'projects-config-migration',
     ]);
+
+    const lateFailureCalls = [];
+    let smokeStatusReads = 0;
+    const lateFailureExec = makeCoreOwnerExec(lateFailureCalls, {
+      initialMaintenanceState: boundInitialState(),
+      projectsRestoreReplicas: 3,
+      before: (cmd, args) => {
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pod' &&
+            args[2]?.startsWith('agentweaver-install-smoke-')) {
+          smokeStatusReads += 1;
+          return smokeStatusReads === 1
+            ? { status: 0, stdout: JSON.stringify({ status: { phase: 'Failed' } }), stderr: '' }
+            : undefined;
+        }
+        if (smokeStatusReads === 1 && cmd === 'kubectl' && args[0] === 'logs' &&
+            args[1]?.startsWith('pod/agentweaver-install-smoke-')) {
+          return { status: 0, stdout: 'SMOKE_FAIL environment-connect\n', stderr: '' };
+        }
+        if (smokeStatusReads === 1 && cmd === 'kubectl' && args[0] === 'patch' &&
+            args[1] === 'deployment/identity-broker') {
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    await assert.rejects(runBoundSuccessor(
+      lateFailureCalls, lateFailureExec, { log() {} },
+    ), /could not open TCP 8443/);
+    assert.equal(
+      lateFailureExec.getDeployment('projects-config').metadata.annotations[restoreReplicasAnnotation],
+      '3',
+      'late failure must retain the original Projects replica count',
+    );
+    const retryStart = lateFailureCalls.length;
+    await runBoundSuccessor(lateFailureCalls, lateFailureExec, { log() {} });
+    const retryCalls = lateFailureCalls.slice(retryStart);
+    assert.equal(
+      lateFailureExec.getDeployment('projects-config').spec.replicas,
+      3,
+      'exact retry must restore the original Projects replica count',
+    );
+    assert.equal(
+      lateFailureExec.getDeployment('projects-config').metadata.annotations[restoreReplicasAnnotation],
+      undefined,
+    );
+    assert.equal(retryCalls.some(call => call.command === 'kubectl' && call.args[0] === 'create' &&
+      parse(call.options?.input ?? '{}').metadata?.name?.match(
+        /^(?:environment|orchestrator|events-and-sessions)-migration-/,
+      )), false);
 
     // 2. Bound successor missing-table error defers settlement once to after Projects migration,
     //    keeps both workloads stopped with annotations until retry, smoke, and readback pass, and verifies settled Jobs.

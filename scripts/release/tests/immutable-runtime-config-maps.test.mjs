@@ -9,6 +9,7 @@ import {
   findImmutableRuntimeConfigMapReplacements,
   replaceImmutableRuntimeConfigMaps,
 } from '../immutable-runtime-config-maps.mjs';
+import { activateOrchestratorRuntimeConfig } from '../deploy-kustomize.mjs';
 
 const namespace = 'agentweaver';
 const name = 'projects-config-runtime-config';
@@ -197,4 +198,268 @@ test('run-binding replacement scope allows only its two runtime ConfigMaps', () 
       replaceableNames,
     }),
   /Not eligible for guarded replacement: gateway-runtime-config/);
+});
+
+test('Orchestrator replacement drains all consumers, waits, and rechecks before guarded write', async () => {
+  const targetName = 'orchestrator-runtime-config';
+  const desired = desiredMap(targetName, 'new');
+  const live = {
+    ...desiredMap(targetName, 'old'),
+    metadata: { name: targetName, namespace, uid: 'orchestrator-map-uid', resourceVersion: '42' },
+  };
+  let replicas = 0;
+  let consumer = {
+    metadata: { name: 'custom-orchestrator-consumer', labels: { unrelated: 'true' } },
+    status: { phase: 'Running' },
+    spec: { containers: [{
+      name: 'consumer', envFrom: [{ configMapRef: { name: targetName } }],
+    }] },
+  };
+  const liveCalls = [];
+  const planRun = (_command, args, settings = {}) => {
+    if (args[0] === 'get' && args.includes('--output=name')) return `configmap/${targetName}`;
+    if (args[0] === 'get') return JSON.stringify(settings.projectJson(live));
+    throw new Error(`unexpected planning kubectl ${args.join(' ')}`);
+  };
+  const [replacement] = findImmutableRuntimeConfigMapReplacements(
+    { items: [desired] }, namespace, {
+      root: '.', run: planRun, replaceableNames: new Set([targetName]),
+    },
+  );
+  const exec = (_command, args) => {
+    liveCalls.push(args);
+    if (args[0] === 'get' && args[1] === 'configmap') {
+      return { status: 0, stdout: JSON.stringify(live), stderr: '' };
+    }
+    if (args[0] === 'get' && args[1] === 'deployment') {
+      return {
+        status: 0,
+        stdout: JSON.stringify({ metadata: { name: 'orchestrator' }, spec: { replicas } }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'get' && args[1] === 'pods') {
+      return { status: 0, stdout: JSON.stringify({ items: consumer ? [consumer] : [] }), stderr: '' };
+    }
+    throw new Error(`unexpected live kubectl ${args.join(' ')}`);
+  };
+  const writeCalls = [];
+  let created = false;
+  const mapRun = (_command, args, settings = {}) => {
+    writeCalls.push({ args, input: settings.input });
+    if (args[0] === 'delete') return '';
+    if (args[0] === 'create') {
+      created = true;
+      return '';
+    }
+    if (args[0] === 'get') {
+      return JSON.stringify(settings.projectJson(created ? desired : live));
+    }
+    throw new Error(`unexpected replacement kubectl ${args.join(' ')}`);
+  };
+  const sleeps = [];
+  await activateOrchestratorRuntimeConfig(exec, 'ctx', '.', desired, replacement, false, async value => {
+    sleeps.push(value);
+    if (value === 5_000) consumer = undefined;
+  }, () => {}, mapRun, () => sleeps.reduce((sum, value) => sum + value, 0));
+
+  assert.deepEqual(sleeps, [5_000, 70_000]);
+  assert.equal(replicas, 0);
+  assert.equal(liveCalls.some(call => call[0] === 'scale'), false);
+  assert.deepEqual(writeCalls.map(call => call.args[0]), ['delete', 'create', 'get']);
+  const deleteIndex = liveCalls.findLastIndex(call => call[0] === 'get' && call[1] === 'pods');
+  assert.ok(deleteIndex >= 0, 'consumer absence must be checked again after the cache wait');
+  assert.match(writeCalls[0].input, /orchestrator-map-uid/);
+});
+
+test('failed Orchestrator create leaves it stopped and an exact retry repairs the missing map', async () => {
+  const targetName = 'orchestrator-runtime-config';
+  const desired = desiredMap(targetName, 'new');
+  let live;
+  let replicas = 0;
+  let createFails = true;
+  const exec = (_command, args) => {
+    if (args[0] === 'get' && args[1] === 'configmap') {
+      return { status: 0, stdout: live ? JSON.stringify(live) : '', stderr: '' };
+    }
+    if (args[0] === 'get' && args[1] === 'deployment') {
+      return {
+        status: 0, stdout: JSON.stringify({ metadata: { name: 'orchestrator' }, spec: { replicas } }), stderr: '',
+      };
+    }
+    if (args[0] === 'get' && args[1] === 'pods') {
+      return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+    }
+    if (args[0] === 'scale') {
+      replicas = 0;
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected live kubectl ${args.join(' ')}`);
+  };
+  const mapRun = (_command, args, settings = {}) => {
+    if (args[0] === 'create') {
+      if (createFails) throw new Error('simulated create failure');
+      live = JSON.parse(settings.input);
+      return '';
+    }
+    if (args[0] === 'get') return JSON.stringify(settings.projectJson(live));
+    throw new Error(`unexpected replacement kubectl ${args.join(' ')}`);
+  };
+  await assert.rejects(activateOrchestratorRuntimeConfig(
+    exec, 'ctx', '.', desired, undefined, true, async () => {}, () => {}, mapRun,
+  ), /simulated create failure/);
+  assert.equal(replicas, 0);
+
+  createFails = false;
+  await activateOrchestratorRuntimeConfig(
+    exec, 'ctx', '.', desired, undefined, true, async () => {}, () => {}, mapRun,
+  );
+  assert.equal(live.data.Setting, 'new');
+});
+
+test('an exact active Orchestrator map does not create an outage', async () => {
+  const desired = desiredMap('orchestrator-runtime-config', 'same');
+  const calls = [];
+  const exec = (_command, args) => {
+    calls.push(args);
+    return { status: 0, stdout: JSON.stringify(desired), stderr: '' };
+  };
+  let sleeps = 0;
+  await activateOrchestratorRuntimeConfig(
+    exec, 'ctx', '.', desired, undefined, false, async () => { sleeps += 1; },
+    () => {}, () => assert.fail('no write expected'),
+  );
+  assert.equal(sleeps, 0);
+  assert.deepEqual(calls.map(call => call.slice(0, 3)), [
+    ['get', 'configmap', 'orchestrator-runtime-config'],
+  ]);
+});
+
+test('a running Orchestrator fails closed instead of scaling itself for map repair', async () => {
+  const desired = desiredMap('orchestrator-runtime-config', 'new');
+  const live = desiredMap('orchestrator-runtime-config', 'old');
+  const calls = [];
+  const exec = (_command, args) => {
+    calls.push(args);
+    if (args[0] === 'get' && args[1] === 'configmap') {
+      return { status: 0, stdout: JSON.stringify(live), stderr: '' };
+    }
+    return {
+      status: 0,
+      stdout: JSON.stringify({ metadata: { name: 'orchestrator' }, spec: { replicas: 2 } }),
+      stderr: '',
+    };
+  };
+  await assert.rejects(activateOrchestratorRuntimeConfig(
+    exec, 'ctx', '.', desired, undefined, false, async () => {},
+    () => {}, () => assert.fail('no write expected'),
+  ), /must already be stopped at zero/);
+  assert.equal(calls.some(call => call[0] === 'scale'), false);
+});
+
+test('a consumer that appears during the cache wait blocks the Orchestrator write', async () => {
+  const desired = desiredMap('orchestrator-runtime-config', 'new');
+  const live = desiredMap('orchestrator-runtime-config', 'old');
+  let consumerAppeared = false;
+  const writes = [];
+  const exec = (_command, args) => {
+    if (args[0] === 'get' && args[1] === 'configmap') {
+      return { status: 0, stdout: JSON.stringify(live), stderr: '' };
+    }
+    if (args[0] === 'get' && args[1] === 'deployment') {
+      return {
+        status: 0,
+        stdout: JSON.stringify({ metadata: { name: 'orchestrator' }, spec: { replicas: 0 } }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'get' && args[1] === 'pods') {
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          items: consumerAppeared ? [{
+            status: { phase: 'Running' },
+            spec: { containers: [{
+              envFrom: [{ configMapRef: { name: 'orchestrator-runtime-config' } }],
+            }] },
+          }] : [],
+        }),
+        stderr: '',
+      };
+    }
+    throw new Error(`unexpected kubectl ${args.join(' ')}`);
+  };
+  await assert.rejects(activateOrchestratorRuntimeConfig(
+    exec, 'ctx', '.', desired, undefined, false, async milliseconds => {
+      if (milliseconds === 70_000) consumerAppeared = true;
+    }, () => {}, (_command, args) => {
+      writes.push(args);
+      return '';
+    },
+  ), /An active Pod still consumes/);
+  assert.deepEqual(writes, []);
+});
+
+test('settled exact retry recreates a missing Orchestrator map after a failed create', async () => {
+  const desired = desiredMap('orchestrator-runtime-config', 'new');
+  let live = {
+    ...desiredMap('orchestrator-runtime-config', 'old'),
+    metadata: { name: 'orchestrator-runtime-config', namespace, uid: 'old-uid', resourceVersion: '42' },
+  };
+  let createAttempts = 0;
+  let readbacks = 0;
+  const exec = (_command, args) => {
+    if (args[0] === 'get' && args[1] === 'configmap') {
+      return { status: 0, stdout: live ? JSON.stringify(live) : '', stderr: '' };
+    }
+    if (args[0] === 'get' && args[1] === 'deployment') {
+      return {
+        status: 0,
+        stdout: JSON.stringify({ metadata: { name: 'orchestrator' }, spec: { replicas: 0 } }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'get' && args[1] === 'pods') {
+      return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+    }
+    throw new Error(`unexpected live kubectl ${args.join(' ')}`);
+  };
+  const mapRun = (_command, args, settings = {}) => {
+    if (args[0] === 'delete') {
+      live = undefined;
+      return '';
+    }
+    if (args[0] === 'create') {
+      createAttempts += 1;
+      if (createAttempts === 1) throw new Error('simulated create failure');
+      live = JSON.parse(settings.input);
+      return '';
+    }
+    if (args[0] === 'get') {
+      readbacks += 1;
+      return JSON.stringify(settings.projectJson(live));
+    }
+    throw new Error(`unexpected replacement kubectl ${args.join(' ')}`);
+  };
+  const [replacement] = findImmutableRuntimeConfigMapReplacements(
+    { items: [desired] }, namespace, {
+      root: '.',
+      run: (_command, args, settings = {}) => args.includes('--output=name')
+        ? 'configmap/orchestrator-runtime-config'
+        : JSON.stringify(settings.projectJson(live)),
+      replaceableNames: new Set(['orchestrator-runtime-config']),
+    },
+  );
+  const noWait = async () => {};
+  await assert.rejects(activateOrchestratorRuntimeConfig(
+    exec, 'ctx', '.', desired, replacement, false, noWait, () => {}, mapRun,
+  ), /simulated create failure/);
+  assert.equal(live, undefined);
+
+  await activateOrchestratorRuntimeConfig(
+    exec, 'ctx', '.', desired, false, true, noWait, () => {}, mapRun,
+  );
+  assert.equal(createAttempts, 2);
+  assert.equal(readbacks, 1, 'the retry must read back the recreated map before owner restoration');
+  assert.equal(live.data.Setting, 'new');
 });
