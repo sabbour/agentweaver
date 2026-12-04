@@ -740,6 +740,7 @@ const WORKSPACE_MOUNT_OPTIONS = [
 const WORKSPACE_STORAGE_CLASS_FILE = path.join('deploy', 'k8s', 'cluster', 'workspace-storageclass.yaml');
 const KATA_POOL_REMEDY = 'Run the infrastructure deployment (npm run azure:deploy) to create the kata node pool.';
 const SMOKE_LABEL = 'agentweaver.io/install-smoke-check';
+const SMOKE_QUOTA_NAME = 'agentweaver-quota';
 const EGRESS_AUDIT_LABEL = 'agentweaver.dev/managed-by';
 const EGRESS_AUDIT_OWNER = 'agentweaver';
 const EGRESS_AUDIT_COLLECTOR = 'agentweaver-agenthost-egress';
@@ -841,6 +842,64 @@ function verifyClusterPrerequisites(exec, context, root, resources, auditMode, l
   }
   verifyAzureMonitorAgent(exec, context, root, log, sandboxNodeNames, auditMode);
   return { storageClassName, runtimeClassName, createStorageClass };
+}
+
+function nonNegativeQuotaCount(value) {
+  if (typeof value !== 'string' || !/^(?:0|[1-9]\d*)$/.test(value)) return;
+  const count = Number(value);
+  return Number.isSafeInteger(count) ? count : undefined;
+}
+
+export function assertInstallSmokeQuota(exec, context, root, resources) {
+  const renderedMatches = resources.filter(resource =>
+    resource?.kind === 'ResourceQuota' && resource.metadata?.name === SMOKE_QUOTA_NAME);
+  if (renderedMatches.length !== 1) {
+    fail(`Kustomize must render exactly one ResourceQuota/${SMOKE_QUOTA_NAME}.`);
+  }
+  const [rendered] = renderedMatches;
+  if (rendered.apiVersion !== 'v1' || rendered.metadata?.namespace !== NAMESPACE ||
+      rendered.spec?.scopes !== undefined &&
+        (!Array.isArray(rendered.spec.scopes) || rendered.spec.scopes.length !== 0) ||
+      rendered.spec?.scopeSelector !== undefined) {
+    fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} is unexpectedly scoped or invalid.`);
+  }
+  const renderedHard = nonNegativeQuotaCount(rendered.spec?.hard?.persistentvolumeclaims);
+  if (renderedHard === undefined) {
+    fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} has invalid persistentvolumeclaims quota.`);
+  }
+
+  const read = exec('kubectl', [
+    'get', 'resourcequota', SMOKE_QUOTA_NAME, '--output=json',
+    '--context', context, '--namespace', NAMESPACE,
+  ], { check: false, cwd: root });
+  if (read.status !== 0) {
+    fail(`Could not read live ResourceQuota/${SMOKE_QUOTA_NAME}: ` +
+      `${redact((read.stderr || read.stdout || `exit ${read.status}`).trim())}`);
+  }
+  let live;
+  try { live = JSON.parse(read.stdout || ''); } catch {
+    fail(`Kubernetes returned invalid JSON for ResourceQuota/${SMOKE_QUOTA_NAME}.`);
+  }
+  if (live?.apiVersion !== 'v1' || live.kind !== 'ResourceQuota' ||
+      live.metadata?.name !== SMOKE_QUOTA_NAME || live.metadata?.namespace !== NAMESPACE ||
+      live.spec?.scopes !== undefined &&
+        (!Array.isArray(live.spec.scopes) || live.spec.scopes.length !== 0) ||
+      live.spec?.scopeSelector !== undefined) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} evidence is incomplete, invalid, or unexpectedly scoped.`);
+  }
+  const liveHard = nonNegativeQuotaCount(live.status?.hard?.persistentvolumeclaims);
+  const liveSpecHard = nonNegativeQuotaCount(live.spec?.hard?.persistentvolumeclaims);
+  const used = nonNegativeQuotaCount(live.status?.used?.persistentvolumeclaims);
+  if (liveHard === undefined || used === undefined || liveSpecHard !== liveHard) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} has invalid persistentvolumeclaims status or hard limit.`);
+  }
+  if (used + 1 > liveHard || used + 1 > renderedHard) {
+    const limit = Math.min(liveHard, renderedHard);
+    fail(`The install smoke check needs one persistentvolumeclaim, but ResourceQuota/${SMOKE_QUOTA_NAME} ` +
+      `has ${used} in use and an effective hard limit of ${limit} (live ${liveHard}, rendered ${renderedHard}). ` +
+      'Retained workspaces still count. Obtain approved capacity or owner-authorized workspace cleanup, then rerun.');
+  }
+  return { used, liveHard, renderedHard };
 }
 
 const AZURE_MONITOR_REMEDY = 'Run the infrastructure deployment (node scripts/azure/deploy.mjs --execute) to enable ' +
@@ -1267,7 +1326,9 @@ export const BYOK_SMOKE_LOOP = [
  * Starts a short-lived pod with the AgentHost labels, sandbox RuntimeClass, and a workspace volume.
  * The pod uses the same network policies as real AgentHost pods. It has no token, Secret, or settings.
  */
-async function runInstallSmokeCheck(exec, context, root, prerequisites, image, probeUrls, auditMode, sleep, log) {
+async function runInstallSmokeCheck(
+  exec, context, root, prerequisites, image, probeUrls, auditMode, sleep, log, guardedCoreOwner = false,
+) {
   const name = `agentweaver-install-smoke-${randomUUID().slice(0, 8)}`;
   const selector = `${SMOKE_LABEL}=true`;
   kubectl(exec, context, ['delete', 'pods,persistentvolumeclaims', '--selector', selector,
@@ -1349,6 +1410,11 @@ async function runInstallSmokeCheck(exec, context, root, prerequisites, image, p
     if (created.status !== 0) {
       const diagnostic = (created.stderr || created.stdout || `exit ${created.status}`).trim();
       if (/exceeded quota/i.test(diagnostic)) {
+        if (guardedCoreOwner && /persistentvolumeclaims/i.test(diagnostic)) {
+          fail('The namespace ResourceQuota has no room for the install smoke check (1 pod, 1 PVC, ' +
+            '100m CPU, 128Mi memory). Retained workspaces still count. Obtain approved capacity or owner-authorized ' +
+            `workspace cleanup, then run the deployment again. Kubernetes admission refused the claim: ${diagnostic}`);
+        }
         fail('The namespace ResourceQuota has no room for the install smoke check (1 pod, 1 PVC, ' +
           `100m CPU, 128Mi memory). Wait for running sandboxes to finish, then run the deployment again: ${diagnostic}`);
       }
@@ -5007,6 +5073,11 @@ export async function deployKustomize(options, overrides = {}) {
     }
     const probeUrls = egressMode === 'canonical' ? [] : byokEndpointProbeUrls(resources);
     const prerequisites = verifyClusterPrerequisites(exec, context, root, resources, auditMode, log);
+    if (options.coreOwnerUpgrade) {
+      const quota = assertInstallSmokeQuota(exec, context, root, resources);
+      log(`Install smoke quota preflight passed: ${quota.used + 1}/${quota.liveHard} live and ` +
+        `${quota.used + 1}/${quota.renderedHard} rendered PVC slots after the smoke claim.`);
+    }
     let modelHosts;
     let canonicalPin;
     if (egressMode === 'canonical') {
@@ -6255,7 +6326,7 @@ export async function deployKustomize(options, overrides = {}) {
           ], root, 'Could not clear the Environment AgentHost ConfigMap recovery marker');
         }
         await runInstallSmokeCheck(exec, context, root, prerequisites, agentHostTuple.image, probeUrls, auditMode,
-          sleepFn, log);
+          sleepFn, log, options.coreOwnerUpgrade === true);
         if (options.coreOwnerUpgrade && leaseState)
           leaseState.resourceVersion =
             renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
