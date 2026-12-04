@@ -5927,7 +5927,7 @@ export async function deployKustomize(options, overrides = {}) {
     log('Database migrations completed.');
 
       fenceFinalHandoff();
-      if (activateEnvironment && options.coreOwnerUpgrade) {
+      if (options.coreOwnerUpgrade) {
         for (const resource of desiredRuntimeMaps) {
           const current = readExistingNamedRuntimeConfigMap(exec, context, root, resource.metadata.name);
           if (!current || !sameRuntimeConfig(current, resource))
@@ -5977,13 +5977,19 @@ export async function deployKustomize(options, overrides = {}) {
       const applyAndVerifyHandoff = async () => {
         fenceFinalHandoff();
         const ownerDeploymentNames = new Set(['environment', 'orchestrator', 'events-and-sessions']);
-        const applyWorkloads = failedSuccessorReceipt
-          ? {
-              ...workloads,
-              items: workloads.items.filter(resource =>
-                !(resource.kind === 'Deployment' && ownerDeploymentNames.has(resource.metadata?.name))),
-            }
-          : workloads;
+        const runtimeMapNames = options.coreOwnerUpgrade
+          ? new Set(desiredRuntimeMaps.map(resource => resource.metadata.name))
+          : undefined;
+        const applyWorkloads = {
+          ...workloads,
+          items: workloads.items.filter(resource =>
+            !(failedSuccessorReceipt &&
+              resource.kind === 'Deployment' &&
+              ownerDeploymentNames.has(resource.metadata?.name)) &&
+            !(runtimeMapNames &&
+              resource.kind === 'ConfigMap' &&
+              runtimeMapNames.has(resource.metadata?.name))),
+        };
         kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
           { input: stringify(applyWorkloads) });
         if (providerSetup) {
