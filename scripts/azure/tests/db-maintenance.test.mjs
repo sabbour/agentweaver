@@ -5618,3 +5618,385 @@ test('post-stage failure never runs early-refusal replica restore on candidate t
   }
 });
 
+test('same-original final handoff passes dry-run and execute with CAS takeover, zero Job/owner/runtime writes, and fails closed on refusals', async () => {
+  const candidateSha = 'a'.repeat(40);
+  const candidateTree = '8'.repeat(40);
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const images = {
+    environment: imageReference('Agentweaver.Environment', digest('d')),
+    orchestrator: imageReference('Agentweaver.Orchestrator', digest('a')),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', digest('b')),
+  };
+  const finalImages = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, i) => [repo, digest((i + 1).toString(16))]));
+  finalImages['agentweaver.environment'] = digest('d');
+  finalImages['agentweaver.orchestrator'] = digest('a');
+  finalImages['agentweaver.eventsandsessions'] = digest('b');
+  const finalSpecSha256 = 'e'.repeat(64);
+  const opId = coreOwnerOperationId({
+    candidateSha,
+    candidateTree,
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images,
+  });
+  const oldHolder = `${opId}-oldrun123456`;
+  const plan = JSON.parse(readFileSync(join(process.cwd(), 'scripts/azure/lib/p1-postgres-plan.json'), 'utf8'));
+  const markerLine = (service, schema, versions) =>
+    `${GRANTS_MARKER} service=${service} schema=${schema} role=agentweaver-id-${service} versions=${versions.join(',')} planSha256=${REVIEWED_PLAN_SHA256}`;
+
+  const ownerDeployment = (name, img, replicas) => ({
+    apiVersion: 'apps/v1', kind: 'Deployment',
+    metadata: { name, namespace: 'agentweaver', uid: `${name}-uid`, resourceVersion: '1' },
+    spec: { replicas, template: { spec: { containers: [{ name, image: img }] } } },
+  });
+
+  const makeFixture = ({
+    mutateState,
+    mutateLease,
+    mutateBroker,
+    mutateProjects,
+    mutateUnderLease,
+    noLease = false,
+    omitJob,
+    badMarker,
+    appImagesOverride,
+    appReplicasOverride,
+    ownerReadyOverrides,
+    extraClusterObjects = [],
+  } = {}) => {
+    const stateData = {
+      handoverPrincipalObjectId: PRINCIPAL_ID,
+      'environment.schema': String(Math.max(...plan.environmentVersions)),
+      'orchestrator.schema': String(Math.max(...plan.coreVersions)),
+      'events-and-sessions.schema': String(Math.max(...plan.eventsVersions)),
+      'ownerUpgrade.operationId': opId,
+      'ownerUpgrade.candidateSha': candidateSha,
+      'ownerUpgrade.candidateTree': candidateTree,
+      'ownerUpgrade.target': targetId,
+      'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+      'ownerUpgrade.finalSpecSha256': finalSpecSha256,
+      'ownerUpgrade.finalImages': JSON.stringify(finalImages),
+      'ownerUpgrade.phase': 'owners-ready',
+      'ownerUpgrade.completedAt': '2026-10-22T09:50:00.000Z',
+      'ownerUpgrade.holder': oldHolder,
+      'ownerUpgrade.image.environment': images.environment,
+      'ownerUpgrade.image.orchestrator': images.orchestrator,
+      'ownerUpgrade.image.events-and-sessions': images['events-and-sessions'],
+      'ownerUpgrade.completed.environment': 'true',
+      'ownerUpgrade.completed.orchestrator': 'true',
+      'ownerUpgrade.completed.events-and-sessions': 'true',
+      'ownerUpgrade.job.environment': `environment-migration-${opId}`,
+      'ownerUpgrade.job.orchestrator': `orchestrator-migration-${opId}`,
+      'ownerUpgrade.job.events-and-sessions': `events-and-sessions-migration-${opId}`,
+      'ownerUpgrade.deployment.environment.uid': 'environment-uid',
+      'ownerUpgrade.deployment.orchestrator.uid': 'orchestrator-uid',
+      'ownerUpgrade.deployment.events-and-sessions.uid': 'events-and-sessions-uid',
+      'ownerUpgrade.deployment.environment.replicas': '2',
+      'ownerUpgrade.deployment.orchestrator.replicas': '1',
+      'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+      'identityBroker.disableFenceRequired': 'true',
+    };
+    mutateState?.(stateData);
+
+    const leaseObj = {
+      apiVersion: 'coordination.k8s.io/v1', kind: 'Lease',
+      metadata: { name: LOCK_NAME, namespace: 'agentweaver', resourceVersion: '10' },
+      spec: {
+        holderIdentity: oldHolder,
+        acquireTime: '2026-10-22T08:00:00.000000Z',
+        renewTime: '2026-10-22T08:00:00.000000Z',
+        leaseDurationSeconds: 3600,
+      },
+    };
+    mutateLease?.(leaseObj);
+
+    const fake = world({
+      appImages: appImagesOverride ?? images,
+      appReplicas: appReplicasOverride ?? { environment: 2, orchestrator: 1, 'events-and-sessions': 1 },
+      state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '5' }, data: stateData },
+      ...(noLease ? {} : { lease: leaseObj }),
+      logs: {
+        environment: badMarker === 'environment'
+          ? 'missing marker\n'
+          : `${markerLine('environment', 'environment', plan.environmentVersions)}\n`,
+        orchestrator: badMarker === 'orchestrator'
+          ? 'missing marker\n'
+          : `${markerLine('orchestrator', 'orchestrator', plan.coreVersions)}\n`,
+        'events-and-sessions': badMarker === 'events-and-sessions'
+          ? 'missing marker\n'
+          : `${markerLine('events-and-sessions', 'events_sessions', plan.eventsVersions)}\n`,
+      },
+    });
+    const brokerDep = {
+      apiVersion: 'apps/v1', kind: 'Deployment',
+      metadata: {
+        name: 'identity-broker', namespace: 'agentweaver', uid: 'broker-uid', resourceVersion: '42',
+        annotations: { 'agentweaver.io/local-deploy-restore-replicas': '1' },
+      },
+      spec: { replicas: 0, template: { spec: { containers: [{ name: 'identity-broker', image: 'broker:1' }] } } },
+    };
+    mutateBroker?.(brokerDep);
+    if (brokerDep) fake.cluster.set('deployment/identity-broker', brokerDep);
+
+    const projectsDep = {
+      apiVersion: 'apps/v1', kind: 'Deployment',
+      metadata: {
+        name: 'projects-config', namespace: 'agentweaver', uid: 'pc-uid', resourceVersion: '43',
+        annotations: { 'agentweaver.io/local-deploy-restore-replicas': '1' },
+      },
+      spec: { replicas: 0, template: { spec: { containers: [{ name: 'projects-config', image: 'pc:1' }] } } },
+    };
+    mutateProjects?.(projectsDep);
+    if (projectsDep) fake.cluster.set('deployment/projects-config', projectsDep);
+
+    for (const key of ['environment', 'orchestrator', 'events-and-sessions']) {
+      if (omitJob === key) continue;
+      const jobName = `${key}-migration-${opId}`;
+      fake.cluster.set(`job/${jobName}`, {
+        apiVersion: 'batch/v1', kind: 'Job',
+        metadata: { name: jobName, namespace: 'agentweaver', labels: { 'agentweaver.io/db-maintenance-run': opId } },
+        spec: { template: { spec: { containers: [{ name: key, image: images[key] }] } } },
+        status: { conditions: [{ type: 'Complete', status: 'True' }] },
+      });
+    }
+
+    for (const [key, obj] of extraClusterObjects) {
+      fake.cluster.set(key, obj);
+    }
+
+    let leasePatched = false;
+    const ownerReadyStatus = { environment: 2, orchestrator: 1, 'events-and-sessions': 1 };
+    const effectiveReplicas = appReplicasOverride ?? ownerReadyStatus;
+    const baseExec = fake.deps.exec;
+    const exec = (cmd, args, settings) => {
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD') return ok(candidateSha);
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1]?.endsWith('^{tree}')) return ok(candidateTree);
+      if (cmd === 'kubectl' && args[4] === 'get' && args[5] === 'deployment' &&
+          ['environment', 'orchestrator', 'events-and-sessions'].includes(args[6]) &&
+          args.includes('-o') && args.includes('json')) {
+        const depName = args[6];
+        const res = baseExec(cmd, args, settings);
+        if (res.status !== 0) return res;
+        const dep = JSON.parse(res.stdout);
+        const reps = effectiveReplicas[depName] ?? 1;
+        dep.metadata.generation = 1;
+        dep.status = {
+          observedGeneration: 1,
+          replicas: reps,
+          updatedReplicas: reps,
+          readyReplicas: ownerReadyOverrides?.[depName] ?? reps,
+          availableReplicas: ownerReadyOverrides?.[depName] ?? reps,
+        };
+        return ok(JSON.stringify(dep));
+      }
+      if (cmd === 'kubectl' && args[4] === 'get' && args[5] === 'deployment' &&
+          ['identity-broker', 'projects-config'].includes(args[6])) {
+        const dep = fake.cluster.get(`deployment/${args[6]}`);
+        return dep ? ok(JSON.stringify(dep)) : { status: 1, stdout: '', stderr: `NotFound: deployment/${args[6]}` };
+      }
+      if (cmd === 'kubectl' && args[4] === 'patch' && args[5] === 'lease') {
+        const res = baseExec(cmd, args, settings);
+        if (res.status === 0 && !leasePatched) {
+          leasePatched = true;
+          mutateUnderLease?.(fake);
+        }
+        return res;
+      }
+      return baseExec(cmd, args, settings);
+    };
+
+    const opts = (execute = true, extraOwner = {}) => ({
+      ...parseDbMaintenanceArgs([
+        ...(execute ? ['--execute'] : []),
+        '--deploy-apps',
+        '--environment-digest', digest('d'),
+        '--orchestrator-digest', digest('a'),
+        '--events-digest', digest('b'),
+      ]),
+      receiptDir: fake.receiptDir,
+      ownerUpgrade: {
+        candidateSha,
+        candidateTree,
+        resumeOwnerUpgrade: true,
+        sameOriginalFinalHandoff: true,
+        stoppedWorkloadsGuard: {
+          'identity-broker': { uid: 'broker-uid', resourceVersion: '42', restoreReplicas: '1' },
+          'projects-config': { uid: 'pc-uid', resourceVersion: '43', restoreReplicas: '1' },
+        },
+        finalImages,
+        finalSpecSha256,
+        deployments: {
+          environment: ownerDeployment('environment', images.environment, 2),
+          orchestrator: ownerDeployment('orchestrator', images.orchestrator, 1),
+          'events-and-sessions': ownerDeployment('events-and-sessions', images['events-and-sessions'], 1),
+        },
+        ...extraOwner,
+      },
+    });
+    return { fake, exec, opts };
+  };
+
+  // 1. Dry-run returns exact same-original final-handoff plannedSteps with zero writes.
+  const dry = makeFixture();
+  try {
+    const dryReceipt = await runDbMaintenance(dry.opts(false), { ...dry.fake.deps, exec: dry.exec, readPlan: () => plan });
+    assert.equal(dryReceipt.result, 'dry-run-passed');
+    assert.deepEqual(dryReceipt.plannedSteps, [
+      'takeover-lease', 'read-back-runtime-maps', 'readiness', 'final-partial-handoff', 'cleanup', 'receipt',
+    ]);
+  } finally {
+    dry.fake.done();
+  }
+
+  // 2. Execute takes over lease via CAS, updates holder via CAS, creates zero Jobs/owner writes/runtime-map calls.
+  let prepareCalled = false;
+  const pos = makeFixture();
+  try {
+    const receipt = await runDbMaintenance(
+      pos.opts(true, { prepareOwnerRuntime: async () => { prepareCalled = true; } }),
+      { ...pos.fake.deps, exec: pos.exec, readPlan: () => plan, newRunId: () => '998877665544' },
+    );
+    assert.equal(receipt.result, 'succeeded');
+    assert.equal(prepareCalled, false);
+    assert.equal(receipt.cleanup.lock, 'retained-for-final-handoff');
+    assert.equal(receipt.ownerUpgrade.leaseHolder, `${opId}-998877665544`);
+    assert.equal(pos.fake.calls.filter(c => c.args[4] === 'create' &&
+      JSON.parse(c.settings?.input ?? '{}').kind === 'Job').length, 0);
+    assert.equal(pos.fake.calls.filter(c => c.args[4] === 'replace').length, 0);
+    assert.equal(pos.fake.calls.filter(c => c.args[4] === 'set').length, 0);
+    assert.equal(pos.fake.calls.filter(c => c.args[4] === 'scale').length, 0);
+    const savedState = pos.fake.cluster.get(`configmap/${STATE_NAME}`).data;
+    assert.equal(savedState['ownerUpgrade.phase'], 'owners-ready');
+    assert.equal(savedState['ownerUpgrade.holder'], `${opId}-998877665544`);
+    assert.equal(savedState['ownerUpgrade.successorOperationId'], undefined);
+  } finally {
+    pos.fake.done();
+  }
+
+  // 3. Negative refusals: missing lease, unexpired lease, wrong holder, missing fence, closure/successor, drift, startup budget.
+  const cases = [
+    ['missing lease', { noLease: true }, /requires an existing expired p1-db-maintenance-lock lease/],
+    ['unexpired lease', { mutateLease: l => { l.spec.renewTime = '2026-10-22T09:59:00.000000Z'; } }, /Cannot take over/],
+    ['missing broker fence', { mutateState: d => { delete d['identityBroker.disableFenceRequired']; } }, /disableFenceRequired=true/],
+    ['closed operation', { mutateState: d => { d['ownerUpgrade.finalSourceSha'] = candidateSha; } }, /closed or refused/],
+    ['refused operation', { mutateState: d => { d['ownerUpgrade.refusalReason'] = 'startup-cutover-unresolved'; } }, /closed or refused/],
+    ['bound successor present', { mutateState: d => { d['ownerUpgrade.successorOperationId'] = `upgrade-${'f'.repeat(20)}`; } }, /successor binding is present/],
+    ['mismatched finalSpecSha256', { mutateState: d => { d['ownerUpgrade.finalSpecSha256'] = '0'.repeat(64); } }, /does not match finalSpecSha256/],
+    ['mismatched schema', { mutateState: d => { d['environment.schema'] = '1'; } }, /does not match reviewed plan/],
+    ['missing retained job', { omitJob: 'orchestrator' }, /Retained Job orchestrator-migration-/],
+    ['bad grants marker', { badMarker: 'environment' }, /grant markers/],
+    ['owner replica drift', { appReplicasOverride: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 } }, /does not match the settled original UID, replicas, or image/],
+    ['stopped broker not at 0', { mutateBroker: b => { b.spec.replicas = 1; } }, /requires stopped deployment\/identity-broker/],
+    ['stopped projects missing annotation', { mutateProjects: p => { delete p.metadata.annotations['agentweaver.io/local-deploy-restore-replicas']; } }, /requires stopped deployment\/projects-config/],
+    ['broker drift under lease', { mutateUnderLease: f => { f.cluster.get('deployment/identity-broker').metadata.resourceVersion = '99'; } }, /drifted after preflight/],
+    ['zero ready owner refuses before takeover', { ownerReadyOverrides: { orchestrator: 0 } }, /is not ready \(0\/1 ready\)/],
+    ['foreign lease refuses before takeover', { mutateLease: l => { l.spec.holderIdentity = 'foreign-run-123'; } }, /Cannot take over/],
+    ['unrelated active managed migration job refuses before takeover', {
+      extraClusterObjects: [[
+        'job/projects-config-migration-unrelated99',
+        {
+          apiVersion: 'batch/v1', kind: 'Job',
+          metadata: { name: 'projects-config-migration-unrelated99', namespace: 'agentweaver' },
+          status: { active: 1 },
+        },
+      ]],
+    }, /Active or unsettled managed migration Job projects-config-migration-unrelated99/],
+    ['unrelated active managed migration pod refuses before takeover', {
+      extraClusterObjects: [[
+        'pod/projects-config-credential-settlement-unrelated99-pod',
+        {
+          apiVersion: 'v1', kind: 'Pod',
+          metadata: {
+            name: 'projects-config-credential-settlement-unrelated99-pod',
+            namespace: 'agentweaver',
+            labels: { 'job-name': 'projects-config-credential-settlement-unrelated99' },
+          },
+          status: { phase: 'Running' },
+        },
+      ]],
+    }, /Active or unsettled managed migration Pod projects-config-credential-settlement-unrelated99-pod/],
+  ];
+  for (const [label, fixtureOpts, pattern] of cases) {
+    const neg = makeFixture(fixtureOpts);
+    try {
+      await assert.rejects(
+        runDbMaintenance(neg.opts(true), { ...neg.fake.deps, exec: neg.exec, readPlan: () => plan }),
+        pattern,
+        label,
+      );
+      if (label.includes('before takeover')) {
+        assert.equal(
+          neg.fake.cluster.get(`lease/${LOCK_NAME}`).spec.holderIdentity,
+          label.includes('foreign lease') ? 'foreign-run-123' : oldHolder,
+        );
+      }
+    } finally {
+      neg.fake.done();
+    }
+  }
+
+  // Failed ownerUpgrade.holder CAS under lock rolls back Lease to oldHolder.
+  const casFail = makeFixture();
+  try {
+    const casExec = (cmd, args, settings) => {
+      if (cmd === 'kubectl' && args[4] === 'patch' && args[5] === 'configmap' && args[6] === STATE_NAME) {
+        return { status: 1, stdout: '', stderr: 'Conflict: ConfigMap resourceVersion mismatch' };
+      }
+      return casFail.exec(cmd, args, settings);
+    };
+    await assert.rejects(
+      runDbMaintenance(casFail.opts(true), { ...casFail.fake.deps, exec: casExec, readPlan: () => plan, newRunId: () => '111122223333' }),
+      /Could not record the active same-original final handoff holder/,
+    );
+    assert.equal(casFail.fake.cluster.get(`lease/${LOCK_NAME}`).spec.holderIdentity, oldHolder);
+    assert.equal(casFail.fake.receipts[0].receipt.cleanup.lock, 'rolled-back-to-prior-holder');
+  } finally {
+    casFail.fake.done();
+  }
+
+  // Interrupted transfer (expired Lease already moved to opId-interruptedRun while state holder is still oldHolder) recovers cleanly.
+  const interrupted = makeFixture({
+    mutateLease: l => { l.spec.holderIdentity = `${opId}-interrupted99`; },
+  });
+  try {
+    const recReceipt = await runDbMaintenance(
+      interrupted.opts(true),
+      { ...interrupted.fake.deps, exec: interrupted.exec, readPlan: () => plan, newRunId: () => '444455556666' },
+    );
+    assert.equal(recReceipt.result, 'succeeded');
+    assert.equal(interrupted.fake.cluster.get(`lease/${LOCK_NAME}`).spec.holderIdentity, `${opId}-444455556666`);
+    assert.equal(interrupted.fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.holder'], `${opId}-444455556666`);
+  } finally {
+    interrupted.fake.done();
+  }
+
+  // Normal both-running owners-ready resume (without sameOriginalFinalHandoff) preserves existing resume path.
+  const bothRunning = makeFixture();
+  try {
+    const normalOpts = bothRunning.opts(true);
+    delete normalOpts.ownerUpgrade.sameOriginalFinalHandoff;
+    delete normalOpts.ownerUpgrade.stoppedWorkloadsGuard;
+    const normalReceipt = await runDbMaintenance(normalOpts, {
+      ...bothRunning.fake.deps, exec: bothRunning.exec, readPlan: () => plan, newRunId: () => '777788889999',
+    });
+    assert.equal(normalReceipt.result, 'succeeded');
+    assert.equal(bothRunning.fake.calls.some(c => c.args[4] === 'replace'), true);
+  } finally {
+    bothRunning.fake.done();
+  }
+
+  const budgetNeg = makeFixture();
+  try {
+    await assert.rejects(
+      runDbMaintenance(
+        budgetNeg.opts(true, { startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 } }),
+        { ...budgetNeg.fake.deps, exec: budgetNeg.exec, readPlan: () => plan },
+      ),
+      /Same-original final handoff cannot change the effective scheduling budget/,
+    );
+  } finally {
+    budgetNeg.fake.done();
+  }
+});
+

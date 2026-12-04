@@ -1546,6 +1546,36 @@ function sameConfigMapData(left, right) {
     Object.entries(leftData).every(([key, value]) => rightData[key] === value);
 }
 
+function sameNormalizedJson(left, right) {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== typeof right) return false;
+  if (Array.isArray(left)) {
+    return Array.isArray(right) && left.length === right.length &&
+      left.every((item, index) => sameNormalizedJson(item, right[index]));
+  }
+  if (typeof left === 'object') {
+    const leftKeys = Object.keys(left).filter(key => left[key] !== undefined).sort();
+    const rightKeys = Object.keys(right).filter(key => right[key] !== undefined).sort();
+    return leftKeys.length === rightKeys.length &&
+      leftKeys.every((key, index) => key === rightKeys[index] && sameNormalizedJson(left[key], right[key]));
+  }
+  return false;
+}
+
+function sameAppliedDeploymentSpec(liveSpec, returnedSpec, desiredSpec) {
+  if (!liveSpec || typeof liveSpec !== 'object') return false;
+  if (returnedSpec && typeof returnedSpec === 'object') {
+    return sameNormalizedJson(liveSpec, returnedSpec);
+  }
+  if (liveSpec.replicas !== desiredSpec?.replicas) return false;
+  const liveContainers = liveSpec.template?.spec?.containers ?? [];
+  const desiredContainers = desiredSpec?.template?.spec?.containers ?? [];
+  return desiredContainers.every(desired => {
+    const live = liveContainers.find(container => container.name === desired.name);
+    return live && live.image === desired.image;
+  });
+}
+
 function sameRuntimeConfig(left, right) {
   return left.immutable === right.immutable &&
     sameConfigMapData(left, right) &&
@@ -1642,28 +1672,45 @@ function brokerRuntimeConfigDifferences(live, candidate) {
 
 function canProjectStoppedBrokerForPreservation(liveDeployment, candidateDeployment, options, priorState) {
   if (!options?.coreOwnerUpgrade ||
-      typeof options.resumeCoreOwnerUpgradeFrom !== 'string' ||
-      !/^[0-9a-f]{40}$/.test(options.resumeCoreOwnerUpgradeFrom) ||
-      options.originalSha !== options.resumeCoreOwnerUpgradeFrom ||
-      typeof options.originalTree !== 'string' ||
-      !/^[0-9a-f]{40}$/.test(options.originalTree) ||
+      !priorState ||
+      typeof priorState !== 'object' ||
       typeof options.candidateSha !== 'string' ||
       !/^[0-9a-f]{40}$/.test(options.candidateSha) ||
       typeof options.candidateTree !== 'string' ||
-      !/^[0-9a-f]{40}$/.test(options.candidateTree) ||
-      !priorState ||
-      typeof priorState !== 'object') {
+      !/^[0-9a-f]{40}$/.test(options.candidateTree)) {
     return undefined;
   }
-  if (isStaleSuccessorBinding(priorState) ||
-      priorState['ownerUpgrade.candidateSha'] !== options.originalSha ||
-      priorState['ownerUpgrade.candidateTree'] !== options.originalTree ||
-      !/^upgrade-[0-9a-f]{20}$/.test(priorState['ownerUpgrade.successorOperationId'] ?? '') ||
-      priorState['ownerUpgrade.successorSha'] !== options.candidateSha ||
-      priorState['ownerUpgrade.successorTree'] !== options.candidateTree ||
-      priorState['ownerUpgrade.phase'] !== 'owners-ready' ||
-      priorState['identityBroker.disableFenceRequired'] !== 'true') {
-    return undefined;
+  const isSameOriginalHandoff = options.resumeCoreOwnerUpgrade === true &&
+    options.resumeCoreOwnerUpgradeFrom === undefined;
+  if (isSameOriginalHandoff) {
+    if (priorState['ownerUpgrade.candidateSha'] !== options.candidateSha ||
+        priorState['ownerUpgrade.candidateTree'] !== options.candidateTree ||
+        priorState['ownerUpgrade.phase'] !== 'owners-ready' ||
+        priorState['identityBroker.disableFenceRequired'] !== 'true' ||
+        priorState['ownerUpgrade.successorOperationId'] ||
+        hasPartialSuccessorBindingWithoutId(priorState) ||
+        ['ownerUpgrade.finalSourceSha', 'ownerUpgrade.finalSourceTree', 'ownerUpgrade.refusalReason']
+          .some(key => Object.hasOwn(priorState, key) && priorState[key] !== undefined)) {
+      return undefined;
+    }
+  } else {
+    if (typeof options.resumeCoreOwnerUpgradeFrom !== 'string' ||
+        !/^[0-9a-f]{40}$/.test(options.resumeCoreOwnerUpgradeFrom) ||
+        options.originalSha !== options.resumeCoreOwnerUpgradeFrom ||
+        typeof options.originalTree !== 'string' ||
+        !/^[0-9a-f]{40}$/.test(options.originalTree)) {
+      return undefined;
+    }
+    if (isStaleSuccessorBinding(priorState) ||
+        priorState['ownerUpgrade.candidateSha'] !== options.originalSha ||
+        priorState['ownerUpgrade.candidateTree'] !== options.originalTree ||
+        !/^upgrade-[0-9a-f]{20}$/.test(priorState['ownerUpgrade.successorOperationId'] ?? '') ||
+        priorState['ownerUpgrade.successorSha'] !== options.candidateSha ||
+        priorState['ownerUpgrade.successorTree'] !== options.candidateTree ||
+        priorState['ownerUpgrade.phase'] !== 'owners-ready' ||
+        priorState['identityBroker.disableFenceRequired'] !== 'true') {
+      return undefined;
+    }
   }
   if (liveDeployment?.spec?.replicas !== 0) return undefined;
   const saved = liveDeployment.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
@@ -1722,9 +1769,18 @@ function preflightBrokerRuntimeConfig(
     name === BROKER_RUNTIME_CONFIG
       ? live
       : readExistingNamedRuntimeConfigMap(exec, context, root, name), root, resourceGroup);
-  return savedReplicas !== undefined
-    ? { ...preserved, projectedStoppedBroker: true, projectedRestoreReplicas: savedReplicas }
-    : preserved;
+  const activeConfigMap = preserved?.configMap
+    ? readExistingNamedRuntimeConfigMap(exec, context, root, preserved.configMap)
+    : undefined;
+  return {
+    ...preserved,
+    baseConfigMapUid: live.metadata?.uid,
+    baseConfigMap: live,
+    activeConfigMap,
+    ...(savedReplicas !== undefined
+      ? { projectedStoppedBroker: true, projectedRestoreReplicas: savedReplicas }
+      : {}),
+  };
 }
 
 function deploymentReplicas(deployment, name = 'projects-config') {
@@ -4474,6 +4530,7 @@ async function quiesceCredentialCutover(exec, context, root, sleep, log, now, op
   const {
     deployments = ['identity-broker', 'projects-config'],
     projectedBrokerGuard = undefined,
+    projectedProjectsConfigGuard = undefined,
   } = options;
   const priorReplicas = {};
   const annotated = [];
@@ -4483,16 +4540,21 @@ async function quiesceCredentialCutover(exec, context, root, sleep, log, now, op
   ]) {
     if (!deployments.includes(name)) continue;
     const existing = readExistingDeployment(exec, context, root, name);
-    if (name === 'identity-broker' && projectedBrokerGuard) {
+    const guard = name === 'identity-broker'
+      ? projectedBrokerGuard
+      : name === 'projects-config'
+        ? projectedProjectsConfigGuard
+        : undefined;
+    if (guard) {
       if (!existing ||
-          existing.metadata?.uid !== projectedBrokerGuard.uid ||
-          existing.metadata?.resourceVersion !== projectedBrokerGuard.resourceVersion ||
+          existing.metadata?.uid !== guard.uid ||
+          existing.metadata?.resourceVersion !== guard.resourceVersion ||
           existing.spec?.replicas !== 0 ||
           existing.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION] !==
-            projectedBrokerGuard.restoreReplicas) {
-        fail('deployment/identity-broker changed after preflight during stopped-Broker recovery; refusing credential cutover.');
+            guard.restoreReplicas) {
+        fail(`deployment/${name} changed after preflight during ${name === 'identity-broker' ? 'stopped-Broker' : 'stopped-workload'} recovery; refusing credential cutover.`);
       }
-      priorReplicas[name] = Number(projectedBrokerGuard.restoreReplicas);
+      priorReplicas[name] = Number(guard.restoreReplicas);
       annotated.push(name);
       const selector = deploymentSelector(existing, name);
       await waitForDeploymentPodsToStop(exec, context, root, selector, sleep, name, ignorePod, now);
@@ -4871,6 +4933,8 @@ export async function deployKustomize(options, overrides = {}) {
   let ownerFinalCommitted = false;
   let deploymentError;
   let ownerUpgradeReceipt;
+  let isSameOriginalFinalHandoff = false;
+  let stoppedWorkloadsGuard;
   try {
     const missingRepositories = IMAGE_REPOSITORIES.filter(repository => !digests.has(repository));
     let liveAgentHostSettings;
@@ -5517,6 +5581,71 @@ export async function deployKustomize(options, overrides = {}) {
       } else {
         startupCutoverCheck = { required: false };
       }
+      const brokerStopped = liveBrokerDeployment?.spec?.replicas === 0;
+      const projectsStopped = projectsConfigDeployment?.spec?.replicas === 0;
+      const isSameOriginalResume = Boolean(
+        options.coreOwnerUpgrade &&
+        options.resumeCoreOwnerUpgrade &&
+        !options.resumeCoreOwnerUpgradeFrom,
+      );
+      if (isSameOriginalResume) {
+        if (brokerStopped && projectsStopped) {
+          isSameOriginalFinalHandoff = true;
+        } else if (brokerStopped !== projectsStopped) {
+          const hasOwnedProjectsRecovery = !brokerStopped && projectsStopped &&
+            priorState?.['projectsConfig.consumeGuardPending'] === 'true';
+          if (!hasOwnedProjectsRecovery) {
+            fail('Same-original resume found one stopped workload and one running workload (identity-broker / projects-config); ' +
+              'both must be stopped with restore annotations for final handoff, or both running for normal resume.');
+          }
+        }
+      }
+      if (isSameOriginalFinalHandoff) {
+        if (priorState?.['ownerUpgrade.phase'] !== 'owners-ready' ||
+            priorState?.['identityBroker.disableFenceRequired'] !== 'true') {
+          fail('Same-original final handoff requires ownerUpgrade.phase=owners-ready and identityBroker.disableFenceRequired=true.');
+        }
+        if (priorState['ownerUpgrade.successorOperationId'] ||
+            hasPartialSuccessorBindingWithoutId(priorState)) {
+          fail('Same-original final handoff cannot run when a successor binding is present.');
+        }
+        if (['ownerUpgrade.finalSourceSha', 'ownerUpgrade.finalSourceTree', 'ownerUpgrade.refusalReason']
+            .some(key => Object.hasOwn(priorState, key) && priorState[key] !== undefined)) {
+          fail('Same-original final handoff cannot run on a closed or refused core owner upgrade.');
+        }
+        if (replacements.length > 0 || missingRuntimeMaps.size > 0 ||
+            orchestratorReplacement || missingOrchestratorRuntimeConfig ||
+            replaceRuntimeConfig || currentRuntimeConfig === undefined) {
+          fail('Same-original final handoff requires matching runtime ConfigMaps without writes.');
+        }
+        const brokerRestore = liveBrokerDeployment?.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
+        if (!providerSetup?.projectedStoppedBroker ||
+            !liveBrokerDeployment?.metadata?.uid ||
+            !liveBrokerDeployment?.metadata?.resourceVersion ||
+            liveBrokerDeployment.spec?.replicas !== 0 ||
+            typeof brokerRestore !== 'string' || !/^(?:0|[1-9]\d*)$/.test(brokerRestore)) {
+          fail('Same-original final handoff requires stopped deployment/identity-broker with a valid restore annotation.');
+        }
+        const projectsRestore = projectsConfigDeployment?.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
+        if (!projectsConfigDeployment?.metadata?.uid ||
+            !projectsConfigDeployment?.metadata?.resourceVersion ||
+            projectsConfigDeployment.spec?.replicas !== 0 ||
+            typeof projectsRestore !== 'string' || !/^(?:0|[1-9]\d*)$/.test(projectsRestore)) {
+          fail('Same-original final handoff requires stopped deployment/projects-config with a valid restore annotation.');
+        }
+        stoppedWorkloadsGuard = {
+          'identity-broker': {
+            uid: liveBrokerDeployment.metadata.uid,
+            resourceVersion: liveBrokerDeployment.metadata.resourceVersion,
+            restoreReplicas: brokerRestore,
+          },
+          'projects-config': {
+            uid: projectsConfigDeployment.metadata.uid,
+            resourceVersion: projectsConfigDeployment.metadata.resourceVersion,
+            restoreReplicas: projectsRestore,
+          },
+        };
+      }
       const maintenanceOptions = {
         execute: options.execute !== false,
         handover: 'auto',
@@ -5537,6 +5666,10 @@ export async function deployKustomize(options, overrides = {}) {
           candidateTree: options.candidateTree,
           startupCutoverCheck,
           resumeOwnerUpgrade: options.resumeCoreOwnerUpgrade === true,
+          ...(isSameOriginalFinalHandoff ? {
+            sameOriginalFinalHandoff: true,
+            stoppedWorkloadsGuard,
+          } : {}),
           ...(options.resumeCoreOwnerUpgradeFrom ? {
             resumeOwnerUpgradeFrom: options.resumeCoreOwnerUpgradeFrom,
             originalSha: options.originalSha,
@@ -5712,6 +5845,9 @@ export async function deployKustomize(options, overrides = {}) {
                 resourceVersion: providerSetup.deploymentResourceVersion,
                 restoreReplicas: providerSetup.projectedRestoreReplicas,
               },
+              ...(stoppedWorkloadsGuard?.['projects-config'] ? {
+                projectedProjectsConfigGuard: stoppedWorkloadsGuard['projects-config'],
+              } : {}),
             }
           : undefined,
       );
@@ -5737,6 +5873,10 @@ export async function deployKustomize(options, overrides = {}) {
       options.coreOwnerUpgrade &&
       options.resumeCoreOwnerUpgradeFrom &&
       ownerUpgradeReceipt?.ownerUpgrade?.successorOperationId,
+    );
+    const allowSettlementDeferral = Boolean(
+      isBoundSuccessorPath ||
+      (isSameOriginalFinalHandoff && ownerUpgradeReceipt?.ownerUpgrade?.operationId),
     );
     let deferredSettlement = false;
     for (let jobIndex = 0; jobIndex < jobs.length; jobIndex += 1) {
@@ -5766,7 +5906,7 @@ export async function deployKustomize(options, overrides = {}) {
         }
         jobStarted = true;
         fenceFinalHandoff();
-        if (isSettlementJob && !deferredSettlement && isBoundSuccessorPath) {
+        if (isSettlementJob && !deferredSettlement && allowSettlementDeferral) {
           await runSettlementMigrationJob(
             job, exec, context, root, log,
             overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
@@ -5782,7 +5922,7 @@ export async function deployKustomize(options, overrides = {}) {
         const canDeferSettlement =
           isSettlementJob &&
           !deferredSettlement &&
-          isBoundSuccessorPath &&
+          allowSettlementDeferral &&
           Boolean(leaseState?.runId) &&
           cutoverAnnotated.includes('identity-broker') &&
           cutoverAnnotated.includes('projects-config') &&
@@ -5928,7 +6068,10 @@ export async function deployKustomize(options, overrides = {}) {
 
       fenceFinalHandoff();
       if (options.coreOwnerUpgrade) {
-        for (const resource of desiredRuntimeMaps) {
+        for (const resource of [
+          ...desiredRuntimeMaps,
+          ...(isSameOriginalFinalHandoff ? [orchestratorRuntimeConfig, runtimeConfig] : []),
+        ]) {
           const current = readExistingNamedRuntimeConfigMap(exec, context, root, resource.metadata.name);
           if (!current || !sameRuntimeConfig(current, resource))
             fail(`ConfigMap/${resource.metadata.name} changed after the core owner handoff.`);
@@ -5941,7 +6084,7 @@ export async function deployKustomize(options, overrides = {}) {
       } else {
         replaceImmutableRuntimeConfigMaps(replacements, NAMESPACE, { root, run: mapRun, fail });
       }
-      if (activateProjectsConfig) {
+      if (activateProjectsConfig && !isSameOriginalFinalHandoff) {
         const restoreDuringConfigMapActivation = consumeCutoverPriorReplicas === undefined &&
           !(projectsConfigDeployment?.spec?.replicas === 0 && !liveProjectsConfigCompatible);
         await activateRuntimeConfig(exec, context, root, runtimeConfig, projectsConfigDeployment,
@@ -5973,25 +6116,104 @@ export async function deployKustomize(options, overrides = {}) {
           }
         }
       };
+      let projectsApplied = false;
       let brokerPatched = false;
+      let appliedProjectsSpec;
+      let appliedBrokerSpec;
+      const projectsConfigDesired = workloads.items.find(resource =>
+        resource.kind === 'Deployment' && resource.metadata?.name === 'projects-config');
       const applyAndVerifyHandoff = async () => {
         fenceFinalHandoff();
+        if (isSameOriginalFinalHandoff) {
+          const liveState = readMaintenanceStateData(exec, context, root);
+          if (!liveState ||
+              liveState['ownerUpgrade.phase'] !== 'owners-ready' ||
+              liveState['identityBroker.disableFenceRequired'] !== 'true' ||
+              liveState['ownerUpgrade.operationId'] !== ownerUpgradeReceipt?.ownerUpgrade?.operationId ||
+              liveState['ownerUpgrade.holder'] !== leaseState?.runId ||
+              liveState['ownerUpgrade.successorOperationId'] ||
+              hasPartialSuccessorBindingWithoutId(liveState) ||
+              ['ownerUpgrade.finalSourceSha', 'ownerUpgrade.finalSourceTree', 'ownerUpgrade.refusalReason']
+                .some(key => Object.hasOwn(liveState, key) && liveState[key] !== undefined)) {
+            fail('Maintenance state drifted before final same-original handoff; refusing workload apply.');
+          }
+          for (const [depName, guard] of Object.entries(stoppedWorkloadsGuard)) {
+            const liveDep = readExistingDeployment(exec, context, root, depName);
+            if (!liveDep ||
+                liveDep.metadata?.uid !== guard.uid ||
+                liveDep.metadata?.resourceVersion !== guard.resourceVersion ||
+                liveDep.spec?.replicas !== 0 ||
+                liveDep.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION] !== guard.restoreReplicas) {
+              fail(`deployment/${depName} drifted before final same-original handoff; refusing workload apply.`);
+            }
+          }
+          const liveBaseBrokerMap = readExistingNamedRuntimeConfigMap(exec, context, root, BROKER_RUNTIME_CONFIG);
+          if (!liveBaseBrokerMap ||
+              (providerSetup?.baseConfigMapUid && liveBaseBrokerMap.metadata?.uid !== providerSetup.baseConfigMapUid) ||
+              brokerRuntimeConfigDifferences(liveBaseBrokerMap, rawBrokerRuntimeConfig).length > 0) {
+            fail(`ConfigMap/${BROKER_RUNTIME_CONFIG} changed after preflight; refusing workload apply.`);
+          }
+          if (providerSetup?.configMap) {
+            const liveActiveBrokerMap = readExistingNamedRuntimeConfigMap(exec, context, root, providerSetup.configMap);
+            if (!liveActiveBrokerMap ||
+                liveActiveBrokerMap.metadata?.uid !== providerSetup.configMapUid ||
+                !providerSetup.activeConfigMap ||
+                !sameRuntimeConfig(liveActiveBrokerMap, providerSetup.activeConfigMap)) {
+              fail(`Active provider ConfigMap/${providerSetup.configMap} changed after preflight; refusing workload apply.`);
+            }
+          }
+        }
         const ownerDeploymentNames = new Set(['environment', 'orchestrator', 'events-and-sessions']);
         const runtimeMapNames = options.coreOwnerUpgrade
-          ? new Set(desiredRuntimeMaps.map(resource => resource.metadata.name))
+          ? new Set([
+              ...desiredRuntimeMaps.map(resource => resource.metadata.name),
+              ...(isSameOriginalFinalHandoff ? [ORCHESTRATOR_RUNTIME_CONFIG, PROJECTS_CONFIG_RUNTIME_CONFIG] : []),
+            ])
           : undefined;
         const applyWorkloads = {
           ...workloads,
           items: workloads.items.filter(resource =>
-            !(failedSuccessorReceipt &&
+            !((failedSuccessorReceipt || isSameOriginalFinalHandoff) &&
               resource.kind === 'Deployment' &&
               ownerDeploymentNames.has(resource.metadata?.name)) &&
+            !(isSameOriginalFinalHandoff &&
+              resource.kind === 'Deployment' &&
+              resource.metadata?.name === 'projects-config') &&
             !(runtimeMapNames &&
               resource.kind === 'ConfigMap' &&
               runtimeMapNames.has(resource.metadata?.name))),
         };
         kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
           { input: stringify(applyWorkloads) });
+        if (isSameOriginalFinalHandoff) {
+          const pcGuard = stoppedWorkloadsGuard['projects-config'];
+          const livePcBeforeRestore = readExistingDeployment(exec, context, root, 'projects-config');
+          if (!livePcBeforeRestore ||
+              livePcBeforeRestore.metadata?.uid !== pcGuard.uid ||
+              livePcBeforeRestore.metadata?.resourceVersion !== pcGuard.resourceVersion ||
+              livePcBeforeRestore.spec?.replicas !== 0 ||
+              livePcBeforeRestore.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION] !== pcGuard.restoreReplicas) {
+            fail('deployment/projects-config drifted before guarded restore.');
+          }
+          if (!projectsConfigDesired?.spec) {
+            fail('Kustomize did not render deployment/projects-config.');
+          }
+          const pcPatch = [
+            { op: 'test', path: '/metadata/uid', value: pcGuard.uid },
+            { op: 'test', path: '/metadata/resourceVersion', value: pcGuard.resourceVersion },
+            { op: 'replace', path: '/spec', value: projectsConfigDesired.spec },
+          ];
+          fenceFinalHandoff();
+          const pcRes = kubectl(exec, context, ['patch', 'deployment/projects-config', '--type=json',
+            '--patch', JSON.stringify(pcPatch), '--output=json'], root, 'Projects & Config Deployment update failed');
+          try {
+            const parsedPc = pcRes.stdout?.trim() ? JSON.parse(pcRes.stdout) : undefined;
+            appliedProjectsSpec = parsedPc?.spec ?? projectsConfigDesired.spec;
+          } catch {
+            appliedProjectsSpec = projectsConfigDesired.spec;
+          }
+          projectsApplied = true;
+        }
         if (providerSetup) {
           const patch = [
             { op: 'test', path: '/metadata/uid', value: providerSetup.deploymentUid },
@@ -5999,8 +6221,14 @@ export async function deployKustomize(options, overrides = {}) {
             { op: 'replace', path: '/spec', value: brokerDeployment.spec },
           ];
           fenceFinalHandoff();
-          kubectl(exec, context, ['patch', 'deployment/identity-broker', '--type=json',
-            '--patch', JSON.stringify(patch)], root, 'Identity Broker Deployment update failed');
+          const brokerRes = kubectl(exec, context, ['patch', 'deployment/identity-broker', '--type=json',
+            '--patch', JSON.stringify(patch), '--output=json'], root, 'Identity Broker Deployment update failed');
+          try {
+            const parsedBroker = brokerRes.stdout?.trim() ? JSON.parse(brokerRes.stdout) : undefined;
+            appliedBrokerSpec = parsedBroker?.spec ?? brokerDeployment.spec;
+          } catch {
+            appliedBrokerSpec = brokerDeployment.spec;
+          }
           brokerPatched = true;
         } else {
           fenceFinalHandoff();
@@ -6020,14 +6248,6 @@ export async function deployKustomize(options, overrides = {}) {
               renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
           log(`Deployment ${name} is ready.`);
         }
-        if (!deferredSettlement) {
-          if (cutoverAnnotated.includes('identity-broker')) {
-            fenceFinalHandoff();
-            kubectl(exec, context, [
-              'annotate', 'deployment/identity-broker', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
-            ], root, 'Could not clear the Identity Broker cutover recovery marker');
-          }
-        }
         if (activateEnvironment) {
           fenceFinalHandoff();
           kubectl(exec, context, [
@@ -6043,18 +6263,18 @@ export async function deployKustomize(options, overrides = {}) {
           for (const resource of workloads.items.filter(item => item.kind === 'Deployment')) {
             verifyFinalDeploymentReadback(resource);
           }
-          if (deferredSettlement && brokerDeployment) {
+          if ((deferredSettlement || isSameOriginalFinalHandoff) && brokerDeployment) {
             verifyFinalDeploymentReadback(brokerDeployment);
           }
         }
-        if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
-            consumeCutoverPriorReplicas !== undefined) {
-          fenceFinalHandoff();
-          kubectl(exec, context, [
-            'annotate', 'deployment/projects-config', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
-          ], root, 'Could not clear the Projects & Config ConfigMap recovery marker');
-        }
-        if (deferredSettlement) {
+        if (!isSameOriginalFinalHandoff) {
+          if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
+              consumeCutoverPriorReplicas !== undefined) {
+            fenceFinalHandoff();
+            kubectl(exec, context, [
+              'annotate', 'deployment/projects-config', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
+            ], root, 'Could not clear the Projects & Config ConfigMap recovery marker');
+          }
           if (cutoverAnnotated.includes('identity-broker')) {
             fenceFinalHandoff();
             kubectl(exec, context, [
@@ -6063,13 +6283,70 @@ export async function deployKustomize(options, overrides = {}) {
           }
         }
       };
-      if (deferredSettlement) {
+      const commitCoreOwnerClosure = () => {
+        fenceFinalHandoff();
+        persistMaintenanceStateEntries(exec, context, root, {
+          'ownerUpgrade.phase': 'closed',
+          'ownerUpgrade.completedAt': new Date(now()).toISOString(),
+          'ownerUpgrade.finalSourceSha': options.candidateSha,
+          'ownerUpgrade.finalSourceTree': options.candidateTree,
+        });
+        ownerFinalCommitted = true;
+      };
+      if (deferredSettlement || isSameOriginalFinalHandoff) {
         try {
           await applyAndVerifyHandoff();
+          if (isSameOriginalFinalHandoff) {
+            commitCoreOwnerClosure();
+          }
         } catch (handoffError) {
           try {
             fenceFinalHandoff();
-            if (providerSetup?.projectedStoppedBroker) {
+            if (isSameOriginalFinalHandoff) {
+              if (projectsApplied) {
+                const pcGuard = stoppedWorkloadsGuard['projects-config'];
+                const livePc = readExistingDeployment(exec, context, root, 'projects-config');
+                if (!livePc ||
+                    livePc.metadata?.uid !== pcGuard.uid ||
+                    !livePc.metadata?.resourceVersion ||
+                    livePc.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION] !== pcGuard.restoreReplicas ||
+                    !sameAppliedDeploymentSpec(livePc.spec, appliedProjectsSpec, projectsConfigDesired?.spec)) {
+                  fail('deployment/projects-config identity or applied spec drifted before guarded re-stop.');
+                }
+                const pcPatch = [
+                  { op: 'test', path: '/metadata/uid', value: pcGuard.uid },
+                  { op: 'test', path: '/metadata/resourceVersion', value: livePc.metadata.resourceVersion },
+                  { op: 'replace', path: '/spec/replicas', value: 0 },
+                ];
+                fenceFinalHandoff();
+                kubectl(exec, context, ['patch', 'deployment/projects-config', '--type=json',
+                  '--patch', JSON.stringify(pcPatch)], root, 'Could not stop the restored Projects & Config deployment');
+                await waitForDeploymentPodsToStop(exec, context, root,
+                  deploymentSelector(livePc, 'projects-config'), sleepFn, 'projects-config',
+                  isRetainedProjectsConfigMigrationPod, now);
+              }
+              if (brokerPatched) {
+                const brokerGuard = stoppedWorkloadsGuard['identity-broker'];
+                const liveBroker = readExistingDeployment(exec, context, root, 'identity-broker');
+                if (!liveBroker ||
+                    liveBroker.metadata?.uid !== brokerGuard.uid ||
+                    !liveBroker.metadata?.resourceVersion ||
+                    liveBroker.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION] !== brokerGuard.restoreReplicas ||
+                    !sameAppliedDeploymentSpec(liveBroker.spec, appliedBrokerSpec, brokerDeployment?.spec)) {
+                  fail('deployment/identity-broker identity or applied spec drifted before guarded re-stop.');
+                }
+                const patch = [
+                  { op: 'test', path: '/metadata/uid', value: brokerGuard.uid },
+                  { op: 'test', path: '/metadata/resourceVersion', value: liveBroker.metadata.resourceVersion },
+                  { op: 'replace', path: '/spec/replicas', value: 0 },
+                ];
+                fenceFinalHandoff();
+                kubectl(exec, context, ['patch', 'deployment/identity-broker', '--type=json',
+                  '--patch', JSON.stringify(patch)], root, 'Could not stop the restored Identity Broker');
+                await waitForDeploymentPodsToStop(exec, context, root,
+                  deploymentSelector(liveBroker, 'identity-broker'), sleepFn, 'identity-broker', () => false, now);
+              }
+            } else if (providerSetup?.projectedStoppedBroker) {
               await quiesceCredentialCutover(
                 exec, context, root, sleepFn, log, now, { deployments: ['projects-config'] },
               );
@@ -6114,17 +6391,32 @@ export async function deployKustomize(options, overrides = {}) {
         await applyAndVerifyHandoff();
       }
       if (options.coreOwnerUpgrade) {
-        fenceFinalHandoff();
-        persistMaintenanceStateEntries(exec, context, root, {
-          'ownerUpgrade.phase': 'closed',
-          'ownerUpgrade.completedAt': new Date(now()).toISOString(),
-          'ownerUpgrade.finalSourceSha': options.candidateSha,
-          'ownerUpgrade.finalSourceTree': options.candidateTree,
-        });
-        if (options.coreOwnerUpgrade && leaseState)
+        if (!ownerFinalCommitted) {
+          commitCoreOwnerClosure();
+        }
+        if (leaseState)
           leaseState.resourceVersion =
             renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
-        ownerFinalCommitted = true;
+        if (isSameOriginalFinalHandoff) {
+          const escapedKey = PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION.replaceAll('~', '~0').replaceAll('/', '~1');
+          for (const [depName, guard] of Object.entries(stoppedWorkloadsGuard)) {
+            const liveDep = readExistingDeployment(exec, context, root, depName);
+            if (liveDep?.metadata?.uid === guard.uid &&
+                liveDep.metadata.resourceVersion &&
+                liveDep.metadata.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION] === guard.restoreReplicas) {
+              const clearPatch = [
+                { op: 'test', path: '/metadata/uid', value: guard.uid },
+                { op: 'test', path: '/metadata/resourceVersion', value: liveDep.metadata.resourceVersion },
+                { op: 'test', path: `/metadata/annotations/${escapedKey}`, value: guard.restoreReplicas },
+                { op: 'remove', path: `/metadata/annotations/${escapedKey}` },
+              ];
+              fenceFinalHandoff();
+              kubectl(exec, context, ['patch', `deployment/${depName}`, '--type=json',
+                '--patch', JSON.stringify(clearPatch)], root,
+                `Could not clear the ${depName} cutover recovery marker`);
+            }
+          }
+        }
         for (const jobKey of ['environment', 'orchestrator', 'events-and-sessions']) {
           const jobName = ownerUpgradeReceipt?.ownerUpgrade?.retainedJobs?.[jobKey];
           if (jobName) {

@@ -426,6 +426,32 @@ verifies the stopped Broker's UID, `resourceVersion`, zero replicas, and
 unchanged restore annotation against preflight before continuing, and uses that
 preflight `resourceVersion` as the write fence for the final Broker patch.
 
+When you resume the **original** core owner upgrade with
+`--resume-core-owner-upgrade` from the same commit, tree, target, plan, image
+digests, and settings while `ownerUpgrade.phase=owners-ready`,
+`identityBroker.disableFenceRequired=true`, no successor binding or closure or
+refusal key exists, and both `deployment/identity-broker` and
+`deployment/projects-config` remain at `0` replicas with valid
+`agentweaver.io/local-deploy-restore-replicas` annotations:
+
+1. The installer projects a cloned `deployment/identity-broker` at its saved
+   replica count solely for the provider setup check without changing the live
+   `spec`, and verifies that all four runtime ConfigMaps match without writes.
+2. Database maintenance requires an existing expired `p1-db-maintenance-lock`
+   Lease held by the same original holder, verifies the retained core migration
+   Jobs, grants markers, and healthy core owner Deployments, takes over the
+   Lease and updates `ownerUpgrade.holder` with compare-and-swap checks, and
+   skips connectivity probes, core owner restaging, core migrations, and
+   runtime ConfigMap writes.
+3. The final handoff keeps both `identity-broker` and `projects-config` stopped
+   through credential settlement and migration checks, re-verifies both stopped
+   workloads and `p1-db-maintenance-state` before applying remaining workloads
+   and the guarded `identity-broker` patch, omits settled core owner Deployments
+   and verified runtime ConfigMaps from `kubectl apply`, verifies rollout
+   readiness and smoke checks, and closes the original operation without a
+   successor. Any mismatch or drift stops before writes and retains the open
+   operation and lock.
+
 ## Run it from GitHub Actions
 
 Open the **v1 database maintenance** workflow and choose **Run workflow** on
