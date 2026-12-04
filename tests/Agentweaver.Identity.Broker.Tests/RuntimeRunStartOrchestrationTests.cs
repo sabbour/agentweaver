@@ -232,6 +232,47 @@ public sealed class RuntimeRunStartOrchestrationTests
             CancellationToken.None);
     }
 
+    [Fact]
+    public async Task PlacementDeadlineExpiresBeforeTheRemainingStartupBudget()
+    {
+        var continuation = new RuntimeRunStartContinuation(
+            null!, null!, null!,
+            new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/"))
+            {
+                ContinuationTimeout = TimeSpan.FromSeconds(5),
+                PlacementTimeout = TimeSpan.FromMilliseconds(20)
+            },
+            null!, TimeProvider.System);
+
+        var (deadline, placement) = continuation.CreateStartupDeadlines(CancellationToken.None);
+        using (deadline)
+        using (placement)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(80));
+            Assert.True(placement.IsCancellationRequested);
+            Assert.False(deadline.IsCancellationRequested);
+        }
+    }
+
+    [Fact]
+    public async Task CallerCancellationCancelsPlacementAndContinuationDeadlines()
+    {
+        var continuation = new RuntimeRunStartContinuation(
+            null!, null!, null!,
+            new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/")),
+            null!, TimeProvider.System);
+        using var caller = new CancellationTokenSource();
+        var (deadline, placement) = continuation.CreateStartupDeadlines(caller.Token);
+        using (deadline)
+        using (placement)
+        {
+            caller.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => Task.Delay(TimeSpan.FromSeconds(1), placement.Token));
+            Assert.True(deadline.IsCancellationRequested);
+        }
+    }
+
     [Theory]
     [InlineData("not-ready")]
     [InlineData("unavailable")]

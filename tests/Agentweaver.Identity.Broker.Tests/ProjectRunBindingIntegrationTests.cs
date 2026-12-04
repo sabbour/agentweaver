@@ -232,7 +232,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 mountPath: "/workspace",
                 volumeId: RuntimeRunStartKeys.WorkspaceVolumeId(startingOwner),
                 firstStartWorkspace: true,
-                provisionFirstStartOnDemand: true);
+                provisionFirstStartOnDemand: true,
+                refuseFirstHealth: true);
             runtimeEnvironmentHolder.Set(environmentServer);
             runtimeRoutes["environment.test"] = environmentServer.CreateHandler;
             using var environmentClient = new HttpClient(
@@ -504,6 +505,9 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             currentOwner,
             sessions,
             TimeProvider.System);
+        var runtimeHostConfigureRequests = 0;
+        var refusedHealthCallsAtConfigure = 0;
+        var successfulHealthCallsAtConfigure = 0;
         using var runtimeReceiverHost = await new HostBuilder().ConfigureWebHost(web =>
         {
             web.UseTestServer();
@@ -524,6 +528,13 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 app.UseRouting();
                 app.Use(async (context, next) =>
                 {
+                    if (context.Request.Path.Value == "/runtime/v1/configure")
+                    {
+                        Interlocked.Increment(ref runtimeHostConfigureRequests);
+                        var startupEnvironment = runtimeEnvironmentHolder.Current;
+                        refusedHealthCallsAtConfigure = startupEnvironment.RefusedHealthCalls;
+                        successfulHealthCallsAtConfigure = startupEnvironment.SuccessfulHealthCalls;
+                    }
                     if (context.Request.Path.Value?.EndsWith("/activate", StringComparison.Ordinal) == true)
                     {
                         runtimeOwnerFailures.Enqueue(
@@ -564,6 +575,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             path => path.Contains("/internal/runtime/bootstrap/request", StringComparison.Ordinal));
         var activationsBeforeReadyStatus = runtimeRunStartOwners.ObservedPaths.Count(
             path => path.Contains("/internal/runtime/v1/activate", StringComparison.Ordinal));
+        Assert.Equal(1, activationsBeforeReadyStatus);
         using (var readyStatusResponse = await SendAsync(
             gateway.Client,
             HttpMethod.Get,
@@ -589,6 +601,9 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             Assert.Null(startup.P1SetupInvocationId);
         }
         Assert.Equal(placementsBeforeReadyStatus, runtimeRunStartOwners.UniquePlacementCount);
+        Assert.Equal(1, runtimeHostConfigureRequests);
+        Assert.Equal(1, refusedHealthCallsAtConfigure);
+        Assert.True(successfulHealthCallsAtConfigure >= 1);
         Assert.Equal(bootstrapRequestsBeforeReadyStatus, runtimeRunStartOwners.ObservedPaths.Count(
             path => path.Contains("/internal/runtime/bootstrap/request", StringComparison.Ordinal)));
         Assert.Equal(activationsBeforeReadyStatus, runtimeRunStartOwners.ObservedPaths.Count(
@@ -2002,6 +2017,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         public Task ExpireCurrentLeaseAsync() =>
             (_server ?? throw new InvalidOperationException("The startup Environment host was not created."))
                 .ExpireCurrentLeaseAsync();
+        public RuntimePlacementTestServer Current =>
+            _server ?? throw new InvalidOperationException("The startup Environment host was not created.");
 
         public async ValueTask DisposeAsync()
         {

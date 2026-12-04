@@ -13,7 +13,11 @@ using Microsoft.Extensions.Configuration;
 
 namespace Agentweaver.Orchestrator;
 
-internal sealed record RuntimeRunStartOptions(Uri EnvironmentOwnerAddress, Uri BrokerOwnerAddress);
+internal sealed record RuntimeRunStartOptions(Uri EnvironmentOwnerAddress, Uri BrokerOwnerAddress)
+{
+    internal TimeSpan ContinuationTimeout { get; init; } = TimeSpan.FromSeconds(180);
+    internal TimeSpan PlacementTimeout { get; init; } = TimeSpan.FromSeconds(120);
+}
 
 internal static class RuntimeRunStartComposition
 {
@@ -596,8 +600,9 @@ internal sealed partial class RuntimeRunStartContinuation(
             return;
 
         var callerToken = cancellationToken;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(180));
+        var startupDeadlines = CreateStartupDeadlines(callerToken);
+        using var deadline = startupDeadlines.Deadline;
+        using var placementDeadline = startupDeadlines.PlacementDeadline;
         cancellationToken = deadline.Token;
         try
         {
@@ -624,7 +629,7 @@ internal sealed partial class RuntimeRunStartContinuation(
                 isChild ? "/internal/runtime/run-start/child-placement" : "/internal/runtime/run-start/placement",
                 actor,
                 new RuntimeRunStartPlacementRequest(isChild ? 2 : 1, owner, null, intent.BootstrapOperationId),
-                cancellationToken).ConfigureAwait(false);
+                placementDeadline.Token).ConfigureAwait(false);
             placement.Validate();
             if (placement.EnvironmentId != RuntimeRunStartKeys.EnvironmentId(owner) ||
                 placement.WorkspaceVolumeId != RuntimeRunStartKeys.WorkspaceVolumeId(owner) ||
@@ -778,6 +783,16 @@ internal sealed partial class RuntimeRunStartContinuation(
             }
             throw;
         }
+    }
+
+    internal (CancellationTokenSource Deadline, CancellationTokenSource PlacementDeadline)
+        CreateStartupDeadlines(CancellationToken callerToken)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+        deadline.CancelAfter(options.ContinuationTimeout);
+        var placementDeadline = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        placementDeadline.CancelAfter(options.PlacementTimeout);
+        return (deadline, placementDeadline);
     }
 
     public async Task<RuntimeReplacementSummary> ReplaceAsync(

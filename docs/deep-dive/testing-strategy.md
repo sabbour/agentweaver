@@ -118,7 +118,11 @@ sequenceDiagram
     Caller->>Core: Dispatch confirmed work
     Core->>Core: Commit child and stable startup intent
     Core->>Environment: Provision the exact child placement
-    Environment-->>Core: Return placement or leave retry pending
+    loop Same owned Sandbox and Pod
+        Environment->>Environment: Read one current placement observation
+        Environment->>Host: Check validated /health/live after start phases
+    end
+    Environment-->>Core: Return fresh pinned placement
     Core->>Core: Register the current child
     Core->>Broker: Request bootstrap with the saved operation ID
     Core->>Environment: Activate and check exact Host readiness

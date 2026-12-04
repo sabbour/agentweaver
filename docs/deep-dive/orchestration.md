@@ -217,8 +217,12 @@ The continuation uses the accepted run selection and its execution fence. It
 asks Environment to register the run's Environment, apply the selected egress
 policy, create a private 1 GiB `ReadWriteMany` workspace at `/workspace`, and
 provision the first Sandbox placement. The workspace uses `Strict` consistency
-and `Retain` for both reclaim and owner deletion. Environment returns the exact
-lease, placement, and selected default source profile.
+and `Retain` for both reclaim and owner deletion. The placement request stays open
+while the same owned Pod gets an address and its Host completes the scheduled,
+image-ready, and started phases. Orchestrator gives this request 120 seconds from
+the start of its 180-second continuation. Environment retries only a refused
+`GET /health/live` connection, then compares a fresh exact placement. It returns
+the exact lease, placement, and selected default source profile.
 
 Orchestrator then creates the current runtime registration, requests Broker
 bootstrap, and calls Environment's authenticated

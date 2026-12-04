@@ -142,9 +142,14 @@ public sealed class EnvironmentSandboxManager(
     EnvironmentRuntimeSuspendReleaseAuthority? suspendReleaseAuthority = null,
     TimeProvider? timeProvider = null,
     IEnvironmentP1InvocationBindingReader? p1BindingReader = null,
-    IEnvironmentEgressAuditStore? egressAuditStore = null)
+    IEnvironmentEgressAuditStore? egressAuditStore = null,
+    Func<SandboxDescribeRequest, CancellationToken,
+        Task<(SandboxObservation Observation, string? SandboxUid, string? PodUid, bool Reobserve)>>?
+        firstStartObserver = null)
 {
     private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
+    internal TimeSpan StartupPollInterval { get; } =
+        TimeSpan.FromMilliseconds(sandboxOptions.PollIntervalMilliseconds);
 
     /// <summary>Authorizes and provisions the current Sandbox for one project run and Environment.</summary>
     public Task<EnvironmentSandboxResult> ProvisionAsync(
@@ -744,6 +749,59 @@ public sealed class EnvironmentSandboxManager(
             firstStartOwner: firstStartOwner,
             isChildFirstStart: isChildFirstStart);
 
+    internal Task<EnvironmentSandboxPlacementProjectionV1?> GetCurrentRunBoundPlacementForFirstStartAsync(
+        CurrentCallerRequest caller,
+        string projectId,
+        string runId,
+        string environmentId,
+        CancellationToken cancellationToken,
+        EnvironmentRuntimePlacementIdentity identity,
+        RuntimeOwnerContext firstStartOwner,
+        bool isChildFirstStart)
+    {
+        async Task<SandboxObservation> ObserveAsync(
+            SandboxDescribeRequest request,
+            CancellationToken token)
+        {
+            if (sandboxProvider is AgentSandboxProvider provider)
+            {
+                var result = await provider.DescribeStartupOnceAsync(
+                    request, identity.SandboxUid, identity.PodUid, token).ConfigureAwait(false);
+                identity.Pin(
+                    result.SandboxUid,
+                    result.PodUid,
+                    result.Observation.RuntimeEndpoint,
+                    result.Reobserve);
+                return result.Observation;
+            }
+            if (firstStartObserver is not null)
+            {
+                var result = await firstStartObserver(request, token).ConfigureAwait(false);
+                identity.Pin(
+                    result.SandboxUid, result.PodUid, result.Observation.RuntimeEndpoint,
+                    result.Reobserve);
+                return result.Observation;
+            }
+
+            var observation = (await sandboxProvider.DescribeAsync(request, token).ConfigureAwait(false))
+                .ValidateFor(request);
+            identity.Pin(
+                observation.PodObservation?.SandboxUid,
+                observation.PodObservation?.PodUid,
+                observation.RuntimeEndpoint);
+            return observation;
+        }
+
+        return GetCurrentPlacementCoreAsync(
+            caller, projectId, runId, environmentId, runBoundRead: true,
+            (projection, _) => Task.FromResult(projection), cancellationToken,
+            includeRuntimeReadiness: true,
+            includeRuntimeEndpoint: true,
+            firstStartOwner: firstStartOwner,
+            isChildFirstStart: isChildFirstStart,
+            observe: ObserveAsync);
+    }
+
     /// <summary>
     /// Reads placement under either project-control or exact run-bound read authority, then rechecks that authority.
     /// Runtime evidence is returned only through the stricter run-bound path.
@@ -761,7 +819,8 @@ public sealed class EnvironmentSandboxManager(
         bool includeRuntimeEndpoint = false,
         Func<EnvironmentSandboxPlacementProjectionV1, bool>? requireEndpointWhen = null,
         RuntimeOwnerContext? firstStartOwner = null,
-        bool isChildFirstStart = false)
+        bool isChildFirstStart = false,
+        Func<SandboxDescribeRequest, CancellationToken, Task<SandboxObservation>>? observe = null)
     {
         if ((includeRuntimeReadiness || includeRuntimeWorkspace || includeRuntimeEndpoint ||
                 requireEndpointWhen is not null) && !runBoundRead)
@@ -852,8 +911,11 @@ public sealed class EnvironmentSandboxManager(
                 {
                     RequireRuntimeEndpoint = requireRuntimeEndpoint
                 };
-                var observation = (await sandboxProvider.DescribeAsync(describe, callbackCancellationToken)
-                    .ConfigureAwait(false)).ValidateFor(describe);
+                var observation = ((observe is null
+                        ? await sandboxProvider.DescribeAsync(describe, callbackCancellationToken)
+                            .ConfigureAwait(false)
+                        : await observe(describe, callbackCancellationToken).ConfigureAwait(false)))
+                    .ValidateFor(describe);
                 await egressManager.VerifyNetworkForSandboxAsync(
                     caller, lifecycle.Fence, selected, provision.NetworkPolicyGeneration,
                     callbackCancellationToken, runBoundRead, ownerLockAlreadyHeld: runBoundRead,

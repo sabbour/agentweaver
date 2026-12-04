@@ -76,8 +76,9 @@ The `kata` pool uses Azure Linux with `workloadRuntime: KataVmIsolation`
 taint, because sandbox pods do not have a toleration. Other pods can also run
 on a `kata` node, which can reduce the space for sandboxes.
 
-The pool keeps at least one node. A node scale-up takes longer than the
-30-second sandbox scheduling budget, so a sandbox cannot wait for a new node.
+The pool keeps at least one node. New Sandbox leases use a 100-second scheduling
+budget, which permits the observed node scale-up interval. Existing leases retain
+the options snapshot stored with their lease.
 
 Cost: with the default size, `Standard_D4s_v5` Linux pay-as-you-go in
 `eastus2` is USD 0.192 per hour

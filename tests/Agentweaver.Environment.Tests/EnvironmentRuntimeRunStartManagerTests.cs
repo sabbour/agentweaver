@@ -27,6 +27,212 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
     : IClassFixture<EnvironmentPostgresFixture>
 {
     [Fact]
+    public async Task FirstStartWaitsForOnePlacementThroughAddressStartAndWarmRefusal()
+    {
+        using var fixture = CreateFixture(database, 8);
+        fixture.Sandbox.PendingDescribeCount = 3;
+        fixture.Health.FailConnectionRefusedOnce = true;
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var receipt = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, Guid.NewGuid()),
+                new(credential, fixture.Owner.TenantId),
+                CancellationToken.None);
+
+            Assert.Equal("pod-uid", receipt.PodUid);
+            Assert.Equal(1, fixture.Sandbox.ProvisionCalls);
+            Assert.Equal(1, fixture.Storage.ProvisionCalls);
+            Assert.Equal(6, fixture.Sandbox.DescribeCalls);
+            Assert.Equal(2, fixture.Health.Calls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task FirstStartCancellationStopsPlacementBeforeReturningAReceipt()
+    {
+        using var fixture = CreateFixture(database, 8);
+        fixture.Sandbox.PendingDescribeCount = int.MaxValue;
+        using var cancellation = new CancellationTokenSource();
+        fixture.Sandbox.CancelOnDescribe = (_, token) => cancellation.Cancel();
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                fixture.Manager.ProvisionAsync(
+                    new(1, fixture.Owner, null, Guid.NewGuid()),
+                    new(credential, fixture.Owner.TenantId),
+                    cancellation.Token));
+            Assert.Equal(1, fixture.Sandbox.ProvisionCalls);
+            Assert.True(fixture.Sandbox.DescribeCalls >= 1);
+            Assert.Equal(0, fixture.Health.Calls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task FirstStartRejectsChangedPodBeforeReturningAReceipt()
+    {
+        using var fixture = CreateFixture(database, 8);
+        fixture.Sandbox.PendingDescribeCount = 4;
+        fixture.Sandbox.ChangePodOnDescribe = 4;
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                fixture.Manager.ProvisionAsync(
+                    new(1, fixture.Owner, null, Guid.NewGuid()),
+                    new(credential, fixture.Owner.TenantId),
+                    CancellationToken.None));
+            Assert.Equal("runtime_start_placement_stale", failure.Code);
+            Assert.Equal(1, fixture.Sandbox.ProvisionCalls);
+            Assert.Equal(0, fixture.Health.Calls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task FirstStartDoesNotRetryAnInvalidHealthResponse()
+    {
+        using var fixture = CreateFixture(database, 8);
+        fixture.Health.StatusCode = HttpStatusCode.ServiceUnavailable;
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                fixture.Manager.ProvisionAsync(
+                    new(1, fixture.Owner, null, Guid.NewGuid()),
+                    new(credential, fixture.Owner.TenantId),
+                    CancellationToken.None));
+            Assert.Equal("runtime_sandbox_health_unavailable", failure.Code);
+            Assert.Equal(1, fixture.Sandbox.ProvisionCalls);
+            Assert.Equal(1, fixture.Health.Calls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task FirstStartRejectsEndpointChangeAfterRefusedLiveness()
+    {
+        using var fixture = CreateFixture(database, 8);
+        fixture.Health.FailConnectionRefusedOnce = true;
+        fixture.Health.OnRequest = () =>
+        {
+            if (fixture.Health.Calls == 1)
+                fixture.Sandbox.EndpointIdentityVersion++;
+        };
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                fixture.Manager.ProvisionAsync(
+                    new(1, fixture.Owner, null, Guid.NewGuid()),
+                    new(credential, fixture.Owner.TenantId),
+                    CancellationToken.None));
+            Assert.Equal("runtime_start_placement_stale", failure.Code);
+            Assert.Equal(1, fixture.Health.Calls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task FirstStartReobservesStatusChurnAfterRefusedLivenessWithoutUnpinningEndpoint()
+    {
+        using var fixture = CreateFixture(database, 8);
+        fixture.Health.FailConnectionRefusedOnce = true;
+        fixture.Sandbox.ReobserveOnDescribe = 3;
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var receipt = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, Guid.NewGuid()),
+                new(credential, fixture.Owner.TenantId),
+                CancellationToken.None);
+            Assert.NotNull(receipt.PodUid);
+            Assert.Equal(2, fixture.Health.Calls);
+            Assert.Equal(5, fixture.Sandbox.DescribeCalls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task FirstStartReobservesStatusChurnAfterSuccessfulLivenessBeforeReturning()
+    {
+        using var fixture = CreateFixture(database, 8);
+        fixture.Sandbox.ReobserveOnDescribe = 3;
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var receipt = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, Guid.NewGuid()),
+                new(credential, fixture.Owner.TenantId),
+                CancellationToken.None);
+            Assert.NotNull(receipt.PodUid);
+            Assert.Equal(1, fixture.Health.Calls);
+            Assert.Equal(4, fixture.Sandbox.DescribeCalls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task FirstStartRechecksOwnerAfterRefusalBeforeAnotherPollOrProbe()
+    {
+        using var fixture = CreateFixture(database, 8);
+        fixture.Health.FailConnectionRefusedOnce = true;
+        fixture.Health.OnRequest = () =>
+            fixture.OwnerHandler.ReturnedOwner = fixture.Owner with
+            {
+                ExecutionFence = fixture.Owner.ExecutionFence + 1
+            };
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                fixture.Manager.ProvisionAsync(
+                    new(1, fixture.Owner, null, Guid.NewGuid()),
+                    new(credential, fixture.Owner.TenantId),
+                    CancellationToken.None));
+            Assert.Equal("runtime_start_owner_context_stale", failure.Code);
+            Assert.Equal(1, fixture.Health.Calls);
+            Assert.Equal(2, fixture.Sandbox.DescribeCalls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
     public async Task ChildFirstStartReusesTheExactPlacementAndRejectsTheRootContract()
     {
         using var fixture = CreateFixture(database, 8, child: true);
@@ -1180,12 +1386,14 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
             BaseAddress = new Uri("https://kubernetes.test/")
         };
         var kubernetes = new KubernetesAgentSandboxClient(kubernetesHttp, KubernetesTestCaCertificate.Primary);
-        var runtimeHealthHttp = new HttpClient(new RuntimeHealthHandler());
+        var runtimeHealth = new RuntimeHealthHandler();
+        var runtimeHealthHttp = new HttpClient(runtimeHealth);
         var sandboxLeases = new EnvironmentSandboxLeaseStore(database.DataSource, timeProvider);
         var sandboxes = new EnvironmentSandboxManager(
             projects, store, sandboxLeases,
             sandbox, sandboxOptions, kubernetes, networkOptions, egress, timeProvider: timeProvider,
-            egressAuditStore: auditStore);
+            egressAuditStore: auditStore,
+            firstStartObserver: sandbox.DescribeStartupForTestAsync);
         var profiles = new EnvironmentRuntimeBootstrapProfileRegistry(
             [], "runtime-profile", new("https://orchestrator.test/"));
         var configuredStorageOptions = storageSelectionOptions with { MaximumCapacityGiB = maximumCapacityGiB };
@@ -1205,7 +1413,8 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
             sandboxLeases,
             timeProvider,
             new(lifecycle, store, egress, workspaceVolumes, sandboxes, ownerContexts, profiles,
-                configuredStorageOptions, new(runtimeHealthHttp), timeProvider));
+                configuredStorageOptions, new(runtimeHealthHttp), timeProvider),
+            runtimeHealth);
     }
 
     private static RuntimeRunStartCleanupProjection Projection(
@@ -1305,7 +1514,8 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         EnvironmentRuntimeBootstrapProfileRegistry profiles,
         EnvironmentSandboxLeaseStore leaseStore,
         AdjustableTimeProvider timeProvider,
-        EnvironmentRuntimeRunStartManager manager) : IDisposable
+        EnvironmentRuntimeRunStartManager manager,
+        RuntimeHealthHandler health) : IDisposable
     {
         public RuntimeOwnerContext Owner { get; } = owner;
         public ProjectsClient Projects { get; } = projects;
@@ -1319,6 +1529,7 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         public EnvironmentSandboxLeaseStore LeaseStore { get; } = leaseStore;
         public AdjustableTimeProvider TimeProvider { get; } = timeProvider;
         public EnvironmentRuntimeRunStartManager Manager { get; } = manager;
+        public RuntimeHealthHandler Health { get; } = health;
 
         public void Dispose()
         {
@@ -1349,6 +1560,7 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
 
     private sealed class OwnerContextHandler(RuntimeOwnerContext owner) : HttpMessageHandler
     {
+        public RuntimeOwnerContext ReturnedOwner { get; set; } = owner;
         public RuntimeRunStartCleanupProjection? CleanupProjection { get; set; }
         public bool DenyOwnerContext { get; set; }
         public Func<Task>? BeforeDenial { get; set; }
@@ -1363,7 +1575,7 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
                 : null;
             if (DenyOwnerContext ||
                 bearer is not ("first-start-token" or "cancel-replay-token" or "run-bound-retirement-token") ||
-                tenant != owner.TenantId)
+                tenant != ReturnedOwner.TenantId)
             {
                 if (BeforeDenial is not null)
                     await BeforeDenial();
@@ -1378,7 +1590,7 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
             if (request.RequestUri?.AbsolutePath.EndsWith(
                     "/runtime-owner-context", StringComparison.Ordinal) == true &&
                 CleanupProjection is null)
-                return Response(request, owner);
+                return Response(request, ReturnedOwner);
             if (CleanupProjection is not null)
                 return Response(request, CleanupProjection);
             var missing = new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request };
@@ -1462,6 +1674,12 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         private SandboxProvisionedResource? _resource;
 
         public SandboxProvisionedResource? ProvisionedResource => _resource;
+        public int DescribeCalls { get; private set; }
+        public int PendingDescribeCount { get; set; }
+        public int ChangePodOnDescribe { get; set; }
+        public int EndpointIdentityVersion { get; set; }
+        public int ReobserveOnDescribe { get; set; }
+        public Action<int, CancellationToken>? CancelOnDescribe { get; set; }
         public int ProvisionCalls { get; private set; }
         public int ListOwnedCalls { get; private set; }
         public int ReleaseCalls { get; private set; }
@@ -1510,6 +1728,32 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
             SandboxDescribeRequest request,
             CancellationToken cancellationToken = default)
         {
+            DescribeCalls++;
+            CancelOnDescribe?.Invoke(DescribeCalls, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            var changed = ChangePodOnDescribe == DescribeCalls ? "changed-" : "";
+            if (DescribeCalls <= PendingDescribeCount)
+            {
+                var observedAt = DateTimeOffset.UtcNow;
+                return Task.FromResult(new SandboxObservation(
+                    request.Resource,
+                    SandboxObservedState.Pending,
+                    request.FencingGeneration,
+                    VmIsolationVerified: true,
+                    WorkspaceAttachmentVerified: true,
+                    VerifiedNetworkGeneration: null,
+                    StartupPhases: DescribeCalls == 1
+                        ? []
+                        : [new(SandboxStartupPhase.Scheduled, 1, observedAt)],
+                    ProvisionOperationId: LastRequest!.OperationId,
+                    ProvisionedResource: _resource)
+                {
+                    PodObservation = DescribeCalls > 1
+                        ? PendingPodObservation(request, LastRequest.OperationId, changed + "pod-uid")
+                        : null
+                });
+            }
+
             var readyAt = DateTimeOffset.UtcNow;
             return Task.FromResult(new SandboxObservation(
                 request.Resource,
@@ -1530,19 +1774,68 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
                     new(SandboxStartupPhase.Configured, 1, readyAt),
                     new(SandboxStartupPhase.Ready, 1, readyAt)
                 ],
+                ProvisionOperationId: LastRequest!.OperationId,
                 ProvisionedResource: _resource)
             {
                 RuntimeEndpoint = new(
                     new Uri("https://agenthost.namespace.svc.cluster.local:8443/"),
                     "10.0.0.10",
-                    "pod-uid",
-                    "service-uid")
+                    changed + "pod-uid",
+                    "service-uid-" + EndpointIdentityVersion)
                 {
                     ReceiverConfigureEndpoint = new Uri(
                         "https://agenthost.namespace.svc.cluster.local:8443/runtime/v1/configure")
-                }
+                },
+                PodObservation = PendingPodObservation(
+                    request, LastRequest.OperationId, changed + "pod-uid", "Running")
             });
         }
+
+        public async Task<(
+            SandboxObservation Observation,
+            string? SandboxUid,
+            string? PodUid,
+            bool Reobserve)> DescribeStartupForTestAsync(
+                SandboxDescribeRequest request,
+                CancellationToken cancellationToken)
+        {
+            var observation = await DescribeAsync(request, cancellationToken).ConfigureAwait(false);
+            var reobserve = DescribeCalls == ReobserveOnDescribe;
+            return (
+                reobserve ? observation with { RuntimeEndpoint = null } : observation,
+                observation.PodObservation?.SandboxUid,
+                observation.PodObservation?.PodUid,
+                reobserve);
+        }
+
+        private static SandboxPodObservation PendingPodObservation(
+            SandboxDescribeRequest request,
+            Guid operationId,
+            string podUid,
+            string phase = "Pending") =>
+            new(
+                1,
+                DateTimeOffset.UtcNow,
+                request.Fence,
+                request.Resource,
+                request.FencingGeneration,
+                operationId,
+                new string('a', 64),
+                "agentweaver",
+                request.Resource.ResourceId,
+                "sandbox-uid",
+                "pod",
+                podUid,
+                "1",
+                1,
+                phase,
+                new SandboxPodWorkspaceAttachment(
+                    "agentweaver",
+                    "workspace-claim",
+                    "workspace-claim-uid",
+                    "/workspace",
+                    ReadOnly: false),
+                IsolationConfigurationVerified: true);
 
         public Task<IReadOnlyList<SandboxObservation>> ListOwnedAsync(
             SandboxListOwnedRequest request,
@@ -1604,11 +1897,25 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
 
     private sealed class RuntimeHealthHandler : HttpMessageHandler
     {
+        public int Calls { get; private set; }
+        public bool FailConnectionRefusedOnce { get; set; }
+        public HttpStatusCode StatusCode { get; set; } = HttpStatusCode.OK;
+        public Action? OnRequest { get; set; }
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
-            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            Calls++;
+            OnRequest?.Invoke();
+            if (FailConnectionRefusedOnce)
+            {
+                FailConnectionRefusedOnce = false;
+                throw new HttpRequestException(
+                    "Connection refused.",
+                    new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused));
+            }
+            var response = new HttpResponseMessage(StatusCode)
             {
                 RequestMessage = request,
                 Content = new StringContent("""{"status":"live"}""", System.Text.Encoding.UTF8, "application/json")
