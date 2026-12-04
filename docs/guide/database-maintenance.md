@@ -241,8 +241,17 @@ The execute path takes the shared maintenance Lease and records the candidate,
 target, plan, image digests, Deployment UIDs, and original replica counts in
 `p1-db-maintenance-state`. It stops Environment and Orchestrator, waits for all
 non-terminal owner pods to exit, and stages the three candidate owner
-templates at zero replicas. It then activates the approved immutable AgentHost
-and Environment runtime ConfigMaps while the Environment owner is stopped.
+templates at zero replicas. It then verifies or repairs the approved immutable
+AgentHost, Environment, and Orchestrator runtime ConfigMaps while their owners
+are stopped. Orchestrator replacement requires zero replicas, no non-terminal
+consumer Pod, and a second check after the 70-second cache wait. The installer
+uses the live map UID and resource version as delete preconditions and checks
+the exact replacement data before any migration Job or owner restoration.
+Changed and missing maps use create admission during preflight. Projects &
+Config uses its existing final-phase guarded replacement. If its map needs
+replacement, `deployment/projects-config` must exist before the installer
+writes. A core-owner retry preserves the original Projects & Config replica
+count until final smoke verification succeeds.
 
 Each migration Job identity is recorded before submission. A retry adopts an
 existing Job only when its operation label and image match, waits for the Job,
@@ -314,12 +323,17 @@ except for verified image references and values derived directly from those
 images, including Identity Broker settings.
 
 On `--execute`, the installer takes over the expired Lease and records the
-exact successor before changing workloads. If a runtime ConfigMap changes,
-the installer stops Environment pods before replacing the map. It then
-restores the owners at their recorded replica counts. It does not rerun
-completed owner migration Jobs or change database permissions. If the run
-stops again, use the same successor. The installer deletes the retained
-migration Jobs after it verifies the deployment and closes the operation.
+exact successor before changing workloads. It checks the runtime ConfigMaps
+before owner restoration. An unchanged map creates no outage. A changed or
+missing Environment or Orchestrator map is repaired while its owner is
+stopped. The installer never scales Orchestrator down for this repair; a drifted
+replica count stops the run before map mutation. The replacement uses the same
+drain, cache wait, identity-preconditioned replacement, and readback checks as
+the original operation. It then restores the owners at their recorded replica
+counts. It does not rerun completed owner migration Jobs or change database
+permissions. If the run stops again, use the same successor. The installer
+deletes the retained migration Jobs after it verifies the deployment and
+closes the operation.
 
 When a bound successor run stops `identity-broker` and `projects-config` under
 the maintenance Lease and runs credential settlement before a selected

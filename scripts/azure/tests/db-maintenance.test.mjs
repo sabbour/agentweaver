@@ -1207,6 +1207,7 @@ test('settled successor resume succeeds from migrations-settled, skips jobs/drai
       },
     },
   ]));
+  let prepareOwnerRuntimeCalls = 0;
   const successorOpts = (overrides = {}) => ({
     ...ownerArgs({
       receiptDir: fake.receiptDir,
@@ -1226,6 +1227,7 @@ test('settled successor resume succeeds from migrations-settled, skips jobs/drai
       finalImages: successorFinalImages,
       finalSpecSha256: successorFinalSpecSha256,
       deployments: successorDeployments,
+      prepareOwnerRuntime: async () => { prepareOwnerRuntimeCalls += 1; },
       ...(overrides.ownerUpgrade ?? {}),
     },
   });
@@ -1255,6 +1257,7 @@ test('settled successor resume succeeds from migrations-settled, skips jobs/drai
     // 1. Dry run passes without any cluster mutation.
     const dryReceipt = await runDbMaintenance(successorOpts({ execute: false }), deps);
     assert.equal(dryReceipt.result, 'dry-run-passed');
+    assert.equal(prepareOwnerRuntimeCalls, 0);
     assert.equal(dryReceipt.plannedSteps[0], 'takeover-lease');
     assert.ok(!fake.calls.some(c => ['patch', 'apply', 'replace', 'create', 'delete'].includes(c.args[4]) &&
       !c.args.includes('--dry-run=server')));
@@ -1262,6 +1265,7 @@ test('settled successor resume succeeds from migrations-settled, skips jobs/drai
     // 2. Execute enters at shared owner restore, binds successor, skips jobs/drain/setup, retains proof.
     const receipt = await runDbMaintenance(successorOpts({ execute: true }), deps);
     assert.equal(receipt.result, 'succeeded');
+    assert.equal(prepareOwnerRuntimeCalls, 1);
     assert.equal(receipt.steps.some(s => s.name === 'owner-upgrade-successor-bound'), true);
     assert.equal(receipt.steps.some(s => s.name === 'core-owners-ready'), true);
     assert.equal(receipt.steps.some(s => s.name === 'connectivity-verified'), false);
@@ -1311,6 +1315,7 @@ test('settled successor resume succeeds from migrations-settled, skips jobs/drai
       newRunId: () => '999999888888',
     });
     assert.equal(retryReceipt.result, 'succeeded');
+    assert.equal(prepareOwnerRuntimeCalls, 2);
     assert.equal(fake.calls.filter(c => c.args[4] === 'create' &&
       JSON.parse(c.settings.input ?? '{}').kind === 'Job').length, 0);
   } finally { fake.done(); }

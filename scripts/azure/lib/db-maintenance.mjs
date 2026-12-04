@@ -2401,7 +2401,7 @@ export async function runDbMaintenance(options, overrides = {}) {
     }
 
     if (ownerBinding) {
-      if (isSuccessorResume && options.ownerUpgrade.prepareOwnerRuntime) {
+      if (options.ownerUpgrade.prepareOwnerRuntime) {
         heartbeatLease();
         await options.ownerUpgrade.prepareOwnerRuntime();
         heartbeatLease();

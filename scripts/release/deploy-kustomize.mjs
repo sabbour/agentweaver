@@ -13,6 +13,7 @@ import {
   findImmutableRuntimeConfigMapReplacements,
   replaceImmutableRuntimeConfigMaps,
   verifyImmutableRuntimeConfigMapReplacementPermissions,
+  verifyImmutableRuntimeConfigMap,
 } from './immutable-runtime-config-maps.mjs';
 import { IMAGE_REPOSITORIES } from './image-repositories.mjs';
 import { DEFAULT_REGISTRY, measureAgentHostRegistryImage, parseRegistryTarget, verifyServiceRegistryImage } from './registry.mjs';
@@ -58,6 +59,7 @@ import {
 const NAMESPACE = 'agentweaver';
 const BROKER_RUNTIME_CONFIG = 'identity-broker-runtime-config-v4';
 const PROJECTS_CONFIG_RUNTIME_CONFIG = 'projects-config-runtime-config';
+const ORCHESTRATOR_RUNTIME_CONFIG = 'orchestrator-runtime-config';
 const PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION = 'agentweaver.io/local-deploy-restore-replicas';
 const AGENTHOST_RUNTIME_CONFIG = 'agenthost-runtime-v1';
 const ENVIRONMENT_RUNTIME_CONFIG = 'environment-runtime-config';
@@ -173,6 +175,20 @@ export function computeSuccessorFinalSpecSha256({
     brokerRuntimeConfig: brokerRuntimeConfig ?? null,
     brokerProviderConfigMap: providerSetup?.configMap ?? null,
   })).digest('hex');
+}
+
+export function computeCoreOwnerCandidateSpecSha256(workloads, renderedProjectsConfigReplicas) {
+  const stableWorkloads = {
+    ...workloads,
+    items: workloads.items.map(item => {
+      if (renderedProjectsConfigReplicas !== undefined &&
+          item?.kind === 'Deployment' && item?.metadata?.name === 'projects-config') {
+        return { ...item, spec: { ...item.spec, replicas: renderedProjectsConfigReplicas } };
+      }
+      return item;
+    }),
+  };
+  return createHash('sha256').update(JSON.stringify(stableWorkloads)).digest('hex');
 }
 
 function normalizeContainerImages(containers, imageMap) {
@@ -1423,23 +1439,27 @@ function verifyServiceBackendCrlConfigMap(exec, context, root) {
   }
 }
 
-function verifyEnvironmentActivationAuthorization(exec, context, root) {
+function verifyRuntimeConfigActivationAuthorization(exec, context, root, deploymentName) {
   for (const { verb, resource, subresource } of [
-    { verb: 'update', resource: 'deployments.apps/environment', subresource: 'scale' },
-    { verb: 'patch', resource: 'deployments.apps/environment', subresource: 'scale' },
-    { verb: 'patch', resource: 'deployment/environment' },
+    { verb: 'update', resource: `deployments.apps/${deploymentName}`, subresource: 'scale' },
+    { verb: 'patch', resource: `deployments.apps/${deploymentName}`, subresource: 'scale' },
+    ...(deploymentName === 'environment' ? [{ verb: 'patch', resource: 'deployment/environment' }] : []),
     { verb: 'list', resource: 'pods' },
   ]) {
     const args = ['auth', 'can-i', verb, resource];
     if (subresource) args.push(`--subresource=${subresource}`);
     const permission = `${verb} ${resource}${subresource ? ` --subresource=${subresource}` : ''}`;
     const result = kubectl(exec, context, args, root,
-      `Could not check Kubernetes permission ${permission} for Environment activation`);
+      `Could not check Kubernetes permission ${permission} for ${deploymentName} activation`);
     if (result.stdout.trim().toLowerCase() !== 'yes') {
       fail(`The selected identity cannot ${permission} in namespace ${NAMESPACE}; ` +
-        'this permission is required before Environment activation.');
+        `this permission is required before ${deploymentName} activation.`);
     }
   }
+}
+
+function verifyEnvironmentActivationAuthorization(exec, context, root) {
+  verifyRuntimeConfigActivationAuthorization(exec, context, root, 'environment');
 }
 
 function readResource(exec, context, kind, name, root) {
@@ -1498,11 +1518,14 @@ function sameConfigMapData(left, right) {
 }
 
 function sameRuntimeConfig(left, right) {
-  return left.immutable === right.immutable && sameConfigMapData(left, right);
+  return left.immutable === right.immutable &&
+    sameConfigMapData(left, right) &&
+    sameConfigMapData(left.binaryData === undefined ? {} : { data: left.binaryData },
+      right.binaryData === undefined ? {} : { data: right.binaryData });
 }
 
 function configMapReferences(deployment) {
-  const podSpec = deployment.spec?.template?.spec;
+  const podSpec = deployment.spec?.template?.spec ?? deployment.spec;
   const containers = [
     ...(Array.isArray(podSpec?.containers) ? podSpec.containers : []),
     ...(Array.isArray(podSpec?.initContainers) ? podSpec.initContainers : []),
@@ -1779,6 +1802,88 @@ async function waitForDeploymentPodsToStop(
     }
     await sleep(5_000);
   }
+}
+
+function activeRuntimeConfigConsumers(pods, configMapName) {
+  return pods.filter(pod =>
+    !['Succeeded', 'Failed'].includes(pod.status?.phase) &&
+    configMapReferences(pod).has(configMapName));
+}
+
+async function waitForRuntimeConfigConsumersToStop(
+  exec, context, root, configMapName, sleep, now = Date.now,
+) {
+  const deadline = now() + POD_TERMINATION_TIMEOUT_MS;
+  for (;;) {
+    const result = kubectl(exec, context, [
+      'get', 'pods', '--output=json',
+    ], root, `Could not check consumers of ConfigMap/${configMapName}`);
+    let pods;
+    try {
+      pods = JSON.parse(result.stdout).items;
+    } catch {
+      fail(`Kubernetes returned invalid Pod list JSON while draining ConfigMap/${configMapName}.`);
+    }
+    if (!Array.isArray(pods)) fail(`Kubernetes returned an invalid Pod list for ConfigMap/${configMapName}.`);
+    if (activeRuntimeConfigConsumers(pods, configMapName).length === 0) return;
+    if (now() >= deadline) {
+      fail(`Timed out waiting for Pods that consume ConfigMap/${configMapName} to terminate.`);
+    }
+    await sleep(5_000);
+  }
+}
+
+export async function activateOrchestratorRuntimeConfig(
+  exec, context, root, desired, replacement, missing, sleep, log, mapRun, now = Date.now,
+) {
+  const current = readExistingNamedRuntimeConfigMap(
+    exec, context, root, ORCHESTRATOR_RUNTIME_CONFIG);
+  if (current && sameRuntimeConfig(current, desired)) return;
+
+  const live = readExistingDeployment(exec, context, root, 'orchestrator');
+  if (!live) fail('Core owner runtime activation requires deployment/orchestrator.');
+  if (live.spec?.replicas !== 0) {
+    fail('Deployment/orchestrator must already be stopped at zero before ConfigMap replacement.');
+  }
+  await waitForRuntimeConfigConsumersToStop(
+    exec, context, root, ORCHESTRATOR_RUNTIME_CONFIG, sleep, now);
+  const drained = readExistingDeployment(exec, context, root, 'orchestrator');
+  if (drained?.spec?.replicas !== 0) {
+    fail('Deployment/orchestrator did not reach zero replicas before ConfigMap cache drain.');
+  }
+  await sleep(IMMUTABLE_CONFIGMAP_CACHE_WAIT_MS);
+
+  const stopped = readExistingDeployment(exec, context, root, 'orchestrator');
+  if (stopped?.spec?.replicas !== 0) {
+    fail('Deployment/orchestrator did not remain stopped at zero replicas before ConfigMap replacement.');
+  }
+  const consumers = kubectl(exec, context, [
+    'get', 'pods', '--output=json',
+  ], root, `Could not recheck consumers of ConfigMap/${ORCHESTRATOR_RUNTIME_CONFIG}`);
+  let pods;
+  try {
+    pods = JSON.parse(consumers.stdout).items;
+  } catch {
+    fail(`Kubernetes returned invalid Pod list JSON before replacing ConfigMap/${ORCHESTRATOR_RUNTIME_CONFIG}.`);
+  }
+  if (!Array.isArray(pods) || activeRuntimeConfigConsumers(pods, ORCHESTRATOR_RUNTIME_CONFIG).length > 0) {
+    fail(`An active Pod still consumes ConfigMap/${ORCHESTRATOR_RUNTIME_CONFIG}; deployment/orchestrator remains stopped.`);
+  }
+
+  const refreshed = readExistingNamedRuntimeConfigMap(
+    exec, context, root, ORCHESTRATOR_RUNTIME_CONFIG);
+  if (refreshed && sameRuntimeConfig(refreshed, desired)) return;
+  if (replacement) {
+    replaceImmutableRuntimeConfigMaps([replacement], NAMESPACE, { root, run: mapRun, fail });
+  } else if (missing && !refreshed) {
+    mapRun('kubectl', ['create', '--filename', '-', '--namespace', NAMESPACE], {
+      cwd: root, input: JSON.stringify(desired),
+    });
+    verifyImmutableRuntimeConfigMap(desired, NAMESPACE, { root, run: mapRun, fail });
+  } else {
+    fail(`ConfigMap/${ORCHESTRATOR_RUNTIME_CONFIG} changed after preflight; retry the exact operation.`);
+  }
+  log(`Activated immutable ConfigMap/${ORCHESTRATOR_RUNTIME_CONFIG} while deployment/orchestrator remains stopped.`);
 }
 
 async function activateRuntimeConfig(exec, context, root, runtimeConfig, deployment, sleep, log, now,
@@ -4883,6 +4988,36 @@ export async function deployKustomize(options, overrides = {}) {
       fail,
       replaceableNames: RUNTIME_CONFIG_MAPS,
     });
+    let orchestratorRuntimeConfig;
+    let orchestratorReplacement;
+    let missingOrchestratorRuntimeConfig = false;
+    if (options.coreOwnerUpgrade) {
+      const desiredOrchestratorConfigs = resources.filter(resource =>
+        resource.kind === 'ConfigMap' &&
+        resource.metadata?.name === ORCHESTRATOR_RUNTIME_CONFIG);
+      if (desiredOrchestratorConfigs.length !== 1) {
+        fail(`Kustomize must render exactly one ConfigMap/${ORCHESTRATOR_RUNTIME_CONFIG}.`);
+      }
+      [orchestratorRuntimeConfig] = desiredOrchestratorConfigs;
+      if (orchestratorRuntimeConfig.metadata?.namespace !== NAMESPACE ||
+          orchestratorRuntimeConfig.immutable !== true) {
+        fail(`Kustomize must render immutable ConfigMap/${ORCHESTRATOR_RUNTIME_CONFIG} in namespace ${NAMESPACE}.`);
+      }
+      const liveOrchestratorRuntimeConfig = readExistingNamedRuntimeConfigMap(
+        exec, context, root, ORCHESTRATOR_RUNTIME_CONFIG);
+      missingOrchestratorRuntimeConfig = liveOrchestratorRuntimeConfig === undefined;
+      [orchestratorReplacement] = findImmutableRuntimeConfigMapReplacements({
+        apiVersion: 'v1',
+        kind: 'List',
+        items: [orchestratorRuntimeConfig],
+      }, NAMESPACE, {
+        root,
+        run: (command, args, settings = {}) => must(exec, command, [...args, '--context', context],
+          { cwd: root, ...settings }, `Could not ${args[0]} immutable runtime ConfigMap`).stdout.trim(),
+        fail,
+        replaceableNames: new Set([ORCHESTRATOR_RUNTIME_CONFIG]),
+      });
+    }
     const mapRun = (command, args, settings = {}) => must(
       exec, command, [...args, '--context', context], { cwd: root, ...settings },
       `Could not ${args[0]} immutable runtime ConfigMap`,
@@ -4890,6 +5025,11 @@ export async function deployKustomize(options, overrides = {}) {
     verifyImmutableRuntimeConfigMapReplacementPermissions(replacements, NAMESPACE, {
       root, run: mapRun, fail,
     });
+    if (orchestratorReplacement) {
+      verifyImmutableRuntimeConfigMapReplacementPermissions([orchestratorReplacement], NAMESPACE, {
+        root, run: mapRun, fail,
+      });
+    }
     const environmentDeployment = readExistingDeployment(exec, context, root, 'environment');
     const pendingEnvironmentActivation = environmentDeployment?.metadata?.annotations?.[
       PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION
@@ -4917,6 +5057,11 @@ export async function deployKustomize(options, overrides = {}) {
     ] !== undefined;
     const activateProjectsConfig = projectsConfigDeployment !== undefined &&
       (pendingRuntimeConfigActivation || replaceRuntimeConfig || currentRuntimeConfig === undefined);
+    if (options.coreOwnerUpgrade && projectsConfigDeployment === undefined &&
+        (replaceRuntimeConfig || currentRuntimeConfig === undefined)) {
+      fail(`Core owner runtime replacement requires deployment/projects-config when ` +
+        `ConfigMap/${PROJECTS_CONFIG_RUNTIME_CONFIG} is changed or missing.`);
+    }
     if (activateProjectsConfig) {
       const permission = kubectl(exec, context, ['auth', 'can-i', 'list', 'pods'], root,
         'Could not check Kubernetes permission list pods for ConfigMap replacement');
@@ -4977,8 +5122,18 @@ export async function deployKustomize(options, overrides = {}) {
       }
       const candidatePlan = JSON.parse(readFileSync(
         path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'), 'utf8'));
+      const coreOwnerReplacements = [
+        ...replacements,
+        ...(orchestratorReplacement ? [orchestratorReplacement] : []),
+        ...(replaceRuntimeConfig ? [runtimeConfig] : []),
+      ];
+      const coreOwnerMissingRuntimeMaps = new Set([
+        ...missingRuntimeMaps,
+        ...(missingOrchestratorRuntimeConfig ? [ORCHESTRATOR_RUNTIME_CONFIG] : []),
+        ...(currentRuntimeConfig === undefined ? [PROJECTS_CONFIG_RUNTIME_CONFIG] : []),
+      ]);
       const { admissionWorkloads, configMapCreates } = coreOwnerUpgradeAdmissionResources(
-        workloads, replacements, missingRuntimeMaps);
+        workloads, coreOwnerReplacements, coreOwnerMissingRuntimeMaps);
       kubectl(exec, context, [
         'apply', '--dry-run=server', '--filename', '-',
       ], root, 'The final candidate workload apply is not viable', {
@@ -5053,16 +5208,23 @@ export async function deployKustomize(options, overrides = {}) {
       }
       await reconcileAgentHostEgressCollector(
         exec, context, root, auditMode, log, overrides.deleteCollector, true);
+      let ownerRuntimePrepared = false;
       const prepareOwnerRuntime = async () => {
-        if (options.resumeCoreOwnerUpgradeFrom && !activateEnvironment &&
-            replacements.length === 0 && missingRuntimeMaps.size === 0) {
-          for (const resource of desiredRuntimeMaps) {
+        if (ownerRuntimePrepared) {
+          for (const resource of [...desiredRuntimeMaps, orchestratorRuntimeConfig]) {
             const live = readExistingNamedRuntimeConfigMap(exec, context, root, resource.metadata.name);
-            if (!live || !sameRuntimeConfig(live, resource))
-              fail(`ConfigMap/${resource.metadata.name} differs from the approved candidate settings.`);
+            if (!live || !sameRuntimeConfig(live, resource)) {
+              fail(`ConfigMap/${resource.metadata.name} changed after owner runtime activation.`);
+            }
           }
           return;
         }
+        await activateOrchestratorRuntimeConfig(
+          exec, context, root, orchestratorRuntimeConfig, orchestratorReplacement,
+          missingOrchestratorRuntimeConfig,
+          overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
+          log, mapRun, now,
+        );
         if (activateEnvironment) {
           await activateEnvironmentRuntimeConfigs(
             exec, context, root, desiredRuntimeMaps, replacements, missingRuntimeMaps,
@@ -5077,6 +5239,7 @@ export async function deployKustomize(options, overrides = {}) {
               fail(`ConfigMap/${resource.metadata.name} differs from the approved candidate settings.`);
           }
         }
+        ownerRuntimePrepared = true;
       };
       let originalDigests;
       let originalFinalSpecSha256;
@@ -5150,6 +5313,8 @@ export async function deployKustomize(options, overrides = {}) {
             options.logAnalyticsWorkspaceId,
             origRequested.has('agentweaver.environment'),
             liveEnvironmentConfig);
+          const originalRenderedProjectsConfigReplicas = origResources.find(resource =>
+            resource.kind === 'Deployment' && resource.metadata?.name === 'projects-config')?.spec?.replicas;
           if (activateProjectsConfig && projectsConfigDeployment) {
             const origPcDep = origResources.find(resource =>
               resource.kind === 'Deployment' && resource.metadata?.name === 'projects-config');
@@ -5169,7 +5334,8 @@ export async function deployKustomize(options, overrides = {}) {
             items: origResources.filter(resource => resource.kind !== 'Namespace' &&
               resource !== origBrokerRuntimeConfig && resource !== origBrokerDeployment),
           };
-          originalFinalSpecSha256 = createHash('sha256').update(JSON.stringify(originalWorkloads)).digest('hex');
+          originalFinalSpecSha256 = computeCoreOwnerCandidateSpecSha256(
+            originalWorkloads, originalRenderedProjectsConfigReplicas);
           if (priorState?.['ownerUpgrade.finalSpecSha256'] !== originalFinalSpecSha256 ||
               priorState?.['ownerUpgrade.finalImages'] !== JSON.stringify(Object.fromEntries(originalDigests))) {
             fail('Original rendered settings or pinned images do not match the recorded core owner upgrade operation.');
@@ -5216,7 +5382,7 @@ export async function deployKustomize(options, overrides = {}) {
           finalImages: Object.fromEntries(digests),
           finalSpecSha256: options.resumeCoreOwnerUpgradeFrom
             ? successorFinalSpecSha256
-            : createHash('sha256').update(JSON.stringify(workloads)).digest('hex'),
+            : computeCoreOwnerCandidateSpecSha256(workloads, renderedProjectsConfigReplicas),
           deployments: ownerDeployments,
           prepareOwnerRuntime,
         },
@@ -5673,13 +5839,6 @@ export async function deployKustomize(options, overrides = {}) {
           log(`Deployment ${name} is ready.`);
         }
         if (!deferredSettlement) {
-          if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
-              consumeCutoverPriorReplicas !== undefined) {
-            fenceFinalHandoff();
-            kubectl(exec, context, [
-              'annotate', 'deployment/projects-config', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
-            ], root, 'Could not clear the Projects & Config ConfigMap recovery marker');
-          }
           if (cutoverAnnotated.includes('identity-broker')) {
             fenceFinalHandoff();
             kubectl(exec, context, [
@@ -5706,14 +5865,14 @@ export async function deployKustomize(options, overrides = {}) {
             verifyFinalDeploymentReadback(brokerDeployment);
           }
         }
+        if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
+            consumeCutoverPriorReplicas !== undefined) {
+          fenceFinalHandoff();
+          kubectl(exec, context, [
+            'annotate', 'deployment/projects-config', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
+          ], root, 'Could not clear the Projects & Config ConfigMap recovery marker');
+        }
         if (deferredSettlement) {
-          if (activateProjectsConfig || cutoverAnnotated.includes('projects-config') ||
-              consumeCutoverPriorReplicas !== undefined) {
-            fenceFinalHandoff();
-            kubectl(exec, context, [
-              'annotate', 'deployment/projects-config', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
-            ], root, 'Could not clear the Projects & Config ConfigMap recovery marker');
-          }
           if (cutoverAnnotated.includes('identity-broker')) {
             fenceFinalHandoff();
             kubectl(exec, context, [

@@ -14,6 +14,7 @@ import {
 } from '../deploy-from-commit.mjs';
 import {
   compareCoreOwnerUpgradeSuccessorSettings,
+  computeCoreOwnerCandidateSpecSha256,
   computeSuccessorFinalSpecSha256,
   coreOwnerDesiredReplicas, coreOwnerUpgradeAdmissionResources, finalMigrationRepositories,
   readMaintenanceStateData,
@@ -530,13 +531,15 @@ test('core owner preflight excludes replaced immutable maps from apply and check
   const deployment = { apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'environment' } };
   const result = coreOwnerUpgradeAdmissionResources(
     { apiVersion: 'v1', kind: 'List', items: [deployment, map('agenthost-runtime-v1'),
-      map('environment-runtime-config'), map('other-runtime-config')] },
-    [map('agenthost-runtime-v1'), map('environment-runtime-config')],
-    new Set());
+      map('environment-runtime-config'), map('orchestrator-runtime-config'),
+      map('projects-config-runtime-config'), map('other-runtime-config')] },
+    [map('agenthost-runtime-v1'), map('environment-runtime-config'), map('orchestrator-runtime-config')],
+    new Set(['projects-config-runtime-config']));
   assert.deepEqual(result.admissionWorkloads.items.map(item => item.metadata.name),
     ['environment', 'other-runtime-config']);
   assert.deepEqual(result.configMapCreates.map(item => item.metadata.name),
-    ['agenthost-runtime-v1-admission-check', 'environment-runtime-config-admission-check']);
+    ['agenthost-runtime-v1-admission-check', 'environment-runtime-config-admission-check',
+      'orchestrator-runtime-config-admission-check', 'projects-config-runtime-config-admission-check']);
   assert.ok(result.configMapCreates.every(item => item.immutable === true));
 });
 
@@ -859,6 +862,25 @@ test('computeSuccessorFinalSpecSha256 stabilizes Projects replicas on retry and 
     providerSetup: { configMap: 'identity-broker-runtime-config-v4-bbb' },
   });
   assert.notEqual(driftedBrokerHash, initialHash);
+});
+
+test('core owner candidate hash uses rendered Projects replicas instead of live recovery scale', () => {
+  const workloads = replicas => ({
+    apiVersion: 'v1',
+    kind: 'List',
+    items: [{
+      apiVersion: 'apps/v1', kind: 'Deployment',
+      metadata: { name: 'projects-config' }, spec: { replicas },
+    }],
+  });
+  assert.equal(
+    computeCoreOwnerCandidateSpecSha256(workloads(3), 1),
+    computeCoreOwnerCandidateSpecSha256(workloads(0), 1),
+  );
+  assert.notEqual(
+    computeCoreOwnerCandidateSpecSha256(workloads(3), 1),
+    computeCoreOwnerCandidateSpecSha256(workloads(3), 2),
+  );
 });
 
 test('passes an absolute model bindings file and named removals to the exact-source helper', async () => {

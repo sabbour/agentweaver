@@ -184,3 +184,26 @@ export function replaceImmutableRuntimeConfigMaps(replacements, namespace, { roo
     }
   }
 }
+
+export function verifyImmutableRuntimeConfigMap(resource, namespace, { root, run, fail }) {
+  const name = resource.metadata?.name;
+  const readback = run('kubectl', [
+    'get', 'configmap', name, '--namespace', namespace, '--output=json',
+  ], {
+    cwd: root,
+    projectJson: projectRuntimeConfigMap,
+    preserveProjectedJson: true,
+  });
+  let actual;
+  try {
+    actual = JSON.parse(readback);
+  } catch (error) {
+    reject(`ConfigMap/${name} readback is not valid JSON: ${error.message}`, fail);
+  }
+  const expected = projectRuntimeConfigMap(resource);
+  if (actual.kind !== 'ConfigMap' || actual.name !== name || actual.namespace !== namespace ||
+      actual.immutable !== true || actual.dataDigest !== expected.dataDigest ||
+      actual.binaryDataDigest !== expected.binaryDataDigest) {
+    reject(`ConfigMap/${name} does not match the source-owned data`, fail);
+  }
+}
