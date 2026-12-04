@@ -310,8 +310,8 @@ workspace claims remain counted until their owner removes them. On
 `awwus2np01` in namespace `agentweaver`, an explicit same-original resume at
 `owners-ready` with no successor binding and exact matching candidate evidence
 preserves a raised live `persistentvolumeclaims` limit when all other quota
-fields match, omits the quota from server admission and final apply, and
-rechecks the live quota under the Lease before quiescing and before apply.
+fields and labels match, omits the quota from server admission and final apply,
+and rechecks the live quota under the Lease before quiescing and before apply.
 
 The owner upgrade holds its Lease for the final handoff, not only for database
 maintenance. The wrapper renews and checks the holder with the Lease resource
