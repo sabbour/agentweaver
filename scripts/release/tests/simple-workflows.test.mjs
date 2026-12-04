@@ -11,6 +11,8 @@ import { parse, stringify } from 'yaml';
 import {
   coreOwnerOperationId,
   DB_MAINTENANCE_TARGET,
+  dbMaintenanceTarget,
+  ownerOperationTarget,
   REVIEWED_PLAN_SHA256,
 } from '../../azure/lib/db-maintenance.mjs';
 import {
@@ -9604,6 +9606,652 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
     assert.equal(pcAfterPostClosure.spec.replicas, 1);
     assert.equal(brokerAfterPostClosure.spec.replicas, 1);
     assert.equal(postClosureCleanupFail.state['ownerUpgrade.phase'], 'closed');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('awwus2np01 same-original owners-ready resume preserves raised live PVC quota, rejects mismatches, and recovers from late drift', async () => {
+  const directory = scratch();
+  try {
+    mkdirSync(path.join(directory, 'scripts', 'azure', 'lib'), { recursive: true });
+    writeFileSync(
+      path.join(directory, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+      readFileSync(path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'), 'utf8'),
+    );
+    const manifestPath = path.join(directory, 'all-images.json');
+    const imagesByRepo = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, index) => [
+      repo,
+      repo === 'agentweaver-agenthost'
+        ? selectedAgentHostRegistry.childDigest
+        : `sha256:${(index + 1).toString(16).padStart(64, '0')}`,
+    ]));
+    writeFileSync(manifestPath, JSON.stringify({ images: imagesByRepo }));
+
+    const candidateSha = 'a'.repeat(40);
+    const candidateTree = 'b'.repeat(40);
+    const originalOpId = `upgrade-${'c'.repeat(20)}`;
+    const leaseRunId = `${originalOpId}-run123456789`;
+    const awwus2Server = 'https://awwus2np01-aks-88n4s6n7.hcp.westus2.azmk8s.io:443';
+    const plan = buildIdentityBrokerProviderPlan(providerSetupInput, root, 'awwus2np01');
+    const seededMaps = new Map();
+    const seededDeps = new Map();
+
+    const makeQuota = ({
+      uid = 'quota-uid-11',
+      specHard = { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' },
+      statusHard = { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' },
+      used = '10',
+      scopes,
+      scopeSelector,
+    } = {}) => ({
+      apiVersion: 'v1',
+      kind: 'ResourceQuota',
+      metadata: { name: 'agentweaver-quota', namespace: 'agentweaver', ...(uid ? { uid } : {}) },
+      spec: {
+        ...(scopes !== undefined ? { scopes } : {}),
+        ...(scopeSelector !== undefined ? { scopeSelector } : {}),
+        hard: specHard,
+      },
+      status: {
+        hard: statusHard,
+        used: { persistentvolumeclaims: used },
+      },
+    });
+
+    // Seed exact candidate runtime ConfigMaps and Deployments on awwus2np01.
+    const awwus2Rendered = applyTargetValues(
+      spawnSync('kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')], { encoding: 'utf8' }).stdout,
+      targetValuePairs(root, 'awwus2np01'),
+    );
+    const awwus2BrokerMap = awwus2Rendered
+      .split(/^---\s*$/m)
+      .map(doc => parse(doc))
+      .find(item => item?.kind === 'ConfigMap' && item?.metadata?.name === 'identity-broker-runtime-config-v4');
+    seededMaps.set('identity-broker-runtime-config-v4', {
+      ...awwus2BrokerMap,
+      metadata: { ...awwus2BrokerMap.metadata, namespace: 'agentweaver', uid: 'uid-broker-base-map' },
+    });
+    const seedExec = fakeExec([], {
+      distinctDigests: true,
+      liveProviderSetup: plan,
+      selectedContextServer: awwus2Server,
+    });
+    const seedWrap = (cmd, args, opts) => {
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && args[2] === 'environment') {
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' &&
+          args[2] === 'identity-broker-runtime-config-v4') {
+        return { status: 0, stdout: JSON.stringify(seededMaps.get('identity-broker-runtime-config-v4')), stderr: '' };
+      }
+      if (cmd === 'kubectl' && ['create', 'apply'].includes(args[0]) && opts?.input) {
+        const parsed = parse(opts.input);
+        const items = parsed?.kind === 'List' ? parsed.items : [parsed];
+        for (const item of items) {
+          if (item?.kind === 'ConfigMap' && item.metadata?.name) {
+            seededMaps.set(item.metadata.name, {
+              ...item,
+              metadata: { ...item.metadata, namespace: 'agentweaver' },
+            });
+          }
+          if (item?.kind === 'Deployment' && item.metadata?.name) {
+            seededDeps.set(item.metadata.name, item);
+          }
+        }
+      }
+      return seedExec(cmd, args, opts);
+    };
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      resourceGroup: 'awwus2np01',
+      execute: true,
+    }, {
+      root: directory,
+      exec: seedWrap,
+      fetchImpl: seedExec.fetchImpl,
+      sleep: async () => {},
+      deleteMaintenanceLease: async () => {},
+      verifyImageCapability: async () => {},
+      log() {},
+    });
+
+    // Compute exact unfiltered candidate finalSpecSha256 via a dry-run on normal 9/10 quota.
+    let expectedFinalSpecSha256;
+    let expectedFinalImages;
+    const hashExec = fakeExec([], {
+      distinctDigests: true,
+      liveProviderSetup: plan,
+      selectedContextServer: awwus2Server,
+      liveQuota: makeQuota({
+        specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' },
+        statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' },
+        used: '9',
+      }),
+    });
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      resourceGroup: 'awwus2np01',
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: false,
+    }, {
+      root: directory,
+      exec: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' &&
+            args[2] && seededDeps.has(args[2])) {
+          const dep = structuredClone(seededDeps.get(args[2]));
+          dep.metadata = { ...(dep.metadata ?? {}), uid: `uid-${args[2]}`, resourceVersion: '1' };
+          return { status: 0, stdout: JSON.stringify(dep), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' &&
+            args[2] && seededMaps.has(args[2])) {
+          if (args.includes('--output=name')) {
+            return { status: 0, stdout: `configmap/${args[2]}\n`, stderr: '' };
+          }
+          const cm = seededMaps.get(args[2]);
+          const projected = opts?.projectJson ? opts.projectJson(cm) : cm;
+          return { status: 0, stdout: JSON.stringify(projected), stderr: '' };
+        }
+        return hashExec(cmd, args, opts);
+      },
+      fetchImpl: hashExec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        expectedFinalSpecSha256 = mOpts.ownerUpgrade.finalSpecSha256;
+        expectedFinalImages = mOpts.ownerUpgrade.finalImages;
+        return {
+          ownerUpgrade: {
+            operationId: originalOpId,
+            leaseHolder: leaseRunId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    });
+    assert.match(expectedFinalSpecSha256, /^[0-9a-f]{64}$/);
+
+    const makeScenario = ({
+      liveQuota = makeQuota(),
+      maintenanceState = {},
+      brokerReplicas = 1,
+      brokerRestore,
+      projectsReplicas = 1,
+      projectsRestore,
+      driftProjectsConfigMap = false,
+      mutateQuotaAtCall,
+    } = {}) => {
+      const calls = [];
+      let currentQuota = structuredClone(liveQuota);
+      let quotaReads = 0;
+      const baseExec = fakeExec(calls, {
+        distinctDigests: true,
+        liveProviderSetup: plan,
+        selectedContextServer: awwus2Server,
+      });
+      const state = {
+        'ownerUpgrade.operationId': originalOpId,
+        'ownerUpgrade.candidateSha': candidateSha,
+        'ownerUpgrade.candidateTree': candidateTree,
+        'ownerUpgrade.target': ownerOperationTarget(dbMaintenanceTarget('awwus2np01')),
+        'ownerUpgrade.finalSpecSha256': expectedFinalSpecSha256,
+        'ownerUpgrade.finalImages': JSON.stringify(expectedFinalImages),
+        'ownerUpgrade.phase': 'owners-ready',
+        'ownerUpgrade.completedAt': '2026-12-04T06:00:00.000Z',
+        'ownerUpgrade.holder': leaseRunId,
+        'identityBroker.disableFenceRequired': 'true',
+        ...maintenanceState,
+      };
+      let leaseRv = 10;
+      const liveDeps = new Map();
+      const seedDep = name => {
+        if (liveDeps.has(name)) return liveDeps.get(name);
+        const baseRes = seededDeps.has(name)
+          ? null
+          : baseExec('kubectl', [
+              'get', 'deployment', name, '--namespace', 'agentweaver', '--context', 'test-context',
+              '--ignore-not-found=true', '--output=json',
+            ], {});
+        const cloned = structuredClone(
+          seededDeps.get(name) ??
+          (baseRes?.status === 0 && baseRes.stdout ? JSON.parse(baseRes.stdout) : {
+            apiVersion: 'apps/v1',
+            kind: 'Deployment',
+            metadata: { name, namespace: 'agentweaver' },
+            spec: {
+              replicas: 1,
+              selector: { matchLabels: { 'app.kubernetes.io/name': name } },
+              template: { spec: { containers: [{ name, image: `${REGISTRY}/agentweaver.${name}@${imagesByRepo[`agentweaver.${name}`] ?? imagesByRepo['agentweaver.environment']}` }] } },
+            },
+          }),
+        );
+        cloned.metadata = {
+          ...(cloned.metadata ?? {}),
+          uid: `uid-${name}`,
+          resourceVersion: name === 'identity-broker' ? '42' : name === 'projects-config' ? '43' : '1',
+        };
+        if (name === 'identity-broker') {
+          cloned.spec.replicas = brokerReplicas;
+          if (brokerRestore !== undefined) {
+            cloned.metadata.annotations = {
+              ...(cloned.metadata.annotations ?? {}),
+              'agentweaver.io/local-deploy-restore-replicas': brokerRestore,
+            };
+          }
+        }
+        if (name === 'projects-config') {
+          cloned.spec.replicas = projectsReplicas;
+          if (projectsRestore !== undefined) {
+            cloned.metadata.annotations = {
+              ...(cloned.metadata.annotations ?? {}),
+              'agentweaver.io/local-deploy-restore-replicas': projectsRestore,
+            };
+          }
+        }
+        liveDeps.set(name, cloned);
+        return cloned;
+      };
+      let dryRunWorkloadsYaml;
+      let appliedWorkloadsYaml;
+      let smokeCalled = false;
+      const liveMaps = new Map();
+      for (const [k, v] of seededMaps.entries()) {
+        const cm = structuredClone(v);
+        if (driftProjectsConfigMap && k === 'projects-config-runtime-config') {
+          cm.data['appsettings.json'] = JSON.stringify({ ProjectsConfig: { Drift: true } });
+        }
+        liveMaps.set(k, cm);
+      }
+
+      const exec = (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'resourcequota' && args[2] === 'agentweaver-quota') {
+          quotaReads += 1;
+          if (mutateQuotaAtCall && quotaReads === mutateQuotaAtCall.at) {
+            currentQuota = mutateQuotaAtCall.mutate(currentQuota);
+          }
+          return { status: 0, stdout: JSON.stringify(currentQuota), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') {
+          return { status: 0, stdout: JSON.stringify({ apiVersion: 'v1', kind: 'ConfigMap', data: state }), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' &&
+            ((args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') ||
+             args[1] === 'configmap/p1-db-maintenance-state')) {
+          const idx = args.includes('-p') ? args.indexOf('-p') : args.indexOf('--patch');
+          const parsed = JSON.parse(args[idx + 1]);
+          for (const [k, v] of Object.entries(parsed?.data ?? {})) {
+            if (v === null) delete state[k];
+            else state[k] = v;
+          }
+          return { status: 0, stdout: '{}', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              apiVersion: 'coordination.k8s.io/v1',
+              kind: 'Lease',
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+              spec: {
+                holderIdentity: leaseRunId,
+                leaseDurationSeconds: 3600,
+                renewTime: new Date().toISOString(),
+              },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'replace' && args[1] === '-f' &&
+            String(opts?.input ?? '').includes('p1-db-maintenance-lock')) {
+          leaseRv += 1;
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              apiVersion: 'coordination.k8s.io/v1',
+              kind: 'Lease',
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'delete' && args[1] === 'configmap' && args[2]) {
+          liveMaps.delete(args[2]);
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'create' && opts?.input) {
+          const created = parse(opts.input);
+          if (created?.kind === 'ConfigMap' && created.metadata?.name) {
+            liveMaps.set(created.metadata.name, {
+              ...created,
+              metadata: { ...created.metadata, namespace: 'agentweaver' },
+            });
+            return { status: 0, stdout: JSON.stringify(created), stderr: '' };
+          }
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' &&
+            args[2] && liveMaps.has(args[2])) {
+          if (args.includes('--output=name')) {
+            return { status: 0, stdout: `configmap/${args[2]}\n`, stderr: '' };
+          }
+          const cm = liveMaps.get(args[2]);
+          const projected = opts?.projectJson ? opts.projectJson(cm) : cm;
+          return { status: 0, stdout: JSON.stringify(projected), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && args[2]) {
+          return { status: 0, stdout: JSON.stringify(seedDep(args[2])), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'scale' && args[1]?.startsWith('deployment/')) {
+          const name = args[1].slice('deployment/'.length);
+          const cur = seedDep(name);
+          const repArg = args.find(a => a.startsWith('--replicas='));
+          if (repArg) cur.spec.replicas = Number(repArg.split('=')[1]);
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'annotate' && args[1]?.startsWith('deployment/')) {
+          const name = args[1].slice('deployment/'.length);
+          const cur = seedDep(name);
+          const arg = args[2] ?? '';
+          if (arg.endsWith('-')) {
+            delete cur.metadata.annotations?.[arg.slice(0, -1)];
+          } else if (arg.includes('=')) {
+            const eq = arg.indexOf('=');
+            cur.metadata.annotations = { ...(cur.metadata.annotations ?? {}), [arg.slice(0, eq)]: arg.slice(eq + 1) };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1]?.startsWith('deployment/')) {
+          const name = args[1].slice('deployment/'.length);
+          const cur = seedDep(name);
+          const idx = args.includes('-p') ? args.indexOf('-p') : args.indexOf('--patch');
+          const ops = JSON.parse(args[idx + 1]);
+          for (const op of ops) {
+            if (op.op === 'remove' && op.path.startsWith('/metadata/annotations/')) {
+              const annKey = op.path.slice('/metadata/annotations/'.length).replaceAll('~1', '/').replaceAll('~0', '~');
+              delete cur.metadata.annotations?.[annKey];
+            }
+            if (op.op === 'replace' && op.path === '/spec') cur.spec = op.value;
+            if (op.op === 'replace' && op.path === '/spec/replicas') cur.spec.replicas = op.value;
+          }
+          return { status: 0, stdout: JSON.stringify(cur), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'apply' && args.includes('--dry-run=server')) {
+          dryRunWorkloadsYaml = opts?.input;
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'apply' && args.includes('--filename') && !args.includes('--dry-run=server')) {
+          appliedWorkloadsYaml = opts?.input;
+          const parsedList = parse(opts?.input ?? '{}');
+          for (const item of parsedList.items ?? []) {
+            if (item.kind === 'Deployment') {
+              const cur = seedDep(item.metadata.name);
+              cur.spec.replicas = item.spec.replicas;
+              cur.spec.template = item.spec.template;
+            }
+          }
+          return baseExec(cmd, args, opts);
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2]) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              metadata: { name: args[2], uid: `uid-${args[2]}` },
+              status: { conditions: [{ type: 'Complete', status: 'True' }] },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods') {
+          const selIdx = args.indexOf('--selector');
+          const sel = selIdx >= 0 ? args[selIdx + 1] : '';
+          for (const depName of ['identity-broker', 'projects-config']) {
+            if (sel.includes(depName) && seedDep(depName).spec?.replicas === 0) {
+              return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+            }
+          }
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args[1]?.startsWith('pod/agentweaver-install-smoke-')) {
+          smokeCalled = true;
+          return baseExec(cmd, args, opts);
+        }
+        return baseExec(cmd, args, opts);
+      };
+      exec.fetchImpl = baseExec.fetchImpl;
+      return {
+        exec,
+        calls,
+        state,
+        seedDep,
+        setQuota: next => { currentQuota = structuredClone(next); },
+        getQuotaReads: () => quotaReads,
+        getDryRunWorkloadsYaml: () => dryRunWorkloadsYaml,
+        getAppliedWorkloadsYaml: () => appliedWorkloadsYaml,
+        wasSmokeCalled: () => smokeCalled,
+      };
+    };
+
+    // 1. Exact both-running resume with live 10/11, rendered 10, unchanged hash, no quota in both payloads, smoke + close.
+    const pos = makeScenario();
+    let posMaintOpts;
+    let settlementCapTime;
+    let preQuiesceQuotaReadTime;
+    const posEvents = [];
+    const posRes = await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      resourceGroup: 'awwus2np01',
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: true,
+    }, {
+      root: directory,
+      exec: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'resourcequota' && args[2] === 'agentweaver-quota') {
+          posEvents.push(`quota:${pos.getQuotaReads() + 1}`);
+        }
+        if (cmd === 'kubectl' && args[0] === 'scale' && args[1]?.startsWith('deployment/')) {
+          posEvents.push(`scale:${args[1]}`);
+        }
+        return pos.exec(cmd, args, opts);
+      },
+      fetchImpl: pos.exec.fetchImpl,
+      sleep: async () => {},
+      deleteMaintenanceLease: async () => {},
+      verifyImageCapability: async ({ capability }) => {
+        posEvents.push(`cap:${capability}`);
+      },
+      runDbMaintenance: async mOpts => {
+        posMaintOpts = mOpts;
+        return {
+          ownerUpgrade: {
+            operationId: originalOpId,
+            leaseHolder: leaseRunId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    });
+    assert.equal(posRes.coreOwnerUpgrade, true);
+    assert.equal(posMaintOpts.ownerUpgrade.finalSpecSha256, expectedFinalSpecSha256);
+    assert.equal(pos.getQuotaReads(), 3); // initial admission + before quiesce + immediately before real apply
+    settlementCapTime = posEvents.lastIndexOf('cap:projects-config-settlement');
+    preQuiesceQuotaReadTime = posEvents.indexOf('quota:2');
+    const firstScaleTime = posEvents.findIndex(e => e.startsWith('scale:'));
+    assert.ok(settlementCapTime >= 0 && preQuiesceQuotaReadTime > settlementCapTime && firstScaleTime > preQuiesceQuotaReadTime,
+      `Expected pre-quiesce quota re-read after projects-config-settlement capability check and before scale: ${posEvents.join(', ')}`);
+    const dryRunItems = parse(pos.getDryRunWorkloadsYaml()).items;
+    const appliedItems = parse(pos.getAppliedWorkloadsYaml()).items;
+    assert.equal(dryRunItems.some(item => item.kind === 'ResourceQuota'), false);
+    assert.equal(appliedItems.some(item => item.kind === 'ResourceQuota'), false);
+    assert.equal(pos.wasSmokeCalled(), true);
+    assert.equal(pos.state['ownerUpgrade.phase'], 'closed');
+
+    // 1b. Rendered quota shape checks reject extra top-level, metadata, or spec fields on omission path.
+    const live11 = makeQuota();
+    const quota11Exec = () => ({ status: 0, stdout: JSON.stringify(live11), stderr: '' });
+    for (const malformedRendered of [
+      { ...resourceQuota, status: { hard: resourceQuota.spec.hard } },
+      { ...resourceQuota, metadata: { ...resourceQuota.metadata, labels: { extra: '1' } } },
+      { ...resourceQuota, spec: { ...resourceQuota.spec, extraField: true } },
+    ]) {
+      assert.throws(() => assertInstallSmokeQuota(
+        quota11Exec, 'selected-context', root, [malformedRendered],
+        { eligibleForTestQuotaOmission: true },
+      ), /does not match the expected unscoped quota shape/);
+    }
+
+    // 2. Wrong target, canonical target, replicas, state, successor, hash, images, current quota, other hard fields, or spec/status mismatch fail before admission/maintenance/writes.
+    for (const [label, opts, scenarioOpts, pattern] of [
+      ['wrong target', { resourceGroup: 'agentweaver' }, {}, /needs one persistentvolumeclaim/],
+      ['short canonical target', {}, { maintenanceState: { 'ownerUpgrade.target': 'awwus2np01' } }, /needs one persistentvolumeclaim/],
+      ['wrong canonical target', {}, { maintenanceState: { 'ownerUpgrade.target': ownerOperationTarget(dbMaintenanceTarget('agentweaver')) } }, /needs one persistentvolumeclaim/],
+      ['missing broker replicas', {}, { brokerReplicas: null }, /identity_broker_provider_source_conflict/],
+      ['fractional projects replicas', {}, { projectsReplicas: 1.5 }, /needs one persistentvolumeclaim/],
+      ['negative projects replicas', {}, { projectsReplicas: -1 }, /needs one persistentvolumeclaim/],
+      ['wrong phase', {}, { maintenanceState: { 'ownerUpgrade.phase': 'migrations-settled' } }, /needs one persistentvolumeclaim/],
+      ['partial successor', {}, { maintenanceState: { 'ownerUpgrade.successorSha': 'f'.repeat(40) } }, /needs one persistentvolumeclaim/],
+      ['wrong hash', {}, { maintenanceState: { 'ownerUpgrade.finalSpecSha256': '0'.repeat(64) } }, /needs one persistentvolumeclaim/],
+      ['wrong images', {}, { maintenanceState: { 'ownerUpgrade.finalImages': JSON.stringify({ ...expectedFinalImages, 'agentweaver.environment': `sha256:${'9'.repeat(64)}` }) } }, /needs one persistentvolumeclaim/],
+      ['current quota 10/10', {}, { liveQuota: makeQuota({ specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' }, statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' }, used: '10' }) }, /needs one persistentvolumeclaim/],
+      ['current quota 11/11', {}, { liveQuota: makeQuota({ used: '11' }) }, /needs one persistentvolumeclaim/],
+      ['other hard field changed', {}, { liveQuota: makeQuota({ specHard: { ...resourceQuota.spec.hard, pods: '41', persistentvolumeclaims: '11' }, statusHard: { ...resourceQuota.spec.hard, pods: '41', persistentvolumeclaims: '11' } }) }, /differs from rendered quota outside persistentvolumeclaims/],
+      ['spec/status disagree', {}, { liveQuota: makeQuota({ specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' }, statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '11', pods: '99' } }) }, /spec\.hard and status\.hard do not agree/],
+    ]) {
+      const bad = makeScenario(scenarioOpts);
+      let maintCalled = false;
+      await assert.rejects(
+        realDeployKustomize({
+          agentHostEgressAudit: 'off',
+          imageManifest: manifestPath,
+          resourceGroup: 'awwus2np01',
+          coreOwnerUpgrade: true,
+          resumeCoreOwnerUpgrade: true,
+          candidateSha,
+          candidateTree,
+          execute: true,
+          ...opts,
+        }, {
+          root: directory,
+          exec: (cmd, args, execOpts) => {
+            if (cmd === 'kubectl' && args[0] === 'config') {
+              const srv = (opts.resourceGroup ?? 'awwus2np01') === 'awwus2np01' ? awwus2Server : 'https://agentweaver.example:443';
+              return { status: 0, stdout: `${srv}\n`, stderr: '' };
+            }
+            return bad.exec(cmd, args, execOpts);
+          },
+          fetchImpl: bad.exec.fetchImpl,
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async () => {
+            maintCalled = true;
+            return {};
+          },
+          log() {},
+        }),
+        pattern,
+        `Expected failure for ${label}`,
+      );
+      assert.equal(maintCalled, false, `${label} must fail before runDbMaintenance`);
+      assert.equal(bad.getDryRunWorkloadsYaml(), undefined, `${label} must fail before server dry-run`);
+      assert.equal(kubernetesWriteCalls(bad.calls).length, 0, `${label} must make zero cluster writes`);
+    }
+
+    // 3. Late drift right before real apply leaves BOTH identity-broker and projects-config stopped with restore annotations;
+    //    corrected quota then completes through the existing guarded same-original stopped handoff.
+    const lateDrift = makeScenario({
+      driftProjectsConfigMap: true,
+      mutateQuotaAtCall: {
+        at: 3, // immediately before real apply
+        mutate: q => ({ ...q, metadata: { ...q.metadata, uid: 'quota-uid-drifted' } }),
+      },
+    });
+    let lateDriftNow = Date.now();
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        resourceGroup: 'awwus2np01',
+        coreOwnerUpgrade: true,
+        resumeCoreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: true,
+      }, {
+        root: directory,
+        exec: lateDrift.exec,
+        fetchImpl: lateDrift.exec.fetchImpl,
+        now: () => lateDriftNow,
+        sleep: async ms => { lateDriftNow += ms; },
+        deleteMaintenanceLease: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async () => ({
+          ownerUpgrade: {
+            operationId: originalOpId,
+            leaseHolder: leaseRunId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        }),
+        log() {},
+      }),
+      /UID changed from quota-uid-11 to quota-uid-drifted/,
+    );
+    assert.equal(lateDrift.getAppliedWorkloadsYaml(), undefined);
+    assert.equal(lateDrift.seedDep('identity-broker').spec.replicas, 0);
+    assert.equal(lateDrift.seedDep('identity-broker').metadata.annotations['agentweaver.io/local-deploy-restore-replicas'], '1');
+    assert.equal(lateDrift.seedDep('projects-config').spec.replicas, 0);
+    assert.equal(lateDrift.seedDep('projects-config').metadata.annotations['agentweaver.io/local-deploy-restore-replicas'], '1');
+    assert.equal(lateDrift.state['ownerUpgrade.phase'], 'owners-ready');
+
+    // Retry after operator restores the raised quota (same UID, 10/11) and ConfigMap matches:
+    // enters existing guarded same-original stopped handoff, omits quota, runs smoke, and closes.
+    lateDrift.setQuota(makeQuota());
+    // Clear the simulated ConfigMap drift since activation already replaced it on the prior run.
+    const retryExec = (cmd, args, opts) => {
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'projects-config-runtime-config') {
+        return { status: 0, stdout: JSON.stringify(seededMaps.get('projects-config-runtime-config')), stderr: '' };
+      }
+      return lateDrift.exec(cmd, args, opts);
+    };
+    let retryMaintOpts;
+    let retryNow = Date.now();
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      resourceGroup: 'awwus2np01',
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: true,
+    }, {
+      root: directory,
+      exec: retryExec,
+      fetchImpl: lateDrift.exec.fetchImpl,
+      now: () => retryNow,
+      sleep: async ms => { retryNow += ms; },
+      deleteMaintenanceLease: async () => {},
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        retryMaintOpts = mOpts;
+        return {
+          ownerUpgrade: {
+            operationId: originalOpId,
+            leaseHolder: leaseRunId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    });
+    assert.equal(retryMaintOpts.ownerUpgrade.sameOriginalFinalHandoff, true);
+    assert.equal(parse(lateDrift.getAppliedWorkloadsYaml()).items.some(item => item.kind === 'ResourceQuota'), false);
+    assert.equal(lateDrift.wasSmokeCalled(), true);
+    assert.equal(lateDrift.state['ownerUpgrade.phase'], 'closed');
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

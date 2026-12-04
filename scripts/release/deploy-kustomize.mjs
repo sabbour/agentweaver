@@ -23,6 +23,7 @@ import {
   hasPartialSuccessorBindingWithoutId,
   isStaleSuccessorBinding,
   MAINTENANCE_STATE_READ_OPTIONS,
+  ownerOperationTarget,
   parseFailedSuccessorReceipt,
   pickSuccessorPreflightEvidence,
   runDbMaintenance,
@@ -153,7 +154,12 @@ export function finalMigrationRepositories(selectedRepositories, coreOwnerUpgrad
       !P1_MIGRATION_IMAGES.some(([, ownerRepository]) => ownerRepository === repository))
     : repositories;
 }
-export function coreOwnerUpgradeAdmissionResources(workloads, replacements, missingRuntimeMaps) {
+export function coreOwnerUpgradeAdmissionResources(
+  workloads,
+  replacements,
+  missingRuntimeMaps,
+  { omitSmokeQuota = false } = {},
+) {
   const replaced = new Set([
     ...replacements.map(resource => resource.metadata.name),
     ...missingRuntimeMaps,
@@ -161,7 +167,8 @@ export function coreOwnerUpgradeAdmissionResources(workloads, replacements, miss
   const admissionWorkloads = {
     ...workloads,
     items: workloads.items.filter(resource =>
-      resource.kind !== 'ConfigMap' || !replaced.has(resource.metadata?.name)),
+      (resource.kind !== 'ConfigMap' || !replaced.has(resource.metadata?.name)) &&
+      !(omitSmokeQuota && resource.kind === 'ResourceQuota' && resource.metadata?.name === SMOKE_QUOTA_NAME)),
   };
   const configMapCreates = workloads.items
     .filter(resource => resource.kind === 'ConfigMap' && replaced.has(resource.metadata?.name))
@@ -850,24 +857,17 @@ function nonNegativeQuotaCount(value) {
   return Number.isSafeInteger(count) ? count : undefined;
 }
 
-export function assertInstallSmokeQuota(exec, context, root, resources) {
-  const renderedMatches = resources.filter(resource =>
-    resource?.kind === 'ResourceQuota' && resource.metadata?.name === SMOKE_QUOTA_NAME);
-  if (renderedMatches.length !== 1) {
-    fail(`Kustomize must render exactly one ResourceQuota/${SMOKE_QUOTA_NAME}.`);
-  }
-  const [rendered] = renderedMatches;
-  if (rendered.apiVersion !== 'v1' || rendered.metadata?.namespace !== NAMESPACE ||
-      rendered.spec?.scopes !== undefined &&
-        (!Array.isArray(rendered.spec.scopes) || rendered.spec.scopes.length !== 0) ||
-      rendered.spec?.scopeSelector !== undefined) {
-    fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} is unexpectedly scoped or invalid.`);
-  }
-  const renderedHard = nonNegativeQuotaCount(rendered.spec?.hard?.persistentvolumeclaims);
-  if (renderedHard === undefined) {
-    fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} has invalid persistentvolumeclaims quota.`);
-  }
+const TEST_QUOTA_OMISSION_TARGET = 'awwus2np01';
+const EXPECTED_TEST_QUOTA_API_SERVER = installTarget(TEST_QUOTA_OMISSION_TARGET)?.aksApiServer;
 
+function quotaHardWithoutPvc(hard) {
+  if (!isPlainObject(hard)) return undefined;
+  const copy = { ...hard };
+  delete copy.persistentvolumeclaims;
+  return copy;
+}
+
+function readLiveSmokeQuota(exec, context, root) {
   const read = exec('kubectl', [
     'get', 'resourcequota', SMOKE_QUOTA_NAME, '--output=json',
     '--context', context, '--namespace', NAMESPACE,
@@ -893,6 +893,58 @@ export function assertInstallSmokeQuota(exec, context, root, resources) {
   if (liveHard === undefined || used === undefined || liveSpecHard !== liveHard) {
     fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} has invalid persistentvolumeclaims status or hard limit.`);
   }
+  return { live, liveHard, used };
+}
+
+export function assertInstallSmokeQuota(exec, context, root, resources, { eligibleForTestQuotaOmission = false } = {}) {
+  const renderedMatches = resources.filter(resource =>
+    resource?.kind === 'ResourceQuota' && resource.metadata?.name === SMOKE_QUOTA_NAME);
+  if (renderedMatches.length !== 1) {
+    fail(`Kustomize must render exactly one ResourceQuota/${SMOKE_QUOTA_NAME}.`);
+  }
+  const [rendered] = renderedMatches;
+  if (rendered.apiVersion !== 'v1' || rendered.metadata?.namespace !== NAMESPACE ||
+      rendered.spec?.scopes !== undefined &&
+        (!Array.isArray(rendered.spec.scopes) || rendered.spec.scopes.length !== 0) ||
+      rendered.spec?.scopeSelector !== undefined) {
+    fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} is unexpectedly scoped or invalid.`);
+  }
+  const renderedHard = nonNegativeQuotaCount(rendered.spec?.hard?.persistentvolumeclaims);
+  if (renderedHard === undefined) {
+    fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} has invalid persistentvolumeclaims quota.`);
+  }
+
+  const { live, liveHard, used } = readLiveSmokeQuota(exec, context, root);
+  if (eligibleForTestQuotaOmission && liveHard > renderedHard) {
+    if (!Object.keys(rendered).every(key =>
+          key === 'apiVersion' || key === 'kind' || key === 'metadata' || key === 'spec') ||
+        !isPlainObject(rendered.metadata) ||
+        !Object.keys(rendered.metadata).every(key => key === 'name' || key === 'namespace') ||
+        !isPlainObject(rendered.spec) ||
+        !Object.keys(rendered.spec).every(key => key === 'hard' || key === 'scopes') ||
+        !isPlainObject(rendered.spec.hard)) {
+      fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} does not match the expected unscoped quota shape.`);
+    }
+    if (!isPlainObject(live.spec?.hard) || !isPlainObject(live.status?.hard) ||
+        !isDeepStrictEqual(live.spec.hard, live.status.hard)) {
+      fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} spec.hard and status.hard do not agree.`);
+    }
+    const renderedOtherHard = quotaHardWithoutPvc(rendered.spec.hard);
+    const liveOtherHard = quotaHardWithoutPvc(live.spec.hard);
+    if (!isDeepStrictEqual(liveOtherHard, renderedOtherHard)) {
+      fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} differs from rendered quota outside persistentvolumeclaims.`);
+    }
+    const uid = live.metadata?.uid;
+    if (typeof uid !== 'string' || uid.length === 0) {
+      fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} is missing metadata.uid.`);
+    }
+    if (used + 1 > liveHard) {
+      fail(`The install smoke check needs one persistentvolumeclaim, but ResourceQuota/${SMOKE_QUOTA_NAME} ` +
+        `has ${used} in use and an effective hard limit of ${liveHard} (live ${liveHard}, rendered ${renderedHard}). ` +
+        'Retained workspaces still count. Obtain approved capacity or owner-authorized workspace cleanup, then rerun.');
+    }
+    return { used, liveHard, renderedHard, omitQuota: true, uid, renderedOtherHard };
+  }
   if (used + 1 > liveHard || used + 1 > renderedHard) {
     const limit = Math.min(liveHard, renderedHard);
     fail(`The install smoke check needs one persistentvolumeclaim, but ResourceQuota/${SMOKE_QUOTA_NAME} ` +
@@ -900,6 +952,26 @@ export function assertInstallSmokeQuota(exec, context, root, resources) {
       'Retained workspaces still count. Obtain approved capacity or owner-authorized workspace cleanup, then rerun.');
   }
   return { used, liveHard, renderedHard };
+}
+
+function verifyPreservedTestQuota(exec, context, root, preserved) {
+  const { live, liveHard, used } = readLiveSmokeQuota(exec, context, root);
+  if (live.metadata?.uid !== preserved.uid) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} UID changed from ${preserved.uid} to ${live.metadata?.uid ?? 'none'}; refusing workload apply.`);
+  }
+  if (!isPlainObject(live.spec?.hard) || !isPlainObject(live.status?.hard) ||
+      !isDeepStrictEqual(live.spec.hard, live.status.hard)) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} spec.hard and status.hard no longer agree; refusing workload apply.`);
+  }
+  if (!isDeepStrictEqual(quotaHardWithoutPvc(live.spec.hard), preserved.renderedOtherHard)) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} changed outside persistentvolumeclaims; refusing workload apply.`);
+  }
+  if (liveHard < preserved.liveHard) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} persistentvolumeclaims limit decreased from ${preserved.liveHard} to ${liveHard}; refusing workload apply.`);
+  }
+  if (used + 1 > liveHard) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} no longer has a free persistentvolumeclaim slot (${used}/${liveHard}); refusing workload apply.`);
+  }
 }
 
 const AZURE_MONITOR_REMEDY = 'Run the infrastructure deployment (node scripts/azure/deploy.mjs --execute) to enable ' +
@@ -3785,6 +3857,7 @@ export function assertTargetContext(exec, context, root, resourceGroup = 'agentw
     : Object.values(INSTALL_TARGETS).some(target => target.aksApiServer && target.aksApiServer === server)) {
     fail(`kubectl context ${context} does not point at the ${resourceGroup} cluster.`);
   }
+  return server;
 }
 
 function migrationJobs(root, exec, context, digests, registries, selectedRepositories, resourceGroup, pairs, runId) {
@@ -4984,7 +5057,7 @@ export async function deployKustomize(options, overrides = {}) {
     'Could not read the selected kubectl context').stdout.trim();
   if (!context) fail('No kubectl context is selected.');
   const pairs = targetValuePairs(root, resourceGroup);
-  assertTargetContext(exec, context, root, resourceGroup);
+  const contextApiServer = assertTargetContext(exec, context, root, resourceGroup);
   if (providerRateCard) {
     verifyClusterOidcIssuer(exec, context, root, providerRateCard);
   }
@@ -5001,6 +5074,7 @@ export async function deployKustomize(options, overrides = {}) {
   let ownerUpgradeReceipt;
   let isSameOriginalFinalHandoff = false;
   let stoppedWorkloadsGuard;
+  let preservedTestQuota;
   try {
     const missingRepositories = IMAGE_REPOSITORIES.filter(repository => !digests.has(repository));
     let liveAgentHostSettings;
@@ -5073,7 +5147,16 @@ export async function deployKustomize(options, overrides = {}) {
     }
     const probeUrls = egressMode === 'canonical' ? [] : byokEndpointProbeUrls(resources);
     const prerequisites = verifyClusterPrerequisites(exec, context, root, resources, auditMode, log);
-    if (options.coreOwnerUpgrade) {
+    const mayDeferSmokeQuota = Boolean(
+      options.coreOwnerUpgrade &&
+      options.resumeCoreOwnerUpgrade &&
+      !options.resumeCoreOwnerUpgradeFrom &&
+      resourceGroup === TEST_QUOTA_OMISSION_TARGET &&
+      NAMESPACE === 'agentweaver' &&
+      EXPECTED_TEST_QUOTA_API_SERVER &&
+      contextApiServer === EXPECTED_TEST_QUOTA_API_SERVER,
+    );
+    if (options.coreOwnerUpgrade && !mayDeferSmokeQuota) {
       const quota = assertInstallSmokeQuota(exec, context, root, resources);
       log(`Install smoke quota preflight passed: ${quota.used + 1}/${quota.liveHard} live and ` +
         `${quota.used + 1}/${quota.renderedHard} rendered PVC slots after the smoke claim.`);
@@ -5401,8 +5484,68 @@ export async function deployKustomize(options, overrides = {}) {
         ...(missingOrchestratorRuntimeConfig ? [ORCHESTRATOR_RUNTIME_CONFIG] : []),
         ...(currentRuntimeConfig === undefined ? [PROJECTS_CONFIG_RUNTIME_CONFIG] : []),
       ]);
+      if (mayDeferSmokeQuota) {
+        const candidateFinalSpecSha256 = computeCoreOwnerCandidateSpecSha256(
+          workloads, renderedProjectsConfigReplicas);
+        const brokerReplicas = liveBrokerDeployment?.spec?.replicas;
+        const projectsReplicas = projectsConfigDeployment?.spec?.replicas;
+        const brokerStopped = brokerReplicas === 0;
+        const projectsStopped = projectsReplicas === 0;
+        const brokerRestore = liveBrokerDeployment?.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
+        const projectsRestore = projectsConfigDeployment?.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
+        const bothRunning = Boolean(
+          Number.isSafeInteger(brokerReplicas) && brokerReplicas > 0 &&
+          Number.isSafeInteger(projectsReplicas) && projectsReplicas > 0,
+        );
+        const bothStoppedGuarded = Boolean(
+          brokerStopped &&
+          projectsStopped &&
+          priorState?.['identityBroker.disableFenceRequired'] === 'true' &&
+          replacements.length === 0 &&
+          missingRuntimeMaps.size === 0 &&
+          !orchestratorReplacement &&
+          !missingOrchestratorRuntimeConfig &&
+          !replaceRuntimeConfig &&
+          currentRuntimeConfig !== undefined &&
+          providerSetup?.projectedStoppedBroker &&
+          liveBrokerDeployment?.metadata?.uid &&
+          liveBrokerDeployment?.metadata?.resourceVersion &&
+          typeof brokerRestore === 'string' && /^(?:0|[1-9]\d*)$/.test(brokerRestore) &&
+          projectsConfigDeployment?.metadata?.uid &&
+          projectsConfigDeployment?.metadata?.resourceVersion &&
+          typeof projectsRestore === 'string' && /^(?:0|[1-9]\d*)$/.test(projectsRestore),
+        );
+        const expectedCanonicalTarget = ownerOperationTarget(dbMaintenanceTarget(TEST_QUOTA_OMISSION_TARGET));
+        const eligibleForTestQuotaOmission = Boolean(
+          (bothRunning || bothStoppedGuarded) &&
+          priorState?.['ownerUpgrade.phase'] === 'owners-ready' &&
+          priorState?.['ownerUpgrade.target'] === expectedCanonicalTarget &&
+          priorState?.['ownerUpgrade.candidateSha'] === options.candidateSha &&
+          priorState?.['ownerUpgrade.candidateTree'] === options.candidateTree &&
+          priorState?.['ownerUpgrade.finalSpecSha256'] === candidateFinalSpecSha256 &&
+          priorState?.['ownerUpgrade.finalImages'] === JSON.stringify(Object.fromEntries(digests)) &&
+          !priorState?.['ownerUpgrade.successorOperationId'] &&
+          !hasPartialSuccessorBindingWithoutId(priorState) &&
+          !['ownerUpgrade.finalSourceSha', 'ownerUpgrade.finalSourceTree', 'ownerUpgrade.refusalReason']
+            .some(key => Object.hasOwn(priorState ?? {}, key) && priorState[key] !== undefined),
+        );
+        const quota = assertInstallSmokeQuota(exec, context, root, resources, {
+          eligibleForTestQuotaOmission,
+        });
+        if (quota.omitQuota) {
+          preservedTestQuota = quota;
+          log(`Install smoke quota preflight passed with preserved test ResourceQuota/${SMOKE_QUOTA_NAME} ` +
+            `(UID ${quota.uid}, ${quota.used + 1}/${quota.liveHard} live PVC slots vs ${quota.renderedHard} rendered); ` +
+            `omitting ResourceQuota/${SMOKE_QUOTA_NAME} from admission and workload apply.`);
+        } else {
+          log(`Install smoke quota preflight passed: ${quota.used + 1}/${quota.liveHard} live and ` +
+            `${quota.used + 1}/${quota.renderedHard} rendered PVC slots after the smoke claim.`);
+        }
+      }
       const { admissionWorkloads, configMapCreates } = coreOwnerUpgradeAdmissionResources(
-        workloads, coreOwnerReplacements, coreOwnerMissingRuntimeMaps);
+        workloads, coreOwnerReplacements, coreOwnerMissingRuntimeMaps, {
+          omitSmokeQuota: Boolean(preservedTestQuota),
+        });
       kubectl(exec, context, [
         'apply', '--dry-run=server', '--filename', '-',
       ], root, 'The final candidate workload apply is not viable', {
@@ -5905,6 +6048,9 @@ export async function deployKustomize(options, overrides = {}) {
         exec,
       });
       fenceFinalHandoff();
+      if (preservedTestQuota) {
+        verifyPreservedTestQuota(exec, context, root, preservedTestQuota);
+      }
       const cutover = await quiesceCredentialCutover(
         exec, context, root,
         overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
@@ -6156,7 +6302,8 @@ export async function deployKustomize(options, overrides = {}) {
         replaceImmutableRuntimeConfigMaps(replacements, NAMESPACE, { root, run: mapRun, fail });
       }
       if (activateProjectsConfig && !isSameOriginalFinalHandoff) {
-        const restoreDuringConfigMapActivation = consumeCutoverPriorReplicas === undefined &&
+        const restoreDuringConfigMapActivation = !preservedTestQuota &&
+          consumeCutoverPriorReplicas === undefined &&
           !(projectsConfigDeployment?.spec?.replicas === 0 && !liveProjectsConfigCompatible);
         await activateRuntimeConfig(exec, context, root, runtimeConfig, projectsConfigDeployment,
           overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
@@ -6250,10 +6397,16 @@ export async function deployKustomize(options, overrides = {}) {
             !(isSameOriginalFinalHandoff &&
               resource.kind === 'Deployment' &&
               resource.metadata?.name === 'projects-config') &&
+            !(preservedTestQuota &&
+              resource.kind === 'ResourceQuota' &&
+              resource.metadata?.name === SMOKE_QUOTA_NAME) &&
             !(runtimeMapNames &&
               resource.kind === 'ConfigMap' &&
               runtimeMapNames.has(resource.metadata?.name))),
         };
+        if (preservedTestQuota) {
+          verifyPreservedTestQuota(exec, context, root, preservedTestQuota);
+        }
         kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
           { input: stringify(applyWorkloads) });
         if (isSameOriginalFinalHandoff) {

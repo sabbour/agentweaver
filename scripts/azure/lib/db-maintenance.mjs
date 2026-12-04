@@ -638,6 +638,10 @@ export function parseFailedSuccessorReceipt(rawText) {
   return validateFailedSuccessorReceipt(parsed);
 }
 
+export function ownerOperationTarget(target) {
+  return `${target.subscriptionId}/${target.resourceGroup}/${target.clusterName}/${target.namespace}`;
+}
+
 function ownerOperationBinding(options, expectedPlanSha256, target, head) {
   const ownerUpgrade = options.ownerUpgrade;
   if (!ownerUpgrade) return undefined;
@@ -660,7 +664,7 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
     candidateSha: ownerUpgrade.candidateSha,
     candidateTree: ownerUpgrade.candidateTree,
     planSha256: expectedPlanSha256,
-    target: `${target.subscriptionId}/${target.resourceGroup}/${target.clusterName}/${target.namespace}`,
+    target: ownerOperationTarget(target),
     images,
     finalImages: ownerUpgrade.finalImages,
     finalSpecSha256: ownerUpgrade.finalSpecSha256,

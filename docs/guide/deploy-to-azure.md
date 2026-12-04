@@ -1564,6 +1564,19 @@ subtract cleanup or account for a planned quota increase. Retained workspaces
 still count against the live quota. Obtain approved capacity or use
 owner-authorized workspace cleanup, then rerun.
 
+On the registered non-production test target `awwus2np01` in namespace
+`agentweaver`, an explicit same-original resume at `owners-ready` with no
+successor binding and exact matching candidate hash and image digests preserves
+a raised live `persistentvolumeclaims` limit when the live unscoped quota
+matches all other rendered fields and leaves at least one free slot. The helper
+keeps the rendered quota in the candidate hash and omits
+`ResourceQuota/agentweaver-quota` from server admission and final workload
+apply, rechecking the live quota UID, limit, fields, and free slot under the
+Lease before quiescing services and before final apply. On this omission path,
+Projects & Config stays stopped during runtime configuration activation so a
+late quota drift leaves both `identity-broker` and `projects-config` stopped
+with their restore annotations for the guarded same-original retry.
+
 If the check fails or does not finish in 10 minutes, the deployment fails and
 the message names the cause. The helper always deletes the pod and claim, and
 deletes earlier check resources with the label
