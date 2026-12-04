@@ -148,8 +148,7 @@ public sealed class EnvironmentSandboxManager(
         firstStartObserver = null)
 {
     private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
-    internal TimeSpan StartupPollInterval { get; } =
-        TimeSpan.FromMilliseconds(sandboxOptions.PollIntervalMilliseconds);
+    internal TimeSpan StartupPollInterval => TimeSpan.FromMilliseconds(sandboxOptions.PollIntervalMilliseconds);
 
     /// <summary>Authorizes and provisions the current Sandbox for one project run and Environment.</summary>
     public Task<EnvironmentSandboxResult> ProvisionAsync(
