@@ -553,6 +553,11 @@ internal sealed partial class RuntimeRunStartContinuation(
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly IReadOnlySet<string> PlacementFailureCodes =
+        new HashSet<string>(StringComparer.Ordinal)
+        {
+            "runtime_startup_time_budget_exceeded"
+        };
     private static readonly IReadOnlySet<string> CheckpointRecoverySpentBootstrapFailureCodes =
         new HashSet<string>(StringComparer.Ordinal)
         {
@@ -629,7 +634,9 @@ internal sealed partial class RuntimeRunStartContinuation(
                 isChild ? "/internal/runtime/run-start/child-placement" : "/internal/runtime/run-start/placement",
                 actor,
                 new RuntimeRunStartPlacementRequest(isChild ? 2 : 1, owner, null, intent.BootstrapOperationId),
-                placementDeadline.Token).ConfigureAwait(false);
+                placementDeadline.Token,
+                additionalFailureCodes: null,
+                forbiddenFailureCodes: PlacementFailureCodes).ConfigureAwait(false);
             placement.Validate();
             if (placement.EnvironmentId != RuntimeRunStartKeys.EnvironmentId(owner) ||
                 placement.WorkspaceVolumeId != RuntimeRunStartKeys.WorkspaceVolumeId(owner) ||

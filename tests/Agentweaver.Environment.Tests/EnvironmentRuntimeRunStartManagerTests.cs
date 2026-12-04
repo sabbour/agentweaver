@@ -232,6 +232,279 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstStartReportsSchedulingBudgetExceededForSameNonterminalPodWithoutReadyEndpoint(bool child)
+    {
+        using var fixture = CreateFixture(database, 8, child: child);
+        var budgets = fixture.Sandbox.Options.StartupBudgets.ToContract();
+        var poll = 0;
+        fixture.Sandbox.CustomFirstStartDescribe = (request, _) =>
+        {
+            poll++;
+            if (poll == 2)
+                fixture.TimeProvider.Advance(TimeSpan.FromSeconds(budgets.ScheduledSeconds + 1));
+            var now = fixture.TimeProvider.GetUtcNow();
+            var failure = poll == 1 ? null : budgets.Evaluate(request.LeaseCreatedAt, [], now);
+            var observation = new SandboxObservation(
+                request.Resource,
+                failure is null ? SandboxObservedState.Pending : SandboxObservedState.Failed,
+                request.FencingGeneration,
+                VmIsolationVerified: true,
+                WorkspaceAttachmentVerified: true,
+                VerifiedNetworkGeneration: null,
+                StartupPhases: [],
+                ProvisionOperationId: fixture.Sandbox.LastRequest!.OperationId,
+                ProvisionedResource: fixture.Sandbox.ProvisionedResource,
+                StartupFailure: failure)
+            {
+                PodObservation = RecordingSandboxProvider.CreatePodObservation(
+                    request, fixture.Sandbox.LastRequest!.OperationId, "pod-uid", now)
+            };
+            return (observation, "sandbox-uid", "pod-uid", false);
+        };
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddAuthentication("test")
+            .AddScheme<AuthenticationSchemeOptions, RuntimeRunStartTestAuthenticationHandler>("test", _ => { });
+        builder.Services.AddAuthorization();
+        builder.Services.AddSingleton(fixture.Manager);
+        builder.Services.AddSingleton<TimeProvider>(fixture.TimeProvider);
+        builder.Services.AddScoped<EnvironmentRuntimeBootstrapDelivery>(_ =>
+            throw new NotSupportedException("The placement endpoint does not use bootstrap delivery."));
+        await using var app = builder.Build();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.MapEnvironmentRuntimeBootstrap();
+        await app.StartAsync();
+
+        var path = child
+            ? "/internal/runtime/run-start/child-placement"
+            : "/internal/runtime/run-start/placement";
+        using var request = new HttpRequestMessage(HttpMethod.Post, path)
+        {
+            Content = JsonContent.Create(
+                new RuntimeRunStartPlacementRequest(child ? 2 : 1, fixture.Owner, null, Guid.NewGuid()),
+                options: JsonOptions)
+        };
+        request.Headers.Authorization = new("Bearer", "first-start-token");
+        request.Headers.Add("X-Agentweaver-Tenant", fixture.Owner.TenantId);
+        using var response = await app.GetTestClient().SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("runtime_startup_time_budget_exceeded", body.RootElement.GetProperty("code").GetString());
+        Assert.Equal(1, fixture.Sandbox.ProvisionCalls);
+        Assert.Equal(2, poll);
+        Assert.Equal(3, fixture.Sandbox.DescribeCalls);
+        Assert.Equal(0, fixture.Health.Calls);
+    }
+
+    [Theory]
+    [InlineData("missing_pod_observation")]
+    [InlineData("missing_workspace_attachment")]
+    [InlineData("unverified_isolation")]
+    [InlineData("terminal_pod_failed")]
+    [InlineData("terminal_pod_succeeded")]
+    [InlineData("changed_pod_uid")]
+    [InlineData("wrong_phase_image_ready")]
+    [InlineData("reobserve_pending")]
+    public async Task FirstStartPreservesPlacementStaleWhenSchedulingTimeoutEvidenceIsIncompleteOrTerminal(string mode)
+    {
+        using var fixture = CreateFixture(database, 8);
+        var budgets = fixture.Sandbox.Options.StartupBudgets.ToContract();
+        var poll = 0;
+        fixture.Sandbox.CustomFirstStartDescribe = (request, _) =>
+        {
+            poll++;
+            var now = fixture.TimeProvider.GetUtcNow();
+            if (poll == 1)
+            {
+                var firstObs = new SandboxObservation(
+                    request.Resource,
+                    SandboxObservedState.Pending,
+                    request.FencingGeneration,
+                    VmIsolationVerified: true,
+                    WorkspaceAttachmentVerified: true,
+                    VerifiedNetworkGeneration: null,
+                    StartupPhases: [],
+                    ProvisionOperationId: fixture.Sandbox.LastRequest!.OperationId,
+                    ProvisionedResource: fixture.Sandbox.ProvisionedResource)
+                {
+                    PodObservation = RecordingSandboxProvider.CreatePodObservation(
+                        request, fixture.Sandbox.LastRequest!.OperationId, "pod-uid", now)
+                };
+                return (firstObs, "sandbox-uid", "pod-uid", false);
+            }
+
+            fixture.TimeProvider.Advance(TimeSpan.FromSeconds(budgets.ScheduledSeconds + 1));
+            now = fixture.TimeProvider.GetUtcNow();
+            ImmutableArray<SandboxStartupPhaseObservation> phases = mode == "wrong_phase_image_ready"
+                ? [new(SandboxStartupPhase.Scheduled, 1, request.LeaseCreatedAt.AddSeconds(1))]
+                : [];
+            if (mode == "wrong_phase_image_ready")
+            {
+                fixture.TimeProvider.Advance(TimeSpan.FromSeconds(budgets.ImageReadySeconds + 1));
+                now = fixture.TimeProvider.GetUtcNow();
+            }
+            var failure = budgets.Evaluate(request.LeaseCreatedAt, phases, now);
+            var podUid = mode == "changed_pod_uid" ? "changed-pod-uid" : "pod-uid";
+            var podPhase = mode switch
+            {
+                "terminal_pod_failed" => "Failed",
+                "terminal_pod_succeeded" => "Succeeded",
+                _ => "Pending"
+            };
+            var podObservation = mode == "missing_pod_observation"
+                ? null
+                : RecordingSandboxProvider.CreatePodObservation(
+                    request,
+                    fixture.Sandbox.LastRequest!.OperationId,
+                    podUid,
+                    now,
+                    phase: podPhase,
+                    includeWorkspaceAttachment: mode != "missing_workspace_attachment",
+                    isolationConfigurationVerified: mode != "unverified_isolation");
+            var observation = new SandboxObservation(
+                request.Resource,
+                SandboxObservedState.Failed,
+                request.FencingGeneration,
+                VmIsolationVerified: mode != "unverified_isolation",
+                WorkspaceAttachmentVerified: mode != "missing_workspace_attachment",
+                VerifiedNetworkGeneration: null,
+                StartupPhases: phases,
+                ProvisionOperationId: fixture.Sandbox.LastRequest!.OperationId,
+                ProvisionedResource: fixture.Sandbox.ProvisionedResource,
+                StartupFailure: failure)
+            {
+                PodObservation = podObservation
+            };
+            return (observation, "sandbox-uid", podUid, mode == "reobserve_pending");
+        };
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                fixture.Manager.ProvisionAsync(
+                    new(1, fixture.Owner, null, Guid.NewGuid()),
+                    new(credential, fixture.Owner.TenantId),
+                    CancellationToken.None));
+            Assert.Equal("runtime_start_placement_stale", failure.Code);
+            Assert.Equal(0, fixture.Health.Calls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task FirstStartSchedulingTimeoutRechecksOwnerContextAndPrefersStaleOwner()
+    {
+        using var fixture = CreateFixture(database, 8);
+        var budgets = fixture.Sandbox.Options.StartupBudgets.ToContract();
+        var poll = 0;
+        fixture.Sandbox.CustomFirstStartDescribe = (request, _) =>
+        {
+            poll++;
+            if (poll == 2)
+            {
+                fixture.TimeProvider.Advance(TimeSpan.FromSeconds(budgets.ScheduledSeconds + 1));
+                fixture.OwnerHandler.ReturnedOwner = fixture.Owner with
+                {
+                    ExecutionFence = fixture.Owner.ExecutionFence + 1
+                };
+            }
+            var now = fixture.TimeProvider.GetUtcNow();
+            var failure = poll == 1 ? null : budgets.Evaluate(request.LeaseCreatedAt, [], now);
+            var observation = new SandboxObservation(
+                request.Resource,
+                failure is null ? SandboxObservedState.Pending : SandboxObservedState.Failed,
+                request.FencingGeneration,
+                VmIsolationVerified: true,
+                WorkspaceAttachmentVerified: true,
+                VerifiedNetworkGeneration: null,
+                StartupPhases: [],
+                ProvisionOperationId: fixture.Sandbox.LastRequest!.OperationId,
+                ProvisionedResource: fixture.Sandbox.ProvisionedResource,
+                StartupFailure: failure)
+            {
+                PodObservation = RecordingSandboxProvider.CreatePodObservation(
+                    request, fixture.Sandbox.LastRequest!.OperationId, "pod-uid", now)
+            };
+            return (observation, "sandbox-uid", "pod-uid", false);
+        };
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                fixture.Manager.ProvisionAsync(
+                    new(1, fixture.Owner, null, Guid.NewGuid()),
+                    new(credential, fixture.Owner.TenantId),
+                    CancellationToken.None));
+            Assert.Equal("runtime_start_owner_context_stale", failure.Code);
+            Assert.Equal(0, fixture.Health.Calls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task FirstStartPreservesStrictEndpointComparisonAfterLivenessEvenWithSchedulingFailure()
+    {
+        using var fixture = CreateFixture(database, 8);
+        var budgets = fixture.Sandbox.Options.StartupBudgets.ToContract();
+        var poll = 0;
+        fixture.Sandbox.CustomFirstStartDescribe = (request, _) =>
+        {
+            poll++;
+            if (poll == 1)
+                return null;
+            fixture.TimeProvider.Advance(TimeSpan.FromSeconds(budgets.ScheduledSeconds + 1));
+            var now = fixture.TimeProvider.GetUtcNow();
+            var failure = budgets.Evaluate(request.LeaseCreatedAt, [], now);
+            var observation = new SandboxObservation(
+                request.Resource,
+                SandboxObservedState.Failed,
+                request.FencingGeneration,
+                VmIsolationVerified: true,
+                WorkspaceAttachmentVerified: true,
+                VerifiedNetworkGeneration: null,
+                StartupPhases: [],
+                ProvisionOperationId: fixture.Sandbox.LastRequest!.OperationId,
+                ProvisionedResource: fixture.Sandbox.ProvisionedResource,
+                StartupFailure: failure)
+            {
+                PodObservation = RecordingSandboxProvider.CreatePodObservation(
+                    request, fixture.Sandbox.LastRequest!.OperationId, "pod-uid", now)
+            };
+            return (observation, "sandbox-uid", "pod-uid", false);
+        };
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                fixture.Manager.ProvisionAsync(
+                    new(1, fixture.Owner, null, Guid.NewGuid()),
+                    new(credential, fixture.Owner.TenantId),
+                    CancellationToken.None));
+            Assert.Equal("runtime_start_placement_stale", failure.Code);
+            Assert.Equal(1, fixture.Health.Calls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
     [Fact]
     public async Task ChildFirstStartReusesTheExactPlacementAndRejectsTheRootContract()
     {
@@ -1673,12 +1946,14 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
     {
         private SandboxProvisionedResource? _resource;
 
+        public AgentSandboxOptions Options => options;
         public SandboxProvisionedResource? ProvisionedResource => _resource;
         public int DescribeCalls { get; private set; }
         public int PendingDescribeCount { get; set; }
         public int ChangePodOnDescribe { get; set; }
         public int EndpointIdentityVersion { get; set; }
         public int ReobserveOnDescribe { get; set; }
+        public Func<SandboxDescribeRequest, int, (SandboxObservation Observation, string? SandboxUid, string? PodUid, bool Reobserve)?>? CustomFirstStartDescribe { get; set; }
         public Action<int, CancellationToken>? CancelOnDescribe { get; set; }
         public int ProvisionCalls { get; private set; }
         public int ListOwnedCalls { get; private set; }
@@ -1799,6 +2074,15 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
                 SandboxDescribeRequest request,
                 CancellationToken cancellationToken)
         {
+            if (CustomFirstStartDescribe is not null)
+            {
+                DescribeCalls++;
+                CancelOnDescribe?.Invoke(DescribeCalls, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (CustomFirstStartDescribe(request, DescribeCalls) is { } custom)
+                    return custom;
+                DescribeCalls--;
+            }
             var observation = await DescribeAsync(request, cancellationToken).ConfigureAwait(false);
             var reobserve = DescribeCalls == ReobserveOnDescribe;
             return (
@@ -1808,14 +2092,18 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
                 reobserve);
         }
 
-        private static SandboxPodObservation PendingPodObservation(
+        public static SandboxPodObservation CreatePodObservation(
             SandboxDescribeRequest request,
             Guid operationId,
             string podUid,
-            string phase = "Pending") =>
+            DateTimeOffset observedAt,
+            string phase = "Pending",
+            string sandboxUid = "sandbox-uid",
+            bool includeWorkspaceAttachment = true,
+            bool isolationConfigurationVerified = true) =>
             new(
                 1,
-                DateTimeOffset.UtcNow,
+                observedAt,
                 request.Fence,
                 request.Resource,
                 request.FencingGeneration,
@@ -1823,19 +2111,28 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
                 new string('a', 64),
                 "agentweaver",
                 request.Resource.ResourceId,
-                "sandbox-uid",
+                sandboxUid,
                 "pod",
                 podUid,
                 "1",
                 1,
                 phase,
-                new SandboxPodWorkspaceAttachment(
-                    "agentweaver",
-                    "workspace-claim",
-                    "workspace-claim-uid",
-                    "/workspace",
-                    ReadOnly: false),
-                IsolationConfigurationVerified: true);
+                includeWorkspaceAttachment
+                    ? new SandboxPodWorkspaceAttachment(
+                        "agentweaver",
+                        "workspace-claim",
+                        "workspace-claim-uid",
+                        "/workspace",
+                        ReadOnly: false)
+                    : null,
+                isolationConfigurationVerified);
+
+        private static SandboxPodObservation PendingPodObservation(
+            SandboxDescribeRequest request,
+            Guid operationId,
+            string podUid,
+            string phase = "Pending") =>
+            CreatePodObservation(request, operationId, podUid, DateTimeOffset.UtcNow, phase);
 
         public Task<IReadOnlyList<SandboxObservation>> ListOwnedAsync(
             SandboxListOwnedRequest request,

@@ -62,8 +62,21 @@ reads remain unchanged.
 ## Failure and recovery
 
 Placement deadline expiry reaches Orchestrator as
-`runtime_startup_time_budget_exceeded`. Other owner failure classifications stay
-unchanged. Do not retry an identity or authorization mismatch, changed Sandbox or
+`runtime_startup_time_budget_exceeded`. When the placement poll observes a typed
+`PhaseExceeded` failure on the `Scheduled` phase from the existing provider for
+the same nonterminal Pod (with verified owner, active unexpired lease, resource,
+fences, verified network, workspace, isolation, positive `PodObservation`
+evidence, and settled `Reobserve = false`), Environment stops polling without
+requiring a ready endpoint and returns HTTP 403 (`no-store`) with
+`runtime_startup_time_budget_exceeded`. Orchestrator allows
+`runtime_startup_time_budget_exceeded` only on its root and child first-start
+placement POST calls and persists that failure code without advancing to
+registration or Host activation.
+
+Other owner failure classifications stay unchanged. Keep `runtime_start_placement_stale`
+and authorization errors for missing or incomplete evidence, drift, expired
+ownership, terminal Pod failures, or a missing or changed endpoint after
+liveness. Do not retry an identity or authorization mismatch, changed Sandbox or
 Pod identity, failed or overdue phase, invalid endpoint, invalid health response,
 or TLS failure. During an opted-in status reread, reject any missing or
 ambiguous Pod, deletion, ownership or label mismatch, specification or
@@ -102,6 +115,7 @@ state and lock.
 | One provision handles no address, incomplete start, refused health connection, and live | Focused Environment manager test |
 | Configure remains after liveness and a fresh placement comparison | Existing runtime startup integration tests |
 | Expiry and caller cancellation stop placement | Focused orchestration and Environment tests |
+| Same-Pod `Scheduled` budget expiry returns `runtime_startup_time_budget_exceeded` (HTTP 403 `no-store`) and stops root/child placement before registration while stale/incomplete/terminal evidence and post-liveness endpoint changes keep `runtime_start_placement_stale` | Focused Environment and orchestration tests |
 | Changed Pod identity and invalid placement stop startup | Focused Environment tests |
 | Configured scheduling budget is `100` for new leases | Runtime configuration test and release manifest test |
 | Status-only Pod churn returns the new `resourceVersion` only after a full reread | Focused `AgentSandboxProvider` test |
@@ -120,5 +134,7 @@ The reviewed design is recorded in
 [#3211](https://github.com/sabbour/agentweaver/issues/3211#issuecomment-7404804808),
 the guarded startup cutover check design is recorded in
 [#3213](https://github.com/sabbour/agentweaver/issues/3213#issuecomment-7408777678),
-and the fresh-start bootstrap Pod status reread design is recorded in
-[#3223](https://github.com/sabbour/agentweaver/issues/3223#issuecomment-7419239250).
+the fresh-start bootstrap Pod status reread design is recorded in
+[#3223](https://github.com/sabbour/agentweaver/issues/3223#issuecomment-7419239250),
+and the same-Pod scheduling-budget failure mapping is recorded in
+[#3221](https://github.com/sabbour/agentweaver/issues/3221#issuecomment-7422804495).

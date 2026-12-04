@@ -193,12 +193,22 @@ internal sealed class EnvironmentRuntimeRunStartManager(
                     placementIdentity, owner, isChild)
                     .ConfigureAwait(false)
                 ?? throw new RuntimeAuthorizationException("runtime_start_placement_unavailable");
+            var now = timeProvider.GetUtcNow();
             var observation = placement.RuntimeReadiness?.Observation;
             if (!IsValidFirstStartPendingPlacement(
                     placement, owner, sandbox.Resource, egressResult.Binding.AppliedIntentGeneration,
-                    timeProvider.GetUtcNow()) ||
+                    now) ||
                 observation is null)
+            {
+                if (IsValidFirstStartSchedulingTimeout(
+                        placement, owner, sandbox.Resource, egressResult.Binding.AppliedIntentGeneration,
+                        now, placementIdentity))
+                {
+                    await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+                    throw new RuntimeAuthorizationException("runtime_startup_time_budget_exceeded");
+                }
                 throw new RuntimeAuthorizationException("runtime_start_placement_stale");
+            }
             if (placementIdentity.Reobserve)
             {
                 await Task.Delay(sandboxes.StartupPollInterval, timeProvider, cancellationToken)
@@ -676,7 +686,7 @@ internal sealed class EnvironmentRuntimeRunStartManager(
             observation.RuntimeEndpoint is not null;
     }
 
-    private static bool IsValidFirstStartPendingPlacement(
+    private static bool HasValidFirstStartPlacementBase(
         EnvironmentSandboxPlacementProjectionV1 placement,
         RuntimeOwnerContext owner,
         ProviderResourceRef expectedResource,
@@ -695,11 +705,65 @@ internal sealed class EnvironmentRuntimeRunStartManager(
             placement.LeaseExpiresAt > now &&
             placement.CurrentFencingGeneration == placement.ProviderFencingGeneration &&
             observation is not null &&
+            observation.VerifiedNetworkGeneration == expectedNetworkGeneration;
+    }
+
+    private static bool IsValidFirstStartPendingPlacement(
+        EnvironmentSandboxPlacementProjectionV1 placement,
+        RuntimeOwnerContext owner,
+        ProviderResourceRef expectedResource,
+        long expectedNetworkGeneration,
+        DateTimeOffset now)
+    {
+        var observation = placement.RuntimeReadiness?.Observation;
+        return HasValidFirstStartPlacementBase(
+                placement, owner, expectedResource, expectedNetworkGeneration, now) &&
+            observation is not null &&
             observation.State is SandboxObservedState.Pending or SandboxObservedState.Ready &&
-            observation.VerifiedNetworkGeneration == expectedNetworkGeneration &&
             observation.StartupFailure is null &&
             (observation.PodObservation is null ||
              observation.VmIsolationVerified && observation.WorkspaceAttachmentVerified);
+    }
+
+    private static bool IsValidFirstStartSchedulingTimeout(
+        EnvironmentSandboxPlacementProjectionV1 placement,
+        RuntimeOwnerContext owner,
+        ProviderResourceRef expectedResource,
+        long expectedNetworkGeneration,
+        DateTimeOffset now,
+        EnvironmentRuntimePlacementIdentity placementIdentity)
+    {
+        if (placementIdentity.Reobserve || placement.RuntimeReadiness is not { } readiness)
+            return false;
+        var observation = readiness.Observation;
+        return HasValidFirstStartPlacementBase(
+                placement, owner, expectedResource, expectedNetworkGeneration, now) &&
+            observation.State == SandboxObservedState.Failed &&
+            observation.StartupFailure is
+            {
+                Kind: SandboxStartupBudgetFailureKind.PhaseExceeded,
+                Phase: SandboxStartupPhase.Scheduled
+            } failure &&
+            failure.BudgetSeconds == readiness.StartupBudgets.ScheduledSeconds &&
+            failure.Deadline == readiness.LeaseCreatedAt.AddSeconds(readiness.StartupBudgets.ScheduledSeconds) &&
+            observation.VmIsolationVerified &&
+            observation.WorkspaceAttachmentVerified &&
+            observation.PodObservation is { WorkspaceAttachment: not null } pod &&
+            pod.IsolationConfigurationVerified &&
+            pod.PodPhase is "Pending" or "Running" &&
+            pod.EnvironmentFence == new EnvironmentGenerationFence(
+                new(placement.TenantId, placement.ProjectId, placement.RunId, placement.EnvironmentId),
+                placement.LifecycleGeneration) &&
+            pod.Resource == placement.Resource &&
+            pod.FencingGeneration == placement.ProviderFencingGeneration &&
+            pod.ObservedAt >= readiness.LeaseCreatedAt &&
+            pod.ObservedAt <= now &&
+            pod.WorkspaceAttachment.MountPath == readiness.WorkspaceMountPath &&
+            !string.IsNullOrEmpty(placementIdentity.SandboxUid) &&
+            pod.SandboxUid == placementIdentity.SandboxUid &&
+            !string.IsNullOrEmpty(placementIdentity.PodUid) &&
+            pod.PodUid == placementIdentity.PodUid &&
+            (observation.RuntimeEndpoint is null || observation.RuntimeEndpoint.PodUid == pod.PodUid);
     }
 
     private static bool HasFirstStartPhases(SandboxObservation observation) =>
