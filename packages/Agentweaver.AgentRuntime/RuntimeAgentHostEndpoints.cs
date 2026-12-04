@@ -49,7 +49,8 @@ public static class RuntimeAgentHostEndpoints
         endpoints.MapPost(configure.AbsolutePath + "/activate",
             (HttpContext context, RuntimeHostConfigureRequest request, CancellationToken token) =>
                 ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
-                    actor => host.ConfigureAsync(request, actor, token))).RequireAuthorization();
+                    actor => host.ConfigureAsync(request, actor, token),
+                    logActivationDenial: true)).RequireAuthorization();
         endpoints.MapPost(configure.AbsolutePath + "/resume-state",
             (HttpContext context, RuntimeResumeBootstrapRequest request, CancellationToken token) =>
                 ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
@@ -124,10 +125,104 @@ public static class RuntimeAgentHostEndpoints
         return endpoints;
     }
 
+    private static readonly HashSet<string> SafeActivationDenialCodes = new(StringComparer.Ordinal)
+    {
+        "runtime_actor_expired",
+        "runtime_binding_invalid",
+        "runtime_byok_binding_pin_required",
+        "runtime_checkpoint_recovery_material_unavailable",
+        "runtime_configuration_acknowledgment_conflict",
+        "runtime_configuration_audience_invalid",
+        "runtime_configuration_conflict",
+        "runtime_configuration_invalid",
+        "runtime_configuration_route_unavailable",
+        "runtime_copilot_access_token_invalid",
+        "runtime_cost_preflight_source_mismatch",
+        "runtime_credential_unavailable",
+        "runtime_delivery_unavailable",
+        "runtime_exchange_receipt_invalid",
+        "runtime_grant_receipt_invalid",
+        "runtime_grant_registration_mismatch",
+        "runtime_hash_invalid",
+        "runtime_identifier_invalid",
+        "runtime_image_invalid",
+        "runtime_image_mismatch",
+        "runtime_image_or_endpoint_mismatch",
+        "runtime_journal_cache_invalid",
+        "runtime_journal_cursor_invalid",
+        "runtime_journal_page_invalid",
+        "runtime_journal_role_invalid",
+        "runtime_journal_turn_invalid",
+        "runtime_material_read_binding_invalid",
+        "runtime_material_read_invalid",
+        "runtime_material_receipt_invalid",
+        "runtime_mcp_server_binding_changed",
+        "runtime_mcp_server_binding_invalid",
+        "runtime_mcp_tool_interception_unavailable",
+        "runtime_model_binding_pin_mismatch",
+        "runtime_model_binding_revision_required",
+        "runtime_model_credential_identity_invalid",
+        "runtime_model_credential_response_invalid",
+        "runtime_model_credential_unavailable",
+        "runtime_model_grant_receipt_invalid",
+        "runtime_model_grant_stale",
+        "runtime_model_prompt_capacity_unavailable",
+        "runtime_model_reference_unavailable",
+        "runtime_model_source_mode_unavailable",
+        "runtime_native_version_mismatch",
+        "runtime_numeric_limit_invalid",
+        "runtime_numeric_limits_unsupported",
+        "runtime_owner_context_stale",
+        "runtime_owner_denied",
+        "runtime_placement_not_ready",
+        "runtime_prompt_capacity_changed",
+        "runtime_purpose_invalid",
+        "runtime_reasoning_effort_unsupported",
+        "runtime_recovery_model_binding_mismatch",
+        "runtime_recovery_model_binding_unavailable",
+        "runtime_recovery_receipt_invalid",
+        "runtime_registration_stale",
+        "runtime_registration_unavailable",
+        "runtime_replacement_cache_recovery_invalid",
+        "runtime_replacement_lineage_invalid",
+        "runtime_replay_credential_invalid",
+        "runtime_resume_authority_changed",
+        "runtime_resume_binding_invalid",
+        "runtime_resume_bootstrap_request_invalid",
+        "runtime_resume_cache_receipt_invalid",
+        "runtime_resume_cache_unavailable",
+        "runtime_resume_journal_incomplete",
+        "runtime_resume_journal_prefix_too_large",
+        "runtime_resume_journal_receipt_invalid",
+        "runtime_resume_journal_scope_invalid",
+        "runtime_resume_journal_source_missing",
+        "runtime_resume_registration_stale",
+        "runtime_sdk_credential_unavailable",
+        "runtime_sdk_effective_model_mismatch",
+        "runtime_sdk_effective_reasoning_effort_mismatch",
+        "runtime_sdk_model_unavailable",
+        "runtime_sdk_session_mismatch",
+        "runtime_sdk_source_receipt_invalid",
+        "runtime_session_unavailable",
+        "runtime_skill_content_binding_mismatch",
+        "runtime_skill_content_invalid",
+        "runtime_skill_content_stale",
+        "runtime_source_credential_unavailable",
+        "runtime_usage_affinity_unavailable",
+        "runtime_usage_audience_invalid",
+        "runtime_usage_persistence_failed"
+    };
+
+    private static string SafeActivationDenialCode(string? code) =>
+        code is not null && SafeActivationDenialCodes.Contains(code)
+            ? code
+            : "runtime_owner_denied";
+
     /// <summary>Authenticates one request, invokes its host operation, and maps failures to safe status codes.</summary>
     private static async Task<IResult> ExecuteAsync<T>(
         HttpContext context, Uri audience, TimeProvider time,
-        Func<HttpContext, bool>? requireServiceCaller, Func<RuntimeActorAuthorization, Task<T>> action)
+        Func<HttpContext, bool>? requireServiceCaller, Func<RuntimeActorAuthorization, Task<T>> action,
+        bool logActivationDenial = false)
     {
         context.Response.Headers.CacheControl = "no-store";
         if (requireServiceCaller is not null && !requireServiceCaller(context))
@@ -159,6 +254,15 @@ public static class RuntimeAgentHostEndpoints
                 : failure.Code == "runtime_numeric_limit_denial_not_found"
                     ? StatusCodes.Status404NotFound
                 : StatusCodes.Status403Forbidden;
+            if (logActivationDenial && statusCode == StatusCodes.Status403Forbidden)
+            {
+                context.RequestServices.GetRequiredService<ILoggerFactory>()
+                    .CreateLogger(nameof(RuntimeAgentHostEndpoints))
+                    .LogWarning(
+                        "AgentHost activation denied: reason {ReasonCode}, trace {TraceId}.",
+                        SafeActivationDenialCode(failure.Code),
+                        context.TraceIdentifier);
+            }
             return failure.FixedCreditGuard is { } fixedCreditGuard
                 ? Results.Json(new { code = failure.Code, fixedCreditGuard }, statusCode: statusCode)
                 : Results.Json(new { code = failure.Code }, statusCode: statusCode);
