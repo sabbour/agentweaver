@@ -61,8 +61,14 @@ selection, applies the selected network policy, and creates a private workspace
 volume. The first-start volume is 1 GiB, `ReadWriteMany`, `Strict`, and uses
 `Retain` for both reclaim and owner deletion. It is bound to the Environment,
 has no authorized consumer list, and mounts at `/workspace`. Environment then
-creates the first Sandbox placement and returns its current UID, lease, and
-fences with the selected default source profile.
+creates the first Sandbox placement once. The placement request stays open for
+the same owned Sandbox and Pod until the Pod has an address, the scheduled,
+image-ready, and started phases are present, and `/health/live` succeeds.
+Environment releases its owner lock before polling sleep and the health request.
+It returns the exact UID, lease, fences, and selected default source profile
+after a fresh placement comparison. Orchestrator gives placement 120 seconds
+within its 180-second continuation; the placement timer does not restart after
+provisioning.
 
 Orchestrator creates the matching runtime registration, requests Broker
 bootstrap, and calls the authenticated

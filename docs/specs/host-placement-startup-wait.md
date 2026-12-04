@@ -1,0 +1,77 @@
+# Specification: wait for the same Host during first start
+
+**Status:** Reviewed for implementation.
+
+This specification defines the v1.1.1 runtime-startup placement fix.
+
+## Problem and goals
+
+First start currently stops when the same owned Sandbox Pod has no address or the
+Host is not listening yet. Keep one placement request open until the exact Pod is
+live, without changing ownership, authorization, or identity checks.
+
+## Non-goals
+
+The wait does not replace the Host, retry registration or bootstrap, relax
+authentication, add provider actions, or change later startup phase limits.
+
+## Intended behavior and requirements
+
+- Orchestrator sends one placement POST for each root or child first start.
+- The placement portion has a 120-second deadline measured from the start of the
+  existing 180-second continuation. The deadline is not restarted after
+  provisioning.
+- Environment provisions once, then polls one current owned Sandbox and Pod
+  observation at a time.
+- The same Sandbox and Pod remain pending while the Pod lacks an address or the
+  scheduled, image-ready, or started phases are incomplete.
+- After the started phase, Environment retries a refused `/health/live` connection.
+- Environment releases the owner lock before sleep and health requests, and
+  performs a fresh exact placement comparison before success.
+- Cancellation reaches provisioning, lock acquisition, reads, waits, probes, and
+  the final comparison.
+
+## Contracts and boundaries
+
+Environment owns placement readiness. It keeps the current checks for owner
+authority, network generation, workspace, isolation, Service, endpoint, lease,
+and startup budgets. Orchestrator keeps registration, bootstrap, activation, and
+Configure order unchanged.
+
+New leases use a 100-second scheduling budget. Existing leases keep the saved
+options snapshot and deadlines. A reused operation key with changed options still
+returns `sandbox_idempotency_conflict`.
+
+## Failure and recovery
+
+Placement deadline expiry reaches Orchestrator as
+`runtime_startup_time_budget_exceeded`. Other owner failure classifications stay
+unchanged. Do not retry an identity or authorization mismatch, changed Sandbox or
+Pod identity, failed or overdue phase, invalid endpoint, invalid health response,
+or TLS failure.
+
+Before a rollout changes provider options, inspect rendered and effective
+overrides. Drain or settle every unfinished startup, including one whose Sandbox
+lease is already `Active`. Reconcile its provider observations and cleanup. The
+existing immutable Environment ConfigMap requires a replacement handoff.
+
+## Acceptance and validation
+
+| Criterion | Verification |
+| --- | --- |
+| One provision handles no address, incomplete start, refused health connection, and live | Focused Environment manager test |
+| Configure remains after liveness and a fresh placement comparison | Existing runtime startup integration tests |
+| Expiry and caller cancellation stop placement | Focused orchestration and Environment tests |
+| Changed Pod identity and invalid placement stop startup | Focused Environment tests |
+| Configured scheduling budget is `100` for new leases | Runtime configuration test and release manifest test |
+
+## Rollout and compatibility
+
+The change affects existing runtime startup code and provider configuration
+without a migration or API contract change. Existing lease snapshots retain their
+saved budget and fingerprint. `v1.1.1-rc1` stays unchanged.
+
+## Decisions
+
+The reviewed design is recorded in
+[#3211](https://github.com/sabbour/agentweaver/issues/3211#issuecomment-7404804808).

@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Net.Sockets;
 using System.Text.Json;
 using Agentweaver.Abstractions;
 using Agentweaver.Identity;
@@ -181,31 +182,60 @@ internal sealed class EnvironmentRuntimeRunStartManager(
         if (sandbox.Resource is null || sandbox.Resource.Seam != ProviderSeam.Sandbox ||
                 sandbox.State != SandboxLeaseState.Active)
                 throw new RuntimeAuthorizationException("runtime_start_sandbox_unavailable");
-        var placement = await sandboxes.GetCurrentRunBoundPlacementAsync(
-                caller, owner.ProjectId, owner.RunId, fence.Owner.EnvironmentId, cancellationToken,
-                includeRuntimeReadiness: true,
-                includeRuntimeEndpoint: true,
-                firstStartOwner: owner,
-                isChildFirstStart: isChild)
-                .ConfigureAwait(false)
+        var placementIdentity = new EnvironmentRuntimePlacementIdentity();
+        EnvironmentSandboxPlacementProjectionV1 placement;
+        SandboxRuntimeHttpsEndpoint endpoint;
+        while (true)
+        {
+            await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+            placement = await sandboxes.GetCurrentRunBoundPlacementForFirstStartAsync(
+                    caller, owner.ProjectId, owner.RunId, fence.Owner.EnvironmentId, cancellationToken,
+                    placementIdentity, owner, isChild)
+                    .ConfigureAwait(false)
                 ?? throw new RuntimeAuthorizationException("runtime_start_placement_unavailable");
-        var readiness = placement.RuntimeReadiness;
-        var observation = readiness?.Observation;
-        var endpoint = observation?.RuntimeEndpoint?.Validate();
-        if (!IsUsableFirstStartPlacement(
+            var observation = placement.RuntimeReadiness?.Observation;
+            if (!IsValidFirstStartPendingPlacement(
                     placement, owner, sandbox.Resource, egressResult.Binding.AppliedIntentGeneration,
                     timeProvider.GetUtcNow()) ||
-                observation is null || endpoint is null)
+                observation is null)
                 throw new RuntimeAuthorizationException("runtime_start_placement_stale");
-        await endpointVerifier.VerifyLiveAsync(endpoint, cancellationToken).ConfigureAwait(false);
-        // Live endpoint verification can outlast the first snapshot, so compare fresh placement evidence before returning.
-        await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
-        var currentPlacement = await sandboxes.GetCurrentRunBoundPlacementAsync(
-                caller, owner.ProjectId, owner.RunId, fence.Owner.EnvironmentId, cancellationToken,
-                includeRuntimeReadiness: true,
-                includeRuntimeEndpoint: true,
-                firstStartOwner: owner,
-                isChildFirstStart: isChild).ConfigureAwait(false);
+            if (placementIdentity.Reobserve)
+            {
+                await Task.Delay(sandboxes.StartupPollInterval, timeProvider, cancellationToken)
+                    .ConfigureAwait(false);
+                continue;
+            }
+            var runtimeEndpoint = observation.RuntimeEndpoint?.Validate();
+            if (runtimeEndpoint is not null && HasFirstStartPhases(observation))
+            {
+                await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await endpointVerifier.VerifyLiveAsync(runtimeEndpoint, cancellationToken).ConfigureAwait(false);
+                    endpoint = runtimeEndpoint;
+                    break;
+                }
+                catch (HttpRequestException exception) when (IsConnectionRefused(exception))
+                {
+                }
+            }
+            await Task.Delay(sandboxes.StartupPollInterval, timeProvider, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        // A liveness response can outlast the placement snapshot, so compare fresh evidence before returning.
+        EnvironmentSandboxPlacementProjectionV1? currentPlacement;
+        while (true)
+        {
+            await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+            currentPlacement = await sandboxes.GetCurrentRunBoundPlacementForFirstStartAsync(
+                    caller, owner.ProjectId, owner.RunId, fence.Owner.EnvironmentId, cancellationToken,
+                    placementIdentity, owner, isChild).ConfigureAwait(false);
+            if (currentPlacement is null || !placementIdentity.Reobserve)
+                break;
+            await Task.Delay(sandboxes.StartupPollInterval, timeProvider, cancellationToken)
+                .ConfigureAwait(false);
+        }
         if (currentPlacement is null ||
                 !IsUsableFirstStartPlacement(
                     currentPlacement, owner, sandbox.Resource, egressResult.Binding.AppliedIntentGeneration,
@@ -639,6 +669,21 @@ internal sealed class EnvironmentRuntimeRunStartManager(
     {
         var readiness = placement.RuntimeReadiness;
         var observation = readiness?.Observation;
+        return IsValidFirstStartPendingPlacement(
+                placement, owner, expectedResource, expectedNetworkGeneration, now) &&
+            observation is not null &&
+            HasFirstStartPhases(observation) &&
+            observation.RuntimeEndpoint is not null;
+    }
+
+    private static bool IsValidFirstStartPendingPlacement(
+        EnvironmentSandboxPlacementProjectionV1 placement,
+        RuntimeOwnerContext owner,
+        ProviderResourceRef expectedResource,
+        long expectedNetworkGeneration,
+        DateTimeOffset now)
+    {
+        var observation = placement.RuntimeReadiness?.Observation;
         return placement.ContractVersion == 1 &&
             placement.TenantId == owner.TenantId &&
             placement.ProjectId == owner.ProjectId &&
@@ -651,13 +696,25 @@ internal sealed class EnvironmentRuntimeRunStartManager(
             placement.CurrentFencingGeneration == placement.ProviderFencingGeneration &&
             observation is not null &&
             observation.State is SandboxObservedState.Pending or SandboxObservedState.Ready &&
-            observation.VmIsolationVerified &&
-            observation.WorkspaceAttachmentVerified &&
             observation.VerifiedNetworkGeneration == expectedNetworkGeneration &&
             observation.StartupFailure is null &&
-            observation.StartupPhases.Any(phase => phase.Phase == SandboxStartupPhase.Scheduled) &&
-            observation.StartupPhases.Any(phase => phase.Phase == SandboxStartupPhase.ImageReady) &&
-            observation.StartupPhases.Any(phase => phase.Phase == SandboxStartupPhase.Started) &&
-            observation.RuntimeEndpoint is not null;
+            (observation.PodObservation is null ||
+             observation.VmIsolationVerified && observation.WorkspaceAttachmentVerified);
+    }
+
+    private static bool HasFirstStartPhases(SandboxObservation observation) =>
+        observation.StartupPhases.Any(phase => phase.Phase == SandboxStartupPhase.Scheduled) &&
+        observation.StartupPhases.Any(phase => phase.Phase == SandboxStartupPhase.ImageReady) &&
+        observation.StartupPhases.Any(phase => phase.Phase == SandboxStartupPhase.Started);
+
+    private static bool IsConnectionRefused(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is SocketException socket &&
+                socket.SocketErrorCode == SocketError.ConnectionRefused)
+                return true;
+        }
+        return false;
     }
 }

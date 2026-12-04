@@ -2067,10 +2067,15 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
 
     private sealed class RuntimePlacementTestServer(IHost host, NpgsqlDataSource dataSource,
         HttpClient sandboxHttpClient, SandboxLeaseSnapshot? lease, RuntimePlacementReadTimeProvider readTime,
-        EnvironmentOwnerIdentity owner, RuntimePlacementKubernetesTransport kubernetes) : IAsyncDisposable
+        EnvironmentOwnerIdentity owner, RuntimePlacementKubernetesTransport kubernetes,
+        RuntimeEndpointHealthTransport health) : IAsyncDisposable
     {
         private readonly SandboxLeaseSnapshot? _lease = lease;
         public int SandboxClaimCreateCount => kubernetes.SandboxClaimCreateCount;
+        public int SandboxPodListReadCount => kubernetes.PodListReadCount;
+        public int HealthCalls => health.Calls;
+        public int RefusedHealthCalls => health.RefusedCalls;
+        public int SuccessfulHealthCalls => health.SuccessfulCalls;
         public SandboxLeaseSnapshot Lease => _lease
             ?? throw new InvalidOperationException("The on-demand first-start Environment has no saved Sandbox lease.");
         public HttpMessageHandler CreateHandler() => host.GetTestServer().CreateHandler();
@@ -2115,7 +2120,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             AgentSandboxStartupBudgets? startupBudgets = null,
             string volumeId = "runtime-workspace",
             bool firstStartWorkspace = false,
-            bool provisionFirstStartOnDemand = false)
+            bool provisionFirstStartOnDemand = false,
+            bool refuseFirstHealth = false)
         {
             var dataSource = NpgsqlDataSource.Create(connectionString);
             // By default, the lease clock runs five minutes ahead so this long test does not expire its Sandbox lease.
@@ -2123,6 +2129,10 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             if (leaseClockStart is not null)
                 leaseTimeProvider.AdvanceTo(DateTimeOffset.UtcNow);
             var readTimeProvider = new RuntimePlacementReadTimeProvider();
+            var healthTransport = new RuntimeEndpointHealthTransport
+            {
+                RefuseFirst = refuseFirstHealth
+            };
             HttpClient? sandboxHttpClient = null;
             IHost? host = null;
             try
@@ -2354,7 +2364,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                         services.AddScoped<IEnvironmentRuntimeBootstrapProfileReplacementStore,
                             EnvironmentRuntimeBootstrapProfileReplacementStore>();
                         services.AddHttpClient<EnvironmentRuntimeEndpointVerifier>()
-                            .ConfigurePrimaryHttpMessageHandler(() => new RuntimeEndpointHealthTransport());
+                                    .ConfigurePrimaryHttpMessageHandler(() => healthTransport);
                         services.AddSingleton(provisionFirstStartOnDemand
                             ? new EnvironmentRuntimeBootstrapProfileRegistry(
                                 [], "runtime-profile", new("https://orchestrator.test/"))
@@ -2397,7 +2407,9 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                         });
                     });
                 }).StartAsync();
-                return new(host, dataSource, sandboxHttpClient!, lease, readTimeProvider, owner, kubernetesTransport);
+                return new(
+                    host, dataSource, sandboxHttpClient!, lease, readTimeProvider, owner,
+                    kubernetesTransport, healthTransport);
             }
             catch
             {
@@ -2497,17 +2509,32 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
 
     private sealed class RuntimeEndpointHealthTransport : HttpMessageHandler
     {
+        public int Calls { get; private set; }
+        public int RefusedCalls { get; private set; }
+        public int SuccessfulCalls { get; private set; }
+        public bool RefuseFirst { get; init; }
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (request.Method != HttpMethod.Get || request.RequestUri?.AbsolutePath != "/health/live")
                 throw new InvalidOperationException("The controlled runtime health transport received an unexpected request.");
+            Calls++;
+            if (RefuseFirst && Calls == 1)
+            {
+                RefusedCalls++;
+                throw new HttpRequestException(
+                    "Connection refused.",
+                    new System.Net.Sockets.SocketException(
+                        (int)System.Net.Sockets.SocketError.ConnectionRefused));
+            }
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 RequestMessage = request,
                 Content = new StringContent("{\"status\":\"live\"}", Encoding.UTF8, "application/json")
             };
             response.Headers.CacheControl = new() { NoStore = true };
+            SuccessfulCalls++;
             return Task.FromResult(response);
         }
     }
@@ -2522,6 +2549,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         private JsonNode? _pods;
         private JsonNode? _events;
         private int _sandboxClaimCreateCount;
+        private int _podListReadCount;
+        public int PodListReadCount => _podListReadCount;
 
         public int SandboxClaimCreateCount => Volatile.Read(ref _sandboxClaimCreateCount);
 
@@ -2741,10 +2770,14 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             if (request.Method == HttpMethod.Get)
             {
                 if (path == "api/v1/namespaces/agentweaver/pods")
+                {
+                    Interlocked.Increment(ref _podListReadCount);
                     return JsonResponse(_pods ?? new JsonObject { ["items"] = new JsonArray() });
+                }
                 const string podPath = "api/v1/namespaces/agentweaver/pods/";
                 if (path.StartsWith(podPath, StringComparison.Ordinal))
                 {
+                    Interlocked.Increment(ref _podListReadCount);
                     var podName = Uri.UnescapeDataString(path[podPath.Length..]);
                     var pod = _pods?["items"]?.AsArray().FirstOrDefault(item =>
                         item?["metadata"]?["name"]?.GetValue<string>() == podName);

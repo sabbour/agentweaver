@@ -295,7 +295,9 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
             {
                 try
                 {
-                    return await DescribeOnceAsync(request, sandboxUid, podUid, deadline?.Token ?? cancellationToken)
+                    return await DescribeOnceAsync(
+                            request, sandboxUid, podUid, deadline?.Token ?? cancellationToken,
+                            firstStartObservation: false)
                         .ConfigureAwait(false);
                 }
                 catch (RuntimePodAddressPending pending)
@@ -322,17 +324,44 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
         }
     }
 
-    private sealed class RuntimePodAddressPending(string sandboxUid, string podUid) : Exception
+    /// <summary>Reads one pinned startup observation without adding a provider-owned wait deadline.</summary>
+    internal async Task<AgentSandboxStartupObservation> DescribeStartupOnceAsync(
+        SandboxDescribeRequest request,
+        string? expectedSandboxUid,
+        string? expectedPodUid,
+        CancellationToken cancellationToken)
+    {
+        request = (request ?? throw new ArgumentNullException(nameof(request))).Validate();
+        try
+        {
+            var observation = await DescribeOnceAsync(
+                    request, expectedSandboxUid, expectedPodUid, cancellationToken,
+                    firstStartObservation: true)
+                .ConfigureAwait(false);
+            return new(observation, expectedSandboxUid, expectedPodUid, Reobserve: false);
+        }
+        catch (RuntimePodAddressPending pending)
+        {
+            return new(
+                pending.Observation, pending.SandboxUid, pending.PodUid,
+                pending.Reobserve);
+        }
+    }
+
+    private sealed class RuntimePodAddressPending(string sandboxUid, string? podUid) : Exception
     {
         public string SandboxUid { get; } = sandboxUid;
-        public string PodUid { get; } = podUid;
+        public string? PodUid { get; } = podUid;
+        public required SandboxObservation Observation { get; init; }
+        public bool Reobserve { get; init; }
     }
 
     private async Task<SandboxObservation> DescribeOnceAsync(
         SandboxDescribeRequest request,
         string? expectedSandboxUid,
         string? expectedPodUid,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool firstStartObservation)
     {
         var clusterIdentity = await _client.GetClusterIdentityAsync(cancellationToken).ConfigureAwait(false);
         var (options, descriptor) = ReadBinding(
@@ -393,6 +422,8 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
         var sandboxUid = RequiredString(RequiredObject(sandbox.Value, "metadata"), "uid");
         if (expectedSandboxUid is not null && sandboxUid != expectedSandboxUid)
             throw ProviderResourceMismatch("The backing Sandbox changed while its address was pending.");
+        var sandboxPending = () => PendingObservation(
+            request, descriptor, [], workspaceVerified: false, isolationVerified: false);
         if (TryReadTerminalEvidence(
                 sandbox.Value,
                 claimUid,
@@ -417,9 +448,21 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
             ImmutableDictionary<string, string>.Empty
                 .Add(ClaimUidLabel, claimUid),
             cancellationToken).ConfigureAwait(false);
-        if (pods.Count != 1)
-            return PendingObservation(
-                request, descriptor, [], workspaceVerified: false, isolationVerified: false);
+        if (pods.Count == 0)
+        {
+            if (firstStartObservation)
+                throw new RuntimePodAddressPending(sandboxUid, podUid: null)
+                {
+                    Observation = sandboxPending()
+                };
+            return sandboxPending();
+        }
+        if (pods.Count > 1)
+        {
+            if (firstStartObservation)
+                throw ProviderResourceMismatch("More than one Pod is owned by the exact Sandbox claim.");
+            return sandboxPending();
+        }
 
         var pod = pods[0];
         ValidatePodOwner(
@@ -462,10 +505,13 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
             ? await ReadRuntimeEndpointAsync(
                 sandbox.Value, pod, descriptor.Namespace, options, cancellationToken).ConfigureAwait(false)
             : ((SandboxRuntimeHttpsEndpoint?)null, false);
+        var podName = RequiredString(metadata, "name");
+        var podResourceVersion = ReadOptionalString(metadata, "resourceVersion");
+        var hasPodGeneration = TryGetInt64(metadata, "generation", out var podGeneration) && podGeneration > 0;
         SandboxPodObservation? podObservation = null;
         // Older Kubernetes versions may omit Pod generation. Never invent it or break legacy startup reads.
-        if (TryGetInt64(metadata, "generation", out var podGeneration) && podGeneration > 0 &&
-            ReadOptionalString(metadata, "resourceVersion") is { Length: > 0 } resourceVersion &&
+        if (hasPodGeneration &&
+            podResourceVersion is { Length: > 0 } resourceVersion &&
             ReadOptionalString(pod, "status", "phase") is
                 "Pending" or "Running" or "Succeeded" or "Failed" or "Unknown")
         {
@@ -473,20 +519,46 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
                 1, _timeProvider.GetUtcNow(), request.Fence, request.Resource, request.FencingGeneration,
                 operationId, clusterIdentity, descriptor.Namespace, claimUid,
                 RequiredString(RequiredObject(sandbox.Value, "metadata"), "uid"),
-                RequiredString(metadata, "name"), RequiredString(metadata, "uid"),
+                podName, RequiredString(metadata, "uid"),
                 resourceVersion, podGeneration, RequiredString(RequiredObject(pod, "status"), "phase"),
                 workspaceVerified ? new SandboxPodWorkspaceAttachment(
                     descriptor.WorkspaceNamespace, descriptor.WorkspaceClaimName, descriptor.WorkspaceClaimUid,
                     descriptor.WorkspaceMountPath, descriptor.WorkspaceReadOnly) : null,
                 isolationVerified).ValidateFor(request);
+        }
+        if (podResourceVersion is { Length: > 0 })
+        {
             // Async PVC, RuntimeClass, event and endpoint reads must not attest a replaced or changed Pod.
             var currentPod = await _client.GetAsync(
-                string.Empty, "pods", descriptor.Namespace, podObservation.PodName, cancellationToken)
+                string.Empty, "pods", descriptor.Namespace, podName, cancellationToken)
                 .ConfigureAwait(false);
-            if (currentPod is null ||
-                RequiredString(RequiredObject(currentPod.Value, "metadata"), "uid") != podObservation.PodUid)
+            if (currentPod is null)
+                throw ProviderResourceMismatch("The backing Pod disappeared while its configuration was observed.");
+            var currentMetadata = RequiredObject(currentPod.Value, "metadata");
+            if (RequiredString(currentMetadata, "uid") != podUid)
                 throw ProviderResourceMismatch("The backing Pod changed while its configuration was observed.");
-            var currentVersion = RequiredString(RequiredObject(currentPod.Value, "metadata"), "resourceVersion");
+            var currentVersion = RequiredString(currentMetadata, "resourceVersion");
+            var versionChanged = currentVersion != podResourceVersion;
+            var currentHasGeneration =
+                TryGetInt64(currentMetadata, "generation", out var currentGeneration) &&
+                currentGeneration > 0;
+            if (firstStartObservation)
+            {
+                var sameGeneration = !hasPodGeneration ||
+                    currentHasGeneration && currentGeneration == podGeneration;
+                var sameSpec = JsonNode.DeepEquals(
+                    JsonNode.Parse(RequiredObject(currentPod.Value, "spec").GetRawText()),
+                    JsonNode.Parse(RequiredObject(pod, "spec").GetRawText()));
+                if (!sameGeneration || !sameSpec)
+                    throw ProviderResourceMismatch(
+                        "The backing Pod specification changed while its configuration was observed.");
+                if (versionChanged)
+                    throw new RuntimePodAddressPending(sandboxUid, podUid)
+                    {
+                        Observation = sandboxPending(),
+                        Reobserve = true
+                    };
+            }
             if (addressPending)
             {
                 var currentAddress = ReadPodAddress(currentPod.Value);
@@ -502,16 +574,21 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
                             "sandbox_runtime_endpoint_invalid", exception.Message, effectMayHaveApplied: false, exception);
                     }
                 }
-                if (currentVersion == podObservation.PodResourceVersion &&
+                if (firstStartObservation && !string.IsNullOrEmpty(currentAddress))
+                    throw new RuntimePodAddressPending(sandboxUid, podUid)
+                    {
+                        Observation = sandboxPending(),
+                        Reobserve = true
+                    };
+                if (!firstStartObservation &&
+                    currentVersion == podResourceVersion &&
                     !string.IsNullOrEmpty(currentAddress))
                     throw ProviderResourceMismatch("The backing Pod changed while its configuration was observed.");
             }
-            else if (currentVersion != podObservation.PodResourceVersion)
-                throw ProviderResourceMismatch("The backing Pod changed while its configuration was observed.");
+            else if (!firstStartObservation && versionChanged)
+                throw ProviderResourceMismatch("The backing Pod status changed while its configuration was observed.");
         }
-        if (addressPending)
-            throw new RuntimePodAddressPending(sandboxUid, podUid);
-        return new SandboxObservation(
+        var observation = new SandboxObservation(
             request.Resource,
             state,
             request.FencingGeneration,
@@ -523,9 +600,27 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
             ProvisionedResource: BuildProvisionedResource(request, descriptor, phases),
             StartupFailure: startupFailure)
         {
-            RuntimeEndpoint = checkedEndpoint,
+            RuntimeEndpoint = addressPending ? null : checkedEndpoint,
             PodObservation = podObservation
         }.ValidateFor(request);
+        if (addressPending)
+        {
+            throw new RuntimePodAddressPending(sandboxUid, podUid)
+            {
+                Observation = observation
+            };
+        }
+        if (firstStartObservation)
+            throw new RuntimePodAddressPending(sandboxUid, podUid)
+            {
+                Observation = observation
+            };
+        if (firstStartObservation)
+            throw new RuntimePodAddressPending(sandboxUid, podUid)
+            {
+                Observation = observation
+            };
+        return observation;
     }
 
     /// <summary>Lists claims owned by the requested owner and fencing generation, then describes each exact claim.</summary>

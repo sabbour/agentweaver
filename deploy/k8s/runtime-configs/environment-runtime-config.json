@@ -32,7 +32,7 @@
     "Environment__Sandbox__AgentSandbox__MemoryRequest": "2Gi",
     "Environment__Sandbox__AgentSandbox__ReconciliationTimeoutSeconds": "600",
     "Environment__Sandbox__AgentSandbox__PollIntervalMilliseconds": "250",
-    "Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds": "30",
+    "Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds": "100",
     "Environment__Sandbox__AgentSandbox__StartupBudgets__ImageReadySeconds": "90",
     "Environment__Sandbox__AgentSandbox__StartupBudgets__StartedSeconds": "30",
     "Environment__Sandbox__AgentSandbox__StartupBudgets__ConfiguredSeconds": "30",

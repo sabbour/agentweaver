@@ -563,6 +563,67 @@ public sealed partial class AgentSandboxProviderTests
             {
                 RequireRuntimeEndpoint = true
             };
+            handler.SetPodAddress(null);
+            handler.OnPodRead = _ => handler.SetPodAddress(null);
+            var startupPending = await provider.DescribeStartupOnceAsync(
+                endpointRequest, expectedSandboxUid: null, expectedPodUid: null, default);
+            Assert.Null(startupPending.Observation.RuntimeEndpoint);
+            Assert.Equal("sandbox-uid", startupPending.SandboxUid);
+            Assert.Equal("pod-uid", startupPending.PodUid);
+            handler.OnPodRead = null;
+            handler.SetPodAddressText("10.2.3.4");
+            handler.OnPodRead = read =>
+            {
+                if (read != "readback") return;
+                handler.SetResourceVersion("2");
+                handler.OnPodRead = null;
+            };
+            var statusChurn = await provider.DescribeStartupOnceAsync(
+                endpointRequest, "sandbox-uid", "pod-uid", default);
+            Assert.Null(statusChurn.Observation.RuntimeEndpoint);
+            Assert.Equal("sandbox-uid", statusChurn.SandboxUid);
+            Assert.Equal("pod-uid", statusChurn.PodUid);
+            handler.SetResourceVersion("1");
+
+            var originalPods = handler.PodList();
+            handler.SetPodList(new JsonObject { ["items"] = new JsonArray() });
+            var noPod = await provider.DescribeStartupOnceAsync(
+                endpointRequest, expectedSandboxUid: null, expectedPodUid: null, default);
+            Assert.Equal("sandbox-uid", noPod.SandboxUid);
+            Assert.Null(noPod.PodUid);
+            Assert.Null(noPod.Observation.RuntimeEndpoint);
+            handler.SetSandboxUid("replacement-sandbox");
+            await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, noPod.SandboxUid, noPod.PodUid, default));
+            handler.SetSandboxUid("sandbox-uid");
+            handler.SetPodList(originalPods);
+
+            var ambiguousPods = handler.PodList();
+            ambiguousPods["items"]!.AsArray().Add(
+                ambiguousPods["items"]![0]!.DeepClone());
+            handler.SetPodList(ambiguousPods);
+            await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, expectedSandboxUid: null, expectedPodUid: null, default));
+            handler.SetPodList(originalPods);
+
+            handler.RemovePodGeneration();
+            handler.SetPodAddressText("10.2.3.4");
+            handler.OnPodRead = read =>
+            {
+                if (read != "readback") return;
+                handler.SetResourceVersion("2");
+                handler.OnPodRead = null;
+            };
+            var withoutGeneration = await provider.DescribeStartupOnceAsync(
+                endpointRequest, "sandbox-uid", "pod-uid", default);
+            Assert.Equal("pod-uid", withoutGeneration.PodUid);
+            Assert.Null(withoutGeneration.Observation.PodObservation);
+            Assert.Null(withoutGeneration.Observation.RuntimeEndpoint);
+            handler.SetResourceVersion("1");
+            handler.SetPodGeneration(1);
+
             // Set the Pod IP at each read boundary to verify endpoint discovery sees a later assignment.
             foreach (var transition in new[] { "selected", "readback", "next-observation" })
             {
@@ -1408,6 +1469,27 @@ public sealed partial class AgentSandboxProviderTests
             var pod = _podList!["items"]![0]!;
             pod["status"]!["podIP"] = address?.DeepClone();
             pod["metadata"]!["resourceVersion"] = Guid.NewGuid().ToString("N");
+        }
+
+        public void SetPodAddressText(string address) =>
+            SetPodAddress(JsonValue.Create(address));
+
+        public JsonObject PodList() => _podList!.DeepClone().AsObject();
+
+        public void SetResourceVersion(string version) =>
+            _podList!["items"]![0]!["metadata"]!["resourceVersion"] = version;
+
+        public void RemovePodGeneration() =>
+            _podList!["items"]![0]!["metadata"]!.AsObject().Remove("generation");
+
+        public void SetPodGeneration(int generation) =>
+            _podList!["items"]![0]!["metadata"]!["generation"] = generation;
+
+        public void SetSandboxUid(string uid)
+        {
+            var sandbox = _resources[
+                "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes/sandbox-a"];
+            sandbox["metadata"]!["uid"] = uid;
         }
 
         public void SetPodUid(string uid) => _podList!["items"]![0]!["metadata"]!["uid"] = uid;
