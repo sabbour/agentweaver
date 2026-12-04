@@ -3780,6 +3780,227 @@ test('active installer guards both runtime maps, activates Environment, and reco
   }
 });
 
+test('core owner handoff replaces only AgentHost once and rereads both live maps', async () => {
+  const directory = scratch();
+  mkdirSync(path.join(directory, 'scripts', 'azure', 'lib'), { recursive: true });
+  writeFileSync(
+    path.join(directory, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+    readFileSync(path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json')),
+  );
+  const manifestPath = path.join(directory, 'runtime-map-images.json');
+  const candidateSha = 'c'.repeat(40);
+  const candidateTree = 'd'.repeat(40);
+  const calls = [];
+  const ownerDeployments = {};
+  for (const [index, name, uid] of [
+    [0, 'environment', 'environment-uid'],
+    [1, 'orchestrator', 'orchestrator-uid'],
+    [2, 'events-and-sessions', 'events-and-sessions-uid'],
+  ]) {
+    const deployment = workloadSource(path.join(root, 'deploy', 'k8s', 'kustomization.yaml'), name);
+    for (const container of deployment.spec.template.spec.containers) {
+      if (container.image?.startsWith(`${REGISTRY}/`))
+        container.image = container.image.replace(/:receipt-pinned$/, `:${existingTag}`);
+      for (const setting of container.env ?? []) {
+        if (setting.value?.startsWith(`${REGISTRY}/`))
+          setting.value = setting.value.replace(/:receipt-pinned$/, `:${existingTag}`);
+      }
+    }
+    deployment.spec.replicas = 1;
+    deployment.metadata.uid = uid;
+    deployment.metadata.resourceVersion = String(21 + index);
+    ownerDeployments[name] = deployment;
+  }
+  const originalAgentHostMap = structuredClone(agentHostRuntimeConfig);
+  originalAgentHostMap.metadata.uid = 'original-agenthost-uid';
+  originalAgentHostMap.metadata.resourceVersion = '41';
+  const state = {
+    runtimeConfig: structuredClone(runtimeConfig),
+    deployments: ownerDeployments,
+    maintenanceLease: {
+      metadata: {
+        name: 'p1-db-maintenance-lock',
+        uid: 'lease-uid',
+        resourceVersion: '51',
+      },
+      spec: { holderIdentity: 'lease-holder' },
+    },
+    configMaps: {
+      'agenthost-runtime-v1': originalAgentHostMap,
+      'environment-runtime-config': structuredClone(environmentRuntimeConfig),
+      'orchestrator-runtime-config': structuredClone(orchestratorRuntimeConfig),
+    },
+  };
+  writeFileSync(manifestPath, JSON.stringify({
+    images: { 'agentweaver-agenthost': selectedTag },
+  }));
+  const baseExec = fakeExec(calls, { distinctDigests: true, state });
+  const rawAgentHostDeletes = [];
+  const agentHostCreates = [];
+  let applyCount = 0;
+  let appliedRuntimeMapNames = [];
+  let missingFinalMap = false;
+  let changedEnvironmentMap = false;
+  const exec = (cmd, args, opts) => {
+    if (cmd === 'kubectl' && args[0] === 'delete' && args[1] === '--raw' &&
+        args[2]?.includes('/configmaps/agenthost-runtime-v1')) {
+      rawAgentHostDeletes.push(JSON.parse(opts.input).preconditions);
+    }
+    if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('"agenthost-runtime-v1"')) {
+      agentHostCreates.push(parse(opts.input).metadata.name);
+    }
+    if (cmd === 'kubectl' && args[0] === 'apply' && !args.includes('--dry-run=server')) {
+      applyCount++;
+      const applied = parse(opts.input);
+      appliedRuntimeMapNames = applied.items
+        .filter(resource => resource.kind === 'ConfigMap' &&
+          ['agenthost-runtime-v1', 'environment-runtime-config'].includes(resource.metadata.name))
+        .map(resource => resource.metadata.name);
+    }
+    if (missingFinalMap && cmd === 'kubectl' && args[0] === 'get' &&
+        args[1] === 'configmap' && args[2] === 'agenthost-runtime-v1') {
+      calls.push({ command: cmd, args, options: opts });
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (changedEnvironmentMap && cmd === 'kubectl' && args[0] === 'get' &&
+        args[1] === 'configmap' && args[2] === 'environment-runtime-config') {
+      const live = structuredClone(state.configMaps['environment-runtime-config']);
+      live.data.Environment__RuntimeBootstrap__DefaultSourceProfileId = 'changed-after-read';
+      calls.push({ command: cmd, args, options: opts });
+      return {
+        status: 0,
+        stdout: JSON.stringify(opts.projectJson ? opts.projectJson(live) : live),
+        stderr: '',
+      };
+    }
+    return baseExec(cmd, args, opts);
+  };
+  exec.fetchImpl = baseExec.fetchImpl;
+  const runOptions = {
+    root: directory,
+    exec,
+    fetchImpl: exec.fetchImpl,
+    sleep: async () => {},
+    deleteMaintenanceLease: async () => {},
+    verifyImageCapability: async () => {},
+    log() {},
+  };
+  try {
+    state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
+    for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
+      deployment.spec.replicas = 1;
+      deployment.metadata.resourceVersion = String(21 + index);
+      deployment.metadata.uid = `${name}-uid`;
+    }
+    rawAgentHostDeletes.length = 0;
+    agentHostCreates.length = 0;
+    applyCount = 0;
+    missingFinalMap = false;
+    changedEnvironmentMap = false;
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: true,
+    }, {
+      ...runOptions,
+      runDbMaintenance: async mOpts => {
+        await mOpts.ownerUpgrade.prepareOwnerRuntime();
+        return {
+          ownerUpgrade: {
+            leaseHolder: 'lease-holder',
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+    });
+    assert.equal(rawAgentHostDeletes.length, 1);
+    assert.deepEqual(rawAgentHostDeletes[0], {
+      uid: 'original-agenthost-uid',
+      resourceVersion: '41',
+    });
+    assert.deepEqual(agentHostCreates, ['agenthost-runtime-v1']);
+    assert.equal(applyCount, 1);
+    assert.deepEqual(appliedRuntimeMapNames, []);
+
+    state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
+    state.configMaps['environment-runtime-config'] = structuredClone(environmentRuntimeConfig);
+    for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
+      deployment.spec.replicas = 1;
+      deployment.metadata.resourceVersion = String(21 + index);
+      deployment.metadata.uid = `${name}-uid`;
+    }
+    rawAgentHostDeletes.length = 0;
+    agentHostCreates.length = 0;
+    applyCount = 0;
+    missingFinalMap = false;
+    await assert.rejects(realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: true,
+    }, {
+      ...runOptions,
+      runDbMaintenance: async mOpts => {
+        await mOpts.ownerUpgrade.prepareOwnerRuntime();
+        delete state.configMaps['agenthost-runtime-v1'];
+        missingFinalMap = true;
+        return {
+          ownerUpgrade: {
+            leaseHolder: 'lease-holder',
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+    }), /ConfigMap\/agenthost-runtime-v1 changed after the core owner handoff/);
+    assert.equal(rawAgentHostDeletes.length, 1);
+    assert.deepEqual(agentHostCreates, ['agenthost-runtime-v1']);
+    assert.equal(applyCount, 0);
+
+    state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
+    state.configMaps['environment-runtime-config'] = structuredClone(environmentRuntimeConfig);
+    for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
+      deployment.spec.replicas = 1;
+      deployment.metadata.resourceVersion = String(21 + index);
+      deployment.metadata.uid = `${name}-uid`;
+    }
+    rawAgentHostDeletes.length = 0;
+    agentHostCreates.length = 0;
+    applyCount = 0;
+    missingFinalMap = false;
+    changedEnvironmentMap = false;
+    await assert.rejects(realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: true,
+    }, {
+      ...runOptions,
+      runDbMaintenance: async mOpts => {
+        await mOpts.ownerUpgrade.prepareOwnerRuntime();
+        changedEnvironmentMap = true;
+        return {
+          ownerUpgrade: {
+            leaseHolder: 'lease-holder',
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+    }), /ConfigMap\/environment-runtime-config changed after the core owner handoff/);
+    assert.equal(rawAgentHostDeletes.length, 1);
+    assert.deepEqual(agentHostCreates, ['agenthost-runtime-v1']);
+    assert.equal(applyCount, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('partial deployment fails before writes when an omitted live image is unavailable', async () => {
   const directory = scratch();
   const manifestPath = path.join(directory, 'images.json');
