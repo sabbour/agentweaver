@@ -359,7 +359,8 @@ BrokerRunBindingTlsIdentity.Configure(builder, brokerRunBindingAudienceUri is no
 var issueSyncIdentity = Agentweaver.Identity.IssueSyncServiceTransport.AddChannel(builder,
     IssueSyncAuthorityEndpoints.Channel, "ProjectsConfig:IssueSync:IdentityTls", "Projects", "IdentityBroker", true);
 var providerHostRequestEnabled = Agentweaver.Identity.IssueSyncServiceTransport.AddChannel(builder,
-    HttpEnvironmentHostRequestClient.ChannelKey, HttpEnvironmentHostRequestClient.SectionName, "Projects", "Environment", true);
+    HttpEnvironmentHostRequestClient.ChannelKey, HttpEnvironmentHostRequestClient.SectionName, "Projects", "Environment", true,
+    backendCaFile: null, allowWildcardBind: true);
 if (providerHostRequestEnabled)
 {
     builder.Services.AddScoped<IEnvironmentHostRequestClient>(services => new HttpEnvironmentHostRequestClient(

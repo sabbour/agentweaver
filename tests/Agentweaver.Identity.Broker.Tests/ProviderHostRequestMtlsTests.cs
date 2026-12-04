@@ -412,6 +412,155 @@ public sealed class ProviderHostRequestMtlsTests
         }
     }
 
+    [Fact]
+    public async Task WildcardBindAddressProviderHostRequestHandshakeSucceedsWithPinnedAndRejectsMissingOrWrongCert()
+    {
+        using var crlServer = new LocalCrlServer();
+        var tempDir = Directory.CreateTempSubdirectory("aw-mtls-wildcard-");
+        try
+        {
+            using var caKey = RSA.Create(2048);
+            using var caCert = CreateCa(caKey, $"Agentweaver Wildcard CA {Guid.NewGuid():N}");
+            var caPath = Path.Combine(tempDir.FullName, "ca.crt");
+            File.WriteAllText(caPath, caCert.ExportCertificatePem());
+
+            var crlPath = "crl-" + Guid.NewGuid().ToString("N");
+            var crlUri = new Uri(crlServer.BaseAddress, crlPath);
+            crlServer.SetCrl(crlPath, BuildCrl(caCert, caKey, [], 1));
+
+            using var projCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+            using var envCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+            using var wrongCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+
+            var projCertPath = Path.Combine(tempDir.FullName, "proj.crt");
+            var projKeyPath = Path.Combine(tempDir.FullName, "proj.key");
+            var envCertPath = Path.Combine(tempDir.FullName, "env.crt");
+            var envKeyPath = Path.Combine(tempDir.FullName, "env.key");
+            var wrongCertPath = Path.Combine(tempDir.FullName, "wrong.crt");
+            var wrongKeyPath = Path.Combine(tempDir.FullName, "wrong.key");
+
+            WritePem(projCert, projCertPath, projKeyPath);
+            WritePem(envCert, envCertPath, envKeyPath);
+            WritePem(wrongCert, wrongCertPath, wrongKeyPath);
+
+            var projPin = Sha256Hex(projCert);
+            var envPin = Sha256Hex(envCert);
+            var wrongPin = Sha256Hex(wrongCert);
+            var projPort = GetFreeTcpPort();
+            var envPort = GetFreeTcpPort();
+            var projPrincipal = Guid.NewGuid().ToString("D");
+            var envPrincipal = Guid.NewGuid().ToString("D");
+
+            await using var envApp = await StartEnvironmentAsync(
+                envPort, envCertPath, envKeyPath, envPin, projPort, projPin, envPrincipal, projPrincipal, caPath,
+                endpointUrl: $"https://+:{envPort}");
+            await using var projApp = await StartProjectsAsync(
+                projPort, projCertPath, projKeyPath, projPin, envPort, envPin, projPrincipal, envPrincipal, caPath,
+                endpointUrl: $"https://*:{projPort}/");
+
+            using (var scope = projApp.Services.CreateScope())
+            {
+                var client = scope.ServiceProvider.GetRequiredService<IEnvironmentHostRequestClient>();
+                var sendResult = await client.SendHostRequestAsync(
+                    new ProviderHostRequestDispatch(
+                        Guid.NewGuid(), "tenant-1", ModelProviderBindingScope.Platform, null,
+                        "byok-test", 1, new string('a', 64), Guid.NewGuid(), "actor-1", "127.0.0.1", 443),
+                    CancellationToken.None);
+                Assert.Equal(EnvironmentHostRequestOutcome.PermanentFailure, sendResult.Outcome);
+                Assert.Equal("destination_host_invalid", sendResult.FailureCode);
+            }
+
+            var envIdentity = envApp.Services.GetRequiredKeyedService<RuntimeServiceTlsIdentity>(
+                HttpProjectsHostRequestProofClient.ChannelKey);
+            using (var envHttp = new HttpClient(envIdentity.CreateHandler()))
+            using (var proofResponse = await envHttp.PostAsync(
+                $"https://127.0.0.1:{projPort}/internal/egress/host-requests/proof",
+                new StringContent("""{"items":[]}""", System.Text.Encoding.UTF8, "application/json")))
+            {
+                Assert.Equal(HttpStatusCode.OK, proofResponse.StatusCode);
+                Assert.True(proofResponse.Headers.CacheControl?.NoStore);
+                var body = await proofResponse.Content.ReadAsStringAsync();
+                Assert.Equal("""{"results":[]}""", body);
+            }
+
+            using (var unauthHandler = new HttpClientHandler
+                   {
+                       ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
+                   })
+            using (var unauthClient = new HttpClient(unauthHandler))
+            {
+                await Assert.ThrowsAnyAsync<HttpRequestException>(() =>
+                    unauthClient.PostAsync($"https://127.0.0.1:{envPort}/internal/egress/host-requests",
+                        new StringContent("{}")));
+            }
+
+            await AssertClientRejectedAsync(wrongCertPath, wrongKeyPath, wrongPin, envPort, envPin, caPath);
+            await AssertClientRejectedAsync(wrongCertPath, wrongKeyPath, wrongPin, projPort, projPin, caPath);
+        }
+        finally
+        {
+            tempDir.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("https://+:8446")]
+    [InlineData("https://*:8446/")]
+    public void BrokerProviderRemovalLegacyCheckRegistersExact8446WildcardListener(string removalUrl)
+    {
+        var builder = CreateBrokerRemovalRegistrationBuilder(removalUrl);
+
+        Assert.True(builder.AddProviderRemovalLegacyCheckTls());
+        var options = builder.Services
+            .Where(s => s.IsKeyedService && Equals(s.ServiceKey, ProviderRemovalLegacyCheckComposition.RecipientTlsKey) &&
+                s.ServiceType == typeof(RuntimeServiceTlsOptions))
+            .Select(s => (RuntimeServiceTlsOptions)s.KeyedImplementationInstance!)
+            .Single();
+        Assert.Equal(8446, options.ListenerPort);
+    }
+
+    [Theory]
+    [InlineData("https://+:8446/path/..", null)]
+    [InlineData("https://user@+:8446", null)]
+    [InlineData(" https://+:8446", null)]
+    [InlineData("https://+:8446", "http://+:8446")]
+    [InlineData("https://+:8446", "http://*:+8446")]
+    [InlineData("https://+:8446", "https://*:8446")]
+    public void BrokerProviderRemovalLegacyCheckRejectsMalformedWildcardAndPeerCollisions(
+        string removalUrl, string? collidingPeerUrl)
+    {
+        var builder = CreateBrokerRemovalRegistrationBuilder(removalUrl, collidingPeerUrl);
+
+        Assert.Throws<InvalidOperationException>(() => builder.AddProviderRemovalLegacyCheckTls());
+    }
+
+    private static WebApplicationBuilder CreateBrokerRemovalRegistrationBuilder(
+        string removalUrl, string? collidingPeerUrl = null)
+    {
+        var settings = new Dictionary<string, string?>
+        {
+            ["Kestrel:Endpoints:Https:Url"] = "https://+:8443",
+            ["Kestrel:Endpoints:HostedModelCatalogCredentialUse:Url"] = "https://+:8444",
+            ["Kestrel:Endpoints:ProviderRemovalLegacyCheck:Url"] = removalUrl,
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:LocalServiceName"] = "IdentityBroker",
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:LocalServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:LocalCertificatePemPath"] = Path.GetFullPath("broker-test.crt"),
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:LocalPrivateKeyPemPath"] = Path.GetFullPath("broker-test.key"),
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:LocalCertificateSha256"] = new('a', 64),
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:ListenerPort"] = "8446",
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:PeerServiceName"] = "Projects",
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:PeerServicePrincipalId"] = Guid.NewGuid().ToString("D"),
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:PeerOwnerAddress"] = "https://projects-config.agentweaver.svc.cluster.local:8443/",
+            [$"{ProviderRemovalLegacyCheckComposition.SectionName}:Tls:PeerCertificateSha256Pins:0"] = new('b', 64),
+        };
+        if (collidingPeerUrl is not null)
+            settings["Kestrel:Endpoints:HostedModelCatalogCredentialUse:Url"] = collidingPeerUrl;
+
+        var builder = WebApplication.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(settings);
+        return builder;
+    }
+
     private static async Task<WebApplication> StartEnvironmentAsync(
         int envPort,
         string envCertPath,
@@ -424,11 +573,12 @@ public sealed class ProviderHostRequestMtlsTests
         string caPath,
         string[]? extraPins = null,
         int? crlPort = null,
-        string? crlPath = null)
+        string? crlPath = null,
+        string? endpointUrl = null)
     {
         var values = new Dictionary<string, string?>
         {
-            ["Kestrel:Endpoints:ProviderHostRequest:Url"] = $"https://127.0.0.1:{envPort}",
+            ["Kestrel:Endpoints:ProviderHostRequest:Url"] = endpointUrl ?? $"https://127.0.0.1:{envPort}",
             [$"{HttpProjectsHostRequestProofClient.SectionName}:LocalServiceName"] = "Environment",
             [$"{HttpProjectsHostRequestProofClient.SectionName}:LocalServicePrincipalId"] = envPrincipal,
             [$"{HttpProjectsHostRequestProofClient.SectionName}:LocalCertificatePemPath"] = envCertPath,
@@ -468,7 +618,8 @@ public sealed class ProviderHostRequestMtlsTests
             "Environment",
             "Projects",
             listener: true,
-            backendCaFile: caPath));
+            backendCaFile: caPath,
+            allowWildcardBind: true));
         var loopbackCrl = LoopbackCrlEndpoint.AddLoopbackCrl(builder);
         builder.Services.AddScoped<IProjectsHostRequestProofClient>(services =>
             new HttpProjectsHostRequestProofClient(
@@ -494,11 +645,12 @@ public sealed class ProviderHostRequestMtlsTests
         string envPrincipal,
         string caPath,
         int? crlPort = null,
-        string? crlPath = null)
+        string? crlPath = null,
+        string? endpointUrl = null)
     {
         var values = new Dictionary<string, string?>
         {
-            ["Kestrel:Endpoints:ProviderHostRequest:Url"] = $"https://127.0.0.1:{projPort}",
+            ["Kestrel:Endpoints:ProviderHostRequest:Url"] = endpointUrl ?? $"https://127.0.0.1:{projPort}",
             [$"{HttpEnvironmentHostRequestClient.SectionName}:LocalServiceName"] = "Projects",
             [$"{HttpEnvironmentHostRequestClient.SectionName}:LocalServicePrincipalId"] = projPrincipal,
             [$"{HttpEnvironmentHostRequestClient.SectionName}:LocalCertificatePemPath"] = projCertPath,
@@ -530,7 +682,8 @@ public sealed class ProviderHostRequestMtlsTests
             "Projects",
             "Environment",
             listener: true,
-            backendCaFile: caPath));
+            backendCaFile: caPath,
+            allowWildcardBind: true));
         var loopbackCrl = LoopbackCrlEndpoint.AddLoopbackCrl(builder);
         builder.Services.AddScoped<IEnvironmentHostRequestClient>(services =>
             new HttpEnvironmentHostRequestClient(

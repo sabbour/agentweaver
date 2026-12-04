@@ -26,10 +26,14 @@ public static class IssueSyncServiceTransport
     /// </returns>
     public static bool AddChannel(WebApplicationBuilder builder, string key, string sectionName,
         string local, string peer, bool listener) =>
-        AddChannel(builder, key, sectionName, local, peer, listener, backendCaFile: null);
+        AddChannel(builder, key, sectionName, local, peer, listener, backendCaFile: null, allowWildcardBind: false);
 
     public static bool AddChannel(WebApplicationBuilder builder, string key, string sectionName,
-        string local, string peer, bool listener, string? backendCaFile)
+        string local, string peer, bool listener, string? backendCaFile) =>
+        AddChannel(builder, key, sectionName, local, peer, listener, backendCaFile, allowWildcardBind: false);
+
+    public static bool AddChannel(WebApplicationBuilder builder, string key, string sectionName,
+        string local, string peer, bool listener, string? backendCaFile, bool allowWildcardBind)
     {
         var section = builder.Configuration.GetSection(sectionName);
         if (!section.Exists())
@@ -47,10 +51,19 @@ public static class IssueSyncServiceTransport
         if (listener)
         {
             var endpoints = builder.Configuration.GetSection("Kestrel:Endpoints");
-            if (!Uri.TryCreate(endpoints[key + ":Url"], UriKind.Absolute, out var address) ||
+            var parsed = allowWildcardBind
+                ? KestrelEndpointComposition.TryParseBindUri(endpoints[key + ":Url"], out var address)
+                : Uri.TryCreate(endpoints[key + ":Url"], UriKind.Absolute, out address);
+            var hasCollision = allowWildcardBind
+                ? endpoints.GetChildren().Any(endpoint => endpoint.Key != key &&
+                    KestrelEndpointComposition.TryParseSiblingBindPort(endpoint["Url"], out var otherPort) &&
+                    otherPort == options.ListenerPort)
+                : endpoints.GetChildren().Any(endpoint => endpoint.Key != key &&
+                    Uri.TryCreate(endpoint["Url"], UriKind.Absolute, out var other) &&
+                    other.Port == options.ListenerPort);
+            if (!parsed || address is null ||
                 address.Scheme != Uri.UriSchemeHttps || address.Port != options.ListenerPort ||
-                endpoints.GetChildren().Any(endpoint => endpoint.Key != key &&
-                    Uri.TryCreate(endpoint["Url"], UriKind.Absolute, out var other) && other.Port == options.ListenerPort))
+                hasCollision)
                 throw new InvalidOperationException("Issue sync requires a dedicated configured HTTPS listener.");
             // Keep every private listener on the host's single Kestrel endpoint loader.
             KestrelEndpointComposition.AddEndpoint(builder, (loader, server) =>

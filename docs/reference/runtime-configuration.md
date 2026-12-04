@@ -113,8 +113,11 @@ On Identity Broker, `IdentityBroker:ProviderRemovalLegacyCheck:Tls`
 `Kestrel:Endpoints:ProviderRemovalLegacyCheck:Url` must be configured together
 on a dedicated port (separate from `8443` and `8444`) with matching
 `CiliumNetworkPolicy` ingress/egress between `projects-config` and
-`identity-broker`. Identity Broker fails startup if the Kestrel endpoint is
-configured without `IdentityBroker:ProviderRemovalLegacyCheck:Tls`.
+`identity-broker`. `Kestrel:Endpoints:ProviderRemovalLegacyCheck:Url` accepts
+an exact HTTPS URI or an exact Kestrel wildcard bind address (`https://+:<port>`
+or `https://*:<port>` with an optional trailing slash). Identity Broker fails
+startup if the Kestrel endpoint is configured without
+`IdentityBroker:ProviderRemovalLegacyCheck:Tls`.
 
 When `--provider-removal <file.json>` is passed to `deploy:kustomize` or
 `azure:deploy-from-commit`, the renderer sets
@@ -173,7 +176,9 @@ is passed to `deploy:kustomize` or `azure:deploy-from-commit`, the renderer
 enables `ProjectsConfig:ProviderHostRequest:Tls` and
 `Environment:ProviderHostRequest:Tls` using `RuntimeServiceTlsOptions`, binds
 each service's `Kestrel:Endpoints:ProviderHostRequest:Url` to fixed TCP port
-`8444`, mounts `projects-config-host-request-tls` and
+`8444` (using `https://+:8444`; exact HTTPS URIs and `https://*:<port>`
+wildcard bind addresses with an optional trailing slash are also accepted),
+mounts `projects-config-host-request-tls` and
 `environment-host-request-tls`, and adds `CiliumNetworkPolicy` rules allowing
 TCP `8444` only between `projects-config` and `environment`.
 

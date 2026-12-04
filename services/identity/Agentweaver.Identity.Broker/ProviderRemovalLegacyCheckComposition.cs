@@ -43,13 +43,13 @@ public static class ProviderRemovalLegacyCheckComposition
         if (options.PeerCertificateSha256Pins!.Contains(
                 options.LocalCertificateSha256!, StringComparer.OrdinalIgnoreCase))
             throw new InvalidOperationException("The Projects peer requires a different service certificate.");
-        if (!Uri.TryCreate(endpoints[ListenerName + ":Url"], UriKind.Absolute, out var address) ||
+        if (!KestrelEndpointComposition.TryParseBindUri(endpoints[ListenerName + ":Url"], out var address) ||
             !RuntimeContractValidation.IsHttpsEndpoint(address) || address.AbsolutePath != "/" ||
             address.Port != options.ListenerPort ||
             endpoints.GetChildren().Any(endpoint =>
                 endpoint.Key != ListenerName &&
-                Uri.TryCreate(endpoint["Url"], UriKind.Absolute, out var other) &&
-                other.Port == options.ListenerPort))
+                KestrelEndpointComposition.TryParseSiblingBindPort(endpoint["Url"], out var otherPort) &&
+                otherPort == options.ListenerPort))
             throw new InvalidOperationException(
                 "Provider removal legacy check requires its own configured HTTPS listener and port.");
 
