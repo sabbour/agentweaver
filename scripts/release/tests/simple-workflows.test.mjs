@@ -15,6 +15,7 @@ import {
 } from '../../azure/lib/db-maintenance.mjs';
 import {
   assertTargetContext,
+  assertInstallSmokeQuota,
   BYOK_SMOKE_LOOP,
   deleteContainerNetworkLog,
   deleteKubernetesResourceWithPreconditions,
@@ -70,6 +71,7 @@ const brokerMigrationClientId =
 const brokerMigrationTenantId =
   brokerMigrationServiceAccount.metadata.annotations['azure.workload.identity/tenant-id'];
 const agentHostRuntimeConfig = readYaml('deploy/k8s/profiles/agenthost/runtime-config.example.yaml');
+const resourceQuota = readYaml('deploy/k8s/base/resourcequota.yaml');
 const agentHostModelEgress = readYaml('deploy/k8s/base/agenthost-model-egress.yaml');
 const copilotModelHosts = [
   'api.business.githubcopilot.com',
@@ -418,6 +420,7 @@ function renderedRoot(kustomizationPath, {
     stringify(orchestratorRuntimeConfig),
     stringify(agentHostRuntimeConfig),
     stringify(eventsRuntimeConfig),
+    stringify(resourceQuota),
     stringify(agentHostModelEgress),
     ...resources.map(stringify),
   ].join('---\n');
@@ -444,6 +447,14 @@ function fakeExec(calls, {
   amaLogs = { metadata: { generation: 2 }, status: { observedGeneration: 2, desiredNumberScheduled: 3,
     numberReady: 3, numberAvailable: 3, updatedNumberScheduled: 3 } },
   amaLogsPods, denyKubeSystemPodList = false,
+  liveQuota = {
+    ...structuredClone(resourceQuota),
+    status: {
+      hard: { persistentvolumeclaims: '10' },
+      used: { persistentvolumeclaims: '0' },
+    },
+  },
+  quotaReadError,
   smokePod = { status: { phase: 'Succeeded' } }, smokeLogs = 'SMOKE_OK\n', smokeCreateError,
   networkLogApiAvailable = false, networkLogResource, networkLogRace,
   liveProviderSetup,
@@ -817,6 +828,10 @@ function fakeExec(calls, {
     }
     if (args[0] === 'get' && args[1] === 'daemonset' && args[2] === 'ama-logs') {
       return { status: 0, stdout: amaLogs ? JSON.stringify(amaLogs) : '', stderr: '' };
+    }
+    if (args[0] === 'get' && args[1] === 'resourcequota' && args[2] === 'agentweaver-quota') {
+      if (quotaReadError) return { status: 1, stdout: '', stderr: quotaReadError };
+      return { status: 0, stdout: typeof liveQuota === 'string' ? liveQuota : JSON.stringify(liveQuota), stderr: '' };
     }
     if (args[0] === 'get' && args[1] === 'pod' && args[2].startsWith('agentweaver-install-smoke-')) {
       return { status: 0, stdout: JSON.stringify(smokePod), stderr: '' };
@@ -3996,6 +4011,135 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
     assert.equal(rawAgentHostDeletes.length, 1);
     assert.deepEqual(agentHostCreates, ['agenthost-runtime-v1']);
     assert.equal(applyCount, 0);
+
+    state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
+    state.configMaps['environment-runtime-config'] = structuredClone(environmentRuntimeConfig);
+    for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
+      deployment.spec.replicas = 1;
+      deployment.metadata.resourceVersion = String(21 + index);
+      deployment.metadata.uid = `${name}-uid`;
+    }
+    state.maintenanceLease = {
+      metadata: {
+        name: 'p1-db-maintenance-lock',
+        uid: 'lease-uid',
+        resourceVersion: '51',
+      },
+      spec: { holderIdentity: 'lease-holder' },
+    };
+    const raceCalls = [];
+    state.configMaps['p1-db-maintenance-state'] = {
+      apiVersion: 'v1',
+      kind: 'ConfigMap',
+      metadata: { name: 'p1-db-maintenance-state', namespace: 'agentweaver', uid: 'state-uid', resourceVersion: '7' },
+      data: {
+        'ownerUpgrade.operationId': 'quota-race-operation',
+        'ownerUpgrade.candidateSha': candidateSha,
+        'ownerUpgrade.candidateTree': candidateTree,
+        'ownerUpgrade.phase': 'owners-ready',
+      },
+    };
+    const raceBase = fakeExec(raceCalls, {
+      distinctDigests: true,
+      state,
+      smokeCreateError: 'Error from server (Forbidden): exceeded quota: persistentvolumeclaims',
+      liveQuota: {
+        ...structuredClone(resourceQuota),
+        status: {
+          hard: { persistentvolumeclaims: '10' },
+          used: { persistentvolumeclaims: '9' },
+        },
+      },
+    });
+    await assert.rejects(realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: true,
+    }, {
+      root: directory,
+      exec: raceBase,
+      fetchImpl: raceBase.fetchImpl,
+      sleep: async () => {},
+      deleteMaintenanceLease: async () => {},
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        await mOpts.ownerUpgrade.prepareOwnerRuntime();
+        return {
+          ownerUpgrade: {
+            operationId: 'quota-race-operation',
+            leaseHolder: 'lease-holder',
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    }), /Kubernetes admission refused the claim.*exceeded quota/);
+    assert.equal(state.configMaps['p1-db-maintenance-state'].data['ownerUpgrade.phase'], 'owners-ready');
+    assert.equal(raceCalls.some(call => call.command === 'kubectl' &&
+      call.args[0] === 'patch' && call.args[1] === 'configmap' &&
+      call.args[2] === 'p1-db-maintenance-state' &&
+      (() => {
+        const value = call.args[call.args.indexOf('-p') + 1] ?? call.args[call.args.indexOf('--patch') + 1];
+        return /ownerUpgrade\.phase/.test(value ?? '') && /closed/.test(value ?? '');
+      })()), false);
+    assert.ok(raceCalls.some(call => call.command === 'kubectl' && call.args[0] === 'delete' &&
+      call.args.some(arg => arg.includes('agentweaver-install-smoke-'))));
+
+    state.deployments = Object.fromEntries(Object.entries(ownerDeployments).map(([name, deployment], index) => {
+      const value = structuredClone(deployment);
+      value.metadata.uid = `${name}-uid`;
+      value.metadata.resourceVersion = String(21 + index);
+      value.spec.replicas = 1;
+      return [name, value];
+    }));
+    const nonPvcCalls = [];
+    const nonPvcExec = fakeExec(nonPvcCalls, {
+      distinctDigests: true,
+      state,
+      smokeCreateError: 'pods "x" is forbidden: exceeded quota: requests.cpu',
+      liveQuota: {
+        ...structuredClone(resourceQuota),
+        status: {
+          hard: { persistentvolumeclaims: '10' },
+          used: { persistentvolumeclaims: '9' },
+        },
+      },
+    });
+    await assert.rejects(realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: true,
+    }, {
+      root: directory,
+      exec: nonPvcExec,
+      fetchImpl: nonPvcExec.fetchImpl,
+      sleep: async () => {},
+      deleteMaintenanceLease: async () => {},
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        await mOpts.ownerUpgrade.prepareOwnerRuntime();
+        return {
+          ownerUpgrade: {
+            operationId: 'quota-race-operation',
+            leaseHolder: 'lease-holder',
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    }), error => {
+      assert.match(error.message,
+        /Wait for running sandboxes to finish, then run the deployment again:.*requests\.cpu/);
+      assert.doesNotMatch(error.message, /Retained workspaces still count/);
+      return true;
+    });
+    assert.equal(state.configMaps['p1-db-maintenance-state'].data['ownerUpgrade.phase'], 'owners-ready');
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -4863,6 +5007,69 @@ test('install smoke check runs an AgentHost-labelled sandbox pod and always clea
   }
 });
 
+test('install smoke quota preflight accepts the last slot and rejects lower rendered and invalid evidence', () => {
+  const live = {
+    ...structuredClone(resourceQuota),
+    status: {
+      hard: { persistentvolumeclaims: '10' },
+      used: { persistentvolumeclaims: '9' },
+    },
+  };
+  const calls = [];
+  const exec = (command, args, options) => {
+    calls.push({ command, args, options });
+    return { status: 0, stdout: JSON.stringify(live), stderr: '' };
+  };
+  assert.deepEqual(assertInstallSmokeQuota(exec, 'selected-context', root, [resourceQuota]), {
+    used: 9, liveHard: 10, renderedHard: 10,
+  });
+  assert.equal(calls[0].args[1], 'resourcequota');
+  assert.equal(calls[0].args[2], 'agentweaver-quota');
+
+  const lowerRendered = structuredClone(resourceQuota);
+  lowerRendered.spec.hard.persistentvolumeclaims = '9';
+  assert.throws(() => assertInstallSmokeQuota(exec, 'selected-context', root, [lowerRendered]),
+    /effective hard limit of 9 .*Retained workspaces still count/);
+
+  for (const [invalid, message] of [
+    [{ ...live, status: { ...live.status, used: { persistentvolumeclaims: 'many' } } },
+      /invalid persistentvolumeclaims status or hard limit/],
+    [{ ...live, spec: { ...live.spec, scopes: ['BestEffort'] } }, /unexpectedly scoped/],
+    [{ ...live, spec: { ...live.spec, scopes: {} } }, /unexpectedly scoped/],
+    [{ ...live, spec: { ...live.spec, scopeSelector: {} } }, /unexpectedly scoped/],
+    [{ ...live, spec: { ...live.spec, scopeSelector: null } }, /unexpectedly scoped/],
+    [{ ...live, metadata: { ...live.metadata, name: 'other' } }, /unexpectedly scoped/],
+    [{ ...live, status: { ...live.status, hard: { persistentvolumeclaims: '11' } } },
+      /invalid persistentvolumeclaims status or hard limit/],
+  ]) {
+    assert.throws(() => assertInstallSmokeQuota(
+      () => ({ status: 0, stdout: JSON.stringify(invalid), stderr: '' }),
+      'selected-context', root, [resourceQuota],
+    ), message);
+  }
+  assert.throws(() => assertInstallSmokeQuota(
+    () => ({ status: 1, stdout: '', stderr: 'Forbidden: resourcequotas is denied' }),
+    'selected-context', root, [resourceQuota],
+  ), /Could not read live ResourceQuota\/agentweaver-quota: Forbidden/);
+  const renderedEmptyScopes = structuredClone(resourceQuota);
+  renderedEmptyScopes.spec.scopes = [];
+  assert.doesNotThrow(() =>
+    assertInstallSmokeQuota(exec, 'selected-context', root, [renderedEmptyScopes]));
+  const liveEmptyScopes = structuredClone(live);
+  liveEmptyScopes.spec.scopes = [];
+  assert.doesNotThrow(() => assertInstallSmokeQuota(
+    () => ({ status: 0, stdout: JSON.stringify(liveEmptyScopes), stderr: '' }),
+    'selected-context', root, [resourceQuota],
+  ));
+  for (const renderedInvalid of [
+    { ...resourceQuota, spec: { ...resourceQuota.spec, scopes: {} } },
+    { ...resourceQuota, spec: { ...resourceQuota.spec, scopeSelector: {} } },
+  ]) {
+    assert.throws(() => assertInstallSmokeQuota(exec, 'selected-context', root, [renderedInvalid]),
+      /unexpectedly scoped/);
+  }
+});
+
 test('AgentHost egress audit selects flows, owns collector cleanup, and tags the denied smoke probe', async () => {
   const directory = scratch();
   const ready = [{ type: 'Ready', status: 'True' }];
@@ -5134,7 +5341,9 @@ test('install smoke check failures name the cause and clean up', async () => {
       reason: 'Unschedulable', message: '0/3 nodes are available' }] } } },
     /did not finish in 10 minutes \(not scheduled: Unschedulable 0\/3 nodes are available\)/],
     [{ smokeCreateError: 'pods "x" is forbidden: exceeded quota: agentweaver-quota' },
-      /ResourceQuota has no room for the install smoke check/],
+      /Wait for running sandboxes to finish, then run the deployment again:.*exceeded quota/],
+    [{ smokeCreateError: 'persistentvolumeclaims "x" is forbidden: exceeded quota: agentweaver-quota' },
+      /Wait for running sandboxes to finish, then run the deployment again:.*persistentvolumeclaims/],
   ];
   try {
     for (const [settings, expected] of failures) {
@@ -5142,7 +5351,11 @@ test('install smoke check failures name the cause and clean up', async () => {
       const clock = boundedClock();
       await assert.rejects(deployKustomize({ imageTag: selectedTag }, {
         root: directory, exec: fakeExec(calls, settings), log() {}, sleep: clock.sleep,
-      }), expected);
+      }), error => {
+        assert.match(error.message, expected);
+        assert.doesNotMatch(error.message, /Retained workspaces still count/);
+        return true;
+      });
       assert.ok(calls.some(call => call.args[0] === 'delete' &&
         call.args[1]?.startsWith('pod/agentweaver-install-smoke-')));
     }
@@ -7024,6 +7237,87 @@ test('real deployKustomize forwards allowUnmergedOperatorCommit and execute:fals
     assert.equal(capturedMaintenanceOptions?.execute, false);
     assert.ok(capturedMaintenanceOptions?.ownerUpgrade);
     assert.equal(capturedMaintenanceOverrides?.allowUnmergedOperatorCommit, true);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('guarded core owner forms read smoke quota once before admission, maintenance, lease, or writes', async () => {
+  const directory = scratch();
+  try {
+    mkdirSync(path.join(directory, 'scripts', 'azure', 'lib'), { recursive: true });
+    cpSync(
+      path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+      path.join(directory, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+    );
+    const manifestPath = path.join(directory, 'all-images.json');
+    writeFileSync(manifestPath, JSON.stringify({
+      images: Object.fromEntries(IMAGE_REPOSITORIES.map((repository, index) => [
+        repository,
+        repository === 'agentweaver-agenthost'
+          ? selectedAgentHostRegistry.childDigest
+          : `sha256:${(index + 1).toString(16).padStart(64, '0')}`,
+      ])),
+    }));
+    const originalSha = 'e'.repeat(40);
+    const options = [
+      {},
+      { resumeCoreOwnerUpgrade: true },
+      {
+        resumeCoreOwnerUpgradeFrom: originalSha,
+        originalSha,
+        originalTree: 'f'.repeat(40),
+        originalRoot: directory,
+        originalImageManifest: manifestPath,
+      },
+    ];
+    for (const execute of [false, true]) {
+      for (const form of options) {
+        const calls = [];
+        let maintenanceCalled = false;
+        const exec = fakeExec(calls, {
+          distinctDigests: true,
+          liveQuota: {
+            ...structuredClone(resourceQuota),
+            status: {
+              hard: { persistentvolumeclaims: '10' },
+              used: { persistentvolumeclaims: '10' },
+            },
+          },
+        });
+        await assert.rejects(realDeployKustomize({
+          agentHostEgressAudit: 'off',
+          imageManifest: manifestPath,
+          coreOwnerUpgrade: true,
+          candidateSha: 'c'.repeat(40),
+          candidateTree: 'd'.repeat(40),
+          execute,
+          ...form,
+        }, {
+          root: directory,
+          operatorRoot: directory,
+          exec,
+          fetchImpl: exec.fetchImpl,
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async () => {
+            maintenanceCalled = true;
+            return {};
+          },
+          log() {},
+        }), /needs one persistentvolumeclaim/);
+        assert.equal(calls.filter(call => call.command === 'kubectl' &&
+          call.args[0] === 'get' && call.args[1] === 'resourcequota').length, 1);
+        assert.equal(maintenanceCalled, false);
+        assert.equal(calls.some(call => call.command === 'kubectl' &&
+          call.args.includes('--dry-run=server')), false);
+        assert.equal(calls.some(call => call.command === 'kubectl' &&
+          call.args[0] === 'get' && call.args[1] === 'lease' &&
+          call.args[2] === 'p1-db-maintenance-lock'), false);
+        assert.equal(calls.some(call => call.command === 'kubectl' &&
+          ['create', 'apply', 'patch', 'scale', 'delete', 'rollout', 'annotate'].includes(call.args[0])), false);
+        assert.deepEqual(kubernetesWriteCalls(calls), []);
+      }
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

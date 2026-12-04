@@ -1554,6 +1554,16 @@ Secret, or settings. It checks that:
   deployment and names the host. The helper does not read,
   mount, or pass the API key, and it drops any query string from the BaseUrl.
 
+For a guarded core-owner upgrade, both the dry run and the execute path read
+the named `ResourceQuota/agentweaver-quota` before candidate admission,
+maintenance, a Lease, or workload writes. This applies to a fresh upgrade and
+to both resume forms. The helper requires current, unscoped quota evidence and
+compares current `persistentvolumeclaims` usage plus the one smoke claim with
+both the live hard limit and the rendered workload hard limit. It does not
+subtract cleanup or account for a planned quota increase. Retained workspaces
+still count against the live quota. Obtain approved capacity or use
+owner-authorized workspace cleanup, then rerun.
+
 If the check fails or does not finish in 10 minutes, the deployment fails and
 the message names the cause. The helper always deletes the pod and claim, and
 deletes earlier check resources with the label
@@ -1562,6 +1572,9 @@ deletes earlier check resources with the label
 and `get pods/log`, in namespace `agentweaver`. The helper checks these
 permissions before it writes. The pod does not check `kubernetes.default.svc`,
 because the AgentHost network policies block the Kubernetes API by design.
+Kubernetes still performs admission when the smoke claim is created. If usage
+changes after preflight, Kubernetes can refuse the claim; the helper keeps
+that diagnostic and the normal cleanup and does not close the owner upgrade.
 
 The RBAC bundles in `deploy/k8s/proposed/` and
 `deploy/k8s/rbac/platform-egress/` are not in the active Kustomize bundle and

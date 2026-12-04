@@ -299,6 +299,15 @@ mode, and approved settings unchanged. A different input is a different
 operation. Do not scale an old owner image up or roll an owner image back
 after a migration Job has been submitted.
 
+Before candidate admission or the maintenance Lease, the guarded dry run and
+execute paths read `ResourceQuota/agentweaver-quota`. A fresh core-owner
+upgrade, a same-original resume, and a successor resume must all have room for
+one additional `persistentvolumeclaim`. The runner compares current live usage
+plus one with the live hard limit and the rendered workload hard limit. It
+does not predict cleanup or a prospective quota increase. Missing, denied,
+malformed, incomplete, or scoped quota evidence stops the operation. Retained
+workspace claims remain counted until their owner removes them.
+
 The owner upgrade holds its Lease for the final handoff, not only for database
 maintenance. The wrapper renews and checks the holder with the Lease resource
 version before final mutations and each rollout. If final rollout or smoke
