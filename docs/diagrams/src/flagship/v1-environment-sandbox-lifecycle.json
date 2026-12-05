@@ -144,7 +144,7 @@
       "type": "message",
       "from": "environment",
       "to": "agenthost",
-      "label": "POST /runtime/v1/configure/activate",
+      "label": "POST /runtime/v1/configure/activate (plain first activation: 180-second transport; other runtime calls: shared 20-second transport)",
       "line": "solid",
       "arrow": "filled"
     },

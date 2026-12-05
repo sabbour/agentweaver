@@ -235,7 +235,13 @@ default source profile.
 
 Orchestrator then creates the current runtime registration, requests Broker
 bootstrap, and calls Environment's authenticated
-`POST /internal/runtime/v1/activate` route. For this first-start path, AgentHost
+`POST /internal/runtime/v1/activate` route. Environment uses a dedicated
+180-second transport for only the plain root or child
+`POST /runtime/v1/configure/activate` request. Configure delivery and all other
+runtime routes retain the shared 20-second transport. The separate transport
+keeps the same direct Pod TLS, client certificate, endpoint validation, bounded
+response reader, cancellation token, and error mapping; it does not extend the
+Host's readiness budgets. For this first-start path, AgentHost
 uses the accepted bootstrap delivery receipt's original `DeliveredAt` as its
 Configured timestamp. It validates the caller, registration, and configuration
 hash before retaining that first-start milestone through placement reads and

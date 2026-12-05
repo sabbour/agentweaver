@@ -63,6 +63,13 @@ authority, network generation, workspace, isolation, Service, endpoint, lease,
 and placement startup budgets. AgentHost owns Configured and Ready evidence and
 continues to evaluate all five phases plus the lease-to-Ready total. Orchestrator
 keeps registration, bootstrap, activation, and Configure order unchanged.
+For a plain root or child first activation only, Environment sends
+`POST /runtime/v1/configure/activate` through a dedicated 180-second transport.
+Configure delivery, resume, replacement, checkpoint recovery, suspend, and all
+other runtime calls retain the shared 20-second transport. Both transports keep
+the same direct Pod TLS, client certificate, endpoint validation, bounded
+response reader, request token, and error handling. The transport ceiling does
+not extend AgentHost authority, placement, phase, or total startup budgets.
 
 A plain root or child first start uses the original accepted bootstrap delivery
 receipt's `DeliveredAt` value as Configured. AgentHost validates the caller
@@ -157,6 +164,7 @@ state and lock.
 | Placement rejects missing or late earlier phases, applies the exact Started total boundary, and omits endpoints for failed Pods | Focused startup budget and provider tests |
 | Host rejects exact-over-budget Ready and total observations while retaining Configured boundary behavior | Focused RuntimeAgentHost tests |
 | Plain first activation preserves AgentHost 503 as the fixed `runtime_owner_unavailable` response and leaves the Orchestrator run pending at activation; Host 403 and other statuses keep their existing mappings | Focused Environment endpoint and Orchestrator tests |
+| Plain root and child first activation waits on the dedicated 180-second transport; caller cancellation reaches that transport, and Configure, resume, replacement, recovery, and suspend retain the shared 20-second client | Controlled Environment transport and existing route regressions |
 | Expiry and caller cancellation stop placement | Focused orchestration and Environment tests |
 | Same-Pod `Scheduled` budget expiry returns `runtime_startup_time_budget_exceeded` (HTTP 403 `no-store`) and stops root/child placement before registration while stale/incomplete/terminal evidence and post-liveness endpoint changes keep `runtime_start_placement_stale` | Focused Environment and orchestration tests |
 | Changed Pod identity and invalid placement stop startup | Focused Environment tests |
@@ -184,7 +192,9 @@ the same-Pod scheduling-budget failure mapping is recorded in
 the disposable test-run workspace reclamation design is recorded in
 [#3232](https://github.com/sabbour/agentweaver/issues/3232#issuecomment-7426822189),
 and plain first-activation Host unavailability is recorded in
-[#3233](https://github.com/sabbour/agentweaver/issues/3233#issuecomment-7426909854).
+[#3233](https://github.com/sabbour/agentweaver/issues/3233#issuecomment-7426909854),
+and the first-activation transport budget is recorded in
+[#3244](https://github.com/sabbour/agentweaver/issues/3244#issuecomment-7439057418).
 
 ## Disposable run-start workspace reclamation
 

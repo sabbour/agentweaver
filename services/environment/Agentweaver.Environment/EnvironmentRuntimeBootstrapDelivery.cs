@@ -20,8 +20,13 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
     EnvironmentRuntimeBootstrapProfileRegistry profiles,
     TimeProvider timeProvider,
     IEnvironmentRuntimeResumeBootstrapStore? resumeBootstraps = null,
-    IEnvironmentRuntimeBootstrapProfileReplacementStore? profileReplacements = null)
+    IEnvironmentRuntimeBootstrapProfileReplacementStore? profileReplacements = null,
+    IHttpClientFactory? httpClientFactory = null)
 {
+    public const string FirstActivationHttpClientName = "EnvironmentRuntimeFirstActivation";
+    internal static readonly TimeSpan SharedTransportTimeout = TimeSpan.FromSeconds(20);
+    internal static readonly TimeSpan FirstActivationTransportTimeout = TimeSpan.FromSeconds(180);
+
     private static readonly IReadOnlySet<string> CheckpointRecoveryActivationFailureCodes =
         new HashSet<string>(StringComparer.Ordinal)
         {
@@ -36,6 +41,8 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
 
     private readonly RuntimeRegistrationHttpClient _owner = new(
         client, options.OrchestratorOwnerAddress);
+    private readonly HttpClient _firstActivationClient =
+        httpClientFactory?.CreateClient(FirstActivationHttpClientName) ?? client;
 
     /// <summary>
     /// Activates the current runtime host and validates its readiness receipt against current registration and placement.
@@ -84,7 +91,8 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
                 request.CheckpointRecoveryOperationId is null
                     ? null
                     : CheckpointRecoveryActivationFailureCodes,
-                preserveServiceUnavailable: plainFirstActivation).ConfigureAwait(false);
+                preserveServiceUnavailable: plainFirstActivation,
+                hostClient: plainFirstActivation ? _firstActivationClient : null).ConfigureAwait(false);
         }
         catch (HttpRequestException failure)
             when (plainFirstActivation &&
