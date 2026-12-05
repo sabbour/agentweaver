@@ -235,9 +235,16 @@ default source profile.
 
 Orchestrator then creates the current runtime registration, requests Broker
 bootstrap, and calls Environment's authenticated
-`POST /internal/runtime/v1/activate` route. `Ready` is stored only after
-Environment validates the current registration, placement, AgentHost receipt,
-and readiness evidence. The response and session status report `pending`,
+`POST /internal/runtime/v1/activate` route. For this first-start path, AgentHost
+uses the accepted bootstrap delivery receipt's original `DeliveredAt` as its
+Configured timestamp. It validates the caller, registration, and configuration
+hash before retaining that first-start milestone through placement reads and
+exact replay. A fresh bootstrap attempt keeps its own accepted delivery time;
+replacement and recovery do not adopt first-start timing.
+`Ready` is stored only after Environment validates the current registration,
+placement, AgentHost receipt, and readiness evidence. AgentHost validates its
+Ready candidate before publishing it, so a late Ready or total deadline cannot
+become admission evidence. The response and session status report `pending`,
 `ready`, or `blocked`; `pending` is not proof that the Host is ready.
 
 After startup reaches `ready`, a session-status read rechecks current readiness

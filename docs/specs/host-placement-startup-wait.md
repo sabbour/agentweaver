@@ -64,6 +64,20 @@ and placement startup budgets. AgentHost owns Configured and Ready evidence and
 continues to evaluate all five phases plus the lease-to-Ready total. Orchestrator
 keeps registration, bootstrap, activation, and Configure order unchanged.
 
+A plain root or child first start uses the original accepted bootstrap delivery
+receipt's `DeliveredAt` value as Configured. AgentHost validates the caller
+first, then binds that receipt to the exact current registration and
+configuration hash. It retains the first-start mode and Configured value through
+activation, every placement read, and exact replay. A later placement read
+cannot restart the Configured deadline. A fresh bootstrap retry gets the accepted
+receipt for that attempt. Replacement and recovery continue to use their
+existing milestone rules.
+
+AgentHost creates a Ready candidate after all activation work, validates it
+against the current placement and startup budgets, and publishes readiness only
+after the candidate passes. A late Ready or total observation leaves readiness
+unavailable and does not send a model turn.
+
 For a plain first activation, Environment preserves an AgentHost HTTP 503 after
 the existing endpoint and owner-transport checks. It returns HTTP 503 to
 Orchestrator with only `runtime_owner_unavailable`. The Host response body does
@@ -139,6 +153,7 @@ state and lock.
 | One provision handles no address, incomplete start, refused health connection, and live | Focused Environment manager test |
 | Configure remains after liveness and a fresh placement comparison | Existing runtime startup integration tests |
 | Timely placement remains Pending with its verified endpoint after Host-only deadlines and the full elapsed total | Focused Agent Sandbox provider test |
+| Plain first start uses the original accepted delivery time through a later placement read and exact replay; a late initial delivery fails before SDK configuration | Focused RuntimeAgentHost tests with fake time |
 | Placement rejects missing or late earlier phases, applies the exact Started total boundary, and omits endpoints for failed Pods | Focused startup budget and provider tests |
 | Host rejects exact-over-budget Ready and total observations while retaining Configured boundary behavior | Focused RuntimeAgentHost tests |
 | Plain first activation preserves AgentHost 503 as the fixed `runtime_owner_unavailable` response and leaves the Orchestrator run pending at activation; Host 403 and other statuses keep their existing mappings | Focused Environment endpoint and Orchestrator tests |

@@ -1339,6 +1339,7 @@ public sealed class RuntimeAgentHostTests
         Assert.Equal(Enum.GetValues<SandboxStartupPhase>(), ready.StartupPhases.Select(phase => phase.Phase));
         Assert.Equal(fixture.Image.CompressedPullBytes,
             ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.ImageReady).CompressedPullBytes);
+        fixture.Time.Now = fixture.Time.Now.AddSeconds(100);
         Assert.Equal(JsonSerializer.Serialize(ready), JsonSerializer.Serialize(
             await fixture.Host.ConfigureAsync(fixture.Configure, fixture.Actor, timeout.Token)));
         Assert.Single(fixture.Sdk.Requests, request => request.Method == "session.create");
@@ -2835,26 +2836,54 @@ public sealed class RuntimeAgentHostTests
     [Theory]
     [InlineData(120, true)]
     [InlineData(121, false)]
-    public async Task ConfiguredPhaseAcceptsItsExactTimeCeilingButNotOneSecondOver(int seconds, bool accepted)
+    public async Task FirstStartConfiguredPhaseUsesAcceptedDeliveryTimeAtItsExactCeiling(
+        int seconds, bool accepted)
     {
         await using var fixture = new HostFixture();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        fixture.Sdk.BeforeStatusResponse = _ =>
-        {
-            fixture.Time.Now = fixture.Readiness.Observation.StartupPhases[2].ObservedAt.AddSeconds(seconds);
-            return Task.CompletedTask;
-        };
+        var startedAt = fixture.Readiness.Observation.StartupPhases[2].ObservedAt;
+        fixture.Time.Now = startedAt.AddSeconds(seconds);
+        var delivery = await fixture.DeliverAsync(timeout.Token);
         if (accepted)
         {
-            var ready = await fixture.ConfigureAsync(timeout.Token);
-            Assert.Equal(fixture.Time.GetUtcNow(), ready.StartupPhases.Last().ObservedAt);
+            var ready = await fixture.Host.ConfigureAsync(fixture.Configure, fixture.Actor, timeout.Token);
+            Assert.Equal(
+                delivery.DeliveredAt,
+                ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Configured).ObservedAt);
         }
         else
         {
-            var failure = await Assert.ThrowsAsync<RuntimeStartupException>(() => fixture.ConfigureAsync(timeout.Token));
+            var failure = await Assert.ThrowsAsync<RuntimeStartupException>(() =>
+                fixture.Host.ConfigureAsync(fixture.Configure, fixture.Actor, timeout.Token));
             Assert.Equal("runtime_startup_time_budget_exceeded", failure.Code);
             Assert.Equal(SandboxStartupPhase.Configured, failure.Failure?.Phase);
+            Assert.DoesNotContain(fixture.Sdk.Requests, request => request.Method == "session.send");
         }
+    }
+
+    [Fact]
+    public async Task FirstStartKeepsOriginalConfiguredTimeAcrossLatePlacementRead()
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var startedAt = fixture.Readiness.Observation.StartupPhases[2].ObservedAt;
+        fixture.Time.Now = startedAt.AddSeconds(120);
+        var delivery = await fixture.DeliverAsync(timeout.Token);
+        fixture.Sdk.BeforeStatusResponse = _ =>
+        {
+            fixture.Time.Now = startedAt.AddSeconds(150);
+            return Task.CompletedTask;
+        };
+
+        var ready = await fixture.Host.ConfigureAsync(fixture.Configure, fixture.Actor, timeout.Token);
+
+        Assert.Equal(
+            delivery.DeliveredAt,
+            ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Configured).ObservedAt);
+        Assert.True(
+            ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Configured).ObservedAt <
+            fixture.Time.GetUtcNow());
+        Assert.Single(fixture.Sdk.Requests, request => request.Method == "session.create");
     }
 
     [Theory]
@@ -2864,10 +2893,15 @@ public sealed class RuntimeAgentHostTests
     {
         await using var fixture = new HostFixture();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var configuredAt = fixture.Time.GetUtcNow();
         fixture.AfterMaterialWrite = material =>
         {
             if (material.Kind == SessionMaterialKind.RuntimeConfiguration)
-                fixture.Time.Now = fixture.Time.Now.AddSeconds(seconds);
+                fixture.BeforeNextRegistrationRead = _ =>
+                {
+                    fixture.Time.Now = configuredAt.AddSeconds(seconds);
+                    return Task.CompletedTask;
+                };
         };
 
         if (accepted)
@@ -2881,6 +2915,14 @@ public sealed class RuntimeAgentHostTests
                 () => fixture.ConfigureAsync(timeout.Token));
             Assert.Equal("runtime_startup_time_budget_exceeded", failure.Code);
             Assert.Equal(SandboxStartupPhase.Ready, failure.Failure?.Phase);
+            Assert.DoesNotContain(fixture.Sdk.Requests, request => request.Method == "session.send");
+            await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+                () => fixture.Host.ReadinessAsync(timeout.Token));
+            var turn = await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+                () => fixture.Host.SendAsync(fixture.Message(fixture.SessionProof()),
+                    fixture.Actor, timeout.Token));
+            Assert.Equal("runtime_session_proof_invalid", turn.Code);
+            Assert.DoesNotContain(fixture.Sdk.Requests, request => request.Method == "session.send");
         }
     }
 
@@ -2910,7 +2952,11 @@ public sealed class RuntimeAgentHostTests
         fixture.AfterMaterialWrite = material =>
         {
             if (material.Kind == SessionMaterialKind.RuntimeConfiguration)
-                fixture.Time.Now = leaseCreatedAt.AddSeconds(elapsedSeconds);
+                fixture.BeforeNextRegistrationRead = _ =>
+                {
+                    fixture.Time.Now = leaseCreatedAt.AddSeconds(elapsedSeconds);
+                    return Task.CompletedTask;
+                };
         };
 
         if (accepted)
@@ -2932,11 +2978,70 @@ public sealed class RuntimeAgentHostTests
             Assert.Equal("runtime_startup_time_budget_exceeded", failure.Code);
             Assert.Equal(SandboxStartupBudgetFailureKind.TotalExceeded, failure.Failure?.Kind);
             Assert.Equal(SandboxStartupPhase.Ready, failure.Failure?.Phase);
+            Assert.DoesNotContain(fixture.Sdk.Requests, request => request.Method == "session.send");
+            await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+                () => fixture.Host.ReadinessAsync(timeout.Token));
+            var turn = await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+                () => fixture.Host.SendAsync(fixture.Message(fixture.SessionProof()),
+                    fixture.Actor, timeout.Token));
+            Assert.Equal("runtime_session_proof_invalid", turn.Code);
             using var httpHost = await fixture.StartHttpAsync();
             using var client = httpHost.GetTestClient();
             using var health = await client.GetAsync("/health/ready", timeout.Token);
             Assert.Equal(HttpStatusCode.ServiceUnavailable, health.StatusCode);
         }
+    }
+
+    [Fact]
+    public async Task FinalReadyCheckFailureDoesNotPublishReadinessOrOpenTheSendGate()
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        fixture.BeforeReadinessRead = (_, token) =>
+        {
+            if (fixture.Material.Any(item => item.Kind == SessionMaterialKind.RuntimeConfiguration))
+                throw new RuntimeAuthorizationException("runtime_final_placement_failed");
+            return Task.CompletedTask;
+        };
+
+        var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+            () => fixture.ConfigureAsync(timeout.Token));
+
+        Assert.Equal("runtime_final_placement_failed", failure.Code);
+        var turn = await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+            () => fixture.Host.SendAsync(fixture.Message(fixture.SessionProof()),
+                fixture.Actor, timeout.Token));
+        Assert.Equal("runtime_session_proof_invalid", turn.Code);
+        Assert.DoesNotContain(fixture.Sdk.Requests, request => request.Method == "session.send");
+        await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+            () => fixture.Host.ReadinessAsync(timeout.Token));
+    }
+
+    [Fact]
+    public async Task InvalidFirstStartRequestDoesNotBlockPendingReplacementTicket()
+    {
+        await using var source = new HostFixture(workflowBound: true);
+        await using var replacement = new HostFixture(workflowBound: true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var resume = await PrepareResumeTargetAsync(source, replacement, timeout.Token);
+        await replacement.DeliverAsync(timeout.Token);
+        using var changedConfiguration = JsonDocument.Parse("""{"changed":true}""");
+        var invalidFirstStart = replacement.Configure with
+        {
+            ResumeBootstrap = null,
+            ReplacementRecovery = null,
+            Configuration = changedConfiguration.RootElement.Clone()
+        };
+
+        var invalid = await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+            () => replacement.Host.ConfigureAsync(invalidFirstStart, replacement.Actor, timeout.Token));
+
+        Assert.Equal("runtime_delivery_unavailable", invalid.Code);
+        var recovered = await replacement.Host.ConfigureAsync(
+            replacement.Configure, replacement.Actor, timeout.Token);
+        Assert.Equal(replacement.Registration.RuntimeInstanceId, recovered.RuntimeInstanceId);
+        Assert.NotNull(recovered.ResumeCache);
+        Assert.Equal(resume.Resume.OperationId, recovered.ResumeCache.OperationId);
     }
 
     [Fact]
@@ -3497,6 +3602,7 @@ public sealed class RuntimeAgentHostTests
         private RuntimeModelCredentialGrantReceipt? _model;
         private SdkSessionFacts? _facts;
         private int _podObservationReads;
+        private int _readinessReads;
         private long _sourceRevision = 1;
         private int _position;
         private readonly ConcurrentDictionary<Guid, SessionMaterialReadResult> _material = new();
@@ -3743,6 +3849,7 @@ public sealed class RuntimeAgentHostTests
         public string? ResumeFault { get; set; }
         public Guid? ResumeProvenanceRuntimeInstanceId { get; set; }
         public Action<SessionMaterialWriteRequest>? AfterMaterialWrite { get; set; }
+        public Func<int, CancellationToken, Task>? BeforeReadinessRead { get; set; }
         public Action<SessionMaterialReadResult>? AfterMaterialRead { get; set; }
         public Func<CancellationToken, Task>? AfterFixedCreditRead { get; set; }
         public Func<CancellationToken, Task>? AfterFixedCreditSelection { get; set; }
@@ -3923,6 +4030,8 @@ public sealed class RuntimeAgentHostTests
         }
         public RuntimeHostSessionProof Proof(RuntimeHostReadinessReceipt ready) =>
             new(1, Configure.Registration, ready.SourceGrant.GrantId, ready.SourceGrant.Revision, RuntimeCredentialPurpose.Observe);
+        public RuntimeHostSessionProof SessionProof() =>
+            new(1, Configure.Registration, _source, _sourceRevision, RuntimeCredentialPurpose.Observe);
         public RuntimeNumericLimitDenialReceipt CreateNumericLimitDenialReceipt(
             Guid attemptId, RuntimeHostSessionProof proof, string? requestHash = null)
         {
@@ -4141,7 +4250,12 @@ public sealed class RuntimeAgentHostTests
                 return Response(request, Registration);
             }
             if (path.EndsWith("/readiness", StringComparison.Ordinal))
+            {
+                if (BeforeReadinessRead is { } beforeReadiness)
+                    await beforeReadiness.Invoke(
+                        Interlocked.Increment(ref _readinessReads), token).ConfigureAwait(false);
                 return Response(request, Readiness);
+            }
             if (path.EndsWith("/p1-invocation-binding", StringComparison.Ordinal))
                 return Response(request, P1Binding);
             if (path.EndsWith("/p1-creation-binding", StringComparison.Ordinal))

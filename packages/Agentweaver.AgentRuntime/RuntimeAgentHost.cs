@@ -55,6 +55,12 @@ public sealed class RuntimeStartupException(string code, SandboxStartupBudgetFai
 /// </summary>
 public sealed class RuntimeAgentHost : IAsyncDisposable
 {
+    private enum RuntimeStartupMode
+    {
+        FirstStart,
+        Recovery
+    }
+
     private static readonly JsonSerializerOptions EnvironmentPodObservationJson =
         new(JsonSerializerDefaults.Web)
         {
@@ -101,6 +107,7 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
     private PendingTurn? _lastTurn;
     private DateTimeOffset? _configuredAt;
     private DateTimeOffset? _readyAt;
+    private RuntimeStartupMode? _startupMode;
     private int _disposed;
     private int _usageFailed;
 
@@ -569,6 +576,21 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
                 _actor = new(new SecretCredential(actor.Bearer.GetValue(), lifetime, _time), actor.TenantSelector);
             }
             var retained = _actor;
+            var startupMode = IsFirstStart(request)
+                ? RuntimeStartupMode.FirstStart
+                : RuntimeStartupMode.Recovery;
+            if (_startupMode is { } pinnedMode && pinnedMode != startupMode)
+                throw new RuntimeAuthorizationException("runtime_startup_mode_conflict");
+            var configurationHash = RuntimeContractValidation.Hash(configurationBytes);
+            DateTimeOffset? configuredCandidate = null;
+            if (startupMode == RuntimeStartupMode.FirstStart)
+            {
+                var acceptedDelivery = await receiver.RequireAcceptedDeliveryAsync(
+                    request.Registration, configurationHash, token).ConfigureAwait(false);
+                if (_configuredAt is { } configuredAt && configuredAt != acceptedDelivery.DeliveredAt)
+                    throw new RuntimeAuthorizationException("runtime_delivery_conflict");
+                configuredCandidate = acceptedDelivery.DeliveredAt;
+            }
             _material ??= new(_http, _options.EventsAddress, retained);
             if (resumeBootstrap is not null)
             {
@@ -581,7 +603,8 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
             var skillContent = new RuntimeSkillContentHttpClient(
                 _http, _options.OrchestratorAddress, retained);
             await ReadPlacementAsync(
-                request.Registration, retained, token, request.CheckpointRecoveryOperationId).ConfigureAwait(false);
+                request.Registration, retained, token, request.CheckpointRecoveryOperationId,
+                configuredAt: configuredCandidate).ConfigureAwait(false);
             var capturedMcpServer = Volatile.Read(ref _capturedMcpServer)
                 ?? throw new RuntimeAuthorizationException("runtime_mcp_server_binding_invalid");
             if (request.McpServer is { IsValid: false } ||
@@ -597,7 +620,8 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
                         await RequireCurrentResumeBootstrapAsync(resumeBootstrap, retained, cancellation)
                             .ConfigureAwait(false);
                     await ReadPlacementAsync(
-                        registration, retained, cancellation, request.CheckpointRecoveryOperationId)
+                        registration, retained, cancellation, request.CheckpointRecoveryOperationId,
+                        configuredAt: configuredCandidate)
                         .ConfigureAwait(false);
                     if (resumeBootstrap is not null)
                         await RequireCurrentResumeBootstrapAsync(resumeBootstrap, retained, cancellation)
@@ -641,7 +665,8 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
             {
                 _recoveryReceipt = null;
             }
-            _configuredAt ??= _time.GetUtcNow();
+            if (startupMode != RuntimeStartupMode.FirstStart)
+                configuredCandidate = _configuredAt ?? _time.GetUtcNow();
             var source = _usageSource ??= new(_http, _options.OrchestratorAddress, retained);
             if (_usage is null)
             {
@@ -728,8 +753,24 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
                     throw;
                 }
             }
-            _readyAt ??= _time.GetUtcNow();
-            return await ReadinessAsync(token).ConfigureAwait(false);
+            var readyCandidate = _readyAt ?? _time.GetUtcNow();
+            ValidateConfigurationAcknowledgment(
+                _configurationAcknowledgment
+                    ?? throw new RuntimeAuthorizationException(
+                        "runtime_configuration_acknowledgment_unavailable"),
+                configuredSession);
+            await configuredSession.RequireCurrentAsync(token).ConfigureAwait(false);
+            var phases = await ReadPlacementAsync(
+                request.Registration, retained, token, request.CheckpointRecoveryOperationId,
+                readyCandidate, configuredCandidate).ConfigureAwait(false);
+            RequireAvailable();
+            token.ThrowIfCancellationRequested();
+            var readiness = CreateReadinessReceipt(configuredSession, phases);
+            _configuredAt ??= configuredCandidate
+                ?? throw new RuntimeAuthorizationException("runtime_configuration_unavailable");
+            _readyAt ??= readyCandidate;
+            _startupMode = startupMode;
+            return readiness;
         }
         catch
         {
@@ -1256,13 +1297,19 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
         await session.RequireCurrentAsync(token).ConfigureAwait(false);
         var phases = await ReadPlacementAsync(session.Registration, actor, token).ConfigureAwait(false);
         RequireAvailable();
-        return new(1, session.Registration.RuntimeInstanceId, session.Registration.Revision,
+        return CreateReadinessReceipt(session, phases);
+    }
+
+    /// <summary>Builds the immutable activation/readiness receipt from fully validated state.</summary>
+    private RuntimeHostReadinessReceipt CreateReadinessReceipt(
+        AuthorizedRuntimeSession session,
+        ImmutableArray<SandboxStartupPhaseObservation> phases) =>
+        new(1, session.Registration.RuntimeInstanceId, session.Registration.Revision,
             session.Registration.Binding.ExecutionFence, _options.Image, phases, session.SourceGrant)
         {
             ResumeCache = _resumeCacheReceipt,
             Recovery = _recoveryReceipt
         };
-    }
 
     /// <summary>Maps session recovery mode and evidence into a registration-bound receipt.</summary>
     private static RuntimeHostRecoveryReceipt CreateRecoveryReceipt(AuthorizedRuntimeSession session)
@@ -1379,7 +1426,9 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
     /// </summary>
     private async Task<ImmutableArray<SandboxStartupPhaseObservation>> ReadPlacementAsync(
         RuntimeRegistration registration, RuntimeActorAuthorization actor, CancellationToken token,
-        Guid? checkpointRecoveryOperationId = null)
+        Guid? checkpointRecoveryOperationId = null,
+        DateTimeOffset? readyAt = null,
+        DateTimeOffset? configuredAt = null)
     {
         checkpointRecoveryOperationId ??= _checkpointRecoveryOperationId;
         var binding = registration.Binding;
@@ -1458,9 +1507,9 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
             imageReady.ImageDigest != _options.Image.Digest ||
             imageReady.CompressedPullBytes != _options.Image.CompressedPullBytes)
             throw new RuntimeStartupException("runtime_startup_phase_missing_or_image_mismatch");
-        if (_configuredAt is { } configured)
+        if ((configuredAt ?? _configuredAt) is { } configured)
             phases = phases.Add(new(SandboxStartupPhase.Configured, 1, configured));
-        if (_readyAt is { } ready)
+        if ((readyAt ?? _readyAt) is { } ready)
             phases = phases.Add(new(SandboxStartupPhase.Ready, 1, ready));
         SandboxStartupBudgetFailure? failure;
         try
@@ -1485,6 +1534,11 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
         return phases.OrderBy(phase => phase.Phase).ToImmutableArray();
     }
 
+    private static bool IsFirstStart(RuntimeHostConfigureRequest request) =>
+        request.ResumeBootstrap is null &&
+        request.ReplacementRecovery is null &&
+        request.CheckpointRecoveryOperationId is null;
+
     private async Task<SandboxPodObservation> ReadEnvironmentPodObservationAsync(
         RuntimeRegistration registration, RuntimeActorAuthorization actor, CancellationToken token)
     {
@@ -1508,6 +1562,7 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
             return JsonSerializer.Deserialize<SandboxPodObservation>(root, EnvironmentPodObservationJson)
                 ?? throw new RuntimeAuthorizationException("runtime_pod_observation_invalid");
         }
+
         catch (JsonException)
         {
             throw new RuntimeAuthorizationException("runtime_pod_observation_invalid");

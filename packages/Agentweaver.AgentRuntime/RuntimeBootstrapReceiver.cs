@@ -220,6 +220,45 @@ public sealed class RuntimeBootstrapReceiver(
         }
     }
 
+    /// <summary>Returns the accepted delivery after the caller and request authorization have been checked.</summary>
+    public async Task<RuntimeBootstrapDeliveryReceipt> RequireAcceptedDeliveryAsync(
+        RuntimeRegistration expectedRegistration,
+        string configurationHash,
+        CancellationToken cancellationToken)
+    {
+        RuntimeContractValidation.Validate(expectedRegistration);
+        RuntimeContractValidation.ValidateHash(configurationHash);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_deliveryReplay is not { } replay ||
+                replay.ConfigurationHash != configurationHash ||
+                replay.Receipt.ConfigurationHash != configurationHash ||
+                RuntimeContractValidation.RegistrationHash(expectedRegistration) !=
+                    RuntimeContractValidation.RegistrationHash(registration))
+                throw new RuntimeAuthorizationException("runtime_delivery_unavailable");
+            var receipt = replay.Receipt;
+            if (receipt.OperationId != replay.OperationId ||
+                receipt.GrantId != replay.GrantId ||
+                receipt.RuntimeInstanceId != registration.RuntimeInstanceId ||
+                receipt.RegistrationRevision != registration.Revision ||
+                receipt.PlacementUid != registration.Binding.PlacementUid ||
+                receipt.PlacementGeneration != registration.Binding.PlacementGeneration ||
+                receipt.ExecutionFence != registration.Binding.ExecutionFence ||
+                receipt.EnvironmentCurrentFencingGeneration != registration.Binding.EnvironmentCurrentFencingGeneration ||
+                receipt.EnvironmentProviderFencingGeneration != registration.Binding.EnvironmentProviderFencingGeneration)
+                throw new RuntimeAuthorizationException("runtime_delivery_binding_invalid");
+            if (State is not (RuntimeBootstrapReceiverState.Pending or
+                RuntimeBootstrapReceiverState.Ready))
+                throw new RuntimeAuthorizationException("runtime_receiver_unavailable");
+            return receipt;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     /// <summary>Rereads owner registration state and confirms both registration and credential remain current.</summary>
     private async Task RequireCurrentAsync(
         RuntimeActorAuthorization actor, SecretCredential credential, CancellationToken cancellationToken,
