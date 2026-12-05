@@ -93,12 +93,20 @@ model binding, configured owner addresses, and the selected Sandbox placement.
    journal context when history exists.
 6. **Create the SDK session.** The factory applies the accepted model, native
    tool hooks, skills, prompt capacity, and recovery input.
-7. **Commit readiness.** The host records configuration acknowledgment and
-   verifies current placement before returning readiness.
+7. **Commit readiness.** The host records configuration acknowledgment,
+   validates a Ready candidate against current placement and startup budgets,
+   and publishes readiness only after all checks pass.
 
 Bootstrap failure cleans up the prepared SDK session and invalidates acquired
 credentials. An exact activation replay reuses the existing session only when
 configuration and binding match.
+
+For a plain first start, the accepted bootstrap delivery records the Configured
+timestamp. After validating the caller, AgentHost binds that receipt to the
+exact registration and configuration hash and keeps the timestamp through every
+placement read and exact replay. A later read does not restart the Configured
+deadline. A fresh bootstrap attempt gets its own accepted delivery time.
+Replacement and recovery keep their existing milestone rules.
 
 ### Run a turn
 

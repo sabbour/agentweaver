@@ -10,6 +10,12 @@ only Scheduled, ImageReady, and Started evidence. A valid Started timestamp
 stops the placement evaluation from applying later Host-only deadlines or the
 elapsed total to endpoint reads. AgentHost keeps ownership of Configured and
 Ready and evaluates the full five-phase, lease-to-Ready startup budget.
+For a plain first start, AgentHost records Configured from the accepted bootstrap
+delivery receipt after it validates the caller and exact registration and
+configuration binding. It keeps that timestamp and first-start mode across
+placement reads and exact activation replay. AgentHost validates a Ready
+candidate before publishing it; a late Ready or total deadline leaves readiness
+unavailable. Replacement and recovery retain their existing milestones.
 
 This page explains the source contracts behind readiness, execution and
 recovery. It does not report a live deployment or paid model acceptance.
