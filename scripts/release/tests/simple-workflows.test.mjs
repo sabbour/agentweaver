@@ -694,6 +694,13 @@ function fakeExec(calls, {
               resourceVersion: '1',
               ...live.maintenanceLease.metadata,
             },
+            spec: {
+              ...live.maintenanceLease.spec,
+              leaseDurationSeconds: live.maintenanceLease.spec?.leaseDurationSeconds ?? 3600,
+              renewTime: live.maintenanceLease.spec?.renewTime ??
+                live.maintenanceLease.spec?.acquireTime ??
+                new Date().toISOString(),
+            },
           }),
           stderr: '',
         };
@@ -709,6 +716,30 @@ function fakeExec(calls, {
         };
         return { status: 0, stdout: 'lease.coordination.k8s.io/p1-db-maintenance-lock created', stderr: '' };
       }
+    }
+    if (args[0] === 'patch' && args[1] === 'lease' &&
+        args[2] === 'p1-db-maintenance-lock' && live.maintenanceLease) {
+      const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+      for (const operation of patch.filter(item => item.op === 'test')) {
+        const actual = operation.path === '/metadata/uid'
+          ? live.maintenanceLease.metadata?.uid
+          : operation.path === '/metadata/resourceVersion'
+            ? live.maintenanceLease.metadata?.resourceVersion
+            : operation.path === '/spec/holderIdentity'
+              ? live.maintenanceLease.spec?.holderIdentity
+              : undefined;
+        if (actual !== operation.value)
+          return { status: 1, stdout: '', stderr: 'Error from server (Conflict): test failed' };
+      }
+      for (const operation of patch.filter(item => item.op === 'replace')) {
+        if (operation.path === '/spec/leaseDurationSeconds')
+          live.maintenanceLease.spec.leaseDurationSeconds = operation.value;
+        if (operation.path === '/spec/renewTime')
+          live.maintenanceLease.spec.renewTime = operation.value;
+      }
+      live.maintenanceLease.metadata.resourceVersion =
+        String(Number(live.maintenanceLease.metadata.resourceVersion) + 1);
+      return { status: 0, stdout: JSON.stringify(live.maintenanceLease), stderr: '' };
     }
     if (args[0] === 'delete' && args[1] === '--raw' &&
         args[2] === '/apis/coordination.k8s.io/v1/namespaces/agentweaver/leases/p1-db-maintenance-lock') {
@@ -6531,7 +6562,7 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
             stdout: JSON.stringify({
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
               spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600,
-                renewTime: '2026-10-22T10:00:00.000000Z' },
+                renewTime: new Date().toISOString() },
             }),
             stderr: '',
           };
@@ -6550,12 +6581,17 @@ test('bound successor recovery preserves normal order and defers pre-ledger sett
         }
         if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
           calls.push({ command: cmd, args, options: opts });
+          const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
           leaseRv += 1;
           return {
             status: 0,
             stdout: JSON.stringify({
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
-              spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600 },
+              spec: {
+                holderIdentity: leaseRunId,
+                leaseDurationSeconds: 3600,
+                renewTime: patch.at(-1).value,
+              },
             }),
             stderr: '',
           };
@@ -7444,7 +7480,7 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
             stdout: JSON.stringify({
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
               spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600,
-                renewTime: '2026-10-22T10:00:00.000000Z' },
+                renewTime: new Date().toISOString() },
             }),
             stderr: '',
           };
@@ -7463,12 +7499,17 @@ test('stopped bound Broker recovery with active provider v4 passes dry-run and e
         }
         if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
           calls.push({ command: cmd, args, options: opts });
+          const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
           leaseRv += 1;
           return {
             status: 0,
             stdout: JSON.stringify({
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
-              spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600 },
+              spec: {
+                holderIdentity: leaseRunId,
+                leaseDurationSeconds: 3600,
+                renewTime: patch.at(-1).value,
+              },
             }),
             stderr: '',
           };
@@ -8255,7 +8296,11 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
               resourceVersion: leaseRv,
               labels: { 'agentweaver.io/db-maintenance-run': `${staleState['ownerUpgrade.operationId']}-run123` },
             },
-            spec: { holderIdentity: `${staleState['ownerUpgrade.operationId']}-run123` },
+            spec: {
+              holderIdentity: `${staleState['ownerUpgrade.operationId']}-run123`,
+              leaseDurationSeconds: 3600,
+              renewTime: new Date().toISOString(),
+            },
           }),
           stderr: '',
         };
@@ -8265,12 +8310,18 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
         return { status: 0, stdout: 'deleted', stderr: '' };
       }
       if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease') {
+        const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
         leaseRv = String(Number(leaseRv) + 1);
         return {
           status: 0,
           stdout: JSON.stringify({
             apiVersion: 'coordination.k8s.io/v1', kind: 'Lease',
-            metadata: { name: 'p1-db-maintenance-lock', resourceVersion: leaseRv },
+            metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid', resourceVersion: leaseRv },
+            spec: {
+              holderIdentity: `${staleState['ownerUpgrade.operationId']}-run123`,
+              leaseDurationSeconds: 3600,
+              renewTime: patch.at(-1).value,
+            },
           }),
           stderr: '',
         };
@@ -8591,6 +8642,7 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
       driftRuntimeMap = false,
       mutateBeforeFinalApply,
       failSmoke = false,
+      failLeaseRenewal = false,
     } = {}) => {
       const baseExec = fakeExec(calls, { distinctDigests: true, liveProviderSetup: plan });
       const state = {
@@ -8692,17 +8744,27 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
             status: 0,
             stdout: JSON.stringify({
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid', resourceVersion: String(leaseRv) },
-              spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600, renewTime: '2026-12-04T07:00:00.000000Z' },
+              spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600, renewTime: new Date().toISOString() },
             }),
             stderr: '',
           };
         }
         if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
           calls.push({ command: cmd, args, options: opts });
+          if (failLeaseRenewal)
+            return { status: 1, stdout: '', stderr: '503 Service Unavailable' };
+          const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
           leaseRv += 1;
           return {
             status: 0,
-            stdout: JSON.stringify({ metadata: { name: 'p1-db-maintenance-lock', resourceVersion: String(leaseRv) } }),
+            stdout: JSON.stringify({
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid', resourceVersion: String(leaseRv) },
+              spec: {
+                holderIdentity: leaseRunId,
+                leaseDurationSeconds: 3600,
+                renewTime: patch.at(-1).value,
+              },
+            }),
             stderr: '',
           };
         }
@@ -8947,7 +9009,50 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
     assert.equal(pos.state['ownerUpgrade.finalSourceTree'], candidateTree);
     assert.equal(pos.state['ownerUpgrade.successorOperationId'], undefined);
 
-    // 2. Missing Broker fence with stopped Broker fails closed before runDbMaintenance.
+    // 2. Exhausted renewal at the real final-handoff fence prevents the next forward action.
+    const renewalCalls = [];
+    const renewalFailure = makeScenarioExec(renewalCalls, { failLeaseRenewal: true });
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        coreOwnerUpgrade: true,
+        resumeCoreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: true,
+      }, {
+        root: directory,
+        exec: renewalFailure.exec,
+        fetchImpl: renewalFailure.exec.fetchImpl,
+        deleteMaintenanceLease: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async () => ({
+          ownerUpgrade: {
+            operationId: originalOpId,
+            leaseHolder: leaseRunId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+            retainedJobs: {},
+          },
+        }),
+        log() {},
+      }),
+      /stage=write category=TEMPORARY_FAILURE attempt=2/,
+    );
+    const leasePatchCalls = renewalCalls.filter(call =>
+      call.command === 'kubectl' && call.args[0] === 'patch' &&
+      call.args[1] === 'lease');
+    assert.equal(leasePatchCalls.length, 2);
+    const lastLeasePatch = renewalCalls.lastIndexOf(leasePatchCalls.at(-1));
+    const nextForwardAction = renewalCalls.slice(lastLeasePatch + 1).find(call => {
+      if (call.command !== 'kubectl') return false;
+      if (['apply', 'create', 'replace', 'delete', 'rollout', 'annotate', 'scale'].includes(call.args[0]))
+        return true;
+      return call.args[0] === 'patch' && call.args[1] !== 'lease';
+    });
+    assert.equal(nextForwardAction, undefined);
+
+    // 3. Missing Broker fence with stopped Broker fails closed before runDbMaintenance.
     const noFence = makeScenarioExec([], { maintenanceState: { 'identityBroker.disableFenceRequired': undefined } });
     await assert.rejects(
       realDeployKustomize({
@@ -8969,7 +9074,7 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
       /identity_broker_provider_source_conflict/,
     );
 
-    // 3. Drifted runtime map fails before runDbMaintenance.
+    // 4. Drifted runtime map fails before runDbMaintenance.
     const mapDrift = makeScenarioExec([], { driftRuntimeMap: true });
     await assert.rejects(
       realDeployKustomize({
@@ -9940,6 +10045,24 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
             stderr: '',
           };
         }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease') {
+          const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+          leaseRv += 1;
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              apiVersion: 'coordination.k8s.io/v1',
+              kind: 'Lease',
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+              spec: {
+                holderIdentity: leaseRunId,
+                leaseDurationSeconds: 3600,
+                renewTime: patch.at(-1).value,
+              },
+            }),
+            stderr: '',
+          };
+        }
         if (cmd === 'kubectl' && args[0] === 'delete' && args[1] === 'configmap' && args[2]) {
           liveMaps.delete(args[2]);
           return { status: 0, stdout: '', stderr: '' };
@@ -10656,6 +10779,24 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
               apiVersion: 'coordination.k8s.io/v1',
               kind: 'Lease',
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'lease') {
+          const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+          leaseRv += 1;
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              apiVersion: 'coordination.k8s.io/v1',
+              kind: 'Lease',
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+              spec: {
+                holderIdentity: leaseRunId,
+                leaseDurationSeconds: 3600,
+                renewTime: patch.at(-1).value,
+              },
             }),
             stderr: '',
           };

@@ -329,13 +329,20 @@ preserved), and both paths recheck the live quota again before quiescing and
 before final apply.
 
 The owner upgrade holds its Lease for the final handoff, not only for database
-maintenance. The wrapper renews and checks the holder with the Lease resource
-version before final mutations and each rollout. If final rollout or smoke
-checks fail after cleanup, the wrapper uses the same guarded Lease handoff.
-The check covers resources labeled with the owner operation, the database
-runner's Lease holder and run ID, and the prior holder from a takeover. A
-normal final handoff continues under that Lease. The command closes the owner
-operation after final readback and smoke checks.
+maintenance. Before each final mutation and rollout, the wrapper verifies the
+same active Lease UID, holder, and resource version. It allows one renewal
+retry. A conflict, temporary failure, or missing patch confirmation causes a
+fresh Lease read before the retry; access denial or invalid input stops the
+run. A patch completes only when its response confirms the same Lease and
+holder with a newer resource version and a fresh timestamp. Each Kubernetes
+request has a 15-second timeout, and each command has a 20-second process
+timeout. A failure reports the stage and safe category without command
+arguments or credentials. If final rollout or smoke checks fail after cleanup,
+the wrapper uses the same guarded Lease handoff. The check covers resources
+labeled with the owner operation, the database runner's Lease holder and run
+ID, and the prior holder from a takeover. A normal final handoff continues
+under that Lease. The command closes the owner operation after final readback
+and smoke checks.
 
 ### Resume a settled core owner upgrade from a successor commit
 
