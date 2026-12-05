@@ -2857,6 +2857,88 @@ public sealed class RuntimeAgentHostTests
         }
     }
 
+    [Theory]
+    [InlineData(120, true)]
+    [InlineData(121, false)]
+    public async Task ReadyPhaseAcceptsItsExactTimeCeilingButNotOneSecondOver(int seconds, bool accepted)
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        fixture.AfterMaterialWrite = material =>
+        {
+            if (material.Kind == SessionMaterialKind.RuntimeConfiguration)
+                fixture.Time.Now = fixture.Time.Now.AddSeconds(seconds);
+        };
+
+        if (accepted)
+        {
+            var ready = await fixture.ConfigureAsync(timeout.Token);
+            Assert.Equal(fixture.Time.GetUtcNow(), ready.StartupPhases.Last().ObservedAt);
+        }
+        else
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeStartupException>(
+                () => fixture.ConfigureAsync(timeout.Token));
+            Assert.Equal("runtime_startup_time_budget_exceeded", failure.Code);
+            Assert.Equal(SandboxStartupPhase.Ready, failure.Failure?.Phase);
+        }
+    }
+
+    [Theory]
+    [InlineData(10, true)]
+    [InlineData(11, false)]
+    public async Task TotalBudgetUsesReadyAtTheExactBoundary(int elapsedSeconds, bool accepted)
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var leaseCreatedAt = fixture.Time.GetUtcNow().AddSeconds(-4);
+        fixture.Readiness = fixture.Readiness with
+        {
+            LeaseCreatedAt = leaseCreatedAt,
+            Observation = fixture.Readiness.Observation with
+            {
+                StartupPhases =
+                [
+                    new(SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(1)),
+                    new(SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(2),
+                        fixture.Image.Digest, fixture.Image.CompressedPullBytes),
+                    new(SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(3))
+                ]
+            },
+            StartupBudgets = fixture.Readiness.StartupBudgets with { TotalSeconds = 10 }
+        };
+        fixture.AfterMaterialWrite = material =>
+        {
+            if (material.Kind == SessionMaterialKind.RuntimeConfiguration)
+                fixture.Time.Now = leaseCreatedAt.AddSeconds(elapsedSeconds);
+        };
+
+        if (accepted)
+        {
+            var ready = await fixture.ConfigureAsync(timeout.Token);
+            Assert.Equal(leaseCreatedAt.AddSeconds(10), ready.StartupPhases.Last().ObservedAt);
+
+            fixture.Time.Now = leaseCreatedAt.AddSeconds(20);
+            var laterReadiness = await fixture.Host.ReadinessAsync(timeout.Token);
+            Assert.Equal(
+                ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Ready).ObservedAt,
+                laterReadiness.StartupPhases.Single(
+                    phase => phase.Phase == SandboxStartupPhase.Ready).ObservedAt);
+        }
+        else
+        {
+            var failure = await Assert.ThrowsAsync<RuntimeStartupException>(
+                () => fixture.ConfigureAsync(timeout.Token));
+            Assert.Equal("runtime_startup_time_budget_exceeded", failure.Code);
+            Assert.Equal(SandboxStartupBudgetFailureKind.TotalExceeded, failure.Failure?.Kind);
+            Assert.Equal(SandboxStartupPhase.Ready, failure.Failure?.Phase);
+            using var httpHost = await fixture.StartHttpAsync();
+            using var client = httpHost.GetTestClient();
+            using var health = await client.GetAsync("/health/ready", timeout.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, health.StatusCode);
+        }
+    }
+
     [Fact]
     public async Task ActivationDenialLogsSingleStructuredWarningWithAllowlistedCodeAndTraceIdWithoutChangingResponse()
     {

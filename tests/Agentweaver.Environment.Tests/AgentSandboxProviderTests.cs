@@ -17,6 +17,75 @@ public sealed partial class AgentSandboxProviderTests
     private const string RuntimeClassPath = "apis/node.k8s.io/v1/runtimeclasses/kata-vm";
     private const string RuntimeClassSelectorKey = "kubernetes.azure.com/kata-vm-isolation";
 
+    [Fact]
+    public void PlacementBudgetReobservesMissingEarlierEvidenceAndRejectsExpiry()
+    {
+        var createdAt = DateTimeOffset.Parse("2026-10-06T12:00:00Z");
+        var incomplete = ImmutableArray.Create(
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.Scheduled, 1, createdAt.AddSeconds(1)),
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.Started, 1, createdAt.AddSeconds(2)));
+        var nonExpired = new SandboxStartupTimeBudgets(100, 100, 100, 1, 1, 1000)
+            .EvaluatePlacement(createdAt, incomplete, createdAt.AddSeconds(3));
+        Assert.Null(nonExpired);
+
+        var phaseFailure = new SandboxStartupTimeBudgets(100, 100, 100, 1, 1, 1000)
+            .EvaluatePlacement(createdAt, incomplete, createdAt.AddSeconds(102));
+        Assert.Equal(SandboxStartupBudgetFailureKind.PhaseExceeded, phaseFailure!.Kind);
+        Assert.Equal(SandboxStartupPhase.ImageReady, phaseFailure.Phase);
+
+        var totalFailure = new SandboxStartupTimeBudgets(100, 100, 100, 1, 1, 10)
+            .EvaluatePlacement(createdAt, incomplete, createdAt.AddSeconds(11));
+        Assert.Equal(SandboxStartupBudgetFailureKind.TotalExceeded, totalFailure!.Kind);
+        Assert.Equal(SandboxStartupPhase.Ready, totalFailure.Phase);
+
+        var failure = new SandboxStartupTimeBudgets(100, 100, 100, 1, 1, 1000)
+            .EvaluatePlacement(
+            createdAt,
+            [
+                new(SandboxStartupPhase.Scheduled, 1, createdAt.AddSeconds(101)),
+                new(SandboxStartupPhase.ImageReady, 1, createdAt.AddSeconds(102),
+                    "sha256:" + new string('a', 64), 1),
+                new(SandboxStartupPhase.Started, 1, createdAt.AddSeconds(103))
+            ],
+            createdAt.AddSeconds(104));
+
+        Assert.Equal(SandboxStartupBudgetFailureKind.PhaseExceeded, failure!.Kind);
+        Assert.Equal(SandboxStartupPhase.Scheduled, failure.Phase);
+        Assert.Equal(createdAt.AddSeconds(100), failure.Deadline);
+    }
+
+    [Theory]
+    [InlineData(10, true)]
+    [InlineData(11, false)]
+    public void PlacementTotalAcceptsExactStartedBoundaryButRejectsLateStarted(
+        int startedSeconds, bool accepted)
+    {
+        var createdAt = DateTimeOffset.Parse("2026-10-06T12:00:00Z");
+        var budgets = new SandboxStartupTimeBudgets(100, 100, 100, 1, 1, 10);
+        var failure = budgets.EvaluatePlacement(
+            createdAt,
+            [
+                new(SandboxStartupPhase.Scheduled, 1, createdAt.AddSeconds(1)),
+                new(SandboxStartupPhase.ImageReady, 1, createdAt.AddSeconds(2),
+                    "sha256:" + new string('a', 64), 1),
+                new(SandboxStartupPhase.Started, 1, createdAt.AddSeconds(startedSeconds))
+            ],
+            createdAt.AddSeconds(1000));
+
+        if (accepted)
+        {
+            Assert.Null(failure);
+        }
+        else
+        {
+            Assert.Equal(SandboxStartupBudgetFailureKind.TotalExceeded, failure!.Kind);
+            Assert.Equal(SandboxStartupPhase.Ready, failure.Phase);
+            Assert.Equal(createdAt.AddSeconds(10), failure.Deadline);
+        }
+    }
+
     [Theory]
     [InlineData(null, null, true)]
     [InlineData("agenthost-runtime-v1", "agenthost-runtime-tls", true)]
@@ -578,11 +647,25 @@ public sealed partial class AgentSandboxProviderTests
                 handler.SetResourceVersion("2");
                 handler.OnPodRead = null;
             };
-            var statusChurn = await provider.DescribeStartupOnceAsync(
+            var lateStartupProvider = new AgentSandboxProvider(
+                options, kubernetesClient,
+                new FixedTimeProvider(leaseCreatedAt.AddSeconds(181)));
+            var statusChurn = await lateStartupProvider.DescribeStartupOnceAsync(
                 endpointRequest, "sandbox-uid", "pod-uid", default);
             Assert.Null(statusChurn.Observation.RuntimeEndpoint);
+            Assert.Null(statusChurn.Observation.PodObservation);
+            Assert.Equal(SandboxObservedState.Pending, statusChurn.Observation.State);
+            Assert.Null(statusChurn.Observation.StartupFailure);
+            Assert.True(statusChurn.Reobserve);
+            Assert.Equal(3, statusChurn.Observation.StartupPhases.Length);
             Assert.Equal("sandbox-uid", statusChurn.SandboxUid);
             Assert.Equal("pod-uid", statusChurn.PodUid);
+            var freshReread = await lateStartupProvider.DescribeStartupOnceAsync(
+                endpointRequest, "sandbox-uid", "pod-uid", default);
+            Assert.NotNull(freshReread.Observation.RuntimeEndpoint);
+            Assert.NotNull(freshReread.Observation.PodObservation);
+            Assert.Null(freshReread.Observation.StartupFailure);
+            Assert.False(freshReread.Reobserve);
             handler.SetResourceVersion("1");
 
             var originalPods = handler.PodList();
@@ -742,8 +825,15 @@ public sealed partial class AgentSandboxProviderTests
         handler.ImageEventPodUid = "different-pod-uid";
         var mismatchedEvent = await provider.DescribeAsync(new(
             fence, provisioned.Resource, 1, provisioned.ProviderBinding, leaseCreatedAt));
-        Assert.DoesNotContain(mismatchedEvent.StartupPhases,
+        Assert.Equal(SandboxObservedState.Pending, mismatchedEvent.State);
+        Assert.Null(mismatchedEvent.RuntimeEndpoint);
+        Assert.Null(mismatchedEvent.StartupFailure);
+        Assert.DoesNotContain(
+            mismatchedEvent.StartupPhases,
             phase => phase.Phase == SandboxStartupPhase.ImageReady);
+        Assert.Contains(
+            mismatchedEvent.StartupPhases,
+            phase => phase.Phase == SandboxStartupPhase.Started);
         handler.ImageEventPodUid = "pod-uid";
         if (agentHostProfile)
         {
@@ -752,6 +842,15 @@ public sealed partial class AgentSandboxProviderTests
                 new(fence, provisioned.Resource, 1, provisioned.ProviderBinding, leaseCreatedAt)));
             Assert.Equal("provider_resource_mismatch", mismatch.Code);
             handler.SetPodStateMount("/state");
+            handler.SetPodPhase("Failed");
+            var failedPod = await provider.DescribeAsync(new(
+                fence, provisioned.Resource, 1, provisioned.ProviderBinding, leaseCreatedAt)
+            {
+                RequireRuntimeEndpoint = true
+            });
+            Assert.Equal(SandboxObservedState.Failed, failedPod.State);
+            Assert.Null(failedPod.RuntimeEndpoint);
+            handler.SetPodPhase("Running");
         }
 
         // Regression for #2621: a real API server omits false omitempty bools from the Pod read-back.
@@ -767,6 +866,8 @@ public sealed partial class AgentSandboxProviderTests
         Assert.True(omitted.VmIsolationVerified);
         Assert.True(omitted.WorkspaceAttachmentVerified);
         Assert.False(omitted.PodObservation!.WorkspaceAttachment!.ReadOnly);
+        Assert.Null(omitted.StartupFailure);
+        Assert.Equal(3, omitted.StartupPhases.Length);
         if (agentHostProfile)
             Assert.NotNull(omitted.RuntimeEndpoint);
         // A string value is malformed; it must not verify VM isolation.
@@ -810,17 +911,16 @@ public sealed partial class AgentSandboxProviderTests
         var lateProvider = new AgentSandboxProvider(
             options,
             kubernetesClient,
-            new FixedTimeProvider(DateTimeOffset.Parse("2026-10-06T12:00:31Z")));
-        var timedOut = await lateProvider.DescribeAsync(new SandboxDescribeRequest(
-            fence,
-            provisioned.Resource,
-            1,
-            provisioned.ProviderBinding,
-            leaseCreatedAt));
-        Assert.Equal(SandboxObservedState.Failed, timedOut.State);
-        Assert.Equal(SandboxStartupBudgetFailureKind.PhaseExceeded, timedOut.StartupFailure!.Kind);
-        Assert.Equal(SandboxStartupPhase.Configured, timedOut.StartupFailure.Phase);
-        Assert.Equal(30, timedOut.StartupFailure.BudgetSeconds);
+            new FixedTimeProvider(leaseCreatedAt.AddSeconds(181)));
+        var lateRequest = new SandboxDescribeRequest(
+            fence, provisioned.Resource, 1, provisioned.ProviderBinding, leaseCreatedAt)
+        {
+            RequireRuntimeEndpoint = agentHostProfile
+        };
+        var lateObservation = await lateProvider.DescribeAsync(lateRequest);
+        Assert.Equal(SandboxObservedState.Pending, lateObservation.State);
+        Assert.Null(lateObservation.StartupFailure);
+        Assert.Equal(agentHostProfile, lateObservation.RuntimeEndpoint is not null);
 
         var receipt = await provider.ReleaseAsync(new SandboxReleaseRequest(
             fence,
@@ -1813,6 +1913,9 @@ public sealed partial class AgentSandboxProviderTests
         }
 
         public void SetPodUid(string uid) => _podList!["items"]![0]!["metadata"]!["uid"] = uid;
+
+        public void SetPodPhase(string phase) =>
+            _podList!["items"]![0]!["status"]!["phase"] = phase;
 
         public void SetServiceUid(string uid) =>
             _resources["api/v1/namespaces/agentweaver/services/sandbox-a"]!["metadata"]!["uid"] = uid;

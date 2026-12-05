@@ -5,6 +5,12 @@ owns its Sandbox placement, Orchestrator owns the current execution binding, and
 Identity owns purpose-bound credential access. AgentHost checks that those
 bindings still agree before native model turns and tools.
 
+Environment owns the placement startup boundary. Its Sandbox provider evaluates
+only Scheduled, ImageReady, and Started evidence. A valid Started timestamp
+stops the placement evaluation from applying later Host-only deadlines or the
+elapsed total to endpoint reads. AgentHost keeps ownership of Configured and
+Ready and evaluates the full five-phase, lease-to-Ready startup budget.
+
 This page explains the source contracts behind readiness, execution and
 recovery. It does not report a live deployment or paid model acceptance.
 AgentHost has no automatic scheduler.
@@ -158,7 +164,7 @@ sequenceDiagram
 | `POST /runtime/v1/a2a/message:send` | One `user` message with one `text` part, a GUID message ID, native context ID, exact runtime proof, and `immediate` or `enqueue` delivery. |
 | `GET /runtime/v1/readiness` | Authenticated current readiness receipt. Checks the caller, exact HTTPS configure audience, registration, source authority, and current placement. Does not start a turn or rotate a grant. |
 | `GET /health/live` | Process liveness only. |
-| `GET /health/ready` | Current registration, source authority, lease, isolation, workspace, egress, configuration, and startup budgets. A lost prerequisite returns `503`. |
+| `GET /health/ready` | Current registration, source authority, lease, isolation, workspace, egress, configuration, and all five startup phases. A lost prerequisite returns `503`. |
 
 For opt-in checkpoint recovery at a pending gate, Orchestrator retires the old
 placement through Environment and registers a replacement at the next

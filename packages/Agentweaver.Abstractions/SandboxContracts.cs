@@ -656,6 +656,26 @@ public sealed record SandboxStartupTimeBudgets(
             DateTimeOffset leaseCreatedAt,
             ImmutableArray<SandboxStartupPhaseObservation> phases,
             DateTimeOffset now)
+            => EvaluateCore(
+                leaseCreatedAt, phases, now, SandboxStartupPhase.Ready);
+
+        /// <summary>
+        /// Evaluates only placement deadlines through Started, then stops applying Host phase and elapsed-time
+        /// deadlines to the provider observation.
+        /// </summary>
+        /// <exception cref="ArgumentException">Placement evidence is missing, duplicated, or timestamped out of order.</exception>
+        public SandboxStartupBudgetFailure? EvaluatePlacement(
+            DateTimeOffset leaseCreatedAt,
+            ImmutableArray<SandboxStartupPhaseObservation> phases,
+            DateTimeOffset now)
+            => EvaluateCore(
+                leaseCreatedAt, phases, now, SandboxStartupPhase.Started);
+
+        private SandboxStartupBudgetFailure? EvaluateCore(
+            DateTimeOffset leaseCreatedAt,
+            ImmutableArray<SandboxStartupPhaseObservation> phases,
+            DateTimeOffset now,
+            SandboxStartupPhase finalPhase)
         {
             Validate();
             if (leaseCreatedAt <= DateTimeOffset.MinValue || leaseCreatedAt > now ||
@@ -665,7 +685,9 @@ public sealed record SandboxStartupTimeBudgets(
             var observedPhases = phases.ToDictionary(phase => phase.Phase);
             var failures = new List<SandboxStartupBudgetFailure>();
             var previousAt = leaseCreatedAt;
-            foreach (var phase in Enum.GetValues<SandboxStartupPhase>())
+            var finalPhaseReached = false;
+            foreach (var phase in Enum.GetValues<SandboxStartupPhase>().TakeWhile(
+                         phase => phase <= finalPhase))
             {
                 // Each phase budget starts at the preceding observation; the total budget starts at lease creation.
                 var deadline = previousAt.AddSeconds(For(phase));
@@ -682,10 +704,13 @@ public sealed record SandboxStartupTimeBudgets(
                     failures.Add(new(SandboxStartupBudgetFailureKind.PhaseExceeded,
                         phase, For(phase), deadline, observed.ObservedAt));
                 previousAt = observed.ObservedAt;
+                finalPhaseReached = phase == finalPhase;
             }
             var totalDeadline = leaseCreatedAt.AddSeconds(TotalSeconds);
-            var totalObservedAt = observedPhases.TryGetValue(SandboxStartupPhase.Ready, out var ready)
-                ? ready.ObservedAt : now;
+            var totalObservedAt = finalPhase == SandboxStartupPhase.Started
+                ? finalPhaseReached ? previousAt : now
+                : observedPhases.TryGetValue(SandboxStartupPhase.Ready, out var ready)
+                    ? ready.ObservedAt : now;
             if (totalObservedAt > totalDeadline)
                 failures.Add(new(SandboxStartupBudgetFailureKind.TotalExceeded,
                     SandboxStartupPhase.Ready, TotalSeconds, totalDeadline, totalObservedAt));

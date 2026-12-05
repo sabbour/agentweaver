@@ -25,6 +25,18 @@ authentication, add provider actions, or change later startup phase limits.
   observation at a time.
 - The same Sandbox and Pod remain pending while the Pod lacks an address or the
   scheduled, image-ready, or started phases are incomplete.
+- Environment's provider evaluates placement with the Scheduled, ImageReady,
+  and Started phases in that order. A later placement phase cannot replace
+  missing earlier evidence.
+- The placement total budget uses elapsed time while Started is absent. Once
+  valid Scheduled, ImageReady, and Started evidence exists, the total
+  comparison uses the actual Started timestamp. The exact deadline is allowed.
+- After timely valid Started evidence, endpoint discovery and Pending state do
+  not fail because Configured, Ready, Host-only phase deadlines, or later
+  elapsed time pass. Environment does not call that observation ready.
+- Pod failure, invalid timestamps, missing required placement evidence, or a
+  late observed placement phase still fails. A failed Pod does not produce an
+  endpoint.
 - After the started phase, Environment retries a refused `/health/live` connection.
 - Environment releases the owner lock before sleep and health requests, and
   performs a fresh exact placement comparison before success.
@@ -48,8 +60,9 @@ authentication, add provider actions, or change later startup phase limits.
 
 Environment owns placement readiness. It keeps the current checks for owner
 authority, network generation, workspace, isolation, Service, endpoint, lease,
-and startup budgets. Orchestrator keeps registration, bootstrap, activation, and
-Configure order unchanged.
+and placement startup budgets. AgentHost owns Configured and Ready evidence and
+continues to evaluate all five phases plus the lease-to-Ready total. Orchestrator
+keeps registration, bootstrap, activation, and Configure order unchanged.
 
 For a plain first activation, Environment preserves an AgentHost HTTP 503 after
 the existing endpoint and owner-transport checks. It returns HTTP 503 to
@@ -125,6 +138,9 @@ state and lock.
 | --- | --- |
 | One provision handles no address, incomplete start, refused health connection, and live | Focused Environment manager test |
 | Configure remains after liveness and a fresh placement comparison | Existing runtime startup integration tests |
+| Timely placement remains Pending with its verified endpoint after Host-only deadlines and the full elapsed total | Focused Agent Sandbox provider test |
+| Placement rejects missing or late earlier phases, applies the exact Started total boundary, and omits endpoints for failed Pods | Focused startup budget and provider tests |
+| Host rejects exact-over-budget Ready and total observations while retaining Configured boundary behavior | Focused RuntimeAgentHost tests |
 | Plain first activation preserves AgentHost 503 as the fixed `runtime_owner_unavailable` response and leaves the Orchestrator run pending at activation; Host 403 and other statuses keep their existing mappings | Focused Environment endpoint and Orchestrator tests |
 | Expiry and caller cancellation stop placement | Focused orchestration and Environment tests |
 | Same-Pod `Scheduled` budget expiry returns `runtime_startup_time_budget_exceeded` (HTTP 403 `no-store`) and stops root/child placement before registration while stale/incomplete/terminal evidence and post-liveness endpoint changes keep `runtime_start_placement_stale` | Focused Environment and orchestration tests |
