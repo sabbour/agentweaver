@@ -2575,6 +2575,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                             new("https://orchestrator.test/"), new("https://broker.test/")));
                         services.AddHttpClient<EnvironmentRuntimeBootstrapDelivery>()
                             .ConfigurePrimaryHttpMessageHandler(outgoing);
+                        services.AddHttpClient(EnvironmentRuntimeBootstrapDelivery.FirstActivationHttpClientName)
+                            .ConfigurePrimaryHttpMessageHandler(outgoing);
                         services.AddHttpClient<EnvironmentRuntimeOwnerContextClient>()
                             .ConfigurePrimaryHttpMessageHandler(outgoing);
                         services.AddHttpClient<IProjectsConfigClient, ProjectsConfigHttpClient>(
