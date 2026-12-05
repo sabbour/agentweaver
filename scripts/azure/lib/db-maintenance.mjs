@@ -203,8 +203,8 @@ export function pickSuccessorPreflightEvidence(stateData) {
   );
 }
 
-export function isStaleSuccessorBinding(stateData) {
-  if (!stateData || typeof stateData !== 'object') return false;
+function parseCompleteSuccessorBinding(stateData) {
+  if (!stateData || typeof stateData !== 'object' || Array.isArray(stateData)) return undefined;
   const successorOperationId = stateData['ownerUpgrade.successorOperationId'];
   const successorSha = stateData['ownerUpgrade.successorSha'];
   const successorTree = stateData['ownerUpgrade.successorTree'];
@@ -222,19 +222,77 @@ export function isStaleSuccessorBinding(stateData) {
         successorImages[job.key] !== imageReference(job.component, successorFinalImages[job.component.toLowerCase()])) ||
       typeof stateData['ownerUpgrade.successorFinalSpecSha256'] !== 'string' ||
       !/^[0-9a-f]{64}$/.test(stateData['ownerUpgrade.successorFinalSpecSha256'])) {
-    return false;
+    return undefined;
   }
   const boundAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.successorBoundAt']);
+  if (!Number.isFinite(boundAtMs)) return undefined;
+  return { successorSha, successorTree, boundAtMs };
+}
+
+export function isStaleSuccessorBinding(stateData) {
+  const successor = parseCompleteSuccessorBinding(stateData);
+  if (!successor) return false;
   const completedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.completedAt']);
   const startedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.startedAt']);
-  if (!Number.isFinite(boundAtMs) || !Number.isFinite(completedAtMs) || !Number.isFinite(startedAtMs)) {
+  if (!Number.isFinite(completedAtMs) || !Number.isFinite(startedAtMs)) {
     return false;
   }
-  if (stateData['ownerUpgrade.finalSourceSha'] !== successorSha ||
-      stateData['ownerUpgrade.finalSourceTree'] !== successorTree) {
+  if (stateData['ownerUpgrade.finalSourceSha'] !== successor.successorSha ||
+      stateData['ownerUpgrade.finalSourceTree'] !== successor.successorTree) {
     return false;
   }
-  return boundAtMs <= completedAtMs && completedAtMs < startedAtMs;
+  return successor.boundAtMs <= completedAtMs && completedAtMs < startedAtMs;
+}
+
+export function isClosedOrAbsentFreshOwnerUpgradeState(stateData, expectedCanonicalTarget) {
+  if (stateData === undefined) return true;
+  if (!stateData || typeof stateData !== 'object' || Array.isArray(stateData)) return false;
+  if (ROLL_FORWARD_KEYS.some(key => Object.hasOwn(stateData, key) && stateData[key] !== undefined)) {
+    return false;
+  }
+  if (Object.hasOwn(stateData, 'projectsConfig.consumeGuardPending') &&
+      stateData['projectsConfig.consumeGuardPending'] !== undefined) {
+    return false;
+  }
+  const ownerKeys = Object.keys(stateData).filter(
+    key => key.startsWith('ownerUpgrade.') && stateData[key] !== undefined);
+  if (ownerKeys.length === 0) return true;
+  if (stateData['ownerUpgrade.phase'] !== 'closed') return false;
+  if (typeof stateData['ownerUpgrade.operationId'] !== 'string' ||
+      !/^upgrade-[0-9a-f]{20}$/.test(stateData['ownerUpgrade.operationId'])) {
+    return false;
+  }
+  if (stateData['ownerUpgrade.target'] !== undefined &&
+      stateData['ownerUpgrade.target'] !== expectedCanonicalTarget) {
+    return false;
+  }
+  const startedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.startedAt']);
+  const completedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.completedAt']);
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(completedAtMs) || startedAtMs > completedAtMs) {
+    return false;
+  }
+  const refusalReason = stateData['ownerUpgrade.refusalReason'];
+  const hasAnySuccessorKey = SUCCESSOR_BINDING_KEYS.some(
+    key => Object.hasOwn(stateData, key) && stateData[key] !== undefined);
+  if (refusalReason !== undefined) {
+    return typeof refusalReason === 'string' &&
+      refusalReason.length > 0 &&
+      stateData['ownerUpgrade.finalSourceSha'] === undefined &&
+      stateData['ownerUpgrade.finalSourceTree'] === undefined &&
+      !hasAnySuccessorKey;
+  }
+  if (typeof stateData['ownerUpgrade.finalSourceSha'] !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(stateData['ownerUpgrade.finalSourceSha']) ||
+      typeof stateData['ownerUpgrade.finalSourceTree'] !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(stateData['ownerUpgrade.finalSourceTree'])) {
+    return false;
+  }
+  if (!hasAnySuccessorKey) return true;
+  const successor = parseCompleteSuccessorBinding(stateData);
+  if (!successor) return false;
+  return successor.boundAtMs <= completedAtMs &&
+    stateData['ownerUpgrade.finalSourceSha'] === successor.successorSha &&
+    stateData['ownerUpgrade.finalSourceTree'] === successor.successorTree;
 }
 
 export function hasPartialSuccessorBindingWithoutId(stateData) {
@@ -1869,6 +1927,7 @@ export async function runDbMaintenance(options, overrides = {}) {
   let leaseHolder;
   let leaseResourceVersion;
   let earlyRefusalCleaned = false;
+  let verifyUnderLockRefused = false;
   let previousOwnerHolder;
 
   try {
@@ -2676,6 +2735,15 @@ export async function runDbMaintenance(options, overrides = {}) {
       ].map(key => [key, null])), 'Could not clear the roll-forward record');
       step('roll-forward-cleared');
     };
+    verifyUnderLockRefused = false;
+    if (typeof options.ownerUpgrade?.verifyUnderLock === 'function') {
+      try {
+        await options.ownerUpgrade.verifyUnderLock({ liveStateData });
+      } catch (error) {
+        verifyUnderLockRefused = true;
+        throw error;
+      }
+    }
     if (ownerBinding) {
       for (const job of P1_JOBS) {
         const live = readOwnerDeployment(kubectl, job.key);
@@ -3800,6 +3868,36 @@ export async function runDbMaintenance(options, overrides = {}) {
     if (lockHeld) {
       if (earlyRefusalCleaned) {
         receipt.cleanup.lock = true;
+      } else if (verifyUnderLockRefused && !adoptedOwnerLock) {
+        let released = false;
+        try {
+          const leaseRead = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+          if (leaseRead.status === 0) {
+            const lease = JSON.parse(leaseRead.stdout || '{}');
+            const uid = lease.metadata?.uid;
+            const rv = lease.metadata?.resourceVersion;
+            if (lease.spec?.holderIdentity === (leaseHolder ?? runId) &&
+                typeof uid === 'string' && uid.length > 0 &&
+                typeof rv === 'string' && rv.length > 0) {
+              const deleteLease = deps.deleteLease ??
+                (await import('../../release/deploy-kustomize.mjs')).deleteKubernetesResourceWithPreconditions;
+              const apiPath = `/apis/coordination.k8s.io/v1/namespaces/${encodeURIComponent(target.namespace)}/leases/${encodeURIComponent(LOCK_NAME)}`;
+              await deleteLease({
+                baseArgs: ['--kubeconfig', kubeconfig],
+                root: repoRoot,
+                apiPath,
+                uid,
+                resourceVersion: rv,
+                resourceLabel: LOCK_NAME,
+              });
+              released = true;
+            }
+          }
+        } catch {
+          released = false;
+        }
+        receipt.cleanup.lock = released;
+        if (!released) cleanupErrors.push(`lease ${LOCK_NAME}`);
       } else if (ownerBinding) {
         let rolledBack = false;
         let yielded = false;

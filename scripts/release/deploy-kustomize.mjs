@@ -21,6 +21,7 @@ import { run, redact } from '../azure/lib/exec.mjs';
 import {
   dbMaintenanceTarget,
   hasPartialSuccessorBindingWithoutId,
+  isClosedOrAbsentFreshOwnerUpgradeState,
   isStaleSuccessorBinding,
   MAINTENANCE_STATE_READ_OPTIONS,
   ownerOperationTarget,
@@ -991,6 +992,39 @@ function verifyPreservedTestQuota(exec, context, root, preserved) {
   if (used + 1 > liveHard) {
     fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} no longer has a free persistentvolumeclaim slot (${used}/${liveHard}); refusing workload apply.`);
   }
+}
+
+function isMaintenanceLeaseAbsent(exec, context, root) {
+  const leaseRead = exec('kubectl', [
+    'get', 'lease', MAINTENANCE_LEASE_NAME, '--namespace', NAMESPACE, '--context', context, '--output=json',
+  ], { check: false, cwd: root });
+  return leaseRead.status !== 0 && /NotFound/i.test(leaseRead.stderr ?? '');
+}
+
+function isDeploymentReadyAndAvailableAtCurrentGeneration(deployment) {
+  if (!deployment || typeof deployment !== 'object') return false;
+  const replicas = deployment.spec?.replicas;
+  const generation = deployment.metadata?.generation;
+  if (!Number.isSafeInteger(replicas) || replicas <= 0 ||
+      !Number.isInteger(generation) || generation <= 0 ||
+      deployment.status?.observedGeneration !== generation) {
+    return false;
+  }
+  if (deployment.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION] !== undefined) {
+    return false;
+  }
+  const conditions = Array.isArray(deployment.status?.conditions) ? deployment.status.conditions : [];
+  if (conditions.some(c => c?.type === 'Progressing' && c?.status === 'False' && c?.reason === 'ProgressDeadlineExceeded')) {
+    return false;
+  }
+  const availableCondition = conditions.find(c => c?.type === 'Available');
+  if (availableCondition && availableCondition.status !== 'True') {
+    return false;
+  }
+  return deployment.status?.replicas === replicas &&
+    deployment.status?.updatedReplicas === replicas &&
+    deployment.status?.readyReplicas === replicas &&
+    deployment.status?.availableReplicas === replicas;
 }
 
 const AZURE_MONITOR_REMEDY = 'Run the infrastructure deployment (node scripts/azure/deploy.mjs --execute) to enable ' +
@@ -5166,9 +5200,13 @@ export async function deployKustomize(options, overrides = {}) {
     }
     const probeUrls = egressMode === 'canonical' ? [] : byokEndpointProbeUrls(resources);
     const prerequisites = verifyClusterPrerequisites(exec, context, root, resources, auditMode, log);
+    const isFreshCoreOwnerUpgrade = Boolean(
+      options.coreOwnerUpgrade &&
+      !options.resumeCoreOwnerUpgrade &&
+      !options.resumeCoreOwnerUpgradeFrom,
+    );
     const mayDeferSmokeQuota = Boolean(
       options.coreOwnerUpgrade &&
-      options.resumeCoreOwnerUpgrade &&
       !options.resumeCoreOwnerUpgradeFrom &&
       resourceGroup === TEST_QUOTA_OMISSION_TARGET &&
       NAMESPACE === 'agentweaver' &&
@@ -5503,51 +5541,63 @@ export async function deployKustomize(options, overrides = {}) {
         ...(missingOrchestratorRuntimeConfig ? [ORCHESTRATOR_RUNTIME_CONFIG] : []),
         ...(currentRuntimeConfig === undefined ? [PROJECTS_CONFIG_RUNTIME_CONFIG] : []),
       ]);
+      const expectedCanonicalTarget = mayDeferSmokeQuota
+        ? ownerOperationTarget(dbMaintenanceTarget(TEST_QUOTA_OMISSION_TARGET))
+        : undefined;
       if (mayDeferSmokeQuota) {
-        const candidateFinalSpecSha256 = computeCoreOwnerCandidateSpecSha256(
-          workloads, renderedProjectsConfigReplicas);
-        const brokerReplicas = liveBrokerDeployment?.spec?.replicas;
-        const projectsReplicas = projectsConfigDeployment?.spec?.replicas;
-        const brokerStopped = brokerReplicas === 0;
-        const projectsStopped = projectsReplicas === 0;
-        const brokerRestore = liveBrokerDeployment?.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
-        const projectsRestore = projectsConfigDeployment?.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
-        const bothRunning = Boolean(
-          Number.isSafeInteger(brokerReplicas) && brokerReplicas > 0 &&
-          Number.isSafeInteger(projectsReplicas) && projectsReplicas > 0,
-        );
-        const bothStoppedGuarded = Boolean(
-          brokerStopped &&
-          projectsStopped &&
-          priorState?.['identityBroker.disableFenceRequired'] === 'true' &&
-          replacements.length === 0 &&
-          missingRuntimeMaps.size === 0 &&
-          !orchestratorReplacement &&
-          !missingOrchestratorRuntimeConfig &&
-          !replaceRuntimeConfig &&
-          currentRuntimeConfig !== undefined &&
-          providerSetup?.projectedStoppedBroker &&
-          liveBrokerDeployment?.metadata?.uid &&
-          liveBrokerDeployment?.metadata?.resourceVersion &&
-          typeof brokerRestore === 'string' && /^(?:0|[1-9]\d*)$/.test(brokerRestore) &&
-          projectsConfigDeployment?.metadata?.uid &&
-          projectsConfigDeployment?.metadata?.resourceVersion &&
-          typeof projectsRestore === 'string' && /^(?:0|[1-9]\d*)$/.test(projectsRestore),
-        );
-        const expectedCanonicalTarget = ownerOperationTarget(dbMaintenanceTarget(TEST_QUOTA_OMISSION_TARGET));
-        const eligibleForTestQuotaOmission = Boolean(
-          (bothRunning || bothStoppedGuarded) &&
-          priorState?.['ownerUpgrade.phase'] === 'owners-ready' &&
-          priorState?.['ownerUpgrade.target'] === expectedCanonicalTarget &&
-          priorState?.['ownerUpgrade.candidateSha'] === options.candidateSha &&
-          priorState?.['ownerUpgrade.candidateTree'] === options.candidateTree &&
-          priorState?.['ownerUpgrade.finalSpecSha256'] === candidateFinalSpecSha256 &&
-          priorState?.['ownerUpgrade.finalImages'] === JSON.stringify(Object.fromEntries(digests)) &&
-          !priorState?.['ownerUpgrade.successorOperationId'] &&
-          !hasPartialSuccessorBindingWithoutId(priorState) &&
-          !['ownerUpgrade.finalSourceSha', 'ownerUpgrade.finalSourceTree', 'ownerUpgrade.refusalReason']
-            .some(key => Object.hasOwn(priorState ?? {}, key) && priorState[key] !== undefined),
-        );
+        let eligibleForTestQuotaOmission = false;
+        if (isFreshCoreOwnerUpgrade) {
+          eligibleForTestQuotaOmission = Boolean(
+            isMaintenanceLeaseAbsent(exec, context, root) &&
+            isClosedOrAbsentFreshOwnerUpgradeState(priorState, expectedCanonicalTarget) &&
+            isDeploymentReadyAndAvailableAtCurrentGeneration(liveBrokerDeployment) &&
+            isDeploymentReadyAndAvailableAtCurrentGeneration(projectsConfigDeployment),
+          );
+        } else {
+          const candidateFinalSpecSha256 = computeCoreOwnerCandidateSpecSha256(
+            workloads, renderedProjectsConfigReplicas);
+          const brokerReplicas = liveBrokerDeployment?.spec?.replicas;
+          const projectsReplicas = projectsConfigDeployment?.spec?.replicas;
+          const brokerStopped = brokerReplicas === 0;
+          const projectsStopped = projectsReplicas === 0;
+          const brokerRestore = liveBrokerDeployment?.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
+          const projectsRestore = projectsConfigDeployment?.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
+          const bothRunning = Boolean(
+            Number.isSafeInteger(brokerReplicas) && brokerReplicas > 0 &&
+            Number.isSafeInteger(projectsReplicas) && projectsReplicas > 0,
+          );
+          const bothStoppedGuarded = Boolean(
+            brokerStopped &&
+            projectsStopped &&
+            priorState?.['identityBroker.disableFenceRequired'] === 'true' &&
+            replacements.length === 0 &&
+            missingRuntimeMaps.size === 0 &&
+            !orchestratorReplacement &&
+            !missingOrchestratorRuntimeConfig &&
+            !replaceRuntimeConfig &&
+            currentRuntimeConfig !== undefined &&
+            providerSetup?.projectedStoppedBroker &&
+            liveBrokerDeployment?.metadata?.uid &&
+            liveBrokerDeployment?.metadata?.resourceVersion &&
+            typeof brokerRestore === 'string' && /^(?:0|[1-9]\d*)$/.test(brokerRestore) &&
+            projectsConfigDeployment?.metadata?.uid &&
+            projectsConfigDeployment?.metadata?.resourceVersion &&
+            typeof projectsRestore === 'string' && /^(?:0|[1-9]\d*)$/.test(projectsRestore),
+          );
+          eligibleForTestQuotaOmission = Boolean(
+            (bothRunning || bothStoppedGuarded) &&
+            priorState?.['ownerUpgrade.phase'] === 'owners-ready' &&
+            priorState?.['ownerUpgrade.target'] === expectedCanonicalTarget &&
+            priorState?.['ownerUpgrade.candidateSha'] === options.candidateSha &&
+            priorState?.['ownerUpgrade.candidateTree'] === options.candidateTree &&
+            priorState?.['ownerUpgrade.finalSpecSha256'] === candidateFinalSpecSha256 &&
+            priorState?.['ownerUpgrade.finalImages'] === JSON.stringify(Object.fromEntries(digests)) &&
+            !priorState?.['ownerUpgrade.successorOperationId'] &&
+            !hasPartialSuccessorBindingWithoutId(priorState) &&
+            !['ownerUpgrade.finalSourceSha', 'ownerUpgrade.finalSourceTree', 'ownerUpgrade.refusalReason']
+              .some(key => Object.hasOwn(priorState ?? {}, key) && priorState[key] !== undefined),
+          );
+        }
         const quota = assertInstallSmokeQuota(exec, context, root, resources, {
           eligibleForTestQuotaOmission,
         });
@@ -5919,6 +5969,27 @@ export async function deployKustomize(options, overrides = {}) {
             : computeCoreOwnerCandidateSpecSha256(workloads, renderedProjectsConfigReplicas),
           deployments: ownerDeployments,
           prepareOwnerRuntime,
+          ...(isFreshCoreOwnerUpgrade && preservedTestQuota ? {
+            verifyUnderLock: ({ liveStateData }) => {
+              if (!isClosedOrAbsentFreshOwnerUpgradeState(liveStateData, expectedCanonicalTarget) ||
+                  (liveStateData['ownerUpgrade.operationId'] ?? undefined) !== (priorState?.['ownerUpgrade.operationId'] ?? undefined) ||
+                  (liveStateData['ownerUpgrade.phase'] ?? undefined) !== (priorState?.['ownerUpgrade.phase'] ?? undefined) ||
+                  (liveStateData['ownerUpgrade.completedAt'] ?? undefined) !== (priorState?.['ownerUpgrade.completedAt'] ?? undefined)) {
+                fail('Maintenance state drifted before acquiring the maintenance lock; rerun the core owner upgrade.');
+              }
+              const lockedBroker = readExistingDeployment(exec, context, root, 'identity-broker');
+              const lockedProjectsConfig = readExistingProjectsConfigDeployment(exec, context, root);
+              if (lockedBroker?.metadata?.uid !== liveBrokerDeployment?.metadata?.uid ||
+                  !isDeploymentReadyAndAvailableAtCurrentGeneration(lockedBroker)) {
+                fail('deployment/identity-broker readiness or identity drifted before acquiring the maintenance lock; rerun the core owner upgrade.');
+              }
+              if (lockedProjectsConfig?.metadata?.uid !== projectsConfigDeployment?.metadata?.uid ||
+                  !isDeploymentReadyAndAvailableAtCurrentGeneration(lockedProjectsConfig)) {
+                fail('deployment/projects-config readiness or identity drifted before acquiring the maintenance lock; rerun the core owner upgrade.');
+              }
+              verifyPreservedTestQuota(exec, context, root, preservedTestQuota);
+            },
+          } : {}),
         },
       };
       ownerUpgradeReceipt = await (overrides.runDbMaintenance ?? runDbMaintenance)(maintenanceOptions, {

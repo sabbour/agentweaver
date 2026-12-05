@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, MAINTENANCE_STATE_READ_OPTIONS, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STATE_NAME,
-  connectivityProbeJob, coreOwnerOperationId, imageReference, parseDbMaintenanceArgs, planServiceOrder, prepareJob, readImageSchemaRange, runDbMaintenance,
+  connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, parseDbMaintenanceArgs, planServiceOrder, prepareJob, readImageSchemaRange, runDbMaintenance,
   requireGuardAwareOwnerPods, schemaRangeFromSource, verifyGrantsMarker,
 } from '../lib/db-maintenance.mjs';
 import { p1PostgresPlanHash } from '../lib/p1-postgres-plan.mjs';
@@ -6000,3 +6000,127 @@ test('same-original final handoff passes dry-run and execute with CAS takeover, 
   }
 });
 
+test('isClosedOrAbsentFreshOwnerUpgradeState and verifyUnderLock guard fresh quota preservation before state writes', async () => {
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const opId = coreOwnerOperationId({
+    candidateSha: '1'.repeat(40),
+    candidateTree: '2'.repeat(40),
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: ownerImages,
+  });
+  const succOpId = coreOwnerOperationId({
+    candidateSha: '3'.repeat(40),
+    candidateTree: '4'.repeat(40),
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: ownerImages,
+  });
+  const finalImages = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, i) => [repo, digest((i + 1).toString(16))]));
+  const closedSuccessorImages = {
+    environment: imageReference('Agentweaver.Environment', finalImages['agentweaver.environment']),
+    orchestrator: imageReference('Agentweaver.Orchestrator', finalImages['agentweaver.orchestrator']),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', finalImages['agentweaver.eventsandsessions']),
+  };
+  const validClosed = {
+    'ownerUpgrade.operationId': opId,
+    'ownerUpgrade.target': targetId,
+    'ownerUpgrade.phase': 'closed',
+    'ownerUpgrade.startedAt': '2026-12-04T05:00:00.000Z',
+    'ownerUpgrade.completedAt': '2026-12-04T06:00:00.000Z',
+    'ownerUpgrade.finalSourceSha': '1'.repeat(40),
+    'ownerUpgrade.finalSourceTree': '2'.repeat(40),
+  };
+  const validClosedSuccessor = {
+    ...validClosed,
+    'ownerUpgrade.finalSourceSha': '3'.repeat(40),
+    'ownerUpgrade.finalSourceTree': '4'.repeat(40),
+    'ownerUpgrade.successorOperationId': succOpId,
+    'ownerUpgrade.successorSha': '3'.repeat(40),
+    'ownerUpgrade.successorTree': '4'.repeat(40),
+    'ownerUpgrade.successorImages': JSON.stringify(closedSuccessorImages),
+    'ownerUpgrade.successorFinalImages': JSON.stringify(finalImages),
+    'ownerUpgrade.successorFinalSpecSha256': '5'.repeat(64),
+    'ownerUpgrade.successorBoundAt': '2026-12-04T05:30:00.000Z',
+  };
+  const validClosedRefused = {
+    'ownerUpgrade.operationId': opId,
+    'ownerUpgrade.target': targetId,
+    'ownerUpgrade.phase': 'closed',
+    'ownerUpgrade.startedAt': '2026-12-04T05:00:00.000Z',
+    'ownerUpgrade.completedAt': '2026-12-04T06:00:00.000Z',
+    'ownerUpgrade.refusalReason': 'startup-cutover-unresolved',
+  };
+
+  assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(undefined, targetId), true);
+  assert.equal(isClosedOrAbsentFreshOwnerUpgradeState({}, targetId), true);
+  assert.equal(isClosedOrAbsentFreshOwnerUpgradeState({ 'projectsConfig.consumeGuardRequired': 'true', 'identityBroker.disableFenceRequired': 'true' }, targetId), true);
+  assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(validClosed, targetId), true);
+  assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(validClosedSuccessor, targetId), true);
+  assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(validClosedRefused, targetId), true);
+
+  for (const badState of [
+    { ...validClosed, 'ownerUpgrade.phase': 'owners-ready' },
+    { ...validClosed, 'ownerUpgrade.target': 'other/target' },
+    { ...validClosed, 'rollForward.runId': 'abc123' },
+    { ...validClosed, 'projectsConfig.consumeGuardPending': 'true' },
+    { 'ownerUpgrade.phase': 'closed' },
+    { ...validClosedSuccessor, 'ownerUpgrade.successorFinalSpecSha256': undefined },
+    { ...validClosedSuccessor, 'ownerUpgrade.finalSourceSha': '9'.repeat(40) },
+    { ...validClosedRefused, 'ownerUpgrade.finalSourceSha': '1'.repeat(40) },
+  ]) {
+    assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(badState, targetId), false);
+  }
+
+  // verifyUnderLock runs under the acquired maintenance Lease before any ownerUpgrade state writes, owner mutations, or Jobs,
+  // and releases only the newly owned Lease with UID/resourceVersion preconditions when refusing pre-write.
+  const fake = world({
+    state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '11' }, data: { ...validClosed, handoverPrincipalObjectId: PRINCIPAL_ID } },
+    appImages: { ...ownerImages },
+  });
+  try {
+    let seenLiveState;
+    let deletedLeaseArgs;
+    const execWithLeaseUid = (cmd, args, settings) => {
+      const res = fake.deps.exec(cmd, args, settings);
+      if (cmd === 'kubectl' && args[4] === 'create' && fake.cluster.has(`lease/${LOCK_NAME}`)) {
+        const leaseObj = fake.cluster.get(`lease/${LOCK_NAME}`);
+        leaseObj.metadata.uid ??= 'lease-uid-3237';
+        leaseObj.metadata.resourceVersion ??= '7';
+      }
+      return res;
+    };
+    const opts = ownerArgs({ receiptDir: fake.receiptDir });
+    opts.ownerUpgrade.verifyUnderLock = async ({ liveStateData }) => {
+      seenLiveState = liveStateData;
+      assert.equal(fake.cluster.has(`lease/${LOCK_NAME}`), true);
+      throw new Error('Aborted due to locked recheck drift');
+    };
+    await assert.rejects(
+      runDbMaintenance(opts, {
+        ...fake.deps,
+        exec: execWithLeaseUid,
+        readPlan: () => plan,
+        deleteLease: async args => {
+          deletedLeaseArgs = args;
+          const leaseObj = fake.cluster.get(`lease/${LOCK_NAME}`);
+          assert.equal(args.uid, leaseObj.metadata.uid);
+          assert.equal(args.resourceVersion, leaseObj.metadata.resourceVersion);
+          fake.cluster.delete(`lease/${LOCK_NAME}`);
+        },
+      }),
+      /Aborted due to locked recheck drift/,
+    );
+    assert.equal(seenLiveState['ownerUpgrade.operationId'], opId);
+    assert.equal(deletedLeaseArgs.resourceLabel, LOCK_NAME);
+    assert.equal(fake.cluster.has(`lease/${LOCK_NAME}`), false);
+    assert.equal(fake.receipts[0].receipt.cleanup.lock, true);
+    assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.phase'], 'closed');
+    assert.equal(fake.calls.some(c => c.args[4] === 'patch' && c.args[5] === 'configmap'), false);
+    assert.equal(fake.calls.some(c => c.args[4] === 'create' && c.args[5] === 'job'), false);
+    assert.equal(fake.calls.some(c => c.args[4] === 'scale'), false);
+  } finally {
+    fake.done();
+  }
+});

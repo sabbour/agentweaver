@@ -12,6 +12,7 @@ import {
   coreOwnerOperationId,
   DB_MAINTENANCE_TARGET,
   dbMaintenanceTarget,
+  imageReference,
   ownerOperationTarget,
   REVIEWED_PLAN_SHA256,
 } from '../../azure/lib/db-maintenance.mjs';
@@ -10352,6 +10353,639 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
         assert.equal(lateDrift.wasSmokeCalled(), true);
         assert.equal(lateDrift.state['ownerUpgrade.phase'], 'closed');
       }
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, rechecks under Lease, and rejects invalid or drifted state', async () => {
+  const directory = scratch();
+  try {
+    mkdirSync(path.join(directory, 'scripts', 'azure', 'lib'), { recursive: true });
+    writeFileSync(
+      path.join(directory, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+      readFileSync(path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'), 'utf8'),
+    );
+    const resourceQuota = parse(readFileSync(path.join(root, 'deploy', 'k8s', 'base', 'resourcequota.yaml'), 'utf8'));
+    cpSync(path.join(root, 'deploy'), path.join(directory, 'deploy'), { recursive: true });
+    const imagesByRepo = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, i) => [
+      repo,
+      repo === 'agentweaver-agenthost'
+        ? selectedAgentHostRegistry.childDigest
+        : `sha256:${(i + 1).toString(16).repeat(64)}`,
+    ]));
+    const manifestPath = path.join(directory, 'images.json');
+    writeFileSync(manifestPath, JSON.stringify({ images: imagesByRepo }));
+    const candidateSha = 'c'.repeat(40);
+    const candidateTree = 'd'.repeat(40);
+    const priorOpId = `upgrade-${'5'.repeat(20)}`;
+    const priorSuccOpId = `upgrade-${'6'.repeat(20)}`;
+    const leaseRunId = `${priorOpId}-111122223333`;
+    const awwus2Server = 'https://awwus2np01-aks-88n4s6n7.hcp.westus2.azmk8s.io:443';
+    const plan = buildIdentityBrokerProviderPlan(providerSetupInput, root, 'awwus2np01');
+
+    const makeQuota = ({ hard = '12', used = '11', uid = 'quota-uid-12', labels = { 'agentweaver.io/environment': 'v1-p0' }, otherHard = {} } = {}) => ({
+      apiVersion: 'v1',
+      kind: 'ResourceQuota',
+      metadata: { name: 'agentweaver-quota', namespace: 'agentweaver', uid, labels },
+      spec: { hard: { ...resourceQuota.spec.hard, persistentvolumeclaims: hard, ...otherHard } },
+      status: { hard: { ...resourceQuota.spec.hard, persistentvolumeclaims: hard, ...otherHard }, used: { ...resourceQuota.spec.hard, persistentvolumeclaims: used, ...otherHard } },
+    });
+
+    const awwus2Rendered = applyTargetValues(
+      spawnSync('kubectl', ['kustomize', path.join(root, 'deploy', 'k8s')], { encoding: 'utf8' }).stdout,
+      targetValuePairs(root, 'awwus2np01'),
+    );
+    const awwus2Docs = awwus2Rendered.split(/^---\s*$/m).map(doc => parse(doc));
+    const awwus2BrokerMap = awwus2Docs.find(
+      item => item?.kind === 'ConfigMap' && item?.metadata?.name === 'identity-broker-runtime-config-v4',
+    );
+    const seededMaps = new Map();
+    const seededDeps = new Map();
+    seededMaps.set('identity-broker-runtime-config-v4', {
+      ...awwus2BrokerMap,
+      metadata: { ...awwus2BrokerMap.metadata, namespace: 'agentweaver', uid: 'uid-broker-base-map' },
+    });
+    const seedExec = fakeExec([], { distinctDigests: true, liveProviderSetup: plan, selectedContextServer: awwus2Server });
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      resourceGroup: 'awwus2np01',
+      execute: true,
+    }, {
+      root: directory,
+      exec: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && args[2] === 'environment') {
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' &&
+            args[2] === 'identity-broker-runtime-config-v4') {
+          return { status: 0, stdout: JSON.stringify(seededMaps.get('identity-broker-runtime-config-v4')), stderr: '' };
+        }
+        if (cmd === 'kubectl' && ['create', 'apply'].includes(args[0]) && opts?.input) {
+          const parsed = parse(opts.input);
+          const items = parsed?.kind === 'List' ? parsed.items : [parsed];
+          for (const item of items) {
+            if (item?.kind === 'ConfigMap' && item.metadata?.name) {
+              seededMaps.set(item.metadata.name, { ...item, metadata: { ...item.metadata, namespace: 'agentweaver' } });
+            }
+            if (item?.kind === 'Deployment' && item.metadata?.name) {
+              seededDeps.set(item.metadata.name, item);
+            }
+          }
+        }
+        return seedExec(cmd, args, opts);
+      },
+      fetchImpl: seedExec.fetchImpl,
+      sleep: async () => {},
+      deleteMaintenanceLease: async () => {},
+      verifyImageCapability: async () => {},
+      log() {},
+    });
+
+    const closedPriorState = {
+      'ownerUpgrade.operationId': priorOpId,
+      'ownerUpgrade.candidateSha': '5'.repeat(40),
+      'ownerUpgrade.candidateTree': '6'.repeat(40),
+      'ownerUpgrade.target': ownerOperationTarget(dbMaintenanceTarget('awwus2np01')),
+      'ownerUpgrade.startedAt': '2026-12-03T05:00:00.000Z',
+      'ownerUpgrade.completedAt': '2026-12-03T06:00:00.000Z',
+      'ownerUpgrade.finalSourceSha': '5'.repeat(40),
+      'ownerUpgrade.finalSourceTree': '6'.repeat(40),
+      'ownerUpgrade.phase': 'closed',
+      'identityBroker.disableFenceRequired': 'true',
+      'projectsConfig.consumeGuardRequired': 'true',
+    };
+
+    const closedSuccessorHistoryState = {
+      ...closedPriorState,
+      'ownerUpgrade.finalSourceSha': '7'.repeat(40),
+      'ownerUpgrade.finalSourceTree': '8'.repeat(40),
+      'ownerUpgrade.successorOperationId': priorSuccOpId,
+      'ownerUpgrade.successorSha': '7'.repeat(40),
+      'ownerUpgrade.successorTree': '8'.repeat(40),
+      'ownerUpgrade.successorImages': JSON.stringify({
+        environment: imageReference('Agentweaver.Environment', imagesByRepo['agentweaver.environment']),
+        orchestrator: imageReference('Agentweaver.Orchestrator', imagesByRepo['agentweaver.orchestrator']),
+        'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', imagesByRepo['agentweaver.eventsandsessions']),
+      }),
+      'ownerUpgrade.successorFinalImages': JSON.stringify(imagesByRepo),
+      'ownerUpgrade.successorFinalSpecSha256': '9'.repeat(64),
+      'ownerUpgrade.successorBoundAt': '2026-12-03T05:30:00.000Z',
+    };
+
+    // Baseline candidate hash and admission resource list with normal 5/12 quota (no omission).
+    let baselineFinalSpecSha256;
+    let baselineDryRunYaml;
+    const baselineBase = fakeExec([], { distinctDigests: true, liveProviderSetup: plan, selectedContextServer: awwus2Server });
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      resourceGroup: 'awwus2np01',
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: false,
+    }, {
+      root: directory,
+      exec: (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'resourcequota' && args[2] === 'agentweaver-quota') {
+          return { status: 0, stdout: JSON.stringify(makeQuota({ used: '5' })), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && args[2] && seededDeps.has(args[2])) {
+          const dep = seededDeps.get(args[2]);
+          return { status: 0, stdout: JSON.stringify({ ...dep, metadata: { ...dep.metadata, uid: `uid-${args[2]}` } }), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') {
+          return { status: 0, stdout: JSON.stringify({ apiVersion: 'v1', kind: 'ConfigMap', data: closedPriorState }), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] && seededMaps.has(args[2])) {
+          if (args.includes('--output=name')) return { status: 0, stdout: `configmap/${args[2]}\n`, stderr: '' };
+          const cm = seededMaps.get(args[2]);
+          return {
+            status: 0,
+            stdout: JSON.stringify(typeof opts?.projectJson === 'function' ? opts.projectJson(cm) : cm),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'apply' && args.includes('--dry-run=server') && opts?.input?.includes('kind: List')) {
+          baselineDryRunYaml = opts.input;
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        return baselineBase(cmd, args, opts);
+      },
+      fetchImpl: baselineBase.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        baselineFinalSpecSha256 = mOpts.ownerUpgrade.finalSpecSha256;
+        return { ownerUpgrade: { originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 } } };
+      },
+      log() {},
+    });
+    assert.match(baselineFinalSpecSha256, /^[0-9a-f]{64}$/);
+    const resourceKeys = yaml => parse(yaml).items.map(item => `${item.kind}/${item.metadata?.name}`);
+    const baselineKeys = resourceKeys(baselineDryRunYaml);
+    assert.equal(baselineKeys.includes('ResourceQuota/agentweaver-quota'), true);
+    const baselineWithoutQuotaKeys = baselineKeys.filter(key => key !== 'ResourceQuota/agentweaver-quota');
+
+    const makeScenario = ({
+      liveQuota = makeQuota(),
+      maintenanceState = closedPriorState,
+      leasePresent = false,
+      failSmoke = false,
+      brokerOverrides = {},
+      projectsOverrides = {},
+      mutateQuotaAtCall,
+      mutateUnderLock,
+    } = {}) => {
+      const calls = [];
+      let currentQuota = structuredClone(liveQuota);
+      let quotaReads = 0;
+      const baseExec = fakeExec(calls, {
+        distinctDigests: true,
+        liveProviderSetup: plan,
+        selectedContextServer: awwus2Server,
+      });
+      const state = maintenanceState === undefined ? undefined : structuredClone(maintenanceState);
+      let leaseRv = 10;
+      const liveDeps = new Map();
+      const seedDep = name => {
+        if (liveDeps.has(name)) return liveDeps.get(name);
+        const baseRes = seededDeps.has(name)
+          ? null
+          : baseExec('kubectl', [
+              'get', 'deployment', name, '--namespace', 'agentweaver', '--context', 'test-context',
+              '--ignore-not-found=true', '--output=json',
+            ], {});
+        const cloned = structuredClone(
+          seededDeps.get(name) ??
+          (baseRes?.status === 0 && baseRes.stdout ? JSON.parse(baseRes.stdout) : {
+            apiVersion: 'apps/v1',
+            kind: 'Deployment',
+            metadata: { name, namespace: 'agentweaver' },
+            spec: {
+              replicas: 1,
+              selector: { matchLabels: { 'app.kubernetes.io/name': name } },
+              template: { spec: { containers: [{ name, image: `${REGISTRY}/agentweaver.${name}@${imagesByRepo[`agentweaver.${name}`] ?? imagesByRepo['agentweaver.environment']}` }] } },
+            },
+          }),
+        );
+        cloned.metadata = {
+          ...(cloned.metadata ?? {}),
+          uid: `uid-${name}`,
+          generation: 3,
+          resourceVersion: name === 'identity-broker' ? '42' : name === 'projects-config' ? '43' : '1',
+        };
+        cloned.spec.replicas = 1;
+        cloned.status = {
+          observedGeneration: 3,
+          replicas: 1,
+          updatedReplicas: 1,
+          readyReplicas: 1,
+          availableReplicas: 1,
+          conditions: [{ type: 'Available', status: 'True' }],
+        };
+        const ov = name === 'identity-broker' ? brokerOverrides : name === 'projects-config' ? projectsOverrides : {};
+        if (ov.metadata) cloned.metadata = { ...cloned.metadata, ...ov.metadata };
+        if (ov.spec) cloned.spec = { ...cloned.spec, ...ov.spec };
+        if (ov.status) cloned.status = { ...cloned.status, ...ov.status };
+        liveDeps.set(name, cloned);
+        return cloned;
+      };
+      let dryRunWorkloadsYaml;
+      let appliedWorkloadsYaml;
+      let smokeCalled = false;
+      const events = [];
+
+      const exec = (cmd, args, opts) => {
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'resourcequota' && args[2] === 'agentweaver-quota') {
+          quotaReads += 1;
+          if (mutateQuotaAtCall && quotaReads === mutateQuotaAtCall.at) {
+            currentQuota = mutateQuotaAtCall.mutate(currentQuota);
+          }
+          return { status: 0, stdout: JSON.stringify(currentQuota), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') {
+          if (state === undefined) return { status: 1, stdout: '', stderr: 'NotFound' };
+          return { status: 0, stdout: JSON.stringify({ apiVersion: 'v1', kind: 'ConfigMap', data: state }), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' &&
+            ((args[1] === 'configmap' && args[2] === 'p1-db-maintenance-state') ||
+             args[1] === 'configmap/p1-db-maintenance-state')) {
+          const idx = args.includes('-p') ? args.indexOf('-p') : args.indexOf('--patch');
+          const parsed = JSON.parse(args[idx + 1]);
+          if (parsed?.data?.['ownerUpgrade.phase'] === 'closed') events.push('closed');
+          for (const [k, v] of Object.entries(parsed?.data ?? {})) {
+            if (state) {
+              if (v === null) delete state[k];
+              else state[k] = v;
+            }
+          }
+          return { status: 0, stdout: '{}', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'lease' && args[2] === 'p1-db-maintenance-lock') {
+          if (!leasePresent) return { status: 1, stdout: '', stderr: 'Error from server (NotFound): leases.coordination.k8s.io "p1-db-maintenance-lock" not found' };
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              apiVersion: 'coordination.k8s.io/v1',
+              kind: 'Lease',
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+              spec: { holderIdentity: leaseRunId, leaseDurationSeconds: 3600, renewTime: new Date().toISOString() },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'replace' && args[1] === '-f' &&
+            String(opts?.input ?? '').includes('p1-db-maintenance-lock')) {
+          leaseRv += 1;
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              apiVersion: 'coordination.k8s.io/v1',
+              kind: 'Lease',
+              metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
+            }),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] && seededMaps.has(args[2])) {
+          if (args.includes('--output=name')) return { status: 0, stdout: `configmap/${args[2]}\n`, stderr: '' };
+          const cm = seededMaps.get(args[2]);
+          return {
+            status: 0,
+            stdout: JSON.stringify(typeof opts?.projectJson === 'function' ? opts.projectJson(cm) : cm),
+            stderr: '',
+          };
+        }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && args[2]) {
+          const dep = seedDep(args[2]);
+          if (args.includes('--output=name')) return { status: 0, stdout: `deployment.apps/${args[2]}\n`, stderr: '' };
+          return { status: 0, stdout: JSON.stringify(dep), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'apply' && args.includes('--dry-run=server') && opts?.input?.includes('kind: List')) {
+          dryRunWorkloadsYaml = opts.input;
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'apply' && args.includes('--filename') && !args.includes('--dry-run=server')) {
+          appliedWorkloadsYaml = opts?.input;
+          const parsedList = parse(opts?.input ?? '{}');
+          for (const item of parsedList.items ?? []) {
+            if (item.kind === 'Deployment') {
+              const cur = seedDep(item.metadata.name);
+              cur.spec.replicas = item.spec.replicas;
+              cur.spec.template = item.spec.template;
+            }
+          }
+          return baseExec(cmd, args, opts);
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'deployment/identity-broker') {
+          const idx = args.includes('-p') ? args.indexOf('-p') : args.indexOf('--patch');
+          const ops = JSON.parse(args[idx + 1]);
+          const cur = seedDep('identity-broker');
+          for (const op of ops) {
+            if (op.op === 'test' && op.path === '/metadata/uid' && cur.metadata.uid !== op.value) {
+              return { status: 1, stdout: '', stderr: 'uid mismatch' };
+            }
+            if (op.op === 'test' && op.path === '/metadata/resourceVersion' && cur.metadata.resourceVersion !== op.value) {
+              return { status: 1, stdout: '', stderr: 'resourceVersion mismatch' };
+            }
+            if (op.op === 'replace' && op.path === '/spec') cur.spec = op.value;
+            if (op.op === 'replace' && op.path === '/spec/replicas') cur.spec.replicas = op.value;
+          }
+          cur.metadata.resourceVersion = String(Number(cur.metadata.resourceVersion) + 1);
+          return { status: 0, stdout: JSON.stringify(cur), stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'scale' && args[1]?.startsWith('deployment/')) {
+          const dep = seedDep(args[1].slice('deployment/'.length));
+          const repArg = args.find(a => a.startsWith('--replicas='));
+          if (repArg) dep.spec.replicas = Number(repArg.split('=')[1]);
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'annotate' && args[1]?.startsWith('deployment/')) {
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === 'kubectl' && args[0] === 'logs' && args[1]?.startsWith('pod/agentweaver-install-smoke-')) {
+          smokeCalled = true;
+          events.push('smoke');
+          return failSmoke ? { status: 1, stdout: '', stderr: 'smoke failed' } : baseExec(cmd, args, opts);
+        }
+        return baseExec(cmd, args, opts);
+      };
+      exec.fetchImpl = baseExec.fetchImpl;
+      return {
+        exec,
+        calls,
+        state,
+        seedDep,
+        setLeasePresent: v => { leasePresent = v; },
+        setQuota: q => { currentQuota = structuredClone(q); },
+        getDryRunWorkloadsYaml: () => dryRunWorkloadsYaml,
+        getAppliedWorkloadsYaml: () => appliedWorkloadsYaml,
+        wasSmokeCalled: () => smokeCalled,
+        getEvents: () => events,
+        runLockedVerify: async mOpts => {
+          leasePresent = true;
+          if (mutateUnderLock) mutateUnderLock({ state, liveDeps, setQuota: q => { currentQuota = structuredClone(q); } });
+          await mOpts.ownerUpgrade.verifyUnderLock({ liveStateData: state ?? {} });
+        },
+      };
+    };
+
+    // 1a. Dry-run with 11/12 live vs 10 rendered omits ResourceQuota/agentweaver-quota from admission only and keeps candidate hash.
+    const dry = makeScenario();
+    let dryMaintOpts;
+    const dryRes = await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      resourceGroup: 'awwus2np01',
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: false,
+    }, {
+      root: directory,
+      exec: dry.exec,
+      fetchImpl: dry.exec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        dryMaintOpts = mOpts;
+        return { ownerUpgrade: { originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 } } };
+      },
+      log() {},
+    });
+    assert.equal(dryRes.coreOwnerUpgrade, true);
+    assert.equal(dryMaintOpts.ownerUpgrade.finalSpecSha256, baselineFinalSpecSha256);
+    assert.equal(typeof dryMaintOpts.ownerUpgrade.verifyUnderLock, 'function');
+    assert.deepEqual(resourceKeys(dry.getDryRunWorkloadsYaml()), baselineWithoutQuotaKeys);
+
+    // 1b. Execute with closed prior state AND closed successor history: omits only ResourceQuota/agentweaver-quota in admission & apply,
+    // verifies under lock, runs smoke before closure, and closes.
+    for (const [label, mState] of [
+      ['closed prior state', closedPriorState],
+      ['closed successor history', closedSuccessorHistoryState],
+      ['absent maintenance state', undefined],
+    ]) {
+      const pos = makeScenario({ maintenanceState: mState });
+      let nowMs = Date.now();
+      let maintOpts;
+      await realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        resourceGroup: 'awwus2np01',
+        coreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: true,
+      }, {
+        root: directory,
+        exec: pos.exec,
+        fetchImpl: pos.exec.fetchImpl,
+        now: () => nowMs,
+        sleep: async ms => { nowMs += ms; },
+        deleteMaintenanceLease: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async mOpts => {
+          maintOpts = mOpts;
+          await pos.runLockedVerify(mOpts);
+          return {
+            ownerUpgrade: {
+              operationId: `upgrade-${'a'.repeat(20)}`,
+              leaseHolder: leaseRunId,
+              originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+            },
+          };
+        },
+        log() {},
+      });
+      assert.equal(maintOpts.ownerUpgrade.finalSpecSha256, baselineFinalSpecSha256, `${label}: hash unchanged`);
+      assert.deepEqual(resourceKeys(pos.getDryRunWorkloadsYaml()), baselineWithoutQuotaKeys, `${label}: admission omits only quota`);
+      assert.deepEqual(
+        resourceKeys(pos.getAppliedWorkloadsYaml()),
+        baselineWithoutQuotaKeys.filter(
+          key => key !== 'ConfigMap/environment-runtime-config' && key !== 'ConfigMap/agenthost-runtime-config' && key !== 'ConfigMap/agenthost-runtime-v1',
+        ),
+        `${label}: apply omits only quota (beyond runtime maps)`,
+      );
+      assert.equal(pos.wasSmokeCalled(), true, `${label}: smoke ran`);
+      if (pos.state) {
+        assert.deepEqual(pos.getEvents(), ['smoke', 'closed'], `${label}: smoke precedes closure`);
+        assert.equal(pos.state['ownerUpgrade.phase'], 'closed', `${label}: closed`);
+        assert.equal(pos.state['ownerUpgrade.finalSourceSha'], candidateSha, `${label}: closed sha`);
+      }
+    }
+
+    // 1c. Smoke failure does not close the owner upgrade.
+    const smokeFail = makeScenario({ failSmoke: true });
+    let smokeFailNow = Date.now();
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        resourceGroup: 'awwus2np01',
+        coreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: true,
+      }, {
+        root: directory,
+        exec: smokeFail.exec,
+        fetchImpl: smokeFail.exec.fetchImpl,
+        now: () => smokeFailNow,
+        sleep: async ms => { smokeFailNow += ms; },
+        deleteMaintenanceLease: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async mOpts => {
+          await smokeFail.runLockedVerify(mOpts);
+          smokeFail.state['ownerUpgrade.phase'] = 'owners-ready';
+          delete smokeFail.state['ownerUpgrade.finalSourceSha'];
+          delete smokeFail.state['ownerUpgrade.finalSourceTree'];
+          return {
+            ownerUpgrade: {
+              operationId: `upgrade-${'a'.repeat(20)}`,
+              leaseHolder: leaseRunId,
+              originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+            },
+          };
+        },
+        log() {},
+      }),
+    );
+    assert.equal(smokeFail.wasSmokeCalled(), true);
+    assert.equal(smokeFail.state['ownerUpgrade.phase'], 'owners-ready');
+    assert.equal(smokeFail.state['ownerUpgrade.finalSourceSha'], undefined);
+
+    // 2. Pre-admission refusals: fail before runDbMaintenance, before server dry-run, with zero cluster writes.
+    for (const [label, opts, scenarioOpts, pattern] of [
+      ['wrong target', { resourceGroup: 'agentweaver' }, {}, /has 11 in use and an effective hard limit of 10/],
+      ['wrong API server', { apiServer: 'https://other.example:443' }, {}, /does not point at the awwus2np01 cluster/],
+      ['present Lease', {}, { leasePresent: true }, /has 11 in use and an effective hard limit of 10/],
+      ['open prior operation', {}, { maintenanceState: { ...closedPriorState, 'ownerUpgrade.phase': 'owners-ready' } }, /has 11 in use and an effective hard limit of 10/],
+      ['incomplete successor history', {}, { maintenanceState: { ...closedSuccessorHistoryState, 'ownerUpgrade.successorFinalSpecSha256': undefined } }, /has 11 in use and an effective hard limit of 10/],
+      ['pending rollForward', {}, { maintenanceState: { ...closedPriorState, 'rollForward.runId': 'run1' } }, /has 11 in use and an effective hard limit of 10/],
+      ['pending consumeGuardPending', {}, { maintenanceState: { ...closedPriorState, 'projectsConfig.consumeGuardPending': 'true' } }, /has 11 in use and an effective hard limit of 10/],
+      ['stale Broker observedGeneration', {}, { brokerOverrides: { status: { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, /has 11 in use and an effective hard limit of 10/],
+      ['old Broker replicas (updatedReplicas < desired)', {}, { brokerOverrides: { status: { observedGeneration: 3, replicas: 1, updatedReplicas: 0, readyReplicas: 1, availableReplicas: 1 } } }, /has 11 in use and an effective hard limit of 10/],
+      ['Broker surge replicas (status.replicas > desired)', {}, { brokerOverrides: { status: { observedGeneration: 3, replicas: 2, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, /has 11 in use and an effective hard limit of 10/],
+      ['unavailable Projects Config replica', {}, { projectsOverrides: { status: { observedGeneration: 3, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 0 } } }, /has 11 in use and an effective hard limit of 10/],
+      ['old Projects Config replicas (updatedReplicas < desired)', {}, { projectsOverrides: { status: { observedGeneration: 3, replicas: 1, updatedReplicas: 0, readyReplicas: 1, availableReplicas: 1 } } }, /has 11 in use and an effective hard limit of 10/],
+      ['Projects Config surge replicas (status.replicas > desired)', {}, { projectsOverrides: { status: { observedGeneration: 3, replicas: 2, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, /has 11 in use and an effective hard limit of 10/],
+    ]) {
+      const bad = makeScenario(scenarioOpts);
+      let maintCalled = false;
+      await assert.rejects(
+        realDeployKustomize({
+          agentHostEgressAudit: 'off',
+          imageManifest: manifestPath,
+          resourceGroup: 'awwus2np01',
+          coreOwnerUpgrade: true,
+          candidateSha,
+          candidateTree,
+          execute: false,
+          ...opts,
+        }, {
+          root: directory,
+          exec: (cmd, args, execOpts) => {
+            if (cmd === 'kubectl' && args[0] === 'config') {
+              const srv = opts.apiServer ?? (opts.resourceGroup === 'agentweaver' ? 'https://agentweaver.example:443' : awwus2Server);
+              return { status: 0, stdout: `${srv}\n`, stderr: '' };
+            }
+            return bad.exec(cmd, args, execOpts);
+          },
+          fetchImpl: bad.exec.fetchImpl,
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async () => {
+            maintCalled = true;
+            return {};
+          },
+          log() {},
+        }),
+        pattern,
+        label,
+      );
+      assert.equal(maintCalled, false, `${label}: must fail before runDbMaintenance`);
+      assert.equal(bad.getDryRunWorkloadsYaml(), undefined, `${label}: must fail before server dry-run`);
+      assert.equal(kubernetesWriteCalls(bad.calls).length, 0, `${label}: zero cluster writes`);
+    }
+
+    // 3. Drift under the maintenance Lease aborts before writes/migrations and never falls back to lowering quota.
+    for (const [driftLabel, mutateUnderLock, pattern] of [
+      ['quota limit lowered to 10', ({ setQuota }) => setQuota(makeQuota({ hard: '10', used: '10' })), /persistentvolumeclaims limit decreased from 12 to 10/],
+      ['quota full 12/12', ({ setQuota }) => setQuota(makeQuota({ hard: '12', used: '12' })), /no longer has a free persistentvolumeclaim slot/],
+      ['maintenance state drifted', ({ state }) => { state['ownerUpgrade.phase'] = 'owners-ready'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['Broker readiness drifted', ({ liveDeps }) => { liveDeps.get('identity-broker').status.availableReplicas = 0; }, /deployment\/identity-broker readiness or identity drifted/],
+      ['Projects Config generation drifted', ({ liveDeps }) => { liveDeps.get('projects-config').metadata.generation = 4; }, /deployment\/projects-config readiness or identity drifted/],
+    ]) {
+      const drifted = makeScenario({ mutateUnderLock });
+      await assert.rejects(
+        realDeployKustomize({
+          agentHostEgressAudit: 'off',
+          imageManifest: manifestPath,
+          resourceGroup: 'awwus2np01',
+          coreOwnerUpgrade: true,
+          candidateSha,
+          candidateTree,
+          execute: true,
+        }, {
+          root: directory,
+          exec: drifted.exec,
+          fetchImpl: drifted.exec.fetchImpl,
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async mOpts => {
+            await drifted.runLockedVerify(mOpts);
+            throw new Error('must have aborted in verifyUnderLock');
+          },
+          log() {},
+        }),
+        pattern,
+        driftLabel,
+      );
+      assert.equal(drifted.getAppliedWorkloadsYaml(), undefined, `${driftLabel}: must not apply workloads`);
+    }
+
+    // 4. Late quota drift (pre-quiesce and pre-apply) aborts without falling back to lowering quota.
+    for (const [lateLabel, callIndex] of [['pre-quiesce', 3], ['pre-apply', 4]]) {
+      const late = makeScenario({
+        mutateQuotaAtCall: {
+          at: callIndex,
+          mutate: q => makeQuota({ ...q, hard: '10', used: '10' }),
+        },
+      });
+      let nowMs = Date.now();
+      await assert.rejects(
+        realDeployKustomize({
+          agentHostEgressAudit: 'off',
+          imageManifest: manifestPath,
+          resourceGroup: 'awwus2np01',
+          coreOwnerUpgrade: true,
+          candidateSha,
+          candidateTree,
+          execute: true,
+        }, {
+          root: directory,
+          exec: late.exec,
+          fetchImpl: late.exec.fetchImpl,
+          now: () => nowMs,
+          sleep: async ms => { nowMs += ms; },
+          deleteMaintenanceLease: async () => {},
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async mOpts => {
+            await late.runLockedVerify(mOpts);
+            return {
+              ownerUpgrade: {
+                operationId: `upgrade-${'a'.repeat(20)}`,
+                leaseHolder: leaseRunId,
+                originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+              },
+            };
+          },
+          log() {},
+        }),
+        /persistentvolumeclaims limit decreased from 12 to 10/,
+        lateLabel,
+      );
+      assert.equal(late.getAppliedWorkloadsYaml(), undefined, `${lateLabel}: must not apply workloads`);
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });
