@@ -240,6 +240,11 @@ public static class EnvironmentRuntimeBootstrapEndpoints
         {
             return Results.BadRequest(new { code = invalidCode });
         }
+        catch (RuntimeHostActivationUnavailableException)
+        {
+            return Results.Json(new { code = "runtime_owner_unavailable" },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
         catch (HttpRequestException)
         {
             return Results.Json(new { code = "runtime_activation_owner_unavailable" },

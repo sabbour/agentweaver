@@ -36,9 +36,11 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
 {
     /// <summary>Proves fresh interactive selection supports silent binding and first-message start through the Gateway.</summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CreatedChatSilentlyBindsAndStartsWithProjectsOwnerProof(bool hasLegacyChild)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task CreatedChatSilentlyBindsAndStartsWithProjectsOwnerProof(
+        bool hasLegacyChild, bool hostActivationUnavailable)
     {
         var signingKey = new X509SecurityKey(_runBindingSigningCertificate);
         // Owners use TestServer transport; the Broker independently queries the same store over pinned TLS.
@@ -541,7 +543,20 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                             $"Host activation request scheme={context.Request.Scheme}, host={context.Request.Host}, " +
                             $"expected={runtimeAgentHost.ConfigureEndpoint.Scheme}://" +
                             $"{runtimeAgentHost.ConfigureEndpoint.Authority}, endpoint={context.GetEndpoint()?.DisplayName}.");
-                        await next();
+                        if (hostActivationUnavailable)
+                        {
+                            context.Response.Headers.CacheControl = "no-store";
+                            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                            await context.Response.WriteAsJsonAsync(new
+                            {
+                                code = "arbitrary_untrusted_host_detail",
+                                detail = "must-not-propagate"
+                            });
+                        }
+                        else
+                        {
+                            await next();
+                        }
                         runtimeOwnerFailures.Enqueue(
                             $"Host activation response status={context.Response.StatusCode}, " +
                             $"cache-control={context.Response.Headers.CacheControl}.");
@@ -560,7 +575,9 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         var startedIntent = await WaitForRuntimeStartIntentAsync(
             startStore,
             firstStartOwner,
-            "ready",
+            hostActivationUnavailable ? "pending" : "ready",
+            hostActivationUnavailable ? "activation" : null,
+            hostActivationUnavailable ? "runtime_owner_unavailable" : null,
             runtimeOwnerFailures.TakeLast(20).Concat(runtimeRunStartOwners.ReadinessDiagnostics));
         Assert.NotNull(startedIntent);
         Assert.Contains(runtimeRunStartOwners.ObservedPaths,
@@ -568,6 +585,16 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         Assert.DoesNotContain(runtimeRunStartOwners.ObservedPaths,
             path => path.Contains("/internal/runtime/observations", StringComparison.Ordinal));
         Assert.False(sdk.TurnReceived.Task.IsCompleted);
+        if (hostActivationUnavailable)
+        {
+            Assert.Equal("pending", startedIntent.State);
+            Assert.Equal("activation", startedIntent.CurrentStep);
+            Assert.Equal("runtime_owner_unavailable", startedIntent.FailureCode);
+            Assert.Contains(runtimeRunStartOwners.ObservedPaths,
+                path => path.Contains("/internal/runtime/v1/activate", StringComparison.Ordinal));
+            await runtimeAgentHost.DisposeAsync();
+            return;
+        }
         Assert.DoesNotContain(runtimeRunStartOwners.LoggerMessages,
             message => message.Contains("runtime first-start continuation failed", StringComparison.Ordinal));
         var placementsBeforeReadyStatus = runtimeRunStartOwners.UniquePlacementCount;
@@ -1770,13 +1797,17 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         CoordinationRuntimeRunStartStore store,
         RuntimeOwnerContext owner,
         string expectedState,
+        string? expectedStep,
+        string? expectedFailure,
         IEnumerable<string> diagnostics)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(190));
         var intent = await store.EnsureIntentAsync(owner, timeout.Token);
         try
         {
-            while (intent.State != expectedState)
+            while (intent.State != expectedState ||
+                   expectedStep is not null && intent.CurrentStep != expectedStep ||
+                   expectedFailure is not null && intent.FailureCode != expectedFailure)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
                 intent = await store.ReadAsync(intent, timeout.Token)

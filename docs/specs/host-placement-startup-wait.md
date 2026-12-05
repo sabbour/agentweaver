@@ -51,6 +51,11 @@ authority, network generation, workspace, isolation, Service, endpoint, lease,
 and startup budgets. Orchestrator keeps registration, bootstrap, activation, and
 Configure order unchanged.
 
+For a plain first activation, Environment preserves an AgentHost HTTP 503 after
+the existing endpoint and owner-transport checks. It returns HTTP 503 to
+Orchestrator with only `runtime_owner_unavailable`. The Host response body does
+not change that result when it is absent, malformed, or unapproved.
+
 New leases use a 100-second scheduling budget. Existing leases keep the saved
 options snapshot and deadlines. A reused operation key with changed options still
 returns `sandbox_idempotency_conflict`.
@@ -85,6 +90,12 @@ without extending deadlines, changing failure codes, or retrying Configure
 delivery. Wait expiry during status reread keeps
 `sandbox_runtime_endpoint_unavailable`.
 
+An AgentHost HTTP 403 during first activation remains an access denial. Other
+Host statuses, network exceptions, checkpoint recovery, replacement, resume, and
+their existing timeout and retry behavior keep their current classifications.
+When Environment returns HTTP 503 with `runtime_owner_unavailable`, Orchestrator
+leaves the run pending at the activation step with that reason.
+
 Before a rollout changes provider options, inspect rendered and effective
 overrides. Drain or settle every unfinished startup, including one whose Sandbox
 lease is already `Active`. Reconcile its provider observations and cleanup. The
@@ -114,6 +125,7 @@ state and lock.
 | --- | --- |
 | One provision handles no address, incomplete start, refused health connection, and live | Focused Environment manager test |
 | Configure remains after liveness and a fresh placement comparison | Existing runtime startup integration tests |
+| Plain first activation preserves AgentHost 503 as the fixed `runtime_owner_unavailable` response and leaves the Orchestrator run pending at activation; Host 403 and other statuses keep their existing mappings | Focused Environment endpoint and Orchestrator tests |
 | Expiry and caller cancellation stop placement | Focused orchestration and Environment tests |
 | Same-Pod `Scheduled` budget expiry returns `runtime_startup_time_budget_exceeded` (HTTP 403 `no-store`) and stops root/child placement before registration while stale/incomplete/terminal evidence and post-liveness endpoint changes keep `runtime_start_placement_stale` | Focused Environment and orchestration tests |
 | Changed Pod identity and invalid placement stop startup | Focused Environment tests |
@@ -138,8 +150,10 @@ the fresh-start bootstrap Pod status reread design is recorded in
 [#3223](https://github.com/sabbour/agentweaver/issues/3223#issuecomment-7419239250),
 the same-Pod scheduling-budget failure mapping is recorded in
 [#3221](https://github.com/sabbour/agentweaver/issues/3221#issuecomment-7422804495),
-and the disposable test-run workspace reclamation design is recorded in
-[#3232](https://github.com/sabbour/agentweaver/issues/3232#issuecomment-7426822189).
+the disposable test-run workspace reclamation design is recorded in
+[#3232](https://github.com/sabbour/agentweaver/issues/3232#issuecomment-7426822189),
+and plain first-activation Host unavailability is recorded in
+[#3233](https://github.com/sabbour/agentweaver/issues/3233#issuecomment-7426909854).
 
 ## Disposable run-start workspace reclamation
 
