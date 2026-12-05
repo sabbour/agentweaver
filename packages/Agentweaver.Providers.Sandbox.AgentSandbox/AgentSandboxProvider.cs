@@ -578,6 +578,18 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
         if (expectedStatusRereadPin is not null &&
             (podObservation is null || podResourceVersion is not { Length: > 0 }))
             throw ProviderResourceMismatch("The backing Pod observation became unavailable while its configuration was observed.");
+        SandboxObservation ReobservePlacement() =>
+            new SandboxObservation(
+                request.Resource,
+                state,
+                request.FencingGeneration,
+                isolationVerified,
+                workspaceVerified,
+                VerifiedNetworkGeneration: null,
+                StartupPhases: phases,
+                ProvisionOperationId: operationId,
+                ProvisionedResource: BuildProvisionedResource(request, descriptor, phases),
+                StartupFailure: startupFailure).ValidateFor(request);
         if (podResourceVersion is { Length: > 0 })
         {
             // Async PVC, RuntimeClass, event and endpoint reads must not attest a replaced or changed Pod.
@@ -607,7 +619,7 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
                 if (versionChanged)
                     throw new RuntimePodAddressPending(sandboxUid, podUid)
                     {
-                        Observation = sandboxPending(),
+                        Observation = ReobservePlacement(),
                         Reobserve = true
                     };
             }
@@ -629,7 +641,7 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
                 if (firstStartObservation && !string.IsNullOrEmpty(currentAddress))
                     throw new RuntimePodAddressPending(sandboxUid, podUid)
                     {
-                        Observation = sandboxPending(),
+                        Observation = ReobservePlacement(),
                         Reobserve = true
                     };
                 if (!firstStartObservation &&
@@ -2351,7 +2363,7 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
     {
         try
         {
-            return budgets.ToContract().Evaluate(leaseCreatedAt, phases, now);
+            return budgets.ToContract().EvaluatePlacement(leaseCreatedAt, phases, now);
         }
         catch (ArgumentException exception)
         {
