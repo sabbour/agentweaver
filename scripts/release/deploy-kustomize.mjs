@@ -4381,32 +4381,142 @@ function acquireOrVerifyMaintenanceLease(exec, context, root, heldMaintenanceRun
   return { runId, ownsLease: true, resourceVersion: '1' };
 }
 
-export function renewHeldMaintenanceLease(exec, context, root, runId) {
-  const read = exec('kubectl', [
-    'get', 'lease', MAINTENANCE_LEASE_NAME, '--namespace', NAMESPACE, '--context', context, '--output=json',
-  ], { check: false, cwd: root });
-  if (read.status !== 0) fail(`Could not renew ${MAINTENANCE_LEASE_NAME}: ${redact(read.stderr || '')}`);
-  let lease;
-  try { lease = JSON.parse(read.stdout || ''); } catch {
-    fail(`Could not parse ${MAINTENANCE_LEASE_NAME} before renewal.`);
-  }
-  if (lease?.spec?.holderIdentity !== runId || !lease.metadata?.resourceVersion) {
-    fail(`${MAINTENANCE_LEASE_NAME} changed holder before a final handoff mutation.`);
-  }
-  const patch = [
-    { op: 'test', path: '/metadata/resourceVersion', value: lease.metadata.resourceVersion },
-    { op: 'test', path: '/spec/holderIdentity', value: runId },
-    { op: 'replace', path: '/spec/leaseDurationSeconds', value: 3600 },
-    { op: 'replace', path: '/spec/renewTime', value: new Date().toISOString().replace(/\.\d+Z$/, '.000000Z') },
-  ];
-  const renewed = exec('kubectl', [
-    'patch', 'lease', MAINTENANCE_LEASE_NAME, '--type=json', '--patch', JSON.stringify(patch),
-    '--namespace', NAMESPACE, '--context', context, '--output=json',
-  ], { check: false, cwd: root });
-  if (renewed.status !== 0) fail(`Could not fence the final handoff with ${MAINTENANCE_LEASE_NAME}.`);
+const TRANSIENT_LEASE_RENEWAL_PATTERNS = Object.freeze([
+  /\bconnection (?:aborted|reset)\b/,
+  /\b(?:econnreset|econnrefused|etimedout|esockettimedout|enotfound|eai_again|epipe)\b/,
+  /\bwsarecv\b|\bforcibly closed by the remote host\b/,
+  /\bcontext deadline exceeded\b/,
+  /\btemporary failure in name resolution\b/,
+  /\btimed out\b/,
+  /\btimeout\b/,
+  /\btoo many requests\b/,
+  /\bthrottl/,
+  /\bservice unavailable\b/,
+  /\bbad gateway\b/,
+  /\bgateway timeout\b/,
+  /\binternal server error\b/,
+  /\bserver failed to authenticate\b/,
+  /\bunexpected eof\b/,
+  /\binternalerror\b|\binternal error\b/,
+  /\b(?:http|status(?:\s+code)?|code|error)\D{0,3}\b(?:429|500|502|503|504)\b/,
+]);
+const LEASE_ACCESS_DENIAL_PATTERN =
+  /\b(?:forbidden|unauthorized|access denied|permission denied)\b|\b(?:401|403)\b/;
+const LEASE_INVALID_INPUT_PATTERN =
+  /\b(?:badrequest|invalid|unprocessable entity)\b|\b(?:400|422)\b/;
+const LEASE_CONFLICT_PATTERN = /\bconflict\b|\b(?:test failed|409)\b/;
+
+function leaseRenewalFailureCategory(result) {
+  const diagnostic = [
+    result?.error?.name,
+    result?.error?.code,
+    result?.error?.message,
+    result?.stderr,
+    result?.stdout,
+  ].filter(Boolean).join(' ').toLowerCase();
+  if (LEASE_ACCESS_DENIAL_PATTERN.test(diagnostic)) return 'ACCESS_DENIED';
+  if (LEASE_INVALID_INPUT_PATTERN.test(diagnostic)) return 'INVALID_INPUT';
+  if (LEASE_CONFLICT_PATTERN.test(diagnostic)) return 'CONFLICT';
+  if (result?.error?.code === 'ETIMEDOUT' ||
+      TRANSIENT_LEASE_RENEWAL_PATTERNS.some(pattern => pattern.test(diagnostic)))
+    return 'TEMPORARY_FAILURE';
+  return 'COMMAND_FAILED';
+}
+
+function readHeldMaintenanceLease(exec, context, root, runId, expectedUid, now) {
   let result;
-  try { result = JSON.parse(renewed.stdout || ''); } catch { result = undefined; }
-  return result?.metadata?.resourceVersion ?? lease.metadata.resourceVersion;
+  try {
+    result = exec('kubectl', [
+      'get', 'lease', MAINTENANCE_LEASE_NAME,
+      '--namespace', NAMESPACE, '--context', context, '--output=json', '--request-timeout=15s',
+    ], { check: false, cwd: root, timeout: 20_000 });
+  } catch (error) {
+    return { failure: leaseRenewalFailureCategory({ error }) };
+  }
+  if (result.status !== 0) return { failure: leaseRenewalFailureCategory(result) };
+
+  let lease;
+  try { lease = JSON.parse(result.stdout || ''); } catch { return { failure: 'INVALID_LEASE' }; }
+  const nowMs = Number(now());
+  if (!Number.isFinite(nowMs)) return { failure: 'INVALID_CLOCK' };
+  const uid = lease?.metadata?.uid;
+  const resourceVersion = lease?.metadata?.resourceVersion;
+  const duration = Number(lease?.spec?.leaseDurationSeconds);
+  const observedTime = Date.parse(lease?.spec?.renewTime ?? lease?.spec?.acquireTime ?? '');
+  if (typeof uid !== 'string' || uid.length === 0 ||
+      typeof resourceVersion !== 'string' || resourceVersion.length === 0 ||
+      !Number.isFinite(duration) || duration <= 0 || !Number.isInteger(duration) ||
+      !Number.isFinite(observedTime))
+    return { failure: 'INVALID_LEASE' };
+  if (lease.spec?.holderIdentity !== runId) return { failure: 'LEASE_HOLDER_CHANGED' };
+  if (expectedUid !== undefined && uid !== expectedUid) return { failure: 'LEASE_REPLACED' };
+  if (observedTime + duration * 1000 <= nowMs) return { failure: 'LEASE_EXPIRED' };
+  return { lease, observedTime, nowMs };
+}
+
+function freshLeaseRenewTime(nowMs, observedTime) {
+  return new Date(Math.max(nowMs, observedTime + 1))
+    .toISOString()
+    .replace(/\.(\d{3})Z$/, '.$1000Z');
+}
+
+export function renewHeldMaintenanceLease(exec, context, root, runId, now = () => Date.now()) {
+  let expectedUid;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const observed = readHeldMaintenanceLease(exec, context, root, runId, expectedUid, now);
+    if (observed.failure) {
+      if (attempt === 1 &&
+          ['CONFLICT', 'TEMPORARY_FAILURE'].includes(observed.failure)) continue;
+      fail(`Could not renew ${MAINTENANCE_LEASE_NAME}: stage=read category=${observed.failure} attempt=${attempt}.`);
+    }
+    const { lease, observedTime, nowMs } = observed;
+    expectedUid ??= lease.metadata.uid;
+    const patch = [
+      { op: 'test', path: '/metadata/uid', value: lease.metadata.uid },
+      { op: 'test', path: '/metadata/resourceVersion', value: lease.metadata.resourceVersion },
+      { op: 'test', path: '/spec/holderIdentity', value: runId },
+      { op: 'replace', path: '/spec/leaseDurationSeconds', value: 3600 },
+      {
+        op: Object.hasOwn(lease.spec, 'renewTime') ? 'replace' : 'add',
+        path: '/spec/renewTime',
+        value: freshLeaseRenewTime(nowMs, observedTime),
+      },
+    ];
+
+    let renewed;
+    try {
+      renewed = exec('kubectl', [
+        'patch', 'lease', MAINTENANCE_LEASE_NAME, '--type=json', '--patch', JSON.stringify(patch),
+        '--namespace', NAMESPACE, '--context', context, '--output=json', '--request-timeout=15s',
+      ], { check: false, cwd: root, timeout: 20_000 });
+    } catch (error) {
+      renewed = { error };
+    }
+    let result;
+    try { result = renewed.status === 0 ? JSON.parse(renewed.stdout || '') : undefined; } catch {
+      result = undefined;
+    }
+    const responseResourceVersion = result?.metadata?.resourceVersion;
+    if (renewed.status === 0 &&
+        result?.metadata?.uid === lease.metadata.uid &&
+        result.spec?.holderIdentity === runId &&
+        typeof responseResourceVersion === 'string' &&
+        responseResourceVersion.length > 0 &&
+        responseResourceVersion === responseResourceVersion.trim() &&
+        responseResourceVersion !== lease.metadata.resourceVersion &&
+        result.spec?.renewTime === patch.at(-1).value) {
+      return responseResourceVersion;
+    }
+
+    const category = renewed.status === 0
+      ? 'CONFIRMATION_MISSING'
+      : leaseRenewalFailureCategory(renewed);
+    if (attempt === 1 && ['CONFLICT', 'TEMPORARY_FAILURE', 'CONFIRMATION_MISSING'].includes(category))
+      continue;
+    fail(`Could not fence the final handoff with ${MAINTENANCE_LEASE_NAME}: stage=write ` +
+      `category=${category} attempt=${attempt}.`);
+  }
+  throw new Error('unreachable');
 }
 
 const HISTORICAL_MIGRATION_JOB_NAME =

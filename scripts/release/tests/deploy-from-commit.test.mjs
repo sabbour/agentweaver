@@ -327,30 +327,314 @@ test('core owner handoff restores the real candidate kustomization before mainte
   }
 });
 
-test('core owner final handoff renews and fences the exclusive lease before rollout and smoke', async () => {
+function finalHandoffLease(holder, {
+  uid = 'lease-uid-1',
+  resourceVersion = '1',
+  renewTime = '2026-12-05T10:00:00.000000Z',
+} = {}) {
+  return {
+    metadata: { name: 'p1-db-maintenance-lock', uid, resourceVersion },
+    spec: { holderIdentity: holder, leaseDurationSeconds: 3600, renewTime },
+  };
+}
+
+test('core owner final handoff renews and fences the exclusive Lease with bounded commands', async () => {
   const calls = [];
   const holder = 'upgrade-final-holder';
-  let resourceVersion = '1';
-  const exec = (name, args) => {
-    calls.push({ name, args });
+  const now = Date.parse('2026-12-05T10:30:00.000Z');
+  const exec = (name, args, options) => {
+    calls.push({ name, args, options });
     if (name === 'kubectl' && args[0] === 'get' && args[1] === 'lease') {
-      return { status: 0, stdout: JSON.stringify({
-        metadata: { resourceVersion }, spec: { holderIdentity: holder, leaseDurationSeconds: 3600 },
-      }), stderr: '' };
+      return { status: 0, stdout: JSON.stringify(finalHandoffLease(holder)), stderr: '' };
     }
     if (name === 'kubectl' && args[0] === 'patch' && args[1] === 'lease') {
       const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+      assert.deepEqual(patch.slice(0, 3), [
+        { op: 'test', path: '/metadata/uid', value: 'lease-uid-1' },
+        { op: 'test', path: '/metadata/resourceVersion', value: '1' },
+        { op: 'test', path: '/spec/holderIdentity', value: holder },
+      ]);
       assert.ok(patch.some(operation =>
         operation.op === 'replace' && operation.path === '/spec/leaseDurationSeconds' &&
         operation.value === 3600));
-      resourceVersion = String(Number(resourceVersion) + 1);
-      return { status: 0, stdout: '', stderr: '' };
+      return {
+        status: 0,
+        stdout: JSON.stringify(finalHandoffLease(holder, {
+          resourceVersion: '2',
+          renewTime: patch.at(-1).value,
+        })),
+        stderr: '',
+      };
     }
     return { status: 0, stdout: '', stderr: '' };
   };
   const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
-  renewHeldMaintenanceLease(exec, 'target-context', root, holder);
-  assert.equal(calls.some(call => call.name === 'kubectl' && call.args[0] === 'patch'), true);
+  assert.equal(
+    renewHeldMaintenanceLease(exec, 'target-context', root, holder, () => now),
+    '2',
+  );
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.options.timeout, 20_000);
+    assert.ok(call.args.includes('--request-timeout=15s'));
+  }
+});
+
+test('core owner final handoff adds a first renew timestamp from acquireTime', async () => {
+  const holder = 'upgrade-final-holder';
+  let patchOperation;
+  const exec = (_name, args) => {
+    if (args[0] === 'get' && args[1] === 'lease') {
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          metadata: { uid: 'lease-uid-1', resourceVersion: '1' },
+          spec: {
+            holderIdentity: holder,
+            leaseDurationSeconds: 3600,
+            acquireTime: '2026-12-05T10:00:00.000000Z',
+          },
+        }),
+        stderr: '',
+      };
+    }
+    patchOperation = JSON.parse(args[args.indexOf('--patch') + 1]).at(-1);
+    return {
+      status: 0,
+      stdout: JSON.stringify(finalHandoffLease(holder, {
+        resourceVersion: '2',
+        renewTime: patchOperation.value,
+      })),
+      stderr: '',
+    };
+  };
+  const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
+  renewHeldMaintenanceLease(
+    exec, 'target-context', root, holder, () => Date.parse('2026-12-05T10:30:00.000Z'),
+  );
+  assert.equal(patchOperation.op, 'add');
+});
+
+test('core owner final handoff samples the clock after the Lease read', async () => {
+  const holder = 'upgrade-final-holder';
+  let now = Date.parse('2026-12-05T10:59:59.000Z');
+  let patches = 0;
+  const exec = (_name, args) => {
+    if (args[0] === 'get' && args[1] === 'lease') {
+      now = Date.parse('2026-12-05T11:00:01.000Z');
+      return {
+        status: 0,
+        stdout: JSON.stringify(finalHandoffLease(holder, {
+          renewTime: '2026-12-05T10:00:00.000000Z',
+        })),
+        stderr: '',
+      };
+    }
+    patches += 1;
+    assert.fail(`unexpected patch ${args.join(' ')}`);
+  };
+  const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
+  assert.throws(
+    () => renewHeldMaintenanceLease(exec, 'target-context', root, holder, () => now),
+    /stage=read category=LEASE_EXPIRED attempt=1/,
+  );
+  assert.equal(patches, 0);
+});
+
+test('core owner final handoff rereads after conflict and uses a fresh Lease version', async () => {
+  const holder = 'upgrade-final-holder';
+  let resourceVersion = '1';
+  let patches = 0;
+  let reads = 0;
+  const exec = (_name, args) => {
+    if (args[0] === 'get' && args[1] === 'lease') {
+      reads += 1;
+      return {
+        status: 0,
+        stdout: JSON.stringify(finalHandoffLease(holder, { resourceVersion })),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'patch' && args[1] === 'lease') {
+      patches += 1;
+      const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+      if (patches === 1) {
+        resourceVersion = '2';
+        return { status: 1, stdout: '', stderr: 'Error from server (Conflict): test failed' };
+      }
+      resourceVersion = '3';
+      return {
+        status: 0,
+        stdout: JSON.stringify(finalHandoffLease(holder, {
+          resourceVersion,
+          renewTime: patch.at(-1).value,
+        })),
+        stderr: '',
+      };
+    }
+    assert.fail(`unexpected command ${args.join(' ')}`);
+  };
+  const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
+  assert.equal(
+    renewHeldMaintenanceLease(
+      exec, 'target-context', root, holder, () => Date.parse('2026-12-05T10:30:00.000Z'),
+    ),
+    '3',
+  );
+  assert.equal(reads, 2);
+  assert.equal(patches, 2);
+});
+
+test('core owner final handoff reconciles a lost write response before retrying in the same second', async () => {
+  const holder = 'upgrade-final-holder';
+  const renewTimes = [];
+  let resourceVersion = '1';
+  let patches = 0;
+  let appliedRenewTime = '2026-12-05T10:00:00.000000Z';
+  const exec = (_name, args) => {
+    if (args[0] === 'get' && args[1] === 'lease') {
+      return {
+        status: 0,
+        stdout: JSON.stringify(finalHandoffLease(holder, {
+          resourceVersion, renewTime: appliedRenewTime,
+        })),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'patch' && args[1] === 'lease') {
+      patches += 1;
+      const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+      renewTimes.push(patch.at(-1).value);
+      appliedRenewTime = patch.at(-1).value;
+      resourceVersion = String(Number(resourceVersion) + 1);
+      if (patches === 1)
+        return { status: null, stdout: '', stderr: 'connection reset before response arrived' };
+      return {
+        status: 0,
+        stdout: JSON.stringify(finalHandoffLease(holder, {
+          resourceVersion, renewTime: appliedRenewTime,
+        })),
+        stderr: '',
+      };
+    }
+    assert.fail(`unexpected command ${args.join(' ')}`);
+  };
+  const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
+  assert.equal(
+    renewHeldMaintenanceLease(
+      exec, 'target-context', root, holder, () => Date.parse('2026-12-05T10:30:00.500Z'),
+    ),
+    '3',
+  );
+  assert.equal(patches, 2);
+  assert.notEqual(renewTimes[0], renewTimes[1]);
+});
+
+test('core owner final handoff retries an empty response resource version as missing confirmation', async () => {
+  const holder = 'upgrade-final-holder';
+  let patches = 0;
+  let reads = 0;
+  const exec = (_name, args) => {
+    if (args[0] === 'get' && args[1] === 'lease') {
+      reads += 1;
+      return { status: 0, stdout: JSON.stringify(finalHandoffLease(holder)), stderr: '' };
+    }
+    if (args[0] === 'patch' && args[1] === 'lease') {
+      patches += 1;
+      const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+      return {
+        status: 0,
+        stdout: JSON.stringify(finalHandoffLease(holder, {
+          resourceVersion: patches === 1 ? '' : '2',
+          renewTime: patch.at(-1).value,
+        })),
+        stderr: '',
+      };
+    }
+    assert.fail(`unexpected command ${args.join(' ')}`);
+  };
+  const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
+  assert.equal(
+    renewHeldMaintenanceLease(
+      exec, 'target-context', root, holder, () => Date.parse('2026-12-05T10:30:00.000Z'),
+    ),
+    '2',
+  );
+  assert.equal(reads, 2);
+  assert.equal(patches, 2);
+});
+
+test('core owner final handoff classifies Lease command failures safely', async () => {
+  const holder = 'upgrade-final-holder';
+  const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
+  const cases = [
+    ['context deadline exceeded', 'TEMPORARY_FAILURE', 2],
+    ['WSARecv: An existing connection was forcibly closed by the remote host', 'TEMPORARY_FAILURE', 2],
+    ['Error from server (InternalError): failed to renew object', 'TEMPORARY_FAILURE', 2],
+    ['{"reason":"InternalError","message":"API server failed"}', 'TEMPORARY_FAILURE', 2],
+    ['connection reset: Error from server (Forbidden): access denied', 'ACCESS_DENIED', 1],
+    ['context deadline exceeded: Error from server (BadRequest): invalid lease', 'INVALID_INPUT', 1],
+  ];
+  for (const [diagnostic, category, expectedReads] of cases) {
+    let reads = 0;
+    const exec = (_name, args) => {
+      assert.equal(args[0], 'get');
+      reads += 1;
+      return { status: 1, stdout: '', stderr: diagnostic };
+    };
+    assert.throws(
+      () => renewHeldMaintenanceLease(
+        exec, 'target-context', root, holder, () => Date.parse('2026-12-05T10:30:00.000Z'),
+      ),
+      new RegExp(`stage=read category=${category}`),
+      diagnostic,
+    );
+    assert.equal(reads, expectedReads, diagnostic);
+  }
+});
+
+test('core owner final handoff rejects expired, replaced, denied, and invalid Leases without another write', async () => {
+  const holder = 'upgrade-final-holder';
+  const { renewHeldMaintenanceLease } = await import('../deploy-kustomize.mjs');
+  for (const scenario of ['expired', 'replaced', 'denied', 'invalid']) {
+    let reads = 0;
+    let patches = 0;
+    const exec = (_name, args) => {
+      if (args[0] === 'get' && args[1] === 'lease') {
+        reads += 1;
+        if (scenario === 'denied')
+          return { status: 1, stdout: '', stderr: 'Error from server (Forbidden): denied' };
+        if (scenario === 'invalid')
+          return { status: 1, stdout: '', stderr: 'Error from server (BadRequest): invalid resource' };
+        return {
+          status: 0,
+          stdout: JSON.stringify(finalHandoffLease(holder, {
+            uid: scenario === 'replaced' && reads === 2 ? 'replacement-uid' : 'lease-uid-1',
+            renewTime: scenario === 'expired'
+              ? '2026-12-05T08:00:00.000000Z'
+              : '2026-12-05T10:00:00.000000Z',
+          })),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'patch' && args[1] === 'lease') {
+        patches += 1;
+        return { status: 1, stdout: '', stderr: 'Error from server (Conflict)' };
+      }
+      assert.fail(`unexpected command ${args.join(' ')}`);
+    };
+    const expression = scenario === 'expired' ? /stage=read category=LEASE_EXPIRED/ :
+      scenario === 'denied' ? /stage=read category=ACCESS_DENIED/ :
+        scenario === 'invalid' ? /stage=read category=INVALID_INPUT/ :
+        /stage=read category=LEASE_REPLACED/;
+    assert.throws(
+      () => renewHeldMaintenanceLease(
+        exec, 'target-context', root, holder, () => Date.parse('2026-12-05T10:30:00.000Z'),
+      ),
+      expression,
+    );
+    assert.equal(patches, scenario === 'replaced' ? 1 : 0);
+  }
 });
 
 test('wrapper failure yields its settled owner Lease for an immediate exact retry', () => {
