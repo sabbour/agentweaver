@@ -244,6 +244,51 @@ export function isStaleSuccessorBinding(stateData) {
   return successor.boundAtMs <= completedAtMs && completedAtMs < startedAtMs;
 }
 
+function parseClosedOwnerUpgradeEnvelope(stateData, expectedCanonicalTarget, { requireTarget = false } = {}) {
+  if (stateData['ownerUpgrade.phase'] !== 'closed') return null;
+  if (typeof stateData['ownerUpgrade.operationId'] !== 'string' ||
+      !/^upgrade-[0-9a-f]{20}$/.test(stateData['ownerUpgrade.operationId'])) {
+    return null;
+  }
+  if (requireTarget) {
+    if (typeof expectedCanonicalTarget !== 'string' || !expectedCanonicalTarget ||
+        stateData['ownerUpgrade.target'] !== expectedCanonicalTarget) {
+      return null;
+    }
+  } else if (stateData['ownerUpgrade.target'] !== undefined &&
+      stateData['ownerUpgrade.target'] !== expectedCanonicalTarget) {
+    return null;
+  }
+  const startedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.startedAt']);
+  const completedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.completedAt']);
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(completedAtMs) || startedAtMs > completedAtMs) {
+    return null;
+  }
+  return { completedAtMs };
+}
+
+function isSuccessfulClosedOwnerUpgradeRecord(stateData, expectedCanonicalTarget, { requireTarget = false } = {}) {
+  const envelope = parseClosedOwnerUpgradeEnvelope(stateData, expectedCanonicalTarget, { requireTarget });
+  if (!envelope) return false;
+  if (Object.hasOwn(stateData, 'ownerUpgrade.refusalReason') && stateData['ownerUpgrade.refusalReason'] !== undefined) {
+    return false;
+  }
+  if (typeof stateData['ownerUpgrade.finalSourceSha'] !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(stateData['ownerUpgrade.finalSourceSha']) ||
+      typeof stateData['ownerUpgrade.finalSourceTree'] !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(stateData['ownerUpgrade.finalSourceTree'])) {
+    return false;
+  }
+  const hasAnySuccessorKey = SUCCESSOR_BINDING_KEYS.some(
+    key => Object.hasOwn(stateData, key) && stateData[key] !== undefined);
+  if (!hasAnySuccessorKey) return true;
+  const successor = parseCompleteSuccessorBinding(stateData);
+  if (!successor) return false;
+  return successor.boundAtMs <= envelope.completedAtMs &&
+    stateData['ownerUpgrade.finalSourceSha'] === successor.successorSha &&
+    stateData['ownerUpgrade.finalSourceTree'] === successor.successorTree;
+}
+
 export function isClosedOrAbsentFreshOwnerUpgradeState(stateData, expectedCanonicalTarget) {
   if (stateData === undefined) return true;
   if (!stateData || typeof stateData !== 'object' || Array.isArray(stateData)) return false;
@@ -257,42 +302,30 @@ export function isClosedOrAbsentFreshOwnerUpgradeState(stateData, expectedCanoni
   const ownerKeys = Object.keys(stateData).filter(
     key => key.startsWith('ownerUpgrade.') && stateData[key] !== undefined);
   if (ownerKeys.length === 0) return true;
-  if (stateData['ownerUpgrade.phase'] !== 'closed') return false;
-  if (typeof stateData['ownerUpgrade.operationId'] !== 'string' ||
-      !/^upgrade-[0-9a-f]{20}$/.test(stateData['ownerUpgrade.operationId'])) {
-    return false;
-  }
-  if (stateData['ownerUpgrade.target'] !== undefined &&
-      stateData['ownerUpgrade.target'] !== expectedCanonicalTarget) {
-    return false;
-  }
-  const startedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.startedAt']);
-  const completedAtMs = parseStrictIsoTimestamp(stateData['ownerUpgrade.completedAt']);
-  if (!Number.isFinite(startedAtMs) || !Number.isFinite(completedAtMs) || startedAtMs > completedAtMs) {
-    return false;
-  }
   const refusalReason = stateData['ownerUpgrade.refusalReason'];
-  const hasAnySuccessorKey = SUCCESSOR_BINDING_KEYS.some(
-    key => Object.hasOwn(stateData, key) && stateData[key] !== undefined);
   if (refusalReason !== undefined) {
+    if (!parseClosedOwnerUpgradeEnvelope(stateData, expectedCanonicalTarget)) return false;
+    const hasAnySuccessorKey = SUCCESSOR_BINDING_KEYS.some(
+      key => Object.hasOwn(stateData, key) && stateData[key] !== undefined);
     return typeof refusalReason === 'string' &&
       refusalReason.length > 0 &&
       stateData['ownerUpgrade.finalSourceSha'] === undefined &&
       stateData['ownerUpgrade.finalSourceTree'] === undefined &&
       !hasAnySuccessorKey;
   }
-  if (typeof stateData['ownerUpgrade.finalSourceSha'] !== 'string' ||
-      !/^[0-9a-f]{40}$/.test(stateData['ownerUpgrade.finalSourceSha']) ||
-      typeof stateData['ownerUpgrade.finalSourceTree'] !== 'string' ||
-      !/^[0-9a-f]{40}$/.test(stateData['ownerUpgrade.finalSourceTree'])) {
+  return isSuccessfulClosedOwnerUpgradeRecord(stateData, expectedCanonicalTarget);
+}
+
+export function isSettledConsumeGuardClosedOwnerUpgradeState(stateData, expectedCanonicalTarget) {
+  if (!stateData || typeof stateData !== 'object' || Array.isArray(stateData)) return false;
+  if (ROLL_FORWARD_KEYS.some(key => Object.hasOwn(stateData, key) && stateData[key] !== undefined)) {
     return false;
   }
-  if (!hasAnySuccessorKey) return true;
-  const successor = parseCompleteSuccessorBinding(stateData);
-  if (!successor) return false;
-  return successor.boundAtMs <= completedAtMs &&
-    stateData['ownerUpgrade.finalSourceSha'] === successor.successorSha &&
-    stateData['ownerUpgrade.finalSourceTree'] === successor.successorTree;
+  if (stateData['projectsConfig.consumeGuardPending'] !== 'true' ||
+      stateData['projectsConfig.consumeGuardRequired'] !== 'true') {
+    return false;
+  }
+  return isSuccessfulClosedOwnerUpgradeRecord(stateData, expectedCanonicalTarget, { requireTarget: true });
 }
 
 export function hasPartialSuccessorBindingWithoutId(stateData) {
@@ -334,6 +367,53 @@ export function projectMaintenanceStateConfigMap(configMap) {
 
 export const MAINTENANCE_STATE_READ_OPTIONS = Object.freeze({
   projectJson: projectMaintenanceStateConfigMap,
+  preserveProjectedJson: true,
+});
+
+function consumeGuardValueFingerprint(value) {
+  return createHash('sha256')
+    .update(typeof value === 'string' ? `s:${value}` : `j:${JSON.stringify(value)}`)
+    .digest('hex');
+}
+
+export function projectFreshQuotaMaintenanceStateConfigMap(configMap) {
+  if (!configMap || typeof configMap !== 'object' || Array.isArray(configMap)) {
+    throw new TypeError('Expected a Kubernetes ConfigMap object.');
+  }
+  const rawData = configMap.data && typeof configMap.data === 'object' && !Array.isArray(configMap.data)
+    ? configMap.data
+    : {};
+  const sanitizedRawData = { ...rawData };
+  const existingFingerprints = configMap.consumeGuardFingerprints &&
+      typeof configMap.consumeGuardFingerprints === 'object' &&
+      !Array.isArray(configMap.consumeGuardFingerprints)
+    ? configMap.consumeGuardFingerprints
+    : undefined;
+  const consumeGuardFingerprints = {};
+  for (const [prop, key] of [
+    ['pending', 'projectsConfig.consumeGuardPending'],
+    ['required', 'projectsConfig.consumeGuardRequired'],
+  ]) {
+    if (Object.hasOwn(rawData, key) && rawData[key] !== undefined) {
+      consumeGuardFingerprints[prop] = typeof existingFingerprints?.[prop] === 'string' &&
+          /^[0-9a-f]{64}$/.test(existingFingerprints[prop])
+        ? existingFingerprints[prop]
+        : consumeGuardValueFingerprint(rawData[key]);
+      sanitizedRawData[key] = rawData[key] === 'true' ? 'true' : '<invalid>';
+    }
+  }
+  const projected = projectMaintenanceStateConfigMap({
+    ...configMap,
+    data: sanitizedRawData,
+  });
+  return {
+    ...projected,
+    consumeGuardFingerprints,
+  };
+}
+
+export const FRESH_QUOTA_STATE_READ_OPTIONS = Object.freeze({
+  projectJson: projectFreshQuotaMaintenanceStateConfigMap,
   preserveProjectedJson: true,
 });
 
@@ -1252,6 +1332,11 @@ const PROJECTS_CONSUME_GUARD_JOB_PREFIXES = [
   'projects-config-credential-settlement-',
 ];
 
+const PROJECTS_CONSUME_GUARD_FRESH_JOB_PREFIXES = [
+  ...PROJECTS_CONSUME_GUARD_JOB_PREFIXES,
+  'projects-config-paira-',
+];
+
 const PROJECTS_INVENTORY_LABEL_KEYS = [
   'agentweaver.io/migration',
   'agentweaver.io/service',
@@ -1261,35 +1346,83 @@ const PROJECTS_INVENTORY_LABEL_KEYS = [
   'batch.kubernetes.io/job-name',
 ];
 
-function projectClassificationLabels(labels, entryDescription) {
+function projectClassificationLabels(labels, entryDescription, { strictValues = false } = {}) {
   if (labels === undefined) return undefined;
   if (labels === null || typeof labels !== 'object' || Array.isArray(labels)) {
     throw new Error(`Malformed labels on ${entryDescription}.`);
   }
   const projected = {};
   for (const key of PROJECTS_INVENTORY_LABEL_KEYS) {
-    if (labels[key] !== undefined) projected[key] = labels[key];
+    if (labels[key] !== undefined) {
+      if (strictValues && (typeof labels[key] !== 'string' || !labels[key].trim())) {
+        throw new Error(`Malformed label ${key} on ${entryDescription}.`);
+      }
+      projected[key] = labels[key];
+    }
   }
   return projected;
 }
 
-function projectNamespaceJobInventory(inventory) {
+function isValidKubernetesListEnvelope(inventory, expectedApiVersion, expectedKind) {
+  if (!inventory || typeof inventory !== 'object' || Array.isArray(inventory) || !Array.isArray(inventory.items)) {
+    return false;
+  }
+  return (inventory.apiVersion === expectedApiVersion && inventory.kind === expectedKind) ||
+    (inventory.apiVersion === 'v1' && inventory.kind === 'List');
+}
+
+function projectNamespaceJobInventory(inventory, { strictValidation = false } = {}) {
   if (!inventory || typeof inventory !== 'object' || Array.isArray(inventory) || !Array.isArray(inventory.items)) {
     throw new Error('Could not read namespace Jobs items array.');
   }
+  if (strictValidation && !isValidKubernetesListEnvelope(inventory, 'batch/v1', 'JobList')) {
+    throw new Error('Could not read namespace Jobs List/JobList envelope.');
+  }
   return {
+    ...(strictValidation ? { apiVersion: inventory.apiVersion, kind: inventory.kind } : {}),
     items: inventory.items.map(item => {
       const name = item?.metadata?.name;
       if (typeof name !== 'string' || !name.trim()) {
         throw new Error('Could not identify Job entry in namespace Jobs inventory.');
       }
-      const labels = projectClassificationLabels(item.metadata.labels, `Job ${name} in namespace Jobs inventory`);
+      const labels = projectClassificationLabels(
+        item.metadata.labels,
+        `Job ${name} in namespace Jobs inventory`,
+        { strictValues: strictValidation },
+      );
       const status = item.status;
       if (status !== undefined && (status === null || typeof status !== 'object' || Array.isArray(status))) {
         throw new Error(`Malformed status on Job ${name} in namespace Jobs inventory.`);
       }
-      if (status?.conditions !== undefined && !Array.isArray(status.conditions)) {
-        throw new Error(`Malformed conditions on Job ${name} in namespace Jobs inventory.`);
+      if (strictValidation && status) {
+        if (status.active !== undefined && (!Number.isSafeInteger(status.active) || status.active < 0)) {
+          throw new Error(`Malformed status.active on Job ${name} in namespace Jobs inventory.`);
+        }
+        if (status.startTime !== undefined && (typeof status.startTime !== 'string' || !status.startTime.trim())) {
+          throw new Error(`Malformed status.startTime on Job ${name} in namespace Jobs inventory.`);
+        }
+      }
+      if (status?.conditions !== undefined) {
+        if (!Array.isArray(status.conditions)) {
+          throw new Error(`Malformed conditions on Job ${name} in namespace Jobs inventory.`);
+        }
+        if (strictValidation) {
+          for (const c of status.conditions) {
+            if (!c || typeof c !== 'object' || Array.isArray(c) ||
+                typeof c.type !== 'string' || !c.type.trim() ||
+                !['True', 'False', 'Unknown'].includes(c.status)) {
+              throw new Error(`Malformed conditions on Job ${name} in namespace Jobs inventory.`);
+            }
+          }
+          const hasCompleteTrue = status.conditions.some(c => c.type === 'Complete' && c.status === 'True');
+          const hasFailedTrue = status.conditions.some(c => c.type === 'Failed' && c.status === 'True');
+          if (hasCompleteTrue && hasFailedTrue) {
+            throw new Error(`Contradictory terminal conditions on Job ${name} in namespace Jobs inventory.`);
+          }
+          if ((status.active ?? 0) > 0 && (hasCompleteTrue || hasFailedTrue)) {
+            throw new Error(`Contradictory active and terminal status on Job ${name} in namespace Jobs inventory.`);
+          }
+        }
       }
       return {
         metadata: {
@@ -1310,23 +1443,45 @@ function projectNamespaceJobInventory(inventory) {
   };
 }
 
-function projectNamespacePodInventory(inventory) {
+function projectNamespacePodInventory(inventory, { strictValidation = false } = {}) {
   if (!inventory || typeof inventory !== 'object' || Array.isArray(inventory) || !Array.isArray(inventory.items)) {
     throw new Error('Could not read namespace Pods items array.');
   }
+  if (strictValidation && !isValidKubernetesListEnvelope(inventory, 'v1', 'PodList')) {
+    throw new Error('Could not read namespace Pods List/PodList envelope.');
+  }
   return {
+    ...(strictValidation ? { apiVersion: inventory.apiVersion, kind: inventory.kind } : {}),
     items: inventory.items.map(pod => {
       const name = pod?.metadata?.name;
       if (typeof name !== 'string' || !name.trim()) {
         throw new Error('Could not identify Pod entry in namespace Pods inventory.');
       }
-      const labels = projectClassificationLabels(pod.metadata.labels, `Pod ${name} in namespace Pods inventory`);
+      const labels = projectClassificationLabels(
+        pod.metadata.labels,
+        `Pod ${name} in namespace Pods inventory`,
+        { strictValues: strictValidation },
+      );
       const ownerRefs = pod.metadata.ownerReferences;
-      if (ownerRefs !== undefined && !Array.isArray(ownerRefs)) {
-        throw new Error(`Malformed ownerReferences on Pod ${name} in namespace Pods inventory.`);
+      if (ownerRefs !== undefined) {
+        if (!Array.isArray(ownerRefs)) {
+          throw new Error(`Malformed ownerReferences on Pod ${name} in namespace Pods inventory.`);
+        }
+        if (strictValidation) {
+          for (const ref of ownerRefs) {
+            if (!ref || typeof ref !== 'object' || Array.isArray(ref) ||
+                typeof ref.kind !== 'string' || !ref.kind.trim() ||
+                typeof ref.name !== 'string' || !ref.name.trim()) {
+              throw new Error(`Malformed ownerReferences on Pod ${name} in namespace Pods inventory.`);
+            }
+          }
+        }
       }
       const status = pod.status;
       if (status !== undefined && (status === null || typeof status !== 'object' || Array.isArray(status))) {
+        throw new Error(`Malformed status on Pod ${name} in namespace Pods inventory.`);
+      }
+      if (strictValidation && status?.phase !== undefined && (typeof status.phase !== 'string' || !status.phase.trim())) {
         throw new Error(`Malformed status on Pod ${name} in namespace Pods inventory.`);
       }
       return {
@@ -1343,11 +1498,38 @@ function projectNamespacePodInventory(inventory) {
   };
 }
 
-function verifyNoActiveProjectsConsumeGuardWork(kubectl) {
-  const jobs = readStrictItems(kubectl, ['get', 'jobs', '-o', 'json'], 'namespace Jobs', {
-    projectJson: projectNamespaceJobInventory,
+function readStrictProjectedInventory(kubectl, args, description, projector) {
+  const result = kubectl(args, {
+    projectJson: projector,
     preserveProjectedJson: true,
   });
+  if (result.status !== 0) {
+    throw new Error(`Could not inspect ${description}: ${redact((result.stderr || result.stdout || '').trim())}`);
+  }
+  let inventory;
+  try { inventory = JSON.parse(result.stdout || ''); } catch {
+    throw new Error(`Could not parse ${description}.`);
+  }
+  return projector(inventory).items;
+}
+
+function verifyNoActiveProjectsConsumeGuardWork(kubectl, {
+  strictValidation = false,
+  jobPrefixes = PROJECTS_CONSUME_GUARD_JOB_PREFIXES,
+  formatJobError = name => `Cannot replace a failed successor while Projects & Config Job ${name} is active or unsettled.`,
+  formatPodError = name => `Cannot replace a failed successor while Projects & Config Pod ${name} is active or unsettled.`,
+} = {}) {
+  const jobs = strictValidation
+    ? readStrictProjectedInventory(
+      kubectl,
+      ['get', 'jobs', '-o', 'json'],
+      'namespace Jobs',
+      inventory => projectNamespaceJobInventory(inventory, { strictValidation: true }),
+    )
+    : readStrictItems(kubectl, ['get', 'jobs', '-o', 'json'], 'namespace Jobs', {
+      projectJson: projectNamespaceJobInventory,
+      preserveProjectedJson: true,
+    });
   for (const item of jobs) {
     const name = item?.metadata?.name;
     if (typeof name !== 'string' || !name.trim()) {
@@ -1358,17 +1540,24 @@ function verifyNoActiveProjectsConsumeGuardWork(kubectl) {
       throw new Error(`Malformed labels on Job ${name} in namespace Jobs inventory.`);
     }
     const isProjectsJob =
-      PROJECTS_CONSUME_GUARD_JOB_PREFIXES.some(prefix => name.startsWith(prefix)) ||
+      jobPrefixes.some(prefix => name.startsWith(prefix)) ||
       labels?.['agentweaver.io/migration'] === 'projects-config';
     if (!isProjectsJob) continue;
     if (!['Complete', 'Failed'].includes(jobState(item))) {
-      throw new Error(`Cannot replace a failed successor while Projects & Config Job ${name} is active or unsettled.`);
+      throw new Error(formatJobError(name));
     }
   }
-  const pods = readStrictItems(kubectl, ['get', 'pods', '-o', 'json'], 'namespace Pods', {
-    projectJson: projectNamespacePodInventory,
-    preserveProjectedJson: true,
-  });
+  const pods = strictValidation
+    ? readStrictProjectedInventory(
+      kubectl,
+      ['get', 'pods', '-o', 'json'],
+      'namespace Pods',
+      inventory => projectNamespacePodInventory(inventory, { strictValidation: true }),
+    )
+    : readStrictItems(kubectl, ['get', 'pods', '-o', 'json'], 'namespace Pods', {
+      projectJson: projectNamespacePodInventory,
+      preserveProjectedJson: true,
+    });
   for (const pod of pods) {
     const name = pod?.metadata?.name;
     if (typeof name !== 'string' || !name.trim()) {
@@ -1396,7 +1585,7 @@ function verifyNoActiveProjectsConsumeGuardWork(kubectl) {
     }
     const hasJobLink = jobNames.length > 0;
     const hasProjectsJobName = jobNames.some(jobName =>
-      PROJECTS_CONSUME_GUARD_JOB_PREFIXES.some(prefix => jobName.startsWith(prefix)));
+      jobPrefixes.some(prefix => jobName.startsWith(prefix)));
     const hasProjectsLabel =
       labels?.['agentweaver.io/migration'] === 'projects-config' ||
       labels?.['agentweaver.io/service'] === 'projects-config' ||
@@ -1407,9 +1596,20 @@ function verifyNoActiveProjectsConsumeGuardWork(kubectl) {
       labels?.['agentweaver.io/migration'] === 'projects-config';
     if (!isProjectsJobPod) continue;
     if (!['Succeeded', 'Failed'].includes(pod.status?.phase)) {
-      throw new Error(`Cannot replace a failed successor while Projects & Config Pod ${name} is active or unsettled.`);
+      throw new Error(formatPodError(name));
     }
   }
+}
+
+export function verifyNoActiveFreshProjectsConsumeGuardWork(kubectl) {
+  return verifyNoActiveProjectsConsumeGuardWork(kubectl, {
+    strictValidation: true,
+    jobPrefixes: PROJECTS_CONSUME_GUARD_FRESH_JOB_PREFIXES,
+    formatJobError: name =>
+      `Cannot preserve test quota on a fresh core owner upgrade while Projects & Config Job ${name} is active or unsettled.`,
+    formatPodError: name =>
+      `Cannot preserve test quota on a fresh core owner upgrade while Projects & Config Pod ${name} is active or unsettled.`,
+  });
 }
 
 function verifyFailedSuccessorClusterState(kubectl, stateData, ownerBinding) {
@@ -1927,7 +2127,7 @@ export async function runDbMaintenance(options, overrides = {}) {
   let leaseHolder;
   let leaseResourceVersion;
   let earlyRefusalCleaned = false;
-  let verifyUnderLockRefused = false;
+  let preWriteGuardActive = false;
   let previousOwnerHolder;
 
   try {
@@ -2545,6 +2745,10 @@ export async function runDbMaintenance(options, overrides = {}) {
     const lock = (isSuccessorResume || isSameOriginalFinalHandoff)
       ? { status: 1 }
       : kubectl(['create', '-f', '-'], { input: JSON.stringify(lease) });
+    if (lock.status === 0 && typeof options.ownerUpgrade?.verifyUnderLock === 'function') {
+      lockHeld = true;
+      preWriteGuardActive = true;
+    }
     if (lock.status !== 0) {
       const held = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
       if (isSameOriginalFinalHandoff && held.status !== 0) {
@@ -2678,13 +2882,22 @@ export async function runDbMaintenance(options, overrides = {}) {
     };
 
     // Re-read state and named Environment container under the maintenance lock before any mutation.
-    const liveStateRes = kubectl(['get', 'configmap', STATE_NAME, '-o', 'json'], MAINTENANCE_STATE_READ_OPTIONS);
+    const hasVerifyUnderLock = typeof options.ownerUpgrade?.verifyUnderLock === 'function';
+    const liveStateRes = kubectl(
+      ['get', 'configmap', STATE_NAME, '-o', 'json'],
+      hasVerifyUnderLock ? FRESH_QUOTA_STATE_READ_OPTIONS : MAINTENANCE_STATE_READ_OPTIONS,
+    );
     let liveStateData = {};
     let liveStateResourceVersion;
+    let liveConsumeGuardFingerprints = {};
     if (liveStateRes.status === 0) {
-      const liveStateObj = JSON.parse(liveStateRes.stdout);
+      const parsedLiveState = JSON.parse(liveStateRes.stdout);
+      const liveStateObj = hasVerifyUnderLock
+        ? projectFreshQuotaMaintenanceStateConfigMap(parsedLiveState)
+        : parsedLiveState;
       liveStateData = liveStateObj.data ?? {};
       liveStateResourceVersion = liveStateObj.metadata?.resourceVersion;
+      liveConsumeGuardFingerprints = liveStateObj.consumeGuardFingerprints ?? {};
     } else if (!/NotFound/i.test(liveStateRes.stderr ?? '')) {
       throw new Error(`Could not reread ${STATE_NAME} under lock: ${redact((liveStateRes.stderr ?? '').trim())}`);
     }
@@ -2717,10 +2930,12 @@ export async function runDbMaintenance(options, overrides = {}) {
     const updateState = (data, action) => {
       const existing = kubectl(['get', 'configmap', STATE_NAME, '-o', 'name']);
       if (existing.status === 0) {
+        preWriteGuardActive = false;
         must(kubectl(['patch', 'configmap', STATE_NAME, '--type', 'merge', '-p', JSON.stringify({ data })]), action);
         return;
       }
       if (!/NotFound/i.test(existing.stderr ?? '')) throw new Error(`${action}: ${redact((existing.stderr ?? '').trim())}`);
+      preWriteGuardActive = false;
       must(kubectl(['create', '-f', '-'], { input: JSON.stringify({ apiVersion: 'v1', kind: 'ConfigMap',
         metadata: { name: STATE_NAME, namespace: target.namespace },
         data: Object.fromEntries(Object.entries(data).filter(([, value]) => value !== null)) }) }), action);
@@ -2735,14 +2950,11 @@ export async function runDbMaintenance(options, overrides = {}) {
       ].map(key => [key, null])), 'Could not clear the roll-forward record');
       step('roll-forward-cleared');
     };
-    verifyUnderLockRefused = false;
-    if (typeof options.ownerUpgrade?.verifyUnderLock === 'function') {
-      try {
-        await options.ownerUpgrade.verifyUnderLock({ liveStateData });
-      } catch (error) {
-        verifyUnderLockRefused = true;
-        throw error;
-      }
+    if (hasVerifyUnderLock) {
+      await options.ownerUpgrade.verifyUnderLock({
+        liveStateData,
+        consumeGuardFingerprints: liveConsumeGuardFingerprints,
+      });
     }
     if (ownerBinding) {
       for (const job of P1_JOBS) {
@@ -3868,7 +4080,7 @@ export async function runDbMaintenance(options, overrides = {}) {
     if (lockHeld) {
       if (earlyRefusalCleaned) {
         receipt.cleanup.lock = true;
-      } else if (verifyUnderLockRefused && !adoptedOwnerLock) {
+      } else if (preWriteGuardActive && !adoptedOwnerLock) {
         let released = false;
         try {
           const leaseRead = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);

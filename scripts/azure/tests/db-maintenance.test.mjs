@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, MAINTENANCE_STATE_READ_OPTIONS, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STATE_NAME,
-  connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, parseDbMaintenanceArgs, planServiceOrder, prepareJob, readImageSchemaRange, runDbMaintenance,
-  requireGuardAwareOwnerPods, schemaRangeFromSource, verifyGrantsMarker,
+  connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, isSettledConsumeGuardClosedOwnerUpgradeState, parseDbMaintenanceArgs, planServiceOrder, prepareJob, projectFreshQuotaMaintenanceStateConfigMap, readImageSchemaRange, runDbMaintenance,
+  requireGuardAwareOwnerPods, schemaRangeFromSource, verifyGrantsMarker, verifyNoActiveFreshProjectsConsumeGuardWork,
 } from '../lib/db-maintenance.mjs';
 import { p1PostgresPlanHash } from '../lib/p1-postgres-plan.mjs';
 import { redact, run } from '../lib/exec.mjs';
@@ -6122,5 +6122,282 @@ test('isClosedOrAbsentFreshOwnerUpgradeState and verifyUnderLock guard fresh quo
     assert.equal(fake.calls.some(c => c.args[4] === 'scale'), false);
   } finally {
     fake.done();
+  }
+});
+
+test('isSettledConsumeGuardClosedOwnerUpgradeState and verifyNoActiveFreshProjectsConsumeGuardWork enforce settled consume-guard rules', async () => {
+  const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+    `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
+  const opId = coreOwnerOperationId({
+    candidateSha: '1'.repeat(40),
+    candidateTree: '2'.repeat(40),
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: ownerImages,
+  });
+  const succOpId = coreOwnerOperationId({
+    candidateSha: '3'.repeat(40),
+    candidateTree: '4'.repeat(40),
+    target: targetId,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: ownerImages,
+  });
+  const finalImages = Object.fromEntries(IMAGE_REPOSITORIES.map((repo, i) => [repo, digest((i + 1).toString(16))]));
+  const closedSuccessorImages = {
+    environment: imageReference('Agentweaver.Environment', finalImages['agentweaver.environment']),
+    orchestrator: imageReference('Agentweaver.Orchestrator', finalImages['agentweaver.orchestrator']),
+    'events-and-sessions': imageReference('Agentweaver.EventsAndSessions', finalImages['agentweaver.eventsandsessions']),
+  };
+  const settledClosed = {
+    'ownerUpgrade.operationId': opId,
+    'ownerUpgrade.target': targetId,
+    'ownerUpgrade.phase': 'closed',
+    'ownerUpgrade.startedAt': '2026-12-04T05:00:00.000Z',
+    'ownerUpgrade.completedAt': '2026-12-04T06:00:00.000Z',
+    'ownerUpgrade.finalSourceSha': '1'.repeat(40),
+    'ownerUpgrade.finalSourceTree': '2'.repeat(40),
+    'projectsConfig.consumeGuardPending': 'true',
+    'projectsConfig.consumeGuardRequired': 'true',
+  };
+  const settledClosedSuccessor = {
+    ...settledClosed,
+    'ownerUpgrade.finalSourceSha': '3'.repeat(40),
+    'ownerUpgrade.finalSourceTree': '4'.repeat(40),
+    'ownerUpgrade.successorOperationId': succOpId,
+    'ownerUpgrade.successorSha': '3'.repeat(40),
+    'ownerUpgrade.successorTree': '4'.repeat(40),
+    'ownerUpgrade.successorImages': JSON.stringify(closedSuccessorImages),
+    'ownerUpgrade.successorFinalImages': JSON.stringify(finalImages),
+    'ownerUpgrade.successorFinalSpecSha256': '5'.repeat(64),
+    'ownerUpgrade.successorBoundAt': '2026-12-04T05:30:00.000Z',
+  };
+
+  assert.equal(isSettledConsumeGuardClosedOwnerUpgradeState(settledClosed, targetId), true);
+  assert.equal(isSettledConsumeGuardClosedOwnerUpgradeState(settledClosedSuccessor, targetId), true);
+  assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(settledClosed, targetId), false);
+
+  for (const badState of [
+    undefined,
+    {},
+    { 'projectsConfig.consumeGuardPending': 'true', 'projectsConfig.consumeGuardRequired': 'true' },
+    { ...settledClosed, 'projectsConfig.consumeGuardRequired': undefined },
+    { ...settledClosed, 'projectsConfig.consumeGuardPending': 'false' },
+    { ...settledClosed, 'projectsConfig.consumeGuardPending': 'true ' },
+    { ...settledClosed, 'projectsConfig.consumeGuardRequired': 'false' },
+    { ...settledClosed, 'projectsConfig.consumeGuardRequired': '1' },
+    { ...settledClosed, 'ownerUpgrade.target': undefined },
+    { ...settledClosed, 'ownerUpgrade.target': 'other/target' },
+    { ...settledClosed, 'ownerUpgrade.phase': 'owners-ready' },
+    { ...settledClosed, 'rollForward.runId': 'run1' },
+    {
+      ...settledClosed,
+      'ownerUpgrade.finalSourceSha': undefined,
+      'ownerUpgrade.finalSourceTree': undefined,
+      'ownerUpgrade.refusalReason': 'startup-cutover-unresolved',
+    },
+    { ...settledClosedSuccessor, 'ownerUpgrade.successorFinalSpecSha256': undefined },
+  ]) {
+    assert.equal(isSettledConsumeGuardClosedOwnerUpgradeState(badState, targetId), false);
+  }
+
+  const runInventory = (jobsResult, podsResult) => verifyNoActiveFreshProjectsConsumeGuardWork((args, opts) => {
+    const raw = args[1] === 'jobs' ? jobsResult : podsResult;
+    if (raw.status !== 0) return raw;
+    if (typeof opts?.projectJson === 'function') {
+      const projected = opts.projectJson(JSON.parse(raw.stdout));
+      return ok(JSON.stringify(projected));
+    }
+    return raw;
+  });
+
+  const jobList = items => ok(JSON.stringify({ apiVersion: 'batch/v1', kind: 'JobList', items }));
+  const podList = items => ok(JSON.stringify({ apiVersion: 'v1', kind: 'PodList', items }));
+
+  assert.doesNotThrow(() => runInventory(
+    jobList([
+      { metadata: { name: 'projects-config-paira-run1' }, status: { active: 0, conditions: [{ type: 'Complete', status: 'True' }] } },
+      { metadata: { name: 'unrelated-job', labels: { 'app.kubernetes.io/name': 'other' } }, status: { active: 1 } },
+    ]),
+    podList([
+      {
+        metadata: { name: 'projects-config-paira-run1-abc', ownerReferences: [{ kind: 'Job', name: 'projects-config-paira-run1' }] },
+        status: { phase: 'Succeeded' },
+      },
+    ]),
+  ));
+
+  for (const [jobsRes, podsRes, pattern] of [
+    [
+      jobList([{ metadata: { name: 'projects-config-paira-run1' }, status: { active: 1 } }]),
+      podList([]),
+      /Projects & Config Job projects-config-paira-run1 is active or unsettled/,
+    ],
+    [
+      jobList([]),
+      podList([{
+        metadata: { name: 'paira-pod-1', ownerReferences: [{ kind: 'Job', name: 'projects-config-paira-run1' }] },
+        status: { phase: 'Running' },
+      }]),
+      /Projects & Config Pod paira-pod-1 is active or unsettled/,
+    ],
+    [
+      ok(JSON.stringify({ apiVersion: 'v1', kind: 'ConfigMap', items: [] })),
+      podList([]),
+      /Could not read namespace Jobs List\/JobList envelope/,
+    ],
+    [
+      jobList([{ metadata: { name: 'other-job' }, status: { active: '1' } }]),
+      podList([]),
+      /Malformed status\.active on Job other-job/,
+    ],
+    [
+      jobList([{
+        metadata: { name: 'projects-config-paira-run1' },
+        status: { active: 1, conditions: [{ type: 'Complete', status: 'True' }] },
+      }]),
+      podList([]),
+      /Contradictory active and terminal status on Job projects-config-paira-run1/,
+    ],
+    [
+      jobList([{
+        metadata: { name: 'projects-config-paira-run1' },
+        status: { conditions: [{ type: 'Complete', status: 'True' }, { type: 'Failed', status: 'True' }] },
+      }]),
+      podList([]),
+      /Contradictory terminal conditions on Job projects-config-paira-run1/,
+    ],
+    [
+      jobList([{ metadata: { name: 'other-job', labels: { 'agentweaver.io/migration': '' } } }]),
+      podList([]),
+      /Malformed label agentweaver\.io\/migration/,
+    ],
+    [
+      jobList([]),
+      podList([{ metadata: { name: 'pod-1', ownerReferences: [{ kind: 'Job', name: '' }] }, status: { phase: 'Succeeded' } }]),
+      /Malformed ownerReferences on Pod pod-1/,
+    ],
+    [
+      jobList([{ metadata: { name: 'job-1' }, status: { conditions: [null] } }]),
+      podList([]),
+      /Malformed conditions on Job job-1/,
+    ],
+    [
+      fail('forbidden'),
+      podList([]),
+      /Could not inspect namespace Jobs/,
+    ],
+  ]) {
+    assert.throws(() => runInventory(jobsRes, podsRes), pattern);
+  }
+
+  // projectFreshQuotaMaintenanceStateConfigMap still redacts secrets even if a lookalike consumeGuardFingerprints sidecar exists.
+  const spoofed = projectFreshQuotaMaintenanceStateConfigMap({
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    data: {
+      'projectsConfig.consumeGuardPending': 'Bearer tok1',
+      secretToken: 'Bearer secret-token-value',
+    },
+    consumeGuardFingerprints: { pending: 'not-a-sha256', required: 'spoofed' },
+  });
+  assert.equal(spoofed.data['projectsConfig.consumeGuardPending'], '<invalid>');
+  assert.notEqual(spoofed.data.secretToken, 'Bearer secret-token-value');
+  assert.match(spoofed.consumeGuardFingerprints.pending, /^[0-9a-f]{64}$/);
+  assert.equal(spoofed.consumeGuardFingerprints.required, undefined);
+
+  // Under the newly acquired Lease, refusing in verifyUnderLock OR in pre-write read-only checks
+  // (failed resourceVersion GET, denied locked ConfigMap reread, changed recovery keys, failed owner deployment reread)
+  // releases the Lease with UID/RV preconditions; first-write failure retains the Lease.
+  for (const [caseName, mode, expectedPattern] of [
+    ['verifyUnderLock refusal', 'verify', /Projects & Config Job projects-config-paira-run3 is active or unsettled/],
+    ['failed resourceVersion GET after create', 'fail-rv-get', /Could not read lease p1-db-maintenance-lock resourceVersion/],
+    ['denied locked ConfigMap reread', 'deny-reread', /Could not reread p1-db-maintenance-state under lock/],
+    ['changed recovery key under lock', 'drift-recovery', /Cluster state \(orchestrator\.schema\) changed before acquiring the maintenance lock/],
+    ['failed owner deployment reread after verifyUnderLock', 'fail-owner-reread', /replaced after preflight/],
+    ['first-write patch failure retains Lease', 'fail-first-write', /Could not record the core owner upgrade/],
+  ]) {
+    const fake = world({
+      state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '11' }, data: { ...settledClosed, handoverPrincipalObjectId: PRINCIPAL_ID } },
+      appImages: { ...ownerImages },
+    });
+    try {
+      let deletedLeaseArgs;
+      let stateReads = 0;
+      let envDepReads = 0;
+      const execWithLeaseUid = (cmd, args, settings) => {
+        if (cmd === 'kubectl' && args[4] === 'get' && args[5] === 'lease' && args[6] === LOCK_NAME &&
+            args.includes('jsonpath={.metadata.resourceVersion}') && mode === 'fail-rv-get') {
+          return fail('forbidden');
+        }
+        if (cmd === 'kubectl' && args[4] === 'get' && args[5] === 'configmap' && args[6] === STATE_NAME) {
+          stateReads += 1;
+          if (stateReads >= 2 && mode === 'deny-reread') {
+            return fail('forbidden');
+          }
+          if (stateReads >= 2 && mode === 'drift-recovery') {
+            fake.cluster.get(`configmap/${STATE_NAME}`).data['orchestrator.schema'] = '99';
+          }
+        }
+        if (cmd === 'kubectl' && args[4] === 'get' && args[5] === 'deployment' && args[6] === 'environment' &&
+            args.includes('json') && mode === 'fail-owner-reread') {
+          envDepReads += 1;
+          if (envDepReads >= 2) {
+            const res = fake.deps.exec(cmd, args, settings);
+            const dep = JSON.parse(res.stdout);
+            dep.metadata.uid = 'uid-replaced-after-preflight';
+            return ok(JSON.stringify(dep));
+          }
+        }
+        if (cmd === 'kubectl' && args[4] === 'patch' && args[5] === 'configmap' && args[6] === STATE_NAME &&
+            mode === 'fail-first-write') {
+          return fail('patch conflict');
+        }
+        const res = fake.deps.exec(cmd, args, settings);
+        if (cmd === 'kubectl' && args[4] === 'create' && fake.cluster.has(`lease/${LOCK_NAME}`)) {
+          const leaseObj = fake.cluster.get(`lease/${LOCK_NAME}`);
+          leaseObj.metadata.uid ??= 'lease-uid-3237-settled';
+          leaseObj.metadata.resourceVersion ??= '9';
+        }
+        return res;
+      };
+      const opts = ownerArgs({ receiptDir: fake.receiptDir });
+      opts.ownerUpgrade.verifyUnderLock = () => {
+        if (mode === 'verify') {
+          runInventory(
+            jobList([{ metadata: { name: 'projects-config-paira-run3' }, status: { active: 1 } }]),
+            podList([]),
+          );
+        }
+      };
+      await assert.rejects(
+        runDbMaintenance(opts, {
+          ...fake.deps,
+          exec: execWithLeaseUid,
+          readPlan: () => plan,
+          deleteLease: async args => {
+            deletedLeaseArgs = args;
+            const leaseObj = fake.cluster.get(`lease/${LOCK_NAME}`);
+            assert.equal(args.uid, leaseObj.metadata.uid, caseName);
+            assert.equal(args.resourceVersion, leaseObj.metadata.resourceVersion, caseName);
+            fake.cluster.delete(`lease/${LOCK_NAME}`);
+          },
+        }),
+        expectedPattern,
+        caseName,
+      );
+      if (mode === 'fail-first-write') {
+        assert.equal(deletedLeaseArgs, undefined, caseName);
+        assert.equal(fake.cluster.has(`lease/${LOCK_NAME}`), true, caseName);
+      } else {
+        assert.equal(deletedLeaseArgs.resourceLabel, LOCK_NAME, caseName);
+        assert.equal(fake.cluster.has(`lease/${LOCK_NAME}`), false, caseName);
+        assert.equal(fake.receipts[0].receipt.cleanup.lock, true, caseName);
+        assert.equal(fake.calls.some(c => c.args[4] === 'patch' && c.args[5] === 'configmap'), false, caseName);
+      }
+      assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['projectsConfig.consumeGuardPending'], 'true', caseName);
+      assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['projectsConfig.consumeGuardRequired'], 'true', caseName);
+    } finally {
+      fake.done();
+    }
   }
 });
