@@ -214,15 +214,24 @@ it only after the setup receipt, accepted run selection, root, and first message
 pass their current owner checks. Startup does not create a model turn.
 
 The continuation uses the accepted run selection and its execution fence. It
-asks Environment to register the run's Environment, apply the selected egress
-policy, create a private 1 GiB `ReadWriteMany` workspace at `/workspace`, and
-provision the first Sandbox placement. The workspace uses `Strict` consistency
-and `Retain` for both reclaim and owner deletion. The placement request stays open
-while the same owned Pod gets an address and its Host completes the scheduled,
-image-ready, and started phases. Orchestrator gives this request 120 seconds from
-the start of its 180-second continuation. Environment retries only a refused
-`GET /health/live` connection, then compares a fresh exact placement. It returns
-the exact lease, placement, and selected default source profile.
+asks Environment to verify the accepted root model binding before it creates
+the Environment lifecycle record. Environment requires a source mode, a
+connection for Hosted Copilot, or an exact SecretRef ID and version for BYOK.
+It does not read the credential. A missing value blocks the root placement with
+`runtime_model_source_mode_unavailable`,
+`runtime_copilot_connection_unavailable`, or
+`runtime_model_credential_unavailable`.
+
+After the binding check, Environment registers the run's Environment, applies
+the selected egress policy, creates a private 1 GiB `ReadWriteMany` workspace
+at `/workspace`, and provisions the first Sandbox placement. The workspace uses
+`Strict` consistency and `Retain` for both reclaim and owner deletion. The
+placement request stays open while the same owned Pod gets an address and its
+Host completes the scheduled, image-ready, and started phases. Orchestrator
+gives this request 120 seconds from the start of its 180-second continuation.
+Environment retries only a refused `GET /health/live` connection, then compares
+a fresh exact placement. It returns the exact lease, placement, and selected
+default source profile.
 
 Orchestrator then creates the current runtime registration, requests Broker
 bootstrap, and calls Environment's authenticated
@@ -244,6 +253,8 @@ authenticated run authority. Replaying a start request can queue recovery
 without sending the first message again. Terminal cleanup releases only owned
 placements; it does not delete retained workspace data or start a replacement
 Host.
+An exact replay of a root blocked by the model-binding check keeps the saved
+blocked placement and failure code. It does not request placement again.
 First-start provisioning rechecks current authority before it completes the
 Sandbox lease. Resume provisioning records a provider effect that already
 returned before the final authority check. Neither path reports readiness

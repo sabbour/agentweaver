@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Text.Json;
 using Agentweaver.Abstractions;
 using Agentweaver.AgentRuntime;
+using Agentweaver.Identity;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -148,6 +149,19 @@ public sealed partial class ProjectsConfigPostgresTests
                     new InteractiveRunSelectionRequest(projectSettings.Revision), CancellationToken.None)
                 : await service.AcceptRunSelectionAsync(
                     orchestrator, project.ProjectId, runId, request, CancellationToken.None);
+            Assert.Equal("explicit-planning", accepted.ModelSelection.Reference);
+            Assert.Null(accepted.ModelSelection.SourceMode);
+            Assert.Null(accepted.ModelSelection.ConnectionId);
+            Assert.Null(accepted.ModelSelection.CredentialReference);
+            using (var acceptedSnapshot = JsonDocument.Parse(
+                       ProjectsConfigService.SerializeRunSelection(accepted)))
+            {
+                var projected = RuntimeAcceptedModelSelection.Read(acceptedSnapshot.RootElement);
+                Assert.Equal("explicit-planning", projected.Reference);
+                Assert.Null(projected.SourceMode);
+                Assert.Null(projected.ConnectionId);
+                Assert.Null(projected.CredentialReference);
+            }
             Assert.Equal(provider.ProviderId,
                 accepted.ModelSelections
                     .Where(item => item.Selection.Reference == provider.ProviderId)

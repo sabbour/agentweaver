@@ -939,7 +939,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         decimal? copilotHardCreditLimit = null,
         bool enableHostedCopilotRunAdmission = false,
         bool reserveObservedToolInvocation = false,
-        bool executionPlanHttpRegressions = false)
+        bool executionPlanHttpRegressions = false,
+        bool slotBackedByokRegistration = false)
     {
         if (enableHostedCopilotRunAdmission && (azureByok || copilotHardCreditLimit is null))
             throw new ArgumentException(
@@ -4776,7 +4777,10 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 acceptedSkillJourney ? "unassigned-agent" : null,
                 skillWriter,
                 stopAfterRegistration: configuredMaxPromptTokens is not null,
-                reserveObservedToolInvocation: reserveObservedToolInvocation);
+                reserveObservedToolInvocation: reserveObservedToolInvocation,
+                slotBackedByokRegistration: slotBackedByokRegistration);
+            if (slotBackedByokRegistration)
+                return;
             if (configuredMaxPromptTokens is not null)
                 return;
         }

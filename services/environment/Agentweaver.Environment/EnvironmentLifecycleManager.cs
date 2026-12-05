@@ -77,6 +77,24 @@ public sealed class EnvironmentLifecycleManager(
             actor, expectedOwner, cancellationToken, checkpointRecoveryOperationId).ConfigureAwait(false);
     }
 
+    internal async Task<EnvironmentLifecycleTransitionResult> RegisterCoordinatorRootFirstStartAsync(
+        RuntimeActorAuthorization actor,
+        RuntimeOwnerContext expectedOwner,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(actor);
+        ArgumentNullException.ThrowIfNull(expectedOwner);
+        if (expectedOwner.ContractVersion != 1 ||
+            expectedOwner.AgentId != RuntimeActionContract.CoordinatorRootStepId ||
+            expectedOwner.LogicalTurnOrdinal != 0 ||
+            expectedOwner.ExecutionFence <= 0 ||
+            !actor.Bearer.IsUsable() ||
+            runtimeOwnerContext is null)
+            throw new RuntimeAuthorizationException("runtime_start_owner_context_stale");
+        return await RegisterRunStartAsync(
+            actor, expectedOwner, cancellationToken, requireModelBinding: true).ConfigureAwait(false);
+    }
+
     internal async Task<EnvironmentLifecycleTransitionResult> RegisterChildStartAsync(
         RuntimeActorAuthorization actor,
         RuntimeOwnerContext expectedOwner,
@@ -101,7 +119,8 @@ public sealed class EnvironmentLifecycleManager(
         RuntimeActorAuthorization actor,
         RuntimeOwnerContext expectedOwner,
         CancellationToken cancellationToken,
-        Guid? checkpointRecoveryOperationId = null)
+        Guid? checkpointRecoveryOperationId = null,
+        bool requireModelBinding = false)
     {
         if (runtimeOwnerContext is null)
             throw new RuntimeAuthorizationException("runtime_start_owner_context_stale");
@@ -152,8 +171,22 @@ public sealed class EnvironmentLifecycleManager(
         }
 
         await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+        if (requireModelBinding)
+            RequireFirstStartModelBinding(expectedOwner);
         return await lifecycleProducer.RegisterAsync(
             owner, idempotencyKey, cancellationToken, RequireCurrentAsync).ConfigureAwait(false);
+    }
+
+    private static void RequireFirstStartModelBinding(RuntimeOwnerContext owner)
+    {
+        if (owner.ModelSourceMode is null)
+            throw new RuntimeAuthorizationException("runtime_model_source_mode_unavailable");
+        if (owner.ModelSourceMode == ModelSourceMode.HostedCopilot &&
+            (owner.ModelConnectionId is null || owner.ModelConnectionId == Guid.Empty))
+            throw new RuntimeAuthorizationException("runtime_copilot_connection_unavailable");
+        if (owner.ModelSourceMode == ModelSourceMode.Byok &&
+            owner.ModelCredentialReference is null)
+            throw new RuntimeAuthorizationException("runtime_model_credential_unavailable");
     }
 
     private static void RequireSameOwnerSelection(

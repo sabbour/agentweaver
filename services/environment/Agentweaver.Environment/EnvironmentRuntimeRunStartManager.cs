@@ -38,7 +38,8 @@ internal sealed class EnvironmentRuntimeRunStartManager(
         var isChild = request.ContractVersion == 2;
         var lifecycleResult = await (isChild
             ? lifecycle.RegisterChildStartAsync(actor, owner, cancellationToken)
-            : lifecycle.RegisterCoordinatorRootAsync(actor, owner, cancellationToken)).ConfigureAwait(false);
+            : lifecycle.RegisterCoordinatorRootFirstStartAsync(actor, owner, cancellationToken))
+            .ConfigureAwait(false);
         var fence = lifecycleResult.Snapshot.Fence;
         if (fence.Owner.EnvironmentId != EnvironmentLifecycleManager.CreateEnvironmentId(
                 owner.TenantId, owner.ProjectId, owner.RunId, RuntimeRunStartKeys.IdempotencyKey(owner)))
