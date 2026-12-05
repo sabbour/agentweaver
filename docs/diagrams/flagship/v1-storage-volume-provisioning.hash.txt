@@ -2,7 +2,7 @@
   "version": 2,
   "source": {
     "file": "v1-storage-volume-provisioning.json",
-    "sha256": "513e339ce3ed4b0e6679c2ca6b78f20e529feec1cf3d381c3b92e047c7a66794"
+    "sha256": "43b7d6b22c719726d0e29ba0499aa7e6218058237b8290bf8bcecd5c45913089"
   },
   "drawio": {
     "file": "v1-storage-volume-provisioning.drawio",
@@ -13,10 +13,10 @@
     "format": "png",
     "border": 16,
     "scale": 2,
-    "rendererVersion": "31.5.3"
+    "rendererVersion": "32.7.4"
   },
   "png": {
     "file": "v1-storage-volume-provisioning.png",
-    "sha256": "2bb057ef3ca305c2d88f16a6eeeb401d100bf7e285279518200bb97954fbaf07"
+    "sha256": "bdf758ed572c7147a3538235a44204d5e1cdf671f231ee60be57cc4c5fe66a3d"
   }
 }

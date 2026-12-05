@@ -408,6 +408,87 @@ public sealed class WorkspaceVolumeContractsTests
             0,
             profile,
             WorkspaceVolumeAttachmentProtocol.PersistentVolumeClaim));
+
+        var disposableVolume = new WorkspaceVolumeSpec(
+            "volume-1",
+            "project-1",
+            new WorkspaceVolumeOwner(WorkspaceVolumeOwnerKind.Run, "run-1"),
+            "environment-1",
+            WorkspaceVolumeBindingMode.Environment,
+            WorkspaceVolumeAccessMode.ReadWriteMany,
+            1,
+            "azure-files",
+            WorkspaceVolumeConsistency.Strict,
+            WorkspaceVolumeReclaimPolicy.Delete,
+            WorkspaceVolumeOwnerDeletionPolicy.Delete,
+            []);
+        var disposableNegotiation = WorkspaceVolumeAttachmentNegotiator.Negotiate(
+            "project-1",
+            "environment-1",
+            "run-1",
+            disposableVolume,
+            storage,
+            rootManifest,
+            rootMount,
+            sandbox,
+            environmentFence,
+            0,
+            profile,
+            WorkspaceVolumeAttachmentProtocol.PersistentVolumeClaim);
+        Assert.Equal("/workspace", disposableNegotiation.MountPath);
+        Assert.True(disposableVolume.IsDisposableRunStartProfile());
+
+        // Mixed Delete/Retain and Retain/Delete profiles must be rejected for /workspace.
+        Assert.Throws<InvalidOperationException>(() => WorkspaceVolumeAttachmentNegotiator.Negotiate(
+            "project-1",
+            "environment-1",
+            "run-1",
+            new WorkspaceVolumeSpec(
+                "volume-1",
+                "project-1",
+                new WorkspaceVolumeOwner(WorkspaceVolumeOwnerKind.Run, "run-1"),
+                "environment-1",
+                WorkspaceVolumeBindingMode.Environment,
+                WorkspaceVolumeAccessMode.ReadWriteMany,
+                1,
+                "azure-files",
+                WorkspaceVolumeConsistency.Strict,
+                WorkspaceVolumeReclaimPolicy.Delete,
+                WorkspaceVolumeOwnerDeletionPolicy.Retain,
+                []),
+            storage,
+            rootManifest,
+            rootMount,
+            sandbox,
+            environmentFence,
+            0,
+            profile,
+            WorkspaceVolumeAttachmentProtocol.PersistentVolumeClaim));
+        Assert.Throws<InvalidOperationException>(() => WorkspaceVolumeAttachmentNegotiator.Negotiate(
+            "project-1",
+            "environment-1",
+            "run-1",
+            new WorkspaceVolumeSpec(
+                "volume-1",
+                "project-1",
+                new WorkspaceVolumeOwner(WorkspaceVolumeOwnerKind.Run, "run-1"),
+                "environment-1",
+                WorkspaceVolumeBindingMode.Environment,
+                WorkspaceVolumeAccessMode.ReadWriteMany,
+                1,
+                "azure-files",
+                WorkspaceVolumeConsistency.Strict,
+                WorkspaceVolumeReclaimPolicy.Retain,
+                WorkspaceVolumeOwnerDeletionPolicy.Delete,
+                []),
+            storage,
+            rootManifest,
+            rootMount,
+            sandbox,
+            environmentFence,
+            0,
+            profile,
+            WorkspaceVolumeAttachmentProtocol.PersistentVolumeClaim));
         Assert.Throws<InvalidOperationException>(() => WorkspaceVolumeAttachmentNegotiator.Negotiate(
             "project-1",
             "environment-1",

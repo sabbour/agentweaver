@@ -182,6 +182,10 @@ public sealed class WorkspaceVolumeService
         var snapshot = await GetVolumeAsync(
             environmentFence, request.VolumeId, cancellationToken).ConfigureAwait(false);
         var specification = ReadSpecification(snapshot, environmentFence, request.VolumeId);
+        if (specification.IsDisposableRunStartProfile())
+            throw new EnvironmentLifecycleException(
+                "environment_volume_replace_unsupported",
+                "Disposable run-owned workspace volumes do not support generic storage-generation replacement.");
         await CheckAuthorizationAndFenceAsync(authorizationAndFenceCheck, cancellationToken)
             .ConfigureAwait(false);
         var reservation = await ReserveAsync(
@@ -610,6 +614,306 @@ public sealed class WorkspaceVolumeService
             CancellationToken.None).ConfigureAwait(false);
         return new WorkspaceVolumeLifecycleResult(reservation, completion, null);
     }
+
+    internal enum DisposableWorkspaceCleanupOutcome
+    {
+        Complete,
+        Pending
+    }
+
+    /// <summary>
+    /// Reconciles and releases an opt-in disposable run-start workspace after Sandbox absence is confirmed.
+    /// Non-disposable Retain workspaces are left untouched.
+    /// </summary>
+    internal async Task<DisposableWorkspaceCleanupOutcome> CleanupDisposableRunStartWorkspaceAsync(
+        EnvironmentOwnerIdentity owner,
+        string volumeId,
+        RuntimeRunStartCleanupProjection projection,
+        Func<CancellationToken, Task> requireCurrent,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(projection);
+        ArgumentNullException.ThrowIfNull(requireCurrent);
+        if (projection.ContractVersion != 2)
+            throw new ArgumentException("Disposable workspace cleanup requires version 2 terminal cleanup.", nameof(projection));
+
+        var lifecycle = await _lifecycleStore.GetAsync(owner, cancellationToken).ConfigureAwait(false);
+        if (lifecycle is null)
+        {
+            await requireCurrent(cancellationToken).ConfigureAwait(false);
+            return DisposableWorkspaceCleanupOutcome.Complete;
+        }
+
+        var fence = lifecycle.Fence;
+        if (lifecycle.State != EnvironmentLifecycleState.Active)
+            throw new RuntimeAuthorizationException("runtime_start_cleanup_fence_stale");
+
+        var snapshot = await _lifecycleStore.GetWorkspaceVolumeAsync(fence, volumeId, cancellationToken)
+            .ConfigureAwait(false);
+        if (snapshot is null)
+        {
+            await requireCurrent(cancellationToken).ConfigureAwait(false);
+            return DisposableWorkspaceCleanupOutcome.Complete;
+        }
+
+        ValidateSnapshotIdentity(snapshot, fence, volumeId);
+        var specification = ReadSpecification(snapshot, fence, volumeId);
+        if (!specification.IsDisposableRunStartProfile())
+        {
+            await requireCurrent(cancellationToken).ConfigureAwait(false);
+            return DisposableWorkspaceCleanupOutcome.Complete;
+        }
+
+        if (snapshot.Phase == EnvironmentWorkspaceVolumeState.Released)
+        {
+            await requireCurrent(cancellationToken).ConfigureAwait(false);
+            return DisposableWorkspaceCleanupOutcome.Complete;
+        }
+
+        if (snapshot.Phase == EnvironmentWorkspaceVolumeState.Attached)
+            return DisposableWorkspaceCleanupOutcome.Pending;
+
+        var pending = _lifecycleStore is IEnvironmentWorkspaceRecoveryStore recoveryStore
+            ? await recoveryStore.GetPendingWorkspaceVolumeTransitionAsync(
+                fence, volumeId, cancellationToken).ConfigureAwait(false)
+            : null;
+        if (pending is not null && pending.Operation == EnvironmentWorkspaceVolumeOperation.Provision)
+        {
+            WorkspaceVolumeResource? inspected;
+            try
+            {
+                var targetGeneration = checked(pending.ExpectedResourceGeneration + 1);
+                inspected = await _volumeProvider.TryInspectProvisionedAsync(
+                    new WorkspaceVolumeProvisionRequest(
+                        specification,
+                        targetGeneration,
+                        pending.IdempotencyKey).Validate(),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (IsPendingDisposableCleanupException(exception, cancellationToken))
+            {
+                return DisposableWorkspaceCleanupOutcome.Pending;
+            }
+
+            if (inspected is null)
+                return DisposableWorkspaceCleanupOutcome.Pending;
+
+            inspected = inspected.Validate();
+            if (inspected.Resource.Generation != checked(pending.ExpectedResourceGeneration + 1) ||
+                !inspected.NegotiatedCapabilities.Contains(
+                    WorkspaceVolumeCapabilities.ForAccessMode(specification.AccessMode)))
+                return DisposableWorkspaceCleanupOutcome.Pending;
+
+            await requireCurrent(cancellationToken).ConfigureAwait(false);
+            var completedProvision = await _lifecycleStore.CompleteWorkspaceVolumeProvisionAsync(
+                pending.OperationId,
+                fence,
+                effectMayHaveApplied: true,
+                inspected.Resource,
+                inspected.ProviderBinding,
+                effectVerified: true,
+                CancellationToken.None).ConfigureAwait(false);
+            if (completedProvision.TransitionState != EnvironmentWorkspaceVolumeTransitionState.Completed)
+                return DisposableWorkspaceCleanupOutcome.Pending;
+
+            snapshot = await _lifecycleStore.GetWorkspaceVolumeAsync(fence, volumeId, cancellationToken)
+                .ConfigureAwait(false)
+                ?? throw new RuntimeAuthorizationException("runtime_start_workspace_unavailable");
+            ValidateSnapshotIdentity(snapshot, fence, volumeId);
+        }
+
+        var guard = new DisposableWorkspaceCleanupGuard(
+            owner.TenantId,
+            owner.ProjectId,
+            owner.RunId,
+            owner.EnvironmentId,
+            volumeId,
+            projection.IntentId);
+
+        if (snapshot.Phase == EnvironmentWorkspaceVolumeState.Bound)
+        {
+            await requireCurrent(cancellationToken).ConfigureAwait(false);
+            var unbindRequest = new WorkspaceVolumeTransitionRequest(
+                volumeId,
+                WorkspaceVolumeTransitionKind.Unbind,
+                snapshot.TransitionRevision,
+                snapshot.ResourceGeneration,
+                snapshot.DataGeneration,
+                null,
+                $"disposable-workspace-unbind:{projection.IntentId:N}").ValidateFor(WorkspaceVolumeTransitionKind.Unbind);
+            var unbindReservation = await _lifecycleStore.ReserveWorkspaceVolumeUnbindAsync(
+                fence,
+                unbindRequest.VolumeId,
+                unbindRequest.ExpectedTransitionRevision,
+                unbindRequest.ExpectedResourceGeneration,
+                unbindRequest.ExpectedDataGeneration,
+                unbindRequest.IdempotencyKey,
+                guard,
+                requireCurrent,
+                cancellationToken).ConfigureAwait(false);
+            if (unbindReservation.TransitionState is EnvironmentWorkspaceVolumeTransitionState.Reserved or
+                EnvironmentWorkspaceVolumeTransitionState.ReconciliationRequired)
+            {
+                var resource = RequirePinnedResource(unbindReservation);
+                new WorkspaceVolumeUnbindRequest(
+                    specification,
+                    unbindReservation.ExpectedResourceGeneration,
+                    fence,
+                    resource,
+                    unbindReservation.ExpectedDataGeneration,
+                    unbindRequest.IdempotencyKey).Validate();
+                await requireCurrent(cancellationToken).ConfigureAwait(false);
+                var unbindCompletion = await CompleteMetadataTransitionAsync(
+                    WorkspaceVolumeTransitionKind.Unbind,
+                    unbindReservation,
+                    fence,
+                    resource,
+                    cancellationToken).ConfigureAwait(false);
+                if (unbindCompletion.TransitionState != EnvironmentWorkspaceVolumeTransitionState.Completed)
+                    return DisposableWorkspaceCleanupOutcome.Pending;
+            }
+            else if (unbindReservation.TransitionState != EnvironmentWorkspaceVolumeTransitionState.Completed)
+            {
+                return DisposableWorkspaceCleanupOutcome.Pending;
+            }
+
+            snapshot = await _lifecycleStore.GetWorkspaceVolumeAsync(fence, volumeId, cancellationToken)
+                .ConfigureAwait(false)
+                ?? throw new RuntimeAuthorizationException("runtime_start_workspace_unavailable");
+            ValidateSnapshotIdentity(snapshot, fence, volumeId);
+        }
+
+        if (snapshot.Phase == EnvironmentWorkspaceVolumeState.Released)
+        {
+            await requireCurrent(cancellationToken).ConfigureAwait(false);
+            return DisposableWorkspaceCleanupOutcome.Complete;
+        }
+
+        if (snapshot.Phase is not (EnvironmentWorkspaceVolumeState.Requested or
+            EnvironmentWorkspaceVolumeState.Ready))
+            return DisposableWorkspaceCleanupOutcome.Pending;
+
+        var releaseTransition = new WorkspaceVolumeTransitionRequest(
+            volumeId,
+            WorkspaceVolumeTransitionKind.Release,
+            snapshot.TransitionRevision,
+            snapshot.ResourceGeneration,
+            snapshot.DataGeneration,
+            null,
+            $"disposable-workspace-release:{projection.IntentId:N}").ValidateFor(WorkspaceVolumeTransitionKind.Release);
+        await requireCurrent(cancellationToken).ConfigureAwait(false);
+        var releaseReservation = await _lifecycleStore.ReserveWorkspaceVolumeReleaseAsync(
+            fence,
+            releaseTransition.VolumeId,
+            releaseTransition.ExpectedTransitionRevision,
+            releaseTransition.ExpectedResourceGeneration,
+            releaseTransition.ExpectedDataGeneration,
+            releaseTransition.IdempotencyKey,
+            guard,
+            requireCurrent,
+            cancellationToken).ConfigureAwait(false);
+
+        var releaseReconciliation =
+            releaseReservation.Replayed &&
+            releaseReservation.Operation == EnvironmentWorkspaceVolumeOperation.Release &&
+            releaseReservation.TransitionState is EnvironmentWorkspaceVolumeTransitionState.Reserved or
+                EnvironmentWorkspaceVolumeTransitionState.ReconciliationRequired;
+        if (releaseReservation.Replayed ||
+            releaseReservation.TransitionState != EnvironmentWorkspaceVolumeTransitionState.Reserved)
+        {
+            if (!releaseReconciliation)
+                return releaseReservation.TransitionState == EnvironmentWorkspaceVolumeTransitionState.Completed
+                    ? DisposableWorkspaceCleanupOutcome.Complete
+                    : DisposableWorkspaceCleanupOutcome.Pending;
+
+            if (snapshot.TransitionRevision != releaseReservation.ExpectedTransitionRevision ||
+                snapshot.ResourceGeneration != releaseReservation.ExpectedResourceGeneration ||
+                snapshot.DataGeneration != releaseReservation.ExpectedDataGeneration ||
+                snapshot.Resource != releaseReservation.CurrentResource ||
+                !ProviderBindingsEqual(snapshot.ProviderBinding, releaseReservation.CurrentProviderBinding))
+                throw new InvalidOperationException(
+                    "The pending Release no longer matches the current Environment-owned volume resource.");
+        }
+
+        if (releaseReservation.ExpectedResourceGeneration == 0)
+        {
+            await requireCurrent(cancellationToken).ConfigureAwait(false);
+            var verifiedNoEffect = await _lifecycleStore.CompleteWorkspaceVolumeReleaseAsync(
+                releaseReservation.OperationId,
+                fence,
+                true,
+                true,
+                cancellationToken).ConfigureAwait(false);
+            return verifiedNoEffect.TransitionState == EnvironmentWorkspaceVolumeTransitionState.Completed
+                ? DisposableWorkspaceCleanupOutcome.Complete
+                : DisposableWorkspaceCleanupOutcome.Pending;
+        }
+
+        var pinnedResource = RequirePinnedResource(releaseReservation);
+        var providerBinding = releaseReservation.CurrentProviderBinding
+            ?? throw new InvalidOperationException("The Environment owner has no pinned provider binding.");
+        var releaseRequest = new WorkspaceVolumeReleaseRequest(
+            new WorkspaceVolumeReference(
+                specification.ProjectId,
+                specification.VolumeId,
+                releaseReservation.ExpectedResourceGeneration),
+            pinnedResource,
+            specification.BindingMode,
+            specification.GetEffectiveReleasePolicy(),
+            specification.OwnerDeletionPolicy,
+            providerBinding,
+            releaseTransition.IdempotencyKey).Validate();
+
+        try
+        {
+            _ = await RunEffectAsync(
+                async token =>
+                {
+                    var receipt = await _volumeProvider.ReleaseAsync(releaseRequest, token).ConfigureAwait(false)
+                        ?? throw new InvalidOperationException("The Storage provider returned no release receipt.");
+                    return receipt.ValidateFor(releaseRequest);
+                },
+                token => _lifecycleStore.CompleteWorkspaceVolumeReleaseAsync(
+                    releaseReservation.OperationId, fence, true, false, token),
+                cancellationToken,
+                requireCurrent,
+                releaseReconciliation
+                    ? null
+                    : token => _lifecycleStore.CompleteWorkspaceVolumeReleaseAsync(
+                        releaseReservation.OperationId, fence, false, false, token)).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (IsPendingDisposableReleaseException(exception, cancellationToken))
+        {
+            return DisposableWorkspaceCleanupOutcome.Pending;
+        }
+
+        await CheckAuthorizationBeforeOwnerCommitAsync(
+            requireCurrent,
+            token => _lifecycleStore.CompleteWorkspaceVolumeReleaseAsync(
+                releaseReservation.OperationId, fence, true, false, token)).ConfigureAwait(false);
+        var releaseCompletion = await _lifecycleStore.CompleteWorkspaceVolumeReleaseAsync(
+            releaseReservation.OperationId,
+            fence,
+            true,
+            true,
+            CancellationToken.None).ConfigureAwait(false);
+        return releaseCompletion.TransitionState == EnvironmentWorkspaceVolumeTransitionState.Completed
+            ? DisposableWorkspaceCleanupOutcome.Complete
+            : DisposableWorkspaceCleanupOutcome.Pending;
+    }
+
+    private static bool IsPendingDisposableCleanupException(Exception exception, CancellationToken callerToken) =>
+        exception is AzureFilesCsiException or HttpRequestException or TimeoutException ||
+        (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
+
+    private static bool IsPendingDisposableReleaseException(Exception exception, CancellationToken callerToken) =>
+        exception is HttpRequestException or TimeoutException ||
+        (exception is OperationCanceledException && !callerToken.IsCancellationRequested) ||
+        exception is AzureFilesCsiException
+        {
+            Code: "claim_release_unconfirmed" or "persistent_volume_release_unconfirmed"
+        };
 
     /// <summary>Retries bounded cleanup work claimed from the durable cleanup queue.</summary>
     public async Task<EnvironmentWorkspaceVolumeCleanupStatus?> RetryCleanupAsync(

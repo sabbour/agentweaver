@@ -1369,6 +1369,36 @@ public sealed class EnvironmentLifecycleStore(
             specificationJson: null,
             cancellationToken);
 
+    /// <summary>Reserves unbinding of a disposable run-start volume under terminal cleanup verification.</summary>
+    public Task<EnvironmentWorkspaceVolumeTransitionReservation> ReserveWorkspaceVolumeUnbindAsync(
+        EnvironmentGenerationFence environmentFence,
+        string volumeId,
+        long expectedTransitionRevision,
+        long expectedResourceGeneration,
+        long expectedDataGeneration,
+        string idempotencyKey,
+        DisposableWorkspaceCleanupGuard disposableCleanupGuard,
+        Func<CancellationToken, Task> beforeCommitCheck,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(disposableCleanupGuard);
+        ArgumentNullException.ThrowIfNull(beforeCommitCheck);
+        return ReserveWorkspaceVolumeTransitionCoreAsync(
+            new WorkspaceVolumeTransitionCommand(
+                environmentFence,
+                volumeId,
+                expectedTransitionRevision,
+                expectedResourceGeneration,
+                expectedDataGeneration,
+                NextDataGeneration: null,
+                EnvironmentWorkspaceVolumeOperation.Unbind,
+                idempotencyKey,
+                SpecificationJson: null),
+            cancellationToken,
+            beforeCommitCheck: beforeCommitCheck,
+            disposableCleanupGuard: disposableCleanupGuard);
+    }
+
     /// <summary>Records that the exact workspace volume attachment has been removed.</summary>
     public Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeUnbindAsync(
         Guid operationId,
@@ -1637,6 +1667,36 @@ public sealed class EnvironmentLifecycleStore(
             idempotencyKey,
             specificationJson: null,
             cancellationToken);
+
+    /// <summary>Reserves release of a disposable run-start volume under terminal cleanup verification.</summary>
+    public Task<EnvironmentWorkspaceVolumeTransitionReservation> ReserveWorkspaceVolumeReleaseAsync(
+        EnvironmentGenerationFence environmentFence,
+        string volumeId,
+        long expectedTransitionRevision,
+        long expectedResourceGeneration,
+        long expectedDataGeneration,
+        string idempotencyKey,
+        DisposableWorkspaceCleanupGuard disposableCleanupGuard,
+        Func<CancellationToken, Task> beforeCommitCheck,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(disposableCleanupGuard);
+        ArgumentNullException.ThrowIfNull(beforeCommitCheck);
+        return ReserveWorkspaceVolumeTransitionCoreAsync(
+            new WorkspaceVolumeTransitionCommand(
+                environmentFence,
+                volumeId,
+                expectedTransitionRevision,
+                expectedResourceGeneration,
+                expectedDataGeneration,
+                NextDataGeneration: null,
+                EnvironmentWorkspaceVolumeOperation.Release,
+                idempotencyKey,
+                SpecificationJson: null),
+            cancellationToken,
+            beforeCommitCheck: beforeCommitCheck,
+            disposableCleanupGuard: disposableCleanupGuard);
+    }
 
     /// <summary>Reads the flush evidence recorded for a particular volume transition revision.</summary>
     public Task<WorkspaceVolumeFlushEvidence?> GetWorkspaceVolumeFlushEvidenceAsync(
@@ -2025,7 +2085,8 @@ public sealed class EnvironmentLifecycleStore(
         CancellationToken cancellationToken,
         P1InvocationBinding? p1Binding = null,
         Func<CancellationToken, Task>? beforeCommitCheck = null,
-        SandboxReleaseDetachGuard? releaseGuard = null)
+        SandboxReleaseDetachGuard? releaseGuard = null,
+        DisposableWorkspaceCleanupGuard? disposableCleanupGuard = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         ValidateWorkspaceVolumeCommand(request);
@@ -2067,6 +2128,26 @@ public sealed class EnvironmentLifecycleStore(
                     cancellationToken).ConfigureAwait(false);
         }
 
+        var current = await ReadWorkspaceVolumeStateAsync(
+            connection,
+            transaction,
+            request.EnvironmentFence.Owner,
+            request.VolumeId,
+            cancellationToken).ConfigureAwait(false);
+        var createSpecification = request.Operation is EnvironmentWorkspaceVolumeOperation.Replace or
+            EnvironmentWorkspaceVolumeOperation.Unbind or
+            EnvironmentWorkspaceVolumeOperation.Release
+            ? await ReadWorkspaceVolumeCreateSpecificationAsync(
+                connection, transaction, request.EnvironmentFence.Owner, request.VolumeId, cancellationToken)
+                .ConfigureAwait(false)
+            : null;
+        if (request.Operation == EnvironmentWorkspaceVolumeOperation.Replace &&
+            createSpecification is not null &&
+            createSpecification.IsDisposableRunStartProfile())
+            throw new EnvironmentLifecycleException(
+                "environment_volume_replace_unsupported",
+                "Disposable run-owned workspace volumes do not support generic storage-generation replacement.");
+
         var previous = await ReadWorkspaceVolumeOperationByIdempotencyAsync(
             connection,
             transaction,
@@ -2080,6 +2161,23 @@ public sealed class EnvironmentLifecycleStore(
                 throw new EnvironmentLifecycleException(
                     "environment_volume_idempotency_conflict",
                     "The workspace-volume idempotency key was already used for a different owner transition.");
+            if (request.Operation is EnvironmentWorkspaceVolumeOperation.Unbind or
+                    EnvironmentWorkspaceVolumeOperation.Release &&
+                createSpecification is not null &&
+                createSpecification.IsDisposableRunStartProfile())
+                await RequireDisposableWorkspaceCleanupGuardAsync(
+                    connection,
+                    transaction,
+                    request.EnvironmentFence,
+                    request.VolumeId,
+                    request.Operation,
+                    request.ExpectedResourceGeneration,
+                    createSpecification,
+                    current,
+                    previous.Value.Operation,
+                    disposableCleanupGuard,
+                    beforeCommitCheck,
+                    cancellationToken).ConfigureAwait(false);
             if (p1Binding is not null)
                 await EnvironmentP1CreationLinkStore.RequireSameBindingAsync(
                     connection,
@@ -2099,12 +2197,24 @@ public sealed class EnvironmentLifecycleStore(
             return ToVolumeReservation(previous.Value.Operation, replayed: true);
         }
 
-        var current = await ReadWorkspaceVolumeStateAsync(
-            connection,
-            transaction,
-            request.EnvironmentFence.Owner,
-            request.VolumeId,
-            cancellationToken).ConfigureAwait(false);
+        if (request.Operation is EnvironmentWorkspaceVolumeOperation.Unbind or
+                EnvironmentWorkspaceVolumeOperation.Release &&
+            createSpecification is not null &&
+            createSpecification.IsDisposableRunStartProfile())
+            await RequireDisposableWorkspaceCleanupGuardAsync(
+                connection,
+                transaction,
+                request.EnvironmentFence,
+                request.VolumeId,
+                request.Operation,
+                request.ExpectedResourceGeneration,
+                createSpecification,
+                current,
+                replayedOperation: null,
+                disposableCleanupGuard,
+                beforeCommitCheck,
+                cancellationToken).ConfigureAwait(false);
+
         var transitionTarget = ValidateWorkspaceVolumeTransition(request, current);
         await using (var pending = new NpgsqlCommand($"""
             SELECT EXISTS (
@@ -2288,6 +2398,9 @@ public sealed class EnvironmentLifecycleStore(
                     "environment_volume_flush_evidence_conflict",
                     "The flush evidence does not match the exact reserved operation or its saved receipt.");
         }
+        var provisionRetry = expectedOperation == EnvironmentWorkspaceVolumeOperation.Provision &&
+            effectVerified &&
+            operation.State == EnvironmentWorkspaceVolumeTransitionState.ReconciliationRequired;
         var releaseRetry = expectedOperation == EnvironmentWorkspaceVolumeOperation.Release &&
             operation.State == EnvironmentWorkspaceVolumeTransitionState.ReconciliationRequired;
         var flushRetry = expectedOperation == EnvironmentWorkspaceVolumeOperation.Flush &&
@@ -2296,10 +2409,11 @@ public sealed class EnvironmentLifecycleStore(
         var metadataRetry = (expectedOperation is EnvironmentWorkspaceVolumeOperation.Bind or
                 EnvironmentWorkspaceVolumeOperation.Unbind) &&
             operation.State == EnvironmentWorkspaceVolumeTransitionState.ReconciliationRequired;
-        // Only Release, Flush, Bind, and Unbind can complete a reconciliation-required operation through retry.
+        // Only Provision (with verified read-only inspection), Release, Flush, Bind, and Unbind can complete a reconciliation-required operation.
         if (beforeCommitCheck is not null)
             await beforeCommitCheck(cancellationToken).ConfigureAwait(false);
-        if (operation.State != EnvironmentWorkspaceVolumeTransitionState.Reserved && !releaseRetry && !flushRetry && !metadataRetry)
+        if (operation.State != EnvironmentWorkspaceVolumeTransitionState.Reserved &&
+            !provisionRetry && !releaseRetry && !flushRetry && !metadataRetry)
         {
             if (beforeCommitCheck is not null)
                 await beforeCommitCheck(cancellationToken).ConfigureAwait(false);
@@ -2835,6 +2949,162 @@ public sealed class EnvironmentLifecycleStore(
                     "sandbox_provider_attempt_unresolved",
                     "A prior Sandbox release attempt has no durable result; another release call was not started.");
         }
+    }
+
+    private static async Task<WorkspaceVolumeSpec?> ReadWorkspaceVolumeCreateSpecificationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        EnvironmentOwnerIdentity owner,
+        string volumeId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT specification_json
+            FROM {OwnerEffects}
+            WHERE tenant_id = @tenant_id AND project_id = @project_id
+              AND run_id = @run_id AND environment_id = @environment_id
+              AND effect_kind = 'WorkspaceVolume'
+              AND resource_id = @volume_id
+              AND operation = 'Create'
+              AND effect_state = 'Completed'
+            ORDER BY target_transition_revision
+            LIMIT 1
+            """, connection, transaction);
+        AddOwnerParameters(command, owner);
+        command.Parameters.AddWithValue("volume_id", NpgsqlDbType.Text, volumeId);
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not string json)
+            return null;
+        return JsonSerializer.Deserialize<WorkspaceVolumeSpec>(json, JsonOptions);
+    }
+
+    private static async Task RequireDisposableWorkspaceCleanupGuardAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        EnvironmentGenerationFence fence,
+        string volumeId,
+        EnvironmentWorkspaceVolumeOperation operation,
+        long expectedResourceGeneration,
+        WorkspaceVolumeSpec specification,
+        WorkspaceVolumeState? current,
+        WorkspaceVolumeOperation? replayedOperation,
+        DisposableWorkspaceCleanupGuard? guard,
+        Func<CancellationToken, Task>? beforeCommitCheck,
+        CancellationToken cancellationToken)
+    {
+        if (guard is null || beforeCommitCheck is null)
+            throw new EnvironmentLifecycleException(
+                "environment_volume_disposable_cleanup_required",
+                "Disposable run-owned workspace unbind or release requires verified version 2 terminal cleanup.");
+        var owner = fence.Owner;
+        if (!string.Equals(guard.TenantId, owner.TenantId, StringComparison.Ordinal) ||
+            !string.Equals(guard.ProjectId, owner.ProjectId, StringComparison.Ordinal) ||
+            !string.Equals(guard.RunId, owner.RunId, StringComparison.Ordinal) ||
+            !string.Equals(guard.EnvironmentId, owner.EnvironmentId, StringComparison.Ordinal) ||
+            !string.Equals(guard.VolumeId, volumeId, StringComparison.Ordinal) ||
+            guard.IntentId == Guid.Empty ||
+            !specification.IsDisposableRunStartProfile() ||
+            !string.Equals(specification.VolumeId, volumeId, StringComparison.Ordinal) ||
+            !string.Equals(specification.ProjectId, owner.ProjectId, StringComparison.Ordinal) ||
+            !string.Equals(specification.EnvironmentId, owner.EnvironmentId, StringComparison.Ordinal) ||
+            specification.Owner.Kind != WorkspaceVolumeOwnerKind.Run ||
+            !string.Equals(specification.Owner.Id, owner.RunId, StringComparison.Ordinal))
+            throw new EnvironmentLifecycleException(
+                "environment_volume_disposable_cleanup_mismatch",
+                "The disposable workspace cleanup guard does not match the exact workspace owner.");
+
+        if (replayedOperation is null ||
+            replayedOperation.State is EnvironmentWorkspaceVolumeTransitionState.Reserved or
+                EnvironmentWorkspaceVolumeTransitionState.ReconciliationRequired)
+        {
+            if (current is null)
+                throw new EnvironmentLifecycleException(
+                    "environment_volume_unknown",
+                    "The disposable workspace volume record is missing.");
+            var validPhase = operation == EnvironmentWorkspaceVolumeOperation.Unbind
+                ? current.State == EnvironmentWorkspaceVolumeState.Bound
+                : current.State is EnvironmentWorkspaceVolumeState.Requested or
+                    EnvironmentWorkspaceVolumeState.Ready;
+            if (!validPhase)
+                throw new EnvironmentLifecycleException(
+                    "environment_volume_transition_invalid",
+                    "The disposable workspace cannot be unbound or released while consumers or attachments remain.");
+            if (expectedResourceGeneration > 0 &&
+                (current.Resource is null ||
+                 current.Resource.Generation != expectedResourceGeneration ||
+                 current.ProviderBinding is null))
+                throw new EnvironmentLifecycleException(
+                    "environment_volume_resource_mismatch",
+                    "The disposable workspace resource or generation does not match the owner record.");
+        }
+
+        await using var check = new NpgsqlCommand($"""
+            SELECT
+                EXISTS (
+                    SELECT 1 FROM {SandboxLeases}
+                    WHERE tenant_id = @tenant_id AND project_id = @project_id
+                      AND run_id = @run_id AND environment_id = @environment_id
+                      AND lease_state NOT IN ('Released', 'Failed')
+                ),
+                EXISTS (
+                    SELECT 1 FROM {SandboxLateResourceCleanups}
+                    WHERE tenant_id = @tenant_id AND project_id = @project_id
+                      AND run_id = @run_id AND environment_id = @environment_id
+                      AND release_receipt_json IS NULL
+                ),
+                EXISTS (
+                    SELECT 1 FROM {SandboxProviderAttempts}
+                    WHERE tenant_id = @tenant_id AND project_id = @project_id
+                      AND run_id = @run_id AND environment_id = @environment_id
+                      AND attempt_state IN ('InProgress', 'Unknown', 'LegacyUnknown')
+                ),
+                EXISTS (
+                    SELECT 1 FROM {OwnerEffects}
+                    WHERE tenant_id = @tenant_id AND project_id = @project_id
+                      AND run_id = @run_id AND environment_id = @environment_id
+                      AND effect_kind = 'WorkspaceVolume'
+                      AND resource_id = @volume_id
+                      AND effect_state IN ('Reserved', 'ReconciliationRequired')
+                      AND (@replayed_operation_id IS NULL OR operation_id <> @replayed_operation_id)
+                ),
+                EXISTS (
+                    SELECT 1 FROM {WorkspaceVolumeCleanup}
+                    WHERE tenant_id = @tenant_id AND project_id = @project_id
+                      AND run_id = @run_id AND environment_id = @environment_id
+                      AND volume_id = @volume_id
+                      AND state NOT IN ('Completed', 'Blocked')
+                )
+            """, connection, transaction);
+        AddOwnerParameters(check, owner);
+        check.Parameters.AddWithValue("volume_id", NpgsqlDbType.Text, volumeId);
+        check.Parameters.AddWithValue(
+            "replayed_operation_id",
+            NpgsqlDbType.Uuid,
+            (object?)replayedOperation?.OperationId ?? DBNull.Value);
+        await using var reader = await check.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            throw new EnvironmentLifecycleException(
+                "environment_volume_disposable_cleanup_unavailable",
+                "Could not verify Sandbox and provider quiescence for disposable workspace cleanup.");
+        if (reader.GetBoolean(0))
+            throw new EnvironmentLifecycleException(
+                "environment_volume_sandbox_active",
+                "Disposable workspace cleanup requires Sandbox absence across all generations.");
+        if (reader.GetBoolean(1))
+            throw new EnvironmentLifecycleException(
+                "sandbox_late_cleanup_pending",
+                "A late Sandbox resource must be cleaned up before disposable workspace cleanup.");
+        if (reader.GetBoolean(2))
+            throw new EnvironmentLifecycleException(
+                "sandbox_provider_attempt_unresolved",
+                "An unresolved Sandbox provider attempt must finish before disposable workspace cleanup.");
+        if (reader.GetBoolean(3))
+            throw new EnvironmentLifecycleException(
+                "environment_volume_transition_busy",
+                "Another workspace-volume transition is in progress or requires reconciliation.");
+        if (reader.GetBoolean(4))
+            throw new EnvironmentLifecycleException(
+                "environment_volume_cleanup_pending",
+                "Pending workspace-volume cleanup work must finish before disposable workspace release.");
     }
 
     private static ProviderResourceRef? ReadProviderResource(

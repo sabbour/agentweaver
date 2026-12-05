@@ -181,6 +181,107 @@ public sealed class AzureFilesCsiWorkspaceVolumeProvider : IWorkspaceVolumeProvi
     }
 
     /// <summary>
+    /// Performs a read-only check for the exact reserved claim and bound PV without creating or modifying resources.
+    /// Returns <see langword="null"/> when no claim exists for that generation.
+    /// </summary>
+    public async Task<WorkspaceVolumeResource?> TryInspectProvisionedAsync(
+        WorkspaceVolumeProvisionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        request = (request ?? throw new ArgumentNullException(nameof(request))).Validate();
+        var spec = request.Spec;
+        if (!string.Equals(spec.StorageClass, _options.StorageClassName, StringComparison.Ordinal))
+            throw new AzureFilesCsiException(
+                "storage_class_mismatch",
+                "The requested workspace volume StorageClass differs from the configured Azure Files class.",
+                effectMayHaveApplied: false);
+        if (spec.Consistency != WorkspaceVolumeConsistency.Strict)
+            throw new AzureFilesCsiException(
+                "consistency_unsupported",
+                "Azure Files CSI is configured only for strict workspace consistency.",
+                effectMayHaveApplied: false);
+        if (spec.CapacityGiB > _options.MaximumCapacityGiB)
+            throw new AzureFilesCsiException(
+                "capacity_exceeded",
+                "Workspace volume capacity exceeds the configured provider limit.",
+                effectMayHaveApplied: false);
+
+        var clusterIdentity = await ReadClusterIdentityAsync(cancellationToken).ConfigureAwait(false);
+        var storageClass = await _client.GetStorageClassAsync(spec.StorageClass, cancellationToken)
+            .ConfigureAwait(false);
+        if (storageClass is null)
+            throw new AzureFilesCsiException(
+                "storage_class_missing",
+                $"Azure Files StorageClass '{spec.StorageClass}' does not exist.",
+                effectMayHaveApplied: false);
+        ValidateStorageClass(storageClass, spec.StorageClass);
+
+        var claimName = GetClaimName(
+            spec.ProjectId, spec.VolumeId, request.ResourceGeneration, spec.EnvironmentId);
+        var claim = await _client.GetClaimAsync(_options.Namespace, claimName, cancellationToken)
+            .ConfigureAwait(false);
+        if (claim is null)
+            return null;
+
+        var claimRequest = new AzureFilesClaimRequest(
+            _options.Namespace,
+            claimName,
+            spec.ProjectId,
+            spec.VolumeId,
+            request.ResourceGeneration,
+            spec.Owner,
+            spec.StorageClass,
+            spec.CapacityGiB,
+            spec.AccessMode)
+        {
+            EnvironmentId = spec.EnvironmentId
+        };
+        ValidateClaim(claim, claimRequest);
+        if (!string.Equals(claim.Phase, "Bound", StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(claim.VolumeName))
+            throw new AzureFilesCsiException(
+                "claim_pending",
+                "The Azure Files claim exists but is not yet bound.");
+
+        var persistentVolume = await _client.GetPersistentVolumeAsync(
+            claim.VolumeName,
+            cancellationToken).ConfigureAwait(false)
+            ?? throw new AzureFilesCsiException(
+                "persistent_volume_missing",
+                "The Azure Files claim is bound but its persistent volume cannot be read.");
+        ValidatePersistentVolume(persistentVolume, claimRequest, claim);
+
+        var capabilities = ImmutableHashSet.CreateBuilder<string>(StringComparer.Ordinal);
+        capabilities.Add(WorkspaceVolumeCapabilities.ForAccessMode(spec.AccessMode));
+        capabilities.Add(WorkspaceVolumeCapabilities.ReadOnlyMount);
+        if (spec.BindingMode == WorkspaceVolumeBindingMode.Environment)
+            capabilities.Add(WorkspaceVolumeCapabilities.DurableFlush);
+        return new WorkspaceVolumeResource(
+            new ProviderResourceRef(
+                ProviderSeam.Storage,
+                AzureFilesCsiProviderMetadata.ProviderId,
+                claim.Uid,
+                request.ResourceGeneration),
+            capabilities.ToImmutable(),
+            new WorkspaceVolumeProviderBindingSnapshot(
+                AzureFilesCsiProviderMetadata.ProviderId,
+                AzureFilesCsiProviderMetadata.AdapterVersion.ToString(),
+                _options.OptionsSchemaVersion,
+                _options.OptionsRevision,
+                JsonSerializer.SerializeToElement(_options, BindingJsonOptions),
+                JsonSerializer.SerializeToElement(
+                    new AzureFilesReleaseDescriptor(
+                        _options.Namespace,
+                        claim.Name,
+                        claim.Uid,
+                        persistentVolume.Name,
+                        persistentVolume.Uid,
+                        spec.EnvironmentId,
+                        clusterIdentity),
+                    BindingJsonOptions))).Validate();
+    }
+
+    /// <summary>
     /// Runs the trusted mounted-volume flush only while the exact environment claim and PV remain valid.
     /// </summary>
     /// <param name="request">Flush request with a pinned provider binding.</param>

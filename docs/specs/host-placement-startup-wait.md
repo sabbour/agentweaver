@@ -136,5 +136,31 @@ the guarded startup cutover check design is recorded in
 [#3213](https://github.com/sabbour/agentweaver/issues/3213#issuecomment-7408777678),
 the fresh-start bootstrap Pod status reread design is recorded in
 [#3223](https://github.com/sabbour/agentweaver/issues/3223#issuecomment-7419239250),
-and the same-Pod scheduling-budget failure mapping is recorded in
-[#3221](https://github.com/sabbour/agentweaver/issues/3221#issuecomment-7422804495).
+the same-Pod scheduling-budget failure mapping is recorded in
+[#3221](https://github.com/sabbour/agentweaver/issues/3221#issuecomment-7422804495),
+and the disposable test-run workspace reclamation design is recorded in
+[#3232](https://github.com/sabbour/agentweaver/issues/3232#issuecomment-7426822189).
+
+## Disposable run-start workspace reclamation
+
+- `ProjectConfiguration.RunWorkspaceReclaimPolicy` defaults to `Retain` and is
+  omitted from serialized project configuration unless set to `Delete`, so
+  existing configuration hashes stay unchanged.
+- First start and the `/workspace` mount accept only the existing
+  `Retain`/`Retain` profile or the exact run-owned disposable `Delete`/`Delete`
+  profile. A replacement Host reuses the saved workspace without changing its
+  policy.
+- Version 2 terminal cleanup checks the deterministic run workspace even when no
+  Sandbox lease exists. Under the workspace owner lock (including on replay),
+  `EnvironmentLifecycleStore` requires the `DisposableWorkspaceCleanupGuard`,
+  current terminal authority, no pending replacement, exact Sandbox absence
+  across all generations, no consumers or attachments, and no unresolved
+  provider work.
+- Ordinary `Unbind`/`Release` routes and generic storage-generation `Replace`
+  are rejected for disposable run-start workspaces.
+- Ambiguous `Provision` transitions use read-only provider inspection
+  (`TryInspectProvisionedAsync`) and never create a claim during terminal
+  cleanup. A missing claim while `Provision` is unresolved keeps cleanup
+  pending.
+- Enable `RunWorkspaceReclaimPolicy = Delete` only after all serving instances
+  support this contract; finish pending disposable cleanup before rolling back.

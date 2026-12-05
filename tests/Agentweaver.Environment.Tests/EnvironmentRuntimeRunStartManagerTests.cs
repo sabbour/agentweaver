@@ -1733,6 +1733,562 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         }
     }
 
+    [Fact]
+    public async Task DefaultRetainWorkspaceIsPreservedByV2TerminalCleanupAndReplacementReuse()
+    {
+        var fixture = CreateFixture(database, maximumCapacityGiB: 1);
+        var credential = new SecretCredential("first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        var actor = new RuntimeActorAuthorization(credential, fixture.Owner.TenantId);
+        var bootstrapOperationId = Guid.NewGuid();
+        try
+        {
+            var placement = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, bootstrapOperationId), actor, CancellationToken.None);
+            Assert.NotNull(fixture.Storage.LastRequest);
+            Assert.Equal(WorkspaceVolumeReclaimPolicy.Retain, fixture.Storage.LastRequest!.Spec.ReclaimPolicy);
+            Assert.Equal(WorkspaceVolumeOwnerDeletionPolicy.Retain, fixture.Storage.LastRequest.Spec.OwnerDeletionPolicy);
+
+            // Replacement Host reuses the retained workspace without changing its policy.
+            var replacementOperation = Guid.NewGuid();
+            var intentId = Guid.NewGuid();
+            var retirement = new RuntimeRunStartRetirementRequest(
+                1, fixture.Owner, bootstrapOperationId, Guid.NewGuid(), 1, placement).Validate();
+            var retired = await fixture.Manager.RetireReplacementAsync(
+                new RuntimeReplacementRetirementRequest(1, replacementOperation, intentId, retirement),
+                actor, CancellationToken.None);
+            Assert.Equal("released", retired.State);
+            var replacementBootstrapId = RuntimeRunStartKeys.ReplacementOperationId(replacementOperation, "bootstrap");
+            var replacement = await fixture.Manager.ProvisionReplacementAsync(
+                new(1, replacementOperation, fixture.Owner, bootstrapOperationId,
+                    replacementBootstrapId, placement),
+                actor, CancellationToken.None);
+            Assert.Equal(placement.WorkspaceVolumeId, replacement.WorkspaceVolumeId);
+            Assert.Equal(placement.WorkspaceResourceGeneration, replacement.WorkspaceResourceGeneration);
+
+            // V2 terminal cleanup leaves the Retain workspace bound and never calls ReleaseAsync.
+            fixture.Projects.Authorization = Authorization(
+                fixture.Owner,
+                false,
+                ProjectAuthorizationPermission.CancelRun,
+                ProjectAuthorizationPermission.ReadRunSelection);
+            var projection = new RuntimeRunStartCleanupProjection(
+                2,
+                fixture.Owner.TenantId,
+                fixture.Owner.ProjectId,
+                fixture.Owner.RunId,
+                fixture.Owner.SessionId,
+                fixture.Owner.AcceptedSelectionHash,
+                "completed",
+                0,
+                intentId,
+                1,
+                fixture.Owner.ExecutionFence,
+                replacementBootstrapId,
+                placement.EnvironmentId,
+                "cleanup_pending",
+                JsonSerializer.SerializeToElement(new { placement = replacement }, JsonOptions))
+            {
+                TerminalFence = fixture.Owner.ExecutionFence,
+                ParentRootSessionId = fixture.Owner.SessionId
+            };
+            fixture.OwnerHandler.CleanupProjection = projection;
+            var cleanup = await fixture.Manager.CleanupAsync(
+                new(2, null, projection), actor, CancellationToken.None);
+            Assert.Equal("cleanup_complete", cleanup.CleanupDisposition);
+            Assert.Equal(0, fixture.Storage.ReleaseCalls);
+            var fence = new EnvironmentGenerationFence(
+                new(fixture.Owner.TenantId, fixture.Owner.ProjectId, fixture.Owner.RunId, placement.EnvironmentId), 1);
+            var volume = await fixture.Store.GetWorkspaceVolumeAsync(fence, placement.WorkspaceVolumeId, CancellationToken.None);
+            Assert.NotNull(volume);
+            Assert.Equal(EnvironmentWorkspaceVolumeState.Bound, volume!.Phase);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task DisposableWorkspaceOptInReclaimsClaimAfterV2TerminalCleanupAndSupportsReplacementReuse()
+    {
+        var fixture = CreateFixture(
+            database, maximumCapacityGiB: 1, runWorkspaceReclaimPolicy: WorkspaceVolumeReclaimPolicy.Delete);
+        var credential = new SecretCredential("first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        var actor = new RuntimeActorAuthorization(credential, fixture.Owner.TenantId);
+        var bootstrapOperationId = Guid.NewGuid();
+        try
+        {
+            var placement = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, bootstrapOperationId), actor, CancellationToken.None);
+            Assert.Equal(WorkspaceVolumeReclaimPolicy.Delete, fixture.Storage.LastRequest!.Spec.ReclaimPolicy);
+            Assert.Equal(WorkspaceVolumeOwnerDeletionPolicy.Delete, fixture.Storage.LastRequest.Spec.OwnerDeletionPolicy);
+
+            // Replacement Host reuses the disposable workspace and keeps its Delete policy.
+            var replacementOperation = Guid.NewGuid();
+            var intentId = Guid.NewGuid();
+            var retirement = new RuntimeRunStartRetirementRequest(
+                1, fixture.Owner, bootstrapOperationId, Guid.NewGuid(), 1, placement).Validate();
+            var retired = await fixture.Manager.RetireReplacementAsync(
+                new RuntimeReplacementRetirementRequest(1, replacementOperation, intentId, retirement),
+                actor, CancellationToken.None);
+            Assert.Equal("released", retired.State);
+            var replacementBootstrapId = RuntimeRunStartKeys.ReplacementOperationId(replacementOperation, "bootstrap");
+            var replacement = await fixture.Manager.ProvisionReplacementAsync(
+                new(1, replacementOperation, fixture.Owner, bootstrapOperationId,
+                    replacementBootstrapId, placement),
+                actor, CancellationToken.None);
+            Assert.Equal(placement.WorkspaceVolumeId, replacement.WorkspaceVolumeId);
+            Assert.Equal(placement.WorkspaceResourceGeneration, replacement.WorkspaceResourceGeneration);
+
+            fixture.Projects.Authorization = Authorization(
+                fixture.Owner,
+                false,
+                ProjectAuthorizationPermission.CancelRun,
+                ProjectAuthorizationPermission.ReadRunSelection);
+            var projection = new RuntimeRunStartCleanupProjection(
+                2,
+                fixture.Owner.TenantId,
+                fixture.Owner.ProjectId,
+                fixture.Owner.RunId,
+                fixture.Owner.SessionId,
+                fixture.Owner.AcceptedSelectionHash,
+                "cancelled",
+                0,
+                intentId,
+                1,
+                fixture.Owner.ExecutionFence,
+                replacementBootstrapId,
+                placement.EnvironmentId,
+                "cleanup_pending",
+                JsonSerializer.SerializeToElement(new { placement = replacement }, JsonOptions))
+            {
+                TerminalFence = fixture.Owner.ExecutionFence + 1,
+                ParentRootSessionId = fixture.Owner.SessionId
+            };
+            fixture.OwnerHandler.CleanupProjection = projection;
+            var cleanup = await fixture.Manager.CleanupAsync(
+                new(2, null, projection), actor, CancellationToken.None);
+            Assert.Equal("cleanup_complete", cleanup.CleanupDisposition);
+            Assert.Equal(1, fixture.Storage.ReleaseCalls);
+            Assert.Equal(WorkspaceVolumeReclaimPolicy.Delete, fixture.Storage.LastReleaseRequest!.ReclaimPolicy);
+            var fence = new EnvironmentGenerationFence(
+                new(fixture.Owner.TenantId, fixture.Owner.ProjectId, fixture.Owner.RunId, placement.EnvironmentId), 1);
+            var volume = await fixture.Store.GetWorkspaceVolumeAsync(fence, placement.WorkspaceVolumeId, CancellationToken.None);
+            Assert.NotNull(volume);
+            Assert.Equal(EnvironmentWorkspaceVolumeState.Released, volume!.Phase);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task DisposableWorkspaceV2CleanupReclaimsAfterStorageProvisionBeforeSandboxPlacement()
+    {
+        var fixture = CreateFixture(
+            database, maximumCapacityGiB: 1, runWorkspaceReclaimPolicy: WorkspaceVolumeReclaimPolicy.Delete);
+        var credential = new SecretCredential("first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        var actor = new RuntimeActorAuthorization(credential, fixture.Owner.TenantId);
+        var bootstrapOperationId = Guid.NewGuid();
+        using var cts = new CancellationTokenSource();
+        fixture.Storage.OnAfterProvision = () => cts.Cancel();
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                fixture.Manager.ProvisionAsync(new(1, fixture.Owner, null, bootstrapOperationId), actor, cts.Token));
+            Assert.Equal(1, fixture.Storage.ProvisionCalls);
+            Assert.Equal(0, fixture.Sandbox.ProvisionCalls);
+
+            fixture.Projects.Authorization = Authorization(
+                fixture.Owner,
+                false,
+                ProjectAuthorizationPermission.CancelRun,
+                ProjectAuthorizationPermission.ReadRunSelection);
+            var projection = new RuntimeRunStartCleanupProjection(
+                2,
+                fixture.Owner.TenantId,
+                fixture.Owner.ProjectId,
+                fixture.Owner.RunId,
+                fixture.Owner.SessionId,
+                fixture.Owner.AcceptedSelectionHash,
+                "cancelled",
+                0,
+                Guid.NewGuid(),
+                1,
+                fixture.Owner.ExecutionFence,
+                bootstrapOperationId,
+                RuntimeRunStartKeys.EnvironmentId(fixture.Owner),
+                "cleanup_pending",
+                JsonSerializer.SerializeToElement(new { }, JsonOptions))
+            {
+                TerminalFence = fixture.Owner.ExecutionFence + 1,
+                ParentRootSessionId = fixture.Owner.SessionId
+            };
+            fixture.OwnerHandler.CleanupProjection = projection;
+            var cleanup = await fixture.Manager.CleanupAsync(
+                new(2, null, projection), actor, CancellationToken.None);
+            Assert.Equal("absent", cleanup.LeaseState);
+            Assert.Equal("cleanup_complete", cleanup.CleanupDisposition);
+            Assert.Equal(1, fixture.Storage.ReleaseCalls);
+            var fence = new EnvironmentGenerationFence(
+                new(fixture.Owner.TenantId, fixture.Owner.ProjectId, fixture.Owner.RunId, RuntimeRunStartKeys.EnvironmentId(fixture.Owner)), 1);
+            var volume = await fixture.Store.GetWorkspaceVolumeAsync(
+                fence, RuntimeRunStartKeys.WorkspaceVolumeId(fixture.Owner), CancellationToken.None);
+            Assert.NotNull(volume);
+            Assert.Equal(EnvironmentWorkspaceVolumeState.Released, volume!.Phase);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task DisposableWorkspaceRejectsOrdinaryUnbindReleaseAndGenericReplace()
+    {
+        var fixture = CreateFixture(
+            database, maximumCapacityGiB: 1, runWorkspaceReclaimPolicy: WorkspaceVolumeReclaimPolicy.Delete);
+        var credential = new SecretCredential("first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        var actor = new RuntimeActorAuthorization(credential, fixture.Owner.TenantId);
+        var bootstrapOperationId = Guid.NewGuid();
+        using var cts = new CancellationTokenSource();
+        fixture.Storage.OnAfterProvision = () => cts.Cancel();
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                fixture.Manager.ProvisionAsync(new(1, fixture.Owner, null, bootstrapOperationId), actor, cts.Token));
+            var envId = RuntimeRunStartKeys.EnvironmentId(fixture.Owner);
+            var volumeId = RuntimeRunStartKeys.WorkspaceVolumeId(fixture.Owner);
+            var fence = new EnvironmentGenerationFence(
+                new(fixture.Owner.TenantId, fixture.Owner.ProjectId, fixture.Owner.RunId, envId), 1);
+            var volume = await fixture.Store.GetWorkspaceVolumeAsync(fence, volumeId, CancellationToken.None);
+            Assert.NotNull(volume);
+
+            // Ordinary unbind without terminal cleanup guard is rejected.
+            var unbindError = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                fixture.WorkspaceVolumes.UnbindAsync(
+                    fence,
+                    new WorkspaceVolumeTransitionRequest(
+                        volumeId, WorkspaceVolumeTransitionKind.Unbind,
+                        volume!.TransitionRevision, volume.ResourceGeneration, volume.DataGeneration,
+                        null, "ordinary-unbind")));
+            Assert.Equal("environment_volume_disposable_cleanup_required", unbindError.Code);
+
+            // Ordinary release without terminal cleanup guard is rejected.
+            var releaseError = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                fixture.Store.ReserveWorkspaceVolumeReleaseAsync(
+                    fence, volumeId, volume.TransitionRevision, volume.ResourceGeneration,
+                    volume.DataGeneration, "ordinary-release", CancellationToken.None));
+            Assert.Equal("environment_volume_disposable_cleanup_required", releaseError.Code);
+
+            // Generic storage-generation replacement is rejected.
+            var replaceError = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                fixture.WorkspaceVolumes.ReplaceAsync(
+                    fence,
+                    new WorkspaceVolumeTransitionRequest(
+                        volumeId, WorkspaceVolumeTransitionKind.Replace,
+                        volume.TransitionRevision, volume.ResourceGeneration, volume.DataGeneration,
+                        null, "generic-replace")));
+            Assert.Equal("environment_volume_replace_unsupported", replaceError.Code);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task DisposableWorkspaceRejectsCompetingAttachAndSandboxCreationDuringRelease()
+    {
+        var fixture = CreateFixture(
+            database, maximumCapacityGiB: 1, runWorkspaceReclaimPolicy: WorkspaceVolumeReclaimPolicy.Delete);
+        var credential = new SecretCredential("first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        var actor = new RuntimeActorAuthorization(credential, fixture.Owner.TenantId);
+        var bootstrapOperationId = Guid.NewGuid();
+        using var cts = new CancellationTokenSource();
+        fixture.Storage.OnAfterProvision = () => cts.Cancel();
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                fixture.Manager.ProvisionAsync(new(1, fixture.Owner, null, bootstrapOperationId), actor, cts.Token));
+            var envId = RuntimeRunStartKeys.EnvironmentId(fixture.Owner);
+            var volumeId = RuntimeRunStartKeys.WorkspaceVolumeId(fixture.Owner);
+            var fence = new EnvironmentGenerationFence(
+                new(fixture.Owner.TenantId, fixture.Owner.ProjectId, fixture.Owner.RunId, envId), 1);
+
+            // Simulate an in-flight Release by failing ReleaseAsync once so Release stays ReconciliationRequired.
+            fixture.Projects.Authorization = Authorization(
+                fixture.Owner,
+                false,
+                ProjectAuthorizationPermission.CancelRun,
+                ProjectAuthorizationPermission.ReadRunSelection);
+            var projection = new RuntimeRunStartCleanupProjection(
+                2,
+                fixture.Owner.TenantId,
+                fixture.Owner.ProjectId,
+                fixture.Owner.RunId,
+                fixture.Owner.SessionId,
+                fixture.Owner.AcceptedSelectionHash,
+                "cancelled",
+                0,
+                Guid.NewGuid(),
+                1,
+                fixture.Owner.ExecutionFence,
+                bootstrapOperationId,
+                envId,
+                "cleanup_pending",
+                JsonSerializer.SerializeToElement(new { }, JsonOptions))
+            {
+                TerminalFence = fixture.Owner.ExecutionFence + 1,
+                ParentRootSessionId = fixture.Owner.SessionId
+            };
+            fixture.OwnerHandler.CleanupProjection = projection;
+            fixture.Storage.FailReleaseOnce = true;
+
+            var pending = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                fixture.Manager.CleanupAsync(new(2, null, projection), actor, CancellationToken.None));
+            Assert.Equal("environment_volume_cleanup_pending", pending.Code);
+
+            var volume = await fixture.Store.GetWorkspaceVolumeAsync(fence, volumeId, CancellationToken.None);
+            Assert.NotNull(volume);
+
+            // Competing bind/attach/provision cannot race the in-flight release reservation.
+            var bindRace = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                fixture.Store.ReserveWorkspaceVolumeBindAsync(
+                    fence, volumeId, volume!.TransitionRevision, volume.ResourceGeneration,
+                    volume.DataGeneration, "competing-bind", CancellationToken.None));
+            Assert.Equal("environment_volume_transition_busy", bindRace.Code);
+
+            // Competing attach cannot race the in-flight release reservation.
+            var attachRace = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                fixture.Store.ReserveWorkspaceVolumeAttachAsync(
+                    fence, volumeId, volume.TransitionRevision, volume.ResourceGeneration,
+                    volume.DataGeneration, "competing-attach", CancellationToken.None));
+            Assert.Equal("environment_volume_transition_invalid", attachRace.Code);
+
+            // Ordinary Sandbox reservation (used by Host replacement / non-P1) cannot race the in-flight release.
+            var sandboxIntent = new SandboxLeaseProvisionIntent(
+                AgentSandboxProviderMetadata.ProviderId,
+                "1.0.0",
+                2,
+                "sandbox-options-1",
+                JsonSerializer.SerializeToElement(new { }, JsonOptions),
+                JsonSerializer.SerializeToElement(new { }, JsonOptions),
+                JsonSerializer.SerializeToElement(new { }, JsonOptions));
+            var sandboxReserveRace = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                fixture.LeaseStore.ReserveProvisionAsync(
+                    fence, "competing-sandbox", volumeId, sandboxIntent, CancellationToken.None));
+            Assert.Equal("environment_volume_releasing", sandboxReserveRace.Code);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task DisposableWorkspaceAmbiguousProvisionReconcilesReadOnlyOrStaysPendingWithoutCreatingClaim()
+    {
+        var fixture = CreateFixture(
+            database, maximumCapacityGiB: 1, runWorkspaceReclaimPolicy: WorkspaceVolumeReclaimPolicy.Delete);
+        var credential = new SecretCredential("first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        var actor = new RuntimeActorAuthorization(credential, fixture.Owner.TenantId);
+        var bootstrapOperationId = Guid.NewGuid();
+        fixture.Storage.ProvisionException = new AzureFilesCsiException(
+            "claim_timeout", "Lost provision reply.");
+        try
+        {
+            await Assert.ThrowsAsync<AzureFilesCsiException>(() =>
+                fixture.Manager.ProvisionAsync(new(1, fixture.Owner, null, bootstrapOperationId), actor, CancellationToken.None));
+            Assert.Equal(1, fixture.Storage.ProvisionCalls);
+
+            fixture.Projects.Authorization = Authorization(
+                fixture.Owner,
+                false,
+                ProjectAuthorizationPermission.CancelRun,
+                ProjectAuthorizationPermission.ReadRunSelection);
+            var envId = RuntimeRunStartKeys.EnvironmentId(fixture.Owner);
+            var volumeId = RuntimeRunStartKeys.WorkspaceVolumeId(fixture.Owner);
+            var projection = new RuntimeRunStartCleanupProjection(
+                2,
+                fixture.Owner.TenantId,
+                fixture.Owner.ProjectId,
+                fixture.Owner.RunId,
+                fixture.Owner.SessionId,
+                fixture.Owner.AcceptedSelectionHash,
+                "cancelled",
+                0,
+                Guid.NewGuid(),
+                1,
+                fixture.Owner.ExecutionFence,
+                bootstrapOperationId,
+                envId,
+                "cleanup_pending",
+                JsonSerializer.SerializeToElement(new { }, JsonOptions))
+            {
+                TerminalFence = fixture.Owner.ExecutionFence + 1,
+                ParentRootSessionId = fixture.Owner.SessionId
+            };
+            fixture.OwnerHandler.CleanupProjection = projection;
+
+            // Missing claim while original provision is unresolved fails retryably and never calls ProvisionAsync again.
+            fixture.Storage.InspectedResource = null;
+            var pending = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                fixture.Manager.CleanupAsync(new(2, null, projection), actor, CancellationToken.None));
+            Assert.Equal("environment_volume_cleanup_pending", pending.Code);
+            Assert.Equal(1, fixture.Storage.InspectCalls);
+            Assert.Equal(1, fixture.Storage.ProvisionCalls);
+            Assert.Equal(0, fixture.Storage.ReleaseCalls);
+
+            // When read-only inspection finds the exact bound claim/PV, cleanup reconciles and releases it.
+            fixture.Storage.ProvisionException = null;
+            var spec = new WorkspaceVolumeSpec(
+                volumeId, fixture.Owner.ProjectId,
+                new WorkspaceVolumeOwner(WorkspaceVolumeOwnerKind.Run, fixture.Owner.RunId),
+                envId, WorkspaceVolumeBindingMode.Environment, WorkspaceVolumeAccessMode.ReadWriteMany,
+                1, "azure-files", WorkspaceVolumeConsistency.Strict,
+                WorkspaceVolumeReclaimPolicy.Delete, WorkspaceVolumeOwnerDeletionPolicy.Delete, []);
+            fixture.Storage.InspectedResource = await fixture.Storage.ProvisionAsync(
+                new WorkspaceVolumeProvisionRequest(spec, 1, "inspect-backing"));
+            var completed = await fixture.Manager.CleanupAsync(
+                new(2, null, projection), actor, CancellationToken.None);
+            Assert.Equal("cleanup_complete", completed.CleanupDisposition);
+            Assert.Equal(2, fixture.Storage.InspectCalls);
+            Assert.Equal(1, fixture.Storage.ReleaseCalls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task DisposableWorkspaceLostReleaseReplyAndChangedClaimIdentityBlockCompletionUntilConfirmed()
+    {
+        var fixture = CreateFixture(
+            database, maximumCapacityGiB: 1, runWorkspaceReclaimPolicy: WorkspaceVolumeReclaimPolicy.Delete);
+        var credential = new SecretCredential("first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        var actor = new RuntimeActorAuthorization(credential, fixture.Owner.TenantId);
+        var bootstrapOperationId = Guid.NewGuid();
+        try
+        {
+            var placement = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, bootstrapOperationId), actor, CancellationToken.None);
+            fixture.Projects.Authorization = Authorization(
+                fixture.Owner,
+                false,
+                ProjectAuthorizationPermission.CancelRun,
+                ProjectAuthorizationPermission.ReadRunSelection);
+            var projection = new RuntimeRunStartCleanupProjection(
+                2,
+                fixture.Owner.TenantId,
+                fixture.Owner.ProjectId,
+                fixture.Owner.RunId,
+                fixture.Owner.SessionId,
+                fixture.Owner.AcceptedSelectionHash,
+                "cancelled",
+                0,
+                Guid.NewGuid(),
+                1,
+                fixture.Owner.ExecutionFence,
+                bootstrapOperationId,
+                placement.EnvironmentId,
+                "cleanup_pending",
+                JsonSerializer.SerializeToElement(new { placement }, JsonOptions))
+            {
+                TerminalFence = fixture.Owner.ExecutionFence + 1,
+                ParentRootSessionId = fixture.Owner.SessionId
+            };
+            fixture.OwnerHandler.CleanupProjection = projection;
+
+            // Changed claim identity blocks release and never completes cleanup.
+            fixture.Storage.ExpectedReleaseClaimUid = "different-claim-uid";
+            var mismatch = await Assert.ThrowsAsync<AzureFilesCsiException>(() =>
+                fixture.Manager.CleanupAsync(new(2, null, projection), actor, CancellationToken.None));
+            Assert.Equal("claim_resource_mismatch", mismatch.Code);
+
+            // Restore exact claim identity and replay: same release reservation completes cleanup.
+            fixture.Storage.ExpectedReleaseClaimUid = null;
+            var replayed = await fixture.Manager.CleanupAsync(
+                new(2, null, projection), actor, CancellationToken.None);
+            Assert.Equal("cleanup_complete", replayed.CleanupDisposition);
+            Assert.Equal(2, fixture.Storage.ReleaseCalls);
+            Assert.Equal(
+                $"disposable-workspace-release:{projection.IntentId:N}",
+                fixture.Storage.LastReleaseRequest!.IdempotencyKey);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task DisposableWorkspaceRealPlacementDelayedDisappearanceReplaysSameReservationToComplete()
+    {
+        var fixture = CreateFixture(
+            database, maximumCapacityGiB: 1, runWorkspaceReclaimPolicy: WorkspaceVolumeReclaimPolicy.Delete);
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        var actor = new RuntimeActorAuthorization(credential, fixture.Owner.TenantId);
+        var bootstrapOperationId = Guid.NewGuid();
+        try
+        {
+            var placement = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, bootstrapOperationId), actor, CancellationToken.None);
+            fixture.Projects.Authorization = Authorization(
+                fixture.Owner,
+                false,
+                ProjectAuthorizationPermission.CancelRun,
+                ProjectAuthorizationPermission.ReadRunSelection);
+            var projection = new RuntimeRunStartCleanupProjection(
+                2,
+                fixture.Owner.TenantId,
+                fixture.Owner.ProjectId,
+                fixture.Owner.RunId,
+                fixture.Owner.SessionId,
+                fixture.Owner.AcceptedSelectionHash,
+                "cancelled",
+                0,
+                Guid.NewGuid(),
+                1,
+                fixture.Owner.ExecutionFence,
+                bootstrapOperationId,
+                placement.EnvironmentId,
+                "cleanup_pending",
+                JsonSerializer.SerializeToElement(new { placement }, JsonOptions))
+            {
+                TerminalFence = fixture.Owner.ExecutionFence + 1,
+                ParentRootSessionId = fixture.Owner.SessionId
+            };
+            fixture.OwnerHandler.CleanupProjection = projection;
+
+            // Delayed PVC/PV disappearance after Sandbox release throws a retryable failure without changing the receipt.
+            fixture.Storage.FailReleaseOnce = true;
+            var pending = await Assert.ThrowsAsync<EnvironmentLifecycleException>(() =>
+                fixture.Manager.CleanupAsync(new(2, null, projection), actor, CancellationToken.None));
+            Assert.Equal("environment_volume_cleanup_pending", pending.Code);
+            Assert.Equal(1, fixture.Sandbox.ReleaseCalls);
+            Assert.Equal(1, fixture.Storage.ReleaseCalls);
+
+            // Replay uses the exact same release reservation and returns the unchanged complete receipt.
+            var completed = await fixture.Manager.CleanupAsync(
+                new(2, null, projection), actor, CancellationToken.None);
+            Assert.Equal("released", completed.LeaseState);
+            Assert.Equal("cleanup_complete", completed.CleanupDisposition);
+            Assert.Equal(placement.SandboxResource, completed.SandboxResource);
+            Assert.Equal(2, fixture.Storage.ReleaseCalls);
+            Assert.Equal(
+                $"disposable-workspace-release:{projection.IntentId:N}",
+                fixture.Storage.LastReleaseRequest!.IdempotencyKey);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
     private sealed class StaticCanonicalPolicySourceReader(PlatformPolicySourceObservation observation)
         : IPlatformPolicySourceReader
     {
@@ -1832,7 +2388,8 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         EnvironmentPostgresFixture database,
         long maximumCapacityGiB,
         bool child = false,
-        Func<RuntimeOwnerContext, RuntimeOwnerContext>? configureOwner = null)
+        Func<RuntimeOwnerContext, RuntimeOwnerContext>? configureOwner = null,
+        WorkspaceVolumeReclaimPolicy? runWorkspaceReclaimPolicy = null)
     {
         var id = Guid.NewGuid().ToString("N");
         var selectionBase = EnvironmentEgressManagerTests.Selection();
@@ -1859,7 +2416,10 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
             RunId = "run-" + id,
             Providers = selectionBase.Providers
                 .Add(Exclusive(AgentSandboxProviderMetadata.CreateRegistration(sandboxOptions)))
-                .Add(Exclusive(AzureFilesCsiProviderMetadata.CreateRegistration(storageSelectionOptions)))
+                .Add(Exclusive(AzureFilesCsiProviderMetadata.CreateRegistration(storageSelectionOptions))),
+            ProjectConfiguration = runWorkspaceReclaimPolicy is null
+                ? null
+                : new EffectiveProjectConfigurationSnapshot(runWorkspaceReclaimPolicy)
         };
         var timeProvider = new AdjustableTimeProvider(DateTimeOffset.UtcNow);
         var owner = new RuntimeOwnerContext(
@@ -1957,7 +2517,8 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
             timeProvider,
             new(lifecycle, store, egress, workspaceVolumes, sandboxes, ownerContexts, profiles,
                 configuredStorageOptions, new(runtimeHealthHttp), timeProvider),
-            runtimeHealth);
+            runtimeHealth,
+            workspaceVolumes);
     }
 
     private static RuntimeRunStartCleanupProjection Projection(
@@ -2058,7 +2619,8 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         EnvironmentSandboxLeaseStore leaseStore,
         AdjustableTimeProvider timeProvider,
         EnvironmentRuntimeRunStartManager manager,
-        RuntimeHealthHandler health) : IDisposable
+        RuntimeHealthHandler health,
+        WorkspaceVolumeService workspaceVolumes) : IDisposable
     {
         public RuntimeOwnerContext Owner { get; } = owner;
         public ProjectsClient Projects { get; } = projects;
@@ -2073,6 +2635,7 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         public AdjustableTimeProvider TimeProvider { get; } = timeProvider;
         public EnvironmentRuntimeRunStartManager Manager { get; } = manager;
         public RuntimeHealthHandler Health { get; } = health;
+        public WorkspaceVolumeService WorkspaceVolumes { get; } = workspaceVolumes;
 
         public void Dispose()
         {
@@ -2156,8 +2719,18 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
     private sealed class RecordingStorageProvider(AzureFilesCsiOptions options) : IWorkspaceVolumeProvider
     {
         public int ProvisionCalls { get; private set; }
+        public int InspectCalls { get; private set; }
         public int ReleaseCalls { get; private set; }
         public WorkspaceVolumeProvisionRequest? LastRequest { get; private set; }
+        public WorkspaceVolumeReleaseRequest? LastReleaseRequest { get; private set; }
+        public WorkspaceVolumeResource? LastProvisioned { get; set; }
+        public WorkspaceVolumeResource? InspectedResource { get; set; }
+        public Exception? ProvisionException { get; set; }
+        public Exception? InspectException { get; set; }
+        public Exception? ReleaseException { get; set; }
+        public bool FailReleaseOnce { get; set; }
+        public string? ExpectedReleaseClaimUid { get; set; }
+        public Action? OnAfterProvision { get; set; }
         public string Contents { get; set; } = "";
 
         public Task<WorkspaceVolumeResource> ProvisionAsync(
@@ -2166,6 +2739,8 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         {
             ProvisionCalls++;
             LastRequest = request;
+            if (ProvisionException is not null)
+                throw ProvisionException;
             Contents = "empty";
             var resource = new ProviderResourceRef(
                 ProviderSeam.Storage,
@@ -2185,13 +2760,26 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
                     claimUid = "claim-uid",
                     clusterIdentity = "6b333f2199e82077ee02ceffd63b1a2e6ff8becf905f3aa56167a853c36aea75"
                 }, JsonOptions));
-            return Task.FromResult(new WorkspaceVolumeResource(
+            var provisioned = new WorkspaceVolumeResource(
                 resource,
                 ImmutableHashSet.Create(
                     StringComparer.Ordinal,
                     WorkspaceVolumeCapabilities.ReadWriteMany,
                     WorkspaceVolumeCapabilities.ReadOnlyMount),
-                binding));
+                binding);
+            LastProvisioned = provisioned;
+            OnAfterProvision?.Invoke();
+            return Task.FromResult(provisioned);
+        }
+
+        public Task<WorkspaceVolumeResource?> TryInspectProvisionedAsync(
+            WorkspaceVolumeProvisionRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            InspectCalls++;
+            if (InspectException is not null)
+                throw InspectException;
+            return Task.FromResult(InspectedResource);
         }
 
         public Task<WorkspaceVolumeReleaseReceipt> ReleaseAsync(
@@ -2199,9 +2787,28 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
             CancellationToken cancellationToken = default)
         {
             ReleaseCalls++;
+            LastReleaseRequest = request;
+            if (ExpectedReleaseClaimUid is not null &&
+                request.Resource.ResourceId != ExpectedReleaseClaimUid)
+                throw new AzureFilesCsiException(
+                    "claim_resource_mismatch",
+                    "The Azure Files claim UID differs from the pinned generation descriptor.");
+            if (FailReleaseOnce)
+            {
+                FailReleaseOnce = false;
+                throw new AzureFilesCsiException(
+                    "claim_release_unconfirmed",
+                    "The Azure Files claim still exists after the UID-guarded delete request.");
+            }
+            if (ReleaseException is not null)
+                throw ReleaseException;
             Contents = "";
             return Task.FromResult(new WorkspaceVolumeReleaseReceipt(
-                request.Resource, request.IdempotencyKey, WorkspaceVolumeReleaseDisposition.Retained));
+                request.Resource,
+                request.IdempotencyKey,
+                request.ReclaimPolicy == WorkspaceVolumeReclaimPolicy.Delete
+                    ? WorkspaceVolumeReleaseDisposition.Released
+                    : WorkspaceVolumeReleaseDisposition.Retained));
         }
     }
 

@@ -1395,6 +1395,15 @@ public interface ISandboxLeaseStore
         SandboxLeaseProvisionIntent intent,
         CancellationToken cancellationToken);
 
+    /// <summary>Reserves a run's provider lease while fencing against a releasing or released workspace volume.</summary>
+    Task<SandboxLeaseReservation> ReserveProvisionAsync(
+        EnvironmentGenerationFence fence,
+        string idempotencyKey,
+        string workspaceVolumeId,
+        SandboxLeaseProvisionIntent intent,
+        CancellationToken cancellationToken) =>
+        ReserveProvisionAsync(fence, idempotencyKey, intent, cancellationToken);
+
     /// <summary>Reserves a P1 Sandbox operation and binding link atomically under the Environment owner lock.</summary>
     Task<SandboxLeaseReservation> ReserveP1ProvisionAsync(
         EnvironmentGenerationFence fence,

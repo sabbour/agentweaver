@@ -1042,11 +1042,14 @@ not run. When all are absent, `EnvironmentSandboxManager` detaches the
 workspace and completes the original attempt with `KnownOwnedAbsent`.
 
 Retiring Sandbox placement does not transition the Environment to `Released`
-and does not release, delete, or erase its Workspace volume. Storage retention
-and cleanup continue through the independent Workspace lifecycle. There is no
-background abandoned-run reaper; Core run-terminal and
-supersede evidence must be added by its owning contract before automatic
-run-status reclamation is enabled.
+and does not release, delete, or erase a `Retain` Workspace volume. Storage
+retention and cleanup continue through the independent Workspace lifecycle. For
+dedicated test projects that opt in via `RunWorkspaceReclaimPolicy = Delete` on
+their accepted run configuration, version 2 terminal cleanup unbinds and
+releases the exact disposable run-owned workspace under the owner lock after
+confirming Sandbox absence, no pending replacement, and provider deletion.
+Enable that opt-in only after all serving instances support the contract, and
+finish pending disposable cleanup before rolling back.
 
 ## Configuration
 
