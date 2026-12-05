@@ -1565,17 +1565,29 @@ still count against the live quota. Obtain approved capacity or use
 owner-authorized workspace cleanup, then rerun.
 
 On the registered non-production test target `awwus2np01` in namespace
-`agentweaver`, an explicit same-original resume at `owners-ready` with no
-successor binding and exact matching candidate hash and image digests preserves
-a raised live `persistentvolumeclaims` limit when the live unscoped quota
-matches all other rendered fields and labels and leaves at least one free slot.
-The helper keeps the rendered quota in the candidate hash and omits
+`agentweaver`, two guarded core-owner paths preserve a raised live
+`persistentvolumeclaims` limit when the live unscoped quota matches all other
+rendered fields and labels and leaves at least one free slot:
+
+- A fresh core-owner upgrade when the maintenance Lease is absent, any previous
+  owner upgrade is absent or closed (with no pending recovery or incomplete
+  successor state), and both `identity-broker` and `projects-config` have
+  observed their current generation with all desired replicas ready and
+  available.
+- An explicit same-original resume at `owners-ready` with no successor binding
+  and exact matching candidate hash and image digests.
+
+Both paths keep the rendered quota in the candidate hash and omit
 `ResourceQuota/agentweaver-quota` from server admission and final workload
-apply, rechecking the live quota UID, limit, labels, fields, and free slot under
-the Lease before quiescing services and before final apply. On this omission path,
-Projects & Config stays stopped during runtime configuration activation so a
-late quota drift leaves both `identity-broker` and `projects-config` stopped
-with their restore annotations for the guarded same-original retry.
+apply. Under the maintenance Lease, the fresh path rechecks the maintenance
+state, `identity-broker` and `projects-config` readiness, and the live quota
+UID, limit, labels, fields, and free slot before writing operation state,
+mutating owners, or running migrations. Both paths recheck the live quota again
+before quiescing services and before final apply, and stop on drift without
+lowering the live limit. On the same-original resume omission path, Projects &
+Config stays stopped during runtime configuration activation so late quota drift
+leaves both `identity-broker` and `projects-config` stopped with their restore
+annotations for the guarded same-original retry.
 
 If the check fails or does not finish in 10 minutes, the deployment fails and
 the message names the cause. The helper always deletes the pod and claim, and
