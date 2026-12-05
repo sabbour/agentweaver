@@ -83,6 +83,12 @@ internal sealed class EnvironmentRuntimeRunStartManager(
             throw new RuntimeAuthorizationException(
                 egressResult.FailureCode ?? "runtime_start_network_unavailable");
 
+        var selection = await egress.GetAuthorizedRunEnvironmentSelectionAsync(
+            caller, fence.Owner, cancellationToken).ConfigureAwait(false);
+        var reclaimPolicy = selection.RunSelection.GetRunWorkspaceReclaimPolicy();
+        var ownerDeletionPolicy = reclaimPolicy == WorkspaceVolumeReclaimPolicy.Delete
+            ? WorkspaceVolumeOwnerDeletionPolicy.Delete
+            : WorkspaceVolumeOwnerDeletionPolicy.Retain;
         var volumeId = RuntimeRunStartKeys.WorkspaceVolumeId(owner);
         var spec = new WorkspaceVolumeSpec(
             volumeId,
@@ -94,16 +100,11 @@ internal sealed class EnvironmentRuntimeRunStartManager(
             FirstStartCapacityGiB,
             storageOptions.StorageClassName,
             WorkspaceVolumeConsistency.Strict,
-            WorkspaceVolumeReclaimPolicy.Retain,
-            WorkspaceVolumeOwnerDeletionPolicy.Retain,
+            reclaimPolicy,
+            ownerDeletionPolicy,
             ImmutableArray<string>.Empty);
         if (spec.CapacityGiB != FirstStartCapacityGiB ||
-            spec.BindingMode != WorkspaceVolumeBindingMode.Environment ||
-            spec.AccessMode != WorkspaceVolumeAccessMode.ReadWriteMany ||
-            spec.Consistency != WorkspaceVolumeConsistency.Strict ||
-            spec.ReclaimPolicy != WorkspaceVolumeReclaimPolicy.Retain ||
-            spec.OwnerDeletionPolicy != WorkspaceVolumeOwnerDeletionPolicy.Retain ||
-            !spec.AuthorizedEnvironmentIds.IsEmpty)
+            !spec.IsRunOwnedPrivateWorkspaceProfile())
             throw new RuntimeAuthorizationException("runtime_start_workspace_spec_invalid");
 
         await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
@@ -348,6 +349,12 @@ internal sealed class EnvironmentRuntimeRunStartManager(
             egressResult.Binding?.AppliedIntentGeneration != previous.NetworkPolicyGeneration)
             throw new RuntimeAuthorizationException("runtime_start_network_unavailable");
 
+        var selection = await egress.GetAuthorizedRunEnvironmentSelectionAsync(
+            caller, fence.Owner, cancellationToken).ConfigureAwait(false);
+        var reclaimPolicy = selection.RunSelection.GetRunWorkspaceReclaimPolicy();
+        var ownerDeletionPolicy = reclaimPolicy == WorkspaceVolumeReclaimPolicy.Delete
+            ? WorkspaceVolumeOwnerDeletionPolicy.Delete
+            : WorkspaceVolumeOwnerDeletionPolicy.Retain;
         var currentVolume = await lifecycleStore.GetWorkspaceVolumeAsync(
             fence, previous.WorkspaceVolumeId, cancellationToken).ConfigureAwait(false)
             ?? throw new RuntimeAuthorizationException("runtime_start_workspace_unavailable");
@@ -361,8 +368,8 @@ internal sealed class EnvironmentRuntimeRunStartManager(
             FirstStartCapacityGiB,
             storageOptions.StorageClassName,
             WorkspaceVolumeConsistency.Strict,
-            WorkspaceVolumeReclaimPolicy.Retain,
-            WorkspaceVolumeOwnerDeletionPolicy.Retain,
+            reclaimPolicy,
+            ownerDeletionPolicy,
             ImmutableArray<string>.Empty);
         if (currentVolume.Phase is not (EnvironmentWorkspaceVolumeState.Bound or
                 EnvironmentWorkspaceVolumeState.Attached) ||
@@ -520,8 +527,51 @@ internal sealed class EnvironmentRuntimeRunStartManager(
 
         var result = await sandboxes.AbandonCoordinatorFirstStartAsync(
             caller, projection, placement, RequireCurrentAsync, cancellationToken).ConfigureAwait(false);
+        if (projection.ContractVersion == 1)
+        {
+            if (result is null)
+                // No retained lease means there is no Sandbox resource to release.
+                return new RuntimeRunStartCleanupReceipt(
+                    projection.ContractVersion, projection.IntentId, Guid.Empty, 0, 0, null,
+                    "absent", "cleanup_complete").Validate();
+            var v1Disposition = result.State == SandboxLeaseState.Released
+                ? "cleanup_complete"
+                : "cleanup_pending";
+            return new RuntimeRunStartCleanupReceipt(
+                projection.ContractVersion,
+                projection.IntentId,
+                result.OperationId,
+                result.ResourceGeneration,
+                result.ProviderFencingGeneration,
+                sandboxIdempotencyKey,
+                JsonNamingPolicy.CamelCase.ConvertName(result.State.ToString()),
+                v1Disposition).Validate();
+        }
+
+        var sandboxComplete = result is null || result.State == SandboxLeaseState.Released;
+        if (sandboxComplete)
+        {
+            var expectedEnvironmentId = RuntimeRunStartKeys.EnvironmentId(
+                projection.TenantId, projection.ProjectId, projection.RunId,
+                projection.RootSessionId, projection.AcceptedSelectionHash);
+            var workspaceOwner = new EnvironmentOwnerIdentity(
+                projection.TenantId, projection.ProjectId, projection.RunId, expectedEnvironmentId);
+            var workspaceVolumeId = RuntimeRunStartKeys.WorkspaceVolumeId(
+                projection.TenantId, projection.ProjectId, projection.RunId,
+                projection.RootSessionId, projection.AcceptedSelectionHash);
+            var workspaceOutcome = await workspaceVolumes.CleanupDisposableRunStartWorkspaceAsync(
+                workspaceOwner,
+                workspaceVolumeId,
+                projection,
+                RequireCurrentAsync,
+                cancellationToken).ConfigureAwait(false);
+            if (workspaceOutcome == WorkspaceVolumeService.DisposableWorkspaceCleanupOutcome.Pending)
+                throw new EnvironmentLifecycleException(
+                    "environment_volume_cleanup_pending",
+                    "Disposable workspace cleanup is still pending.");
+        }
+
         if (result is null)
-            // No retained lease means there is no Sandbox resource to release.
             return new RuntimeRunStartCleanupReceipt(
                 projection.ContractVersion, projection.IntentId, Guid.Empty, 0, 0, null,
                 "absent", "cleanup_complete").Validate();
@@ -538,7 +588,7 @@ internal sealed class EnvironmentRuntimeRunStartManager(
             JsonNamingPolicy.CamelCase.ConvertName(result.State.ToString()),
             disposition)
         {
-            SandboxResource = projection.ContractVersion == 2 ? result.Resource : null
+            SandboxResource = result.Resource
         }.Validate();
     }
 
@@ -653,19 +703,17 @@ internal sealed class EnvironmentRuntimeRunStartManager(
     {
         var saved = value.Deserialize<WorkspaceVolumeSpec>(JsonOptions);
         return saved is not null &&
+            expected.IsRunOwnedPrivateWorkspaceProfile() &&
+            saved.IsRunOwnedPrivateWorkspaceProfile() &&
             saved.VolumeId == expected.VolumeId &&
             saved.ProjectId == expected.ProjectId &&
             saved.Owner.Kind == expected.Owner.Kind &&
             saved.Owner.Id == expected.Owner.Id &&
             saved.EnvironmentId == expected.EnvironmentId &&
-            saved.BindingMode == WorkspaceVolumeBindingMode.Environment &&
-            saved.AccessMode == WorkspaceVolumeAccessMode.ReadWriteMany &&
             saved.CapacityGiB == FirstStartCapacityGiB &&
             saved.StorageClass == expected.StorageClass &&
-            saved.Consistency == WorkspaceVolumeConsistency.Strict &&
-            saved.ReclaimPolicy == WorkspaceVolumeReclaimPolicy.Retain &&
-            saved.OwnerDeletionPolicy == WorkspaceVolumeOwnerDeletionPolicy.Retain &&
-            saved.AuthorizedEnvironmentIds.IsEmpty;
+            saved.ReclaimPolicy == expected.ReclaimPolicy &&
+            saved.OwnerDeletionPolicy == expected.OwnerDeletionPolicy;
     }
 
     /// <summary>

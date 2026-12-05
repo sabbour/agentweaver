@@ -547,6 +547,15 @@ public sealed record SandboxReleaseDetachGuard(
     Guid AttemptId,
     string RequestFingerprint);
 
+/// <summary>Owner-lock guard verifying version 2 terminal cleanup before disposable workspace unbind or release.</summary>
+public sealed record DisposableWorkspaceCleanupGuard(
+    string TenantId,
+    string ProjectId,
+    string RunId,
+    string EnvironmentId,
+    string VolumeId,
+    Guid IntentId);
+
 /// <summary>
 /// Environment owner persistence boundary for lifecycle fences, provider-effect reservations,
 /// workspace-volume generations, durable flush evidence, and cleanup leases.
@@ -760,6 +769,19 @@ public interface IEnvironmentLifecycleStore
         string idempotencyKey,
         CancellationToken cancellationToken);
 
+    /// <summary>Reserves unbinding of a disposable run-start volume under terminal cleanup verification.</summary>
+    Task<EnvironmentWorkspaceVolumeTransitionReservation> ReserveWorkspaceVolumeUnbindAsync(
+        EnvironmentGenerationFence environmentFence,
+        string volumeId,
+        long expectedTransitionRevision,
+        long expectedResourceGeneration,
+        long expectedDataGeneration,
+        string idempotencyKey,
+        DisposableWorkspaceCleanupGuard disposableCleanupGuard,
+        Func<CancellationToken, Task> beforeCommitCheck,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException("The Environment owner does not support guarded disposable workspace unbind.");
+
     /// <summary>Commits the volume unbinding only when the provider effect is verified.</summary>
     Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeUnbindAsync(
         Guid operationId,
@@ -931,6 +953,19 @@ public interface IEnvironmentLifecycleStore
         long expectedDataGeneration,
         string idempotencyKey,
         CancellationToken cancellationToken);
+
+    /// <summary>Reserves release of a disposable run-start volume under terminal cleanup verification.</summary>
+    Task<EnvironmentWorkspaceVolumeTransitionReservation> ReserveWorkspaceVolumeReleaseAsync(
+        EnvironmentGenerationFence environmentFence,
+        string volumeId,
+        long expectedTransitionRevision,
+        long expectedResourceGeneration,
+        long expectedDataGeneration,
+        string idempotencyKey,
+        DisposableWorkspaceCleanupGuard disposableCleanupGuard,
+        Func<CancellationToken, Task> beforeCommitCheck,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException("The Environment owner does not support guarded disposable workspace release.");
 
     /// <summary>Commits release only when the external provider confirms the resource is released.</summary>
     Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeReleaseAsync(

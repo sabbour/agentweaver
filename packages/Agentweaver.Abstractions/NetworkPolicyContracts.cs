@@ -364,6 +364,12 @@ public sealed record EffectiveProviderSelection(
     ImmutableArray<EffectiveProviderCandidate> Candidates,
     string? MeterSource = null);
 
+/// <summary>Projected project configuration settings carried on an accepted run selection.</summary>
+public sealed record EffectiveProjectConfigurationSnapshot(
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    WorkspaceVolumeReclaimPolicy? RunWorkspaceReclaimPolicy = null);
+
 /// <summary>
 /// Immutable effective network selection for a run, including platform baseline, optional
 /// project narrowing, required destinations, and the computed allowlist.
@@ -379,4 +385,16 @@ public sealed record EffectiveNetworkPolicySelection(
     ImmutableArray<NetworkEgressRule> EgressBaseline,
     ImmutableArray<NetworkEgressRule>? ProjectEgressNarrowing,
     ImmutableArray<NetworkEgressRule> RequiredEgress,
-    ImmutableArray<NetworkEgressRule> EgressAllowlist);
+    ImmutableArray<NetworkEgressRule> EgressAllowlist)
+{
+    /// <summary>Optional project configuration projection from the accepted run selection.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public EffectiveProjectConfigurationSnapshot? ProjectConfiguration { get; init; }
+
+    /// <summary>Returns the accepted run-workspace reclaim policy, defaulting to Retain.</summary>
+    public WorkspaceVolumeReclaimPolicy GetRunWorkspaceReclaimPolicy() =>
+        ProjectConfiguration?.RunWorkspaceReclaimPolicy == WorkspaceVolumeReclaimPolicy.Delete
+            ? WorkspaceVolumeReclaimPolicy.Delete
+            : WorkspaceVolumeReclaimPolicy.Retain;
+}

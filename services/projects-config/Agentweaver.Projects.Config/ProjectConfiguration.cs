@@ -170,6 +170,10 @@ public sealed record ProjectConfiguration
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ImmutableArray<ReviewedRemoteToolSnapshotReference>? ReviewedRemoteToolSnapshots { get; init; }
+
+    /// <summary>Optional reclaim policy for newly created run-owned workspaces; omitted when Retain.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkspaceVolumeReclaimPolicy? RunWorkspaceReclaimPolicy { get; init; }
 }
 
 /// <summary>Platform-wide model, egress, and run-limit defaults inherited by projects.</summary>
@@ -431,9 +435,21 @@ public static class ProjectConfigurationValidator
         var normalizedEgress = configuration.EgressNarrowing is { } narrowing
             ? ValidateAndNormalizeRules(narrowing, "egressNarrowing")
             : (ImmutableArray<NetworkEgressRule>?)null;
+        if (configuration.RunWorkspaceReclaimPolicy is { } reclaimPolicy &&
+            !Enum.IsDefined(reclaimPolicy))
+            throw Invalid("Run workspace reclaim policy is invalid.");
+        var normalizedRunWorkspaceReclaimPolicy =
+            configuration.RunWorkspaceReclaimPolicy == WorkspaceVolumeReclaimPolicy.Delete
+                ? WorkspaceVolumeReclaimPolicy.Delete
+                : (WorkspaceVolumeReclaimPolicy?)null;
         ValidateLimitOverrides(configuration.RunLimits);
         ValidateSourceControl(configuration.SourceControl);
-        return configuration with { EgressNarrowing = normalizedEgress, CastingUniverse = castingUniverse };
+        return configuration with
+        {
+            EgressNarrowing = normalizedEgress,
+            CastingUniverse = castingUniverse,
+            RunWorkspaceReclaimPolicy = normalizedRunWorkspaceReclaimPolicy
+        };
     }
 
     /// <summary>

@@ -1190,7 +1190,9 @@ public sealed class EnvironmentEgressManager
             selection.ProjectRevision < 1 ||
             selection.ProjectConfigurationRevision < 1 ||
             selection.PlatformRuntimeRevision < 1 ||
-            string.IsNullOrWhiteSpace(selection.ContextRevision))
+            string.IsNullOrWhiteSpace(selection.ContextRevision) ||
+            selection.ProjectConfiguration?.RunWorkspaceReclaimPolicy is { } reclaimPolicy &&
+            !Enum.IsDefined(reclaimPolicy))
             throw new ProjectsConfigApiException(
                 "invalid_run_selection",
                 "Projects & Config returned an incomplete or mismatched immutable run selection.");
@@ -1269,7 +1271,9 @@ public sealed class EnvironmentEgressManager
             selection.ProjectRevision < 1 ||
             selection.ProjectConfigurationRevision < 1 ||
             selection.PlatformRuntimeRevision < 1 ||
-            string.IsNullOrWhiteSpace(selection.ContextRevision))
+            string.IsNullOrWhiteSpace(selection.ContextRevision) ||
+            selection.ProjectConfiguration?.RunWorkspaceReclaimPolicy is { } reclaimPolicy &&
+            !Enum.IsDefined(reclaimPolicy))
             throw new ProjectsConfigApiException(
                 "invalid_run_selection",
                 "Projects & Config returned an incomplete or mismatched immutable run selection.");

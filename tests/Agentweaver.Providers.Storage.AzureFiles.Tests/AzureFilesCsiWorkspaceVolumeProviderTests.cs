@@ -535,6 +535,35 @@ public sealed class AzureFilesCsiWorkspaceVolumeProviderTests
     }
 
     [Fact]
+    public async Task TryInspectProvisionedIsReadOnlyAndVerifiesExactBinding()
+    {
+        var client = new FakeAzureFilesCsiClient();
+        var provider = CreateProvider(client);
+        var spec = Spec(
+            reclaimPolicy: WorkspaceVolumeReclaimPolicy.Delete,
+            ownerDeletionPolicy: WorkspaceVolumeOwnerDeletionPolicy.Delete);
+        var request = new WorkspaceVolumeProvisionRequest(spec, 1, "provision-inspect");
+
+        var missing = await provider.TryInspectProvisionedAsync(request);
+        Assert.Null(missing);
+        Assert.Empty(client.Claims);
+
+        var provisioned = await provider.ProvisionAsync(request);
+        var inspected = await provider.TryInspectProvisionedAsync(request);
+        Assert.NotNull(inspected);
+        Assert.Equal(provisioned.Resource, inspected.Resource);
+
+        var claimName = AzureFilesCsiWorkspaceVolumeProvider.GetClaimName(
+            spec.ProjectId, spec.VolumeId, 1, spec.EnvironmentId);
+        client.PendingReadsBeforeBound = 5;
+        client.Claims[$"{Options.Namespace}/{claimName}"] =
+            client.Claims[$"{Options.Namespace}/{claimName}"] with { Phase = "Pending", VolumeName = null };
+        var pending = await Assert.ThrowsAsync<AzureFilesCsiException>(() =>
+            provider.TryInspectProvisionedAsync(request));
+        Assert.Equal("claim_pending", pending.Code);
+    }
+
+    [Fact]
     public async Task RejectsReleaseByTheWrongProviderBeforeReadingKubernetes()
     {
         var client = new FakeAzureFilesCsiClient();

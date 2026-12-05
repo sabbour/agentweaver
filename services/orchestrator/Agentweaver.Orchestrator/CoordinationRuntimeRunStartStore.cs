@@ -1397,6 +1397,19 @@ internal sealed class CoordinationRuntimeRunStartStore
         var nextVersion = await update.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         if (nextVersion is not long version)
             throw new CoordinationException("runtime_start_cleanup_stale", StatusCodes.Status409Conflict);
+        if (await TableExistsAsync(connection, transaction, "runtime_replacement_operations", cancellationToken)
+                .ConfigureAwait(false))
+        {
+            await using var updateReplacements = new NpgsqlCommand($"""
+                UPDATE {_schema}.runtime_replacement_operations
+                SET state = @state, row_version = row_version + 1, updated_at = clock_timestamp()
+                WHERE tenant_id = @tenant AND project_id = @project AND run_id = @run
+                  AND root_session_id = @root AND state IN ('pending', 'cleanup_pending')
+                """, connection, transaction);
+            AddKey(updateReplacements, intent);
+            updateReplacements.Parameters.AddWithValue("state", state);
+            await updateReplacements.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return intent with { State = state, CurrentStep = "cleanup", FailureCode = null,
             ReceiptLinks = json, RowVersion = version };

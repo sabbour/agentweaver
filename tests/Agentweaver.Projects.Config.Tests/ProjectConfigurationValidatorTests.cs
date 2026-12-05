@@ -548,7 +548,6 @@ public sealed class ProjectConfigurationValidatorTests
 
         var selection = ProjectsConfigService.DeserializeRunSelection(legacySnapshot);
         var effectiveRule = Assert.Single(selection.EgressAllowlist);
-
         Assert.Equal("api.example.com", effectiveRule.Destination);
         Assert.Equal(NetworkEgressPurpose.PublicHttps, effectiveRule.Purpose);
         Assert.Equal(NetworkEgressDestinationKind.Fqdn, effectiveRule.DestinationKind);
@@ -556,6 +555,35 @@ public sealed class ProjectConfigurationValidatorTests
         Assert.Equal(selection.EgressAllowlist, selection.ProjectEgressNarrowing);
         Assert.Equal(selection.EgressAllowlist, selection.RequiredEgress);
         Assert.Equal(effectiveRule, Assert.Single(selection.ProjectConfiguration.EgressNarrowing!.Value));
+    }
+
+    [Fact]
+    public void RunWorkspaceReclaimPolicyOmitsDefaultRetainAndPreservesOptInDelete()
+    {
+        var omitted = ProjectConfigurationValidator.Validate(new ProjectConfiguration());
+        var explicitRetain = ProjectConfigurationValidator.Validate(new ProjectConfiguration
+        {
+            RunWorkspaceReclaimPolicy = WorkspaceVolumeReclaimPolicy.Retain
+        });
+        var optInDelete = ProjectConfigurationValidator.Validate(new ProjectConfiguration
+        {
+            RunWorkspaceReclaimPolicy = WorkspaceVolumeReclaimPolicy.Delete
+        });
+
+        Assert.Null(omitted.RunWorkspaceReclaimPolicy);
+        Assert.Null(explicitRetain.RunWorkspaceReclaimPolicy);
+        Assert.Equal(WorkspaceVolumeReclaimPolicy.Delete, optInDelete.RunWorkspaceReclaimPolicy);
+        var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        jsonOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+        Assert.Equal(
+            JsonSerializer.Serialize(omitted, jsonOptions),
+            JsonSerializer.Serialize(explicitRetain, jsonOptions));
+        Assert.DoesNotContain("runWorkspaceReclaimPolicy", JsonSerializer.Serialize(omitted, jsonOptions), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("\"runWorkspaceReclaimPolicy\":\"delete\"", JsonSerializer.Serialize(optInDelete, jsonOptions), StringComparison.Ordinal);
+        Assert.Throws<ProjectConfigException>(() => ProjectConfigurationValidator.Validate(new ProjectConfiguration
+        {
+            RunWorkspaceReclaimPolicy = (WorkspaceVolumeReclaimPolicy)99
+        }));
     }
 
     [Fact]

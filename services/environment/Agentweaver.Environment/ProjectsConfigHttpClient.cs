@@ -113,7 +113,9 @@ public sealed class ProjectsConfigHttpClient(HttpClient httpClient) : IProjectsC
             selection.ProjectEgressNarrowing is { IsDefault: true } ||
             selection.RequiredEgress.IsDefault ||
             selection.EgressAllowlist.IsDefault ||
-            selection.Providers.IsDefault)
+            selection.Providers.IsDefault ||
+            selection.ProjectConfiguration?.RunWorkspaceReclaimPolicy is { } reclaimPolicy &&
+            !Enum.IsDefined(reclaimPolicy))
             throw new ProjectsConfigApiException(
                 "invalid_run_selection",
                 "Projects & Config returned a malformed project/run selection.");

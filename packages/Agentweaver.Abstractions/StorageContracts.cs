@@ -391,6 +391,28 @@ public sealed record WorkspaceVolumeSpec
             ? WorkspaceVolumeReclaimPolicy.Delete
             : WorkspaceVolumeReclaimPolicy.Retain;
 
+    /// <summary>
+    /// Returns true only for the private 1 GiB run-owned Environment workspace profiles:
+    /// either the default Retain/Retain profile or the opt-in disposable Delete/Delete profile.
+    /// </summary>
+    public bool IsRunOwnedPrivateWorkspaceProfile() =>
+        BindingMode == WorkspaceVolumeBindingMode.Environment &&
+        Owner.Kind == WorkspaceVolumeOwnerKind.Run &&
+        AccessMode == WorkspaceVolumeAccessMode.ReadWriteMany &&
+        CapacityGiB == 1 &&
+        Consistency == WorkspaceVolumeConsistency.Strict &&
+        AuthorizedEnvironmentIds.IsEmpty &&
+        ((ReclaimPolicy == WorkspaceVolumeReclaimPolicy.Retain &&
+          OwnerDeletionPolicy == WorkspaceVolumeOwnerDeletionPolicy.Retain) ||
+         (ReclaimPolicy == WorkspaceVolumeReclaimPolicy.Delete &&
+          OwnerDeletionPolicy == WorkspaceVolumeOwnerDeletionPolicy.Delete));
+
+    /// <summary>Returns true only for the exact opt-in disposable run-start workspace profile.</summary>
+    public bool IsDisposableRunStartProfile() =>
+        IsRunOwnedPrivateWorkspaceProfile() &&
+        ReclaimPolicy == WorkspaceVolumeReclaimPolicy.Delete &&
+        OwnerDeletionPolicy == WorkspaceVolumeOwnerDeletionPolicy.Delete;
+
     /// <summary>Returns whether the requested project and Environment may use this volume.</summary>
     public bool AllowsEnvironment(string projectId, string environmentId) =>
         string.Equals(ProjectId, projectId, StringComparison.Ordinal) &&
@@ -690,15 +712,8 @@ public static class WorkspaceVolumeAttachmentNegotiator
             !string.Equals(volume.Owner.Id, runId, StringComparison.Ordinal))
             throw new InvalidOperationException("Run-owned workspace volumes are restricted to their owning run.");
         if (mount.MountPath == "/workspace" &&
-            (volume.BindingMode != WorkspaceVolumeBindingMode.Environment ||
-             volume.Owner.Kind != WorkspaceVolumeOwnerKind.Run ||
-             volume.Owner.Id != runId ||
-             volume.AccessMode != WorkspaceVolumeAccessMode.ReadWriteMany ||
-             volume.CapacityGiB != 1 ||
-             volume.Consistency != WorkspaceVolumeConsistency.Strict ||
-             volume.ReclaimPolicy != WorkspaceVolumeReclaimPolicy.Retain ||
-             volume.OwnerDeletionPolicy != WorkspaceVolumeOwnerDeletionPolicy.Retain ||
-             !volume.AuthorizedEnvironmentIds.IsEmpty))
+            (!volume.IsRunOwnedPrivateWorkspaceProfile() ||
+             volume.Owner.Id != runId))
             throw new InvalidOperationException(
                 "The /workspace mount requires the private 1 GiB run-owned Environment workspace.");
         if (!mountManifest.Mounts.Contains(mount) ||
@@ -1109,6 +1124,15 @@ public interface IWorkspaceVolumeProvider
     Task<WorkspaceVolumeResource> ProvisionAsync(
         WorkspaceVolumeProvisionRequest request,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Performs a read-only check for an exact reserved volume generation without creating or modifying provider resources.
+    /// Returns <see langword="null"/> when the claim is absent.
+    /// </summary>
+    Task<WorkspaceVolumeResource?> TryInspectProvisionedAsync(
+        WorkspaceVolumeProvisionRequest request,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("The Storage provider does not support read-only provision inspection.");
 
     /// <summary>Releases or retains the exact resource according to the validated request.</summary>
     Task<WorkspaceVolumeReleaseReceipt> ReleaseAsync(

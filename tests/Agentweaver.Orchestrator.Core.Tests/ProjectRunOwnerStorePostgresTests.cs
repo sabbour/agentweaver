@@ -1210,6 +1210,83 @@ public sealed class ProjectRunOwnerStorePostgresTests : IAsyncLifetime
         Assert.True(summary.Pending > 0);
     }
 
+    [Fact]
+    public async Task V2CleanupResolvesSupersededPendingReplacementWithoutLosingEvidence()
+    {
+        var row = await Create("cancel-pending-replacement", new CreateProjectRunRequest("Hello", 1));
+        await _store.AcceptRootAsync(_actor, Selection(row.RunId), row.RootSessionId, CancellationToken.None);
+        var selection = CancellationSelection(row.RunId, _actor);
+        var selectionHash = CoordinationOwnerStore.HashSelection(selection.Selection).ToLowerInvariant();
+        var starts = new CoordinationRuntimeRunStartStore(_fixture.DataSource, _schema);
+        var intentId = Guid.NewGuid();
+        var replacementId = Guid.NewGuid();
+        var bootstrapId = Guid.NewGuid();
+
+        await using (var connection = await _fixture.DataSource.OpenConnectionAsync())
+        await using (var insert = new NpgsqlCommand($"""
+            INSERT INTO "{_schema}".runtime_run_start_intents
+                (tenant_id, project_id, run_id, root_session_id, accepted_selection_hash,
+                 execution_fence, intent_id, bootstrap_operation_id, consume_operation_id,
+                 exchange_operation_id, state, current_step, cleanup_obligation, receipt_links)
+            VALUES (@tenant, @project, @run, @root, @selection, 1, @intent, @bootstrap,
+                    @consume, @exchange, 'pending', 'replacement-placement', false,
+                    jsonb_build_object('replacementOperationId', @replacement))
+            """, connection))
+        {
+            insert.Parameters.AddWithValue("tenant", Tenant);
+            insert.Parameters.AddWithValue("project", Project);
+            insert.Parameters.AddWithValue("run", row.RunId);
+            insert.Parameters.AddWithValue("root", row.RootSessionId);
+            insert.Parameters.AddWithValue("selection", selectionHash);
+            insert.Parameters.AddWithValue("intent", intentId);
+            insert.Parameters.AddWithValue("bootstrap", bootstrapId);
+            insert.Parameters.AddWithValue("consume", Guid.NewGuid());
+            insert.Parameters.AddWithValue("exchange", Guid.NewGuid());
+            insert.Parameters.AddWithValue("replacement", replacementId.ToString("D"));
+            await insert.ExecuteNonQueryAsync();
+        }
+
+        await using (var connection = await _fixture.DataSource.OpenConnectionAsync())
+        await using (var insertReplacement = new NpgsqlCommand($"""
+            INSERT INTO "{_schema}".runtime_replacement_operations
+                (tenant_id, project_id, run_id, root_session_id, operation_id, request_hash,
+                 expected_runtime_instance_id, expected_registration_revision,
+                 accepted_selection_hash, execution_fence, state, current_step, receipt_links)
+            VALUES (@tenant, @project, @run, @root, @operation, repeat('e', 64),
+                    @runtime, 1, @selection, 1, 'pending', 'replacement-placement',
+                    jsonb_build_object('marker', 'preserved-evidence'))
+            """, connection))
+        {
+            insertReplacement.Parameters.AddWithValue("tenant", Tenant);
+            insertReplacement.Parameters.AddWithValue("project", Project);
+            insertReplacement.Parameters.AddWithValue("run", row.RunId);
+            insertReplacement.Parameters.AddWithValue("root", row.RootSessionId);
+            insertReplacement.Parameters.AddWithValue("operation", replacementId);
+            insertReplacement.Parameters.AddWithValue("runtime", Guid.NewGuid());
+            insertReplacement.Parameters.AddWithValue("selection", selectionHash);
+            await insertReplacement.ExecuteNonQueryAsync();
+        }
+
+        await _store.CancelProjectRunAsync(_actor, selection, "cancel-mid-replacement", new(), NoCheck, CancellationToken.None);
+        var projection = await starts.ReadCleanupProjectionAsync(
+            Project, row.RunId, row.RootSessionId, selection, CancellationToken.None, contractVersion: 2);
+        Assert.Equal("cancelled", projection.RunState);
+        Assert.Equal("cleanup_pending", projection.CleanupDisposition);
+
+        var intent = await starts.FindCleanupIntentsAsync(Tenant, Project, row.RunId, CancellationToken.None);
+        var targetIntent = Assert.Single(intent);
+        var receipt = new RuntimeRunStartCleanupReceipt(
+            2, targetIntent.IntentId, Guid.Empty, 0, 0, null, "absent", "cleanup_complete").Validate();
+        _ = await starts.MarkCleanupCompleteAsync(
+            targetIntent, targetIntent.RowVersion, receipt, projection, CancellationToken.None);
+
+        var updatedReplacement = await starts.ReadReplacementOperationAsync(
+            targetIntent, replacementId, CancellationToken.None);
+        Assert.NotNull(updatedReplacement);
+        Assert.Equal("cleanup_complete", updatedReplacement!.State);
+        Assert.Contains("preserved-evidence", updatedReplacement.ReceiptLinks, StringComparison.Ordinal);
+    }
+
     private async Task<CoordinationOwnerStore.ProjectRunRequestRow> CreateFailedRunAsync(string key)
     {
         var row = await Create(key, new CreateProjectRunRequest("Hello", 1));

@@ -366,6 +366,7 @@ public sealed class EnvironmentSandboxManager(
             ? await leaseStore.ReserveProvisionAsync(
                 context.Fence,
                 request.IdempotencyKey,
+                request.VolumeId,
                 intent,
                 cancellationToken).ConfigureAwait(false)
             : await leaseStore.ReserveP1ProvisionAsync(

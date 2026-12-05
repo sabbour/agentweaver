@@ -34,6 +34,19 @@ public sealed class EnvironmentSandboxLeaseStore(
         CancellationToken cancellationToken) =>
         ReserveProvisionCoreAsync(fence, idempotencyKey, intent, cancellationToken, null, null);
 
+    /// <summary>Reserves one provision generation while fencing against a releasing or released workspace volume.</summary>
+    public Task<SandboxLeaseReservation> ReserveProvisionAsync(
+        EnvironmentGenerationFence fence,
+        string idempotencyKey,
+        string workspaceVolumeId,
+        SandboxLeaseProvisionIntent intent,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workspaceVolumeId);
+        return ReserveProvisionCoreAsync(
+            fence, idempotencyKey, intent, cancellationToken, null, null, workspaceVolumeId);
+    }
+
     /// <summary>Reserves a P1 Sandbox operation and immutable binding link atomically before provider work.</summary>
     public Task<SandboxLeaseReservation> ReserveP1ProvisionAsync(
         EnvironmentGenerationFence fence,
@@ -78,6 +91,9 @@ public sealed class EnvironmentSandboxLeaseStore(
         await EnvironmentLifecycleStore.AcquireOwnerLockAsync(
             connection, transaction, fence.Owner, cancellationToken).ConfigureAwait(false);
         await RequireActiveOwnerAsync(connection, transaction, fence, cancellationToken).ConfigureAwait(false);
+        if (workspaceVolumeId is not null)
+            await EnsureWorkspaceNotReleasingAsync(
+                connection, transaction, fence.Owner, workspaceVolumeId, cancellationToken).ConfigureAwait(false);
         if (p1Binding is not null)
         {
             await EnvironmentP1CreationLinkStore.RequireRetainedResourceLinkAsync(
@@ -2368,6 +2384,31 @@ public sealed class EnvironmentSandboxLeaseStore(
             throw new EnvironmentLifecycleException(
                 "sandbox_late_cleanup_pending",
                 "A late Sandbox resource must be cleaned up before another Sandbox generation can be reserved.");
+    }
+
+    private static async Task EnsureWorkspaceNotReleasingAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        EnvironmentOwnerIdentity owner,
+        string volumeId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM "environment"."owner_effects"
+                WHERE tenant_id = @tenant_id AND project_id = @project_id
+                  AND run_id = @run_id AND environment_id = @environment_id
+                  AND effect_kind = 'WorkspaceVolume' AND resource_id = @volume_id
+                  AND ((operation IN ('Unbind', 'Release') AND effect_state IN ('Reserved', 'ReconciliationRequired'))
+                       OR (operation = 'Release' AND effect_state = 'Completed')))
+            """, connection, transaction);
+        AddOwnerParameters(command, owner);
+        command.Parameters.AddWithValue("volume_id", NpgsqlDbType.Text, volumeId);
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true)
+            throw new EnvironmentLifecycleException(
+                "environment_volume_releasing",
+                "The workspace volume is releasing or already released and cannot back a new Sandbox.");
     }
 
     private static async Task<SandboxProviderAttemptSnapshot?> ReadProviderAttemptByIdAsync(
