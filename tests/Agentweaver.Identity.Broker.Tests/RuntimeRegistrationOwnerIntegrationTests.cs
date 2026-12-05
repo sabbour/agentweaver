@@ -5,6 +5,7 @@ extern alias EventsHost;
 
 using System.Collections.Immutable;
 using System.Collections.Concurrent;
+using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -70,11 +71,89 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             }
         });
 
+    private static RuntimeOwnerContext CreateSlotBackedByokOwner(RuntimeOwnerContext owner)
+    {
+        var credential = new SecretRef("model-api", "model-v1");
+        var credentialIdentity = new ModelCredentialIdentity(
+            Guid.Parse("55555555-5555-5555-5555-555555555555"),
+            ModelProviderBindingScope.Platform,
+            null,
+            "slot-provider");
+        var card = new CostRateCard(
+            "slot-card",
+            "v1",
+            SdkMeterSources.ByokTokens,
+            "USD",
+            1_000_000m,
+            ImmutableDictionary<string, decimal>.Empty);
+        var rateCardPin = RuntimeRateCardReadContract.CreatePin(
+            new(
+                RuntimeRateCardReadContract.CurrentSchemaVersion,
+                card,
+                new ManualRuntimeRateCardReadProvenance(
+                    "https://pricing.example/slot-card", new DateOnly(2026, 12, 1))));
+        var providerBinding = new ModelProviderBindingRevision(
+            ModelProviderBindingRevision.CurrentContractVersion,
+            credentialIdentity.ProviderId,
+            ModelProviderBindingScope.Platform,
+            null,
+            "Slot-backed model",
+            "azure",
+            "https://byok.test/",
+            "deployment",
+            "responses",
+            "2025-04-01-preview",
+            ["high"],
+            20_000,
+            7,
+            credential.Version,
+            rateCardPin.RateCardId,
+            rateCardPin.RateCardVersion,
+            new string('d', 64))
+        {
+            CredentialIdentity = credentialIdentity,
+            CredentialReference = credential,
+            RateCardPin = rateCardPin
+        };
+        var pin = RuntimeModelBindingsResolver.Pin(providerBinding, "high");
+        var costBinding = new CostBinding(
+            SdkMeterSources.ByokTokens,
+            "events.runtime-rate-card",
+            "1.0.0",
+            1,
+            providerBinding.ConfigurationHash,
+            rateCardPin.RateCardId,
+            providerBinding.ProviderRevision,
+            ImmutableHashSet.Create(StringComparer.Ordinal, "cost.usage.price"),
+            card)
+        {
+            RuntimeRateCardPin = rateCardPin,
+            RuntimeByokIdentity = RuntimeByokCostBindingIdentity.From(pin, providerBinding)
+        };
+        return owner with
+        {
+            ModelSelectionReference = providerBinding.ProviderId,
+            ReasoningEffort = "high",
+            ModelSourceMode = ModelSourceMode.Byok,
+            ModelCredentialReference = credential,
+            ModelCredentialIdentity = credentialIdentity,
+            ModelBindingPin = pin,
+            ProviderBindingRevision = providerBinding,
+            RuntimeRateCardAdmission = new(pin, providerBinding, costBinding)
+        };
+    }
+
     [Fact]
     public Task AzureByokNativeAccountingLostReplyReplaysWithFreshTotalsAndRejectsStaleProof() =>
         RunBrokerIssuedRunTokenRegistersSessionsDeliversAtTurnBoundaryAndKeepsGatePending(
             false, null, false, OwnerRunFailureState.Indeterminate, azureByok: true,
             reserveObservedToolInvocation: true);
+
+    [Fact]
+    public Task SlotBackedByokRegistrationCarriesAcceptedCredentialAndProviderRevision() =>
+        RunBrokerIssuedRunTokenRegistersSessionsDeliversAtTurnBoundaryAndKeepsGatePending(
+            false, null, false, OwnerRunFailureState.Indeterminate, azureByok: true,
+            reserveObservedToolInvocation: true, slotBackedByokRegistration: true);
 
     [Fact]
     public Task HostedCopilotNativeUsageObservationReturnsPersistedCreditGuard() =>
@@ -107,8 +186,15 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         Func<bool, Task> setHistoricalReadAuthority, RecordingSecretRedemption? byokSecrets = null,
         SkillRuntimeContentV1? expectedAcceptedSkill = null, string? unassignedAgentId = null,
         ProjectsConfigResourceServer? skillWriter = null, bool stopAfterRegistration = false,
-        bool reserveObservedToolInvocation = false)
+        bool reserveObservedToolInvocation = false, bool slotBackedByokRegistration = false)
     {
+        var acceptedOwner = owner;
+        if (slotBackedByokRegistration)
+        {
+            owner = CreateSlotBackedByokOwner(owner);
+            Assert.NotNull(owner.ModelCredentialIdentity);
+            Assert.NotNull(owner.ProviderBindingRevision);
+        }
         await AssignRoleAsync(projects.PrivilegedFixtureDataSource, membershipId,
             ProjectAuthorityResourceType.Project, owner.ProjectId, ProjectAuthorityRole.Owner);
         using var selectionResponse = await SendAsync(
@@ -132,7 +218,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         TraceNativeStage(failures, $"Environment startup begin ({sourceLoss ?? "positive"}).");
         await using var environment = await RuntimePlacementTestServer.StartAsync(
             _connectionString, signingKey, projects.CreateHandler, environmentOwner,
-            candidate, selectionDocument.RootElement.Clone(), () => new RuntimeServiceRouter(routes, failures));
+            candidate, selectionDocument.RootElement.Clone(),
+            () => new RuntimeServiceRouter(routes, failures));
         TraceNativeStage(failures, "Environment startup completed.");
         routes.Add("environment.test", environment.CreateHandler);
         using var runtimeConfiguration = new TemporaryEnvironment(new Dictionary<string, string?>
@@ -179,9 +266,53 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         Assert.Contains("runtime_registration_unavailable",
             await unavailable.Content.ReadAsStringAsync());
         TraceNativeStage(failures, "Runtime registration begin.");
-        using var response = await SendJsonAsync(client, HttpMethod.Post, enrollmentPath,
-            runToken, new RegisterRuntimeRequest(environmentOwner.EnvironmentId, "runtime-profile"));
-        TraceNativeStage(failures, $"Runtime registration returned {(int)response.StatusCode}.");
+        RuntimeRegistration registration = null!;
+        HttpResponseMessage? response = null;
+        SecretCredential? directBearer = null;
+        if (slotBackedByokRegistration)
+        {
+            var jwt = new JwtSecurityTokenHandler().ReadJwtToken(runToken);
+            directBearer = new SecretCredential(
+                runToken, new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero), TimeProvider.System);
+            Assert.True(directBearer.IsUsable());
+            await using var registrationScope = factory.Services.CreateAsyncScope();
+            var directActor = new RuntimeActorAuthorization(directBearer, owner.TenantId);
+            var services = registrationScope.ServiceProvider;
+            var acceptedEnvironmentClient = services.GetRequiredService<RuntimeEnvironmentContextClient>();
+            var acceptedProfileId = await acceptedEnvironmentClient.ResolveProfileIdAsync(
+                directActor, acceptedOwner.ProjectId, acceptedOwner.RunId, acceptedOwner.SessionId,
+                environmentOwner.EnvironmentId, "runtime-profile", CancellationToken.None);
+            var acceptedContext = await acceptedEnvironmentClient.ReadAsync(
+                directActor, acceptedOwner.ProjectId, acceptedOwner.RunId, acceptedOwner.SessionId,
+                environmentOwner.EnvironmentId, acceptedProfileId, CancellationToken.None);
+            var slotEnvironmentClient = new RuntimeEnvironmentContextClient(
+                new HttpClient(new SlotRuntimeEnvironmentHandler(
+                    acceptedProfileId, acceptedContext with { RuntimeOwnerContext = owner })),
+                new RuntimeRegistrationOwnerOptions(new Uri("https://environment.test/")));
+            var registrationOwner = new RuntimeRegistrationOwner(
+                services.GetRequiredService<OrchestratorOptions>(),
+                services.GetRequiredService<ProjectsRunSelectionClient>(),
+                services.GetRequiredService<CoordinationOwnerStore>(),
+                services.GetRequiredService<CoordinatorDecisionOwnerStore>(),
+                services.GetRequiredService<CoordinatorRunSelectionContextStore>(),
+                services.GetRequiredService<PostgresMafCheckpointStore>(),
+                services.GetRequiredService<RuntimeRegistrationStore>(),
+                slotEnvironmentClient,
+                services.GetRequiredService<TimeProvider>());
+            registration = owner.AgentId == CoordinationEndpoints.CoordinatorRuntimeAgentId
+                ? await registrationOwner.RegisterAsync(
+                    directActor, owner, environmentOwner.EnvironmentId, "runtime-profile",
+                    CancellationToken.None)
+                : await registrationOwner.RegisterChildStartAsync(
+                    directActor, owner, environmentOwner.EnvironmentId, "runtime-profile",
+                    CancellationToken.None);
+        }
+        else
+        {
+            response = await SendJsonAsync(client, HttpMethod.Post, enrollmentPath,
+                runToken, new RegisterRuntimeRequest(environmentOwner.EnvironmentId, "runtime-profile"));
+            TraceNativeStage(failures, $"Runtime registration returned {(int)response.StatusCode}.");
+        }
         const string environmentRoutePrefix = "environment.test/internal/projects/";
         const string conflictMarker = ": 409 ";
         var profileResolveConflict = failures.LastOrDefault(failure =>
@@ -197,16 +328,41 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 route.Contains("/runtime-bootstrap/profiles/", StringComparison.Ordinal) &&
                 route.EndsWith("/resolve", StringComparison.Ordinal);
         });
-        await AssertStatusAsync(response, HttpStatusCode.OK, profileResolveConflict);
-        Assert.True(response.Headers.CacheControl?.NoStore);
-        var registration = await response.Content.ReadFromJsonAsync<RuntimeRegistration>(CoordinationJsonOptions);
+        if (response is not null)
+        {
+            await AssertStatusAsync(response, HttpStatusCode.OK, profileResolveConflict);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            registration = await response.Content.ReadFromJsonAsync<RuntimeRegistration>(CoordinationJsonOptions)
+                ?? throw new InvalidOperationException("Runtime registration is missing.");
+        }
         Assert.NotNull(registration);
         Assert.Equal(owner.ActorId, registration.Binding.ActorId);
         Assert.Equal(owner.TurnId, registration.Binding.TurnId);
         Assert.Equal(owner.ModelSelectionReference, registration.Binding.ModelSelectionReference);
         Assert.Equal(owner.ModelCredentialReference, registration.Binding.ModelCredentialReference);
+        Assert.Equal(owner.ModelCredentialIdentity, registration.Binding.ModelCredentialIdentity);
         Assert.Equal(owner.ModelConnectionId, registration.Binding.ModelConnectionId);
         Assert.Equal(owner.ModelConnectionScope, registration.Binding.ModelConnectionScope);
+        Assert.Equal(owner.ProviderBindingRevision, registration.Binding.ProviderBindingRevision);
+        if (!slotBackedByokRegistration)
+            Assert.Equal(owner.RuntimeRateCardAdmission, registration.Binding.RuntimeRateCardAdmission);
+        if (slotBackedByokRegistration)
+        {
+            Assert.Equal(new SecretRef("model-api", "model-v1"),
+                registration.Binding.ModelCredentialReference);
+            Assert.Equal(
+                owner.ModelCredentialIdentity!.CredentialSlotId,
+                registration.Binding.ModelCredentialIdentity!.CredentialSlotId);
+            Assert.Equal(
+                owner.ProviderBindingRevision!.ProviderRevision,
+                registration.Binding.ProviderBindingRevision!.ProviderRevision);
+            Assert.Equal(
+                owner.RuntimeRateCardAdmission!.ModelBindingPin,
+                registration.Binding.RuntimeRateCardAdmission!.ModelBindingPin);
+            Assert.Equal(
+                owner.RuntimeRateCardAdmission.ProviderBindingRevision.CredentialReference,
+                registration.Binding.RuntimeRateCardAdmission.ProviderBindingRevision.CredentialReference);
+        }
         Assert.Equal(byokSecrets is null ? ModelSourceMode.HostedCopilot : ModelSourceMode.Byok, owner.ModelSourceMode);
         Assert.Equal(owner.MaxPromptTokens, registration.Binding.MaxPromptTokens);
         Assert.Equal(owner.ModelBindingPin, registration.Binding.ModelBindingPin);
@@ -217,11 +373,28 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             registration.Binding.PlacementProviderId);
         Assert.Equal(environment.Lease.ProvisionedResource.Resource.ResourceId, registration.Binding.PlacementUid);
         Assert.StartsWith("runtime-profile.r.", registration.Binding.ProfileId);
+        directBearer?.Invalidate();
+        response?.Dispose();
         var resolvedProfile = await environment.ReadReplacementAsync(registration.Binding.ProfileId);
         Assert.NotNull(resolvedProfile);
         Assert.Equal(registration.Binding.ProfileId, resolvedProfile.Registration.Profile.ProfileId);
         Assert.Equal(environment.Lease.ProvisionedResource.Resource, resolvedProfile.Registration.Placement);
         Assert.Equal(environmentOwner, resolvedProfile.Registration.Owner);
+        if (slotBackedByokRegistration)
+        {
+            var activation = new RuntimeHostConfigureRequest(
+                1, registration, Guid.NewGuid(), Guid.NewGuid(),
+                JsonDocument.Parse("{}").RootElement.Clone());
+            Assert.Equal("model-api", activation.Registration.Binding.ModelCredentialReference!.Id);
+            Assert.Equal("model-v1", activation.Registration.Binding.ModelCredentialReference.Version);
+            Assert.Equal(
+                owner.ModelCredentialIdentity!.CredentialSlotId,
+                activation.Registration.Binding.ModelCredentialIdentity!.CredentialSlotId);
+            Assert.Equal(
+                owner.ProviderBindingRevision!.ProviderRevision,
+                activation.Registration.Binding.ProviderBindingRevision!.ProviderRevision);
+            return;
+        }
         using var discovered = await SendAsync(
             client, HttpMethod.Get, enrollmentPath, runToken, [owner.TenantId]);
         await AssertStatusAsync(discovered, HttpStatusCode.OK);
@@ -1719,6 +1892,26 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         long NativeSources,
         long UsageObservations,
         RuntimeObservationCreditGuard? CreditGuard);
+
+    private sealed class SlotRuntimeEnvironmentHandler(
+        string profileId,
+        EnvironmentRuntimeBootstrapContext context) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            object body = request.RequestUri!.AbsolutePath.EndsWith("/resolve", StringComparison.Ordinal)
+                ? new RuntimeBootstrapProfileResolveReceipt(1, "runtime-profile", profileId)
+                : context;
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = JsonContent.Create(body, options: CoordinationJsonOptions)
+            };
+            response.Headers.CacheControl = new() { NoStore = true };
+            return Task.FromResult(response);
+        }
+    }
 
     private async Task<RuntimeObservationPersistenceState> ReadRuntimeObservationPersistenceStateAsync(
         string schema, string projectId, string runId, CancellationToken cancellationToken)

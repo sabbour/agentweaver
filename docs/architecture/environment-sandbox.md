@@ -24,9 +24,9 @@ policy objects; they do not observe packets in the datapath before startup.
 
 <figure class="aw-diagram" tabindex="0">
   <a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'">
-    <img :src="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'" alt="Orchestrator records the root start or committed child spawn before Environment provisions a retained workspace and Sandbox. Environment checks current authority and generation fences. Canonical first-start also verifies the approved pinned Platform Policy, owner-scoped intent, exact Cilium policy generation, and applicable policy inventory before placement; these policy-object checks do not observe pre-start packets. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Child dispatch waits for exact readiness. Terminal cleanup processes children before the root and releases only the owned resource while retaining workspace data." />
+    <img :src="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'" alt="Orchestrator records the root start or committed child spawn before Environment provisions a retained workspace and Sandbox. A root first start requires a model source mode and the hosted connection or exact BYOK credential reference before Environment creates the lifecycle record. Missing fields block placement without resources. Environment checks current authority and generation fences. Canonical first-start also verifies the approved pinned Platform Policy, owner-scoped intent, exact Cilium policy generation, and applicable policy inventory before placement; these policy-object checks do not observe pre-start packets. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Child dispatch waits for exact readiness. Terminal cleanup processes children before the root and releases only the owned resource while retaining workspace data." />
   </a>
-  <figcaption>Implemented startup and terminal cleanup. Canonical mode verifies the approved policy, owner-scoped intent, exact Cilium generation, and policy inventory before placement. A ready lease requires exact Workspace and network observations. Retirement releases Sandbox placement, not the Environment or its Workspace data.</figcaption>
+  <figcaption>Implemented startup and terminal cleanup. Root first-start blocks incomplete accepted model bindings before lifecycle registration. Canonical mode verifies the approved policy, owner-scoped intent, exact Cilium generation, and policy inventory before placement. A ready lease requires exact Workspace and network observations. Retirement releases Sandbox placement, not the Environment or its Workspace data.</figcaption>
 </figure>
 <p class="aw-diagram-links"><a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'">Open full-size PNG</a> · <a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.drawio'">Open editable draw.io source</a></p>
 
@@ -56,9 +56,17 @@ The same continuation starts direct roots and invocation-bound roots after their
 admission checks pass. The start response and session status expose the saved
 startup state; `pending` does not mean that AgentHost is ready.
 
-Environment first registers the run owner, verifies the exact current run
-selection, applies the selected network policy, and creates a private workspace
-volume. The first-start volume is 1 GiB, `ReadWriteMany`, `Strict`, and uses
+For a coordinator-root first start, Environment verifies the current run owner,
+the exact accepted selection, and the projected model binding before it creates
+the Environment lifecycle record. A missing model source mode returns
+`runtime_model_source_mode_unavailable`. Hosted Copilot without a connection
+returns `runtime_copilot_connection_unavailable`. BYOK without the exact
+credential reference returns `runtime_model_credential_unavailable`. BYOK
+continues to carry the exact SecretRef ID and version for direct and slot-backed
+credentials; Environment does not read or redeem the credential.
+
+Environment then registers the run owner, applies the selected network policy,
+and creates a private workspace volume. The first-start volume is 1 GiB, `ReadWriteMany`, `Strict`, and uses
 `Retain` for both reclaim and owner deletion. It is bound to the Environment,
 has no authorized consumer list, and mounts at `/workspace`. Environment then
 creates the first Sandbox placement once. The placement request stays open for
@@ -76,7 +84,9 @@ bootstrap, and calls the authenticated
 receipt and current placement before Orchestrator commits `ready`. Startup
 does not send a model turn. A retry requires fresh authenticated run authority;
 the durable intent stores operation IDs and non-credential receipts, not bearer
-credentials.
+credentials. Orchestrator saves a blocked model-binding failure on the root
+placement step. Replaying the same accepted start keeps that state and does not
+advance placement or create Environment resources.
 
 If the network-policy step fails because Kubernetes or Projects & Config is
 unavailable, a retry of the same start runs that step again. A conflicting

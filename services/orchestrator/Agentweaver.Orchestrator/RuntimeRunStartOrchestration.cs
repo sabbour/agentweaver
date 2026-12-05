@@ -74,6 +74,7 @@ internal sealed record RuntimeRunStartCleanupWork(
 internal sealed class RuntimeRunStartWorkQueue
 {
     internal const int MaximumConcurrentWork = 4;
+    private int _enqueueAttempts;
 
     private readonly Channel<RuntimeRunStartWork> _channel = Channel.CreateBounded<RuntimeRunStartWork>(
         new BoundedChannelOptions(64)
@@ -83,7 +84,13 @@ internal sealed class RuntimeRunStartWorkQueue
             SingleWriter = false
         });
 
-    public bool TryEnqueue(RuntimeRunStartWork work) => _channel.Writer.TryWrite(work);
+    public bool TryEnqueue(RuntimeRunStartWork work)
+    {
+        Interlocked.Increment(ref _enqueueAttempts);
+        return _channel.Writer.TryWrite(work);
+    }
+
+    internal int EnqueueAttempts => Volatile.Read(ref _enqueueAttempts);
     public int PendingCount => _channel.Reader.CanCount ? _channel.Reader.Count : -1;
 
     public IAsyncEnumerable<RuntimeRunStartWork> ReadAllAsync(CancellationToken cancellationToken) =>
@@ -276,6 +283,13 @@ internal sealed class RuntimeRunStartDispatcher(
             {
                 actor.Bearer.Invalidate();
                 return intent.Summary;
+            }
+            if (RuntimeRunStartContinuation.IsRootPlacementBlocked(intent))
+            {
+                var summary = await AddP1ProjectionAsync(
+                    context, intent, intent.Summary, null, cancellationToken).ConfigureAwait(false);
+                actor.Bearer.Invalidate();
+                return summary;
             }
             cancellationToken.ThrowIfCancellationRequested();
             EnqueueOrThrow(queue, new RuntimeRunStartContinueWork(owner, actor));
@@ -558,6 +572,13 @@ internal sealed partial class RuntimeRunStartContinuation(
         {
             "runtime_startup_time_budget_exceeded"
         };
+    internal static readonly IReadOnlySet<string> RootPlacementBlockedFailureCodes =
+        new HashSet<string>(StringComparer.Ordinal)
+        {
+            "runtime_model_source_mode_unavailable",
+            "runtime_copilot_connection_unavailable",
+            "runtime_model_credential_unavailable"
+        };
     private static readonly IReadOnlySet<string> CheckpointRecoverySpentBootstrapFailureCodes =
         new HashSet<string>(StringComparer.Ordinal)
         {
@@ -603,6 +624,8 @@ internal sealed partial class RuntimeRunStartContinuation(
         intent = await store.ReadAsync(intent, cancellationToken).ConfigureAwait(false) ?? intent;
         if (intent.CleanupObligation || isChild && intent.CurrentStep == "retirement")
             return;
+        if (!isChild && IsRootPlacementBlocked(intent))
+            return;
 
         var callerToken = cancellationToken;
         var startupDeadlines = CreateStartupDeadlines(callerToken);
@@ -628,6 +651,10 @@ internal sealed partial class RuntimeRunStartContinuation(
             intent = await SaveAsync(
                 intent, owner, "placement", null, RuntimeRunStartKeys.EnvironmentId(owner), null, cancellationToken)
                 .ConfigureAwait(false);
+            var placementForbiddenFailureCodes = new HashSet<string>(
+                PlacementFailureCodes, StringComparer.Ordinal);
+            if (!isChild)
+                placementForbiddenFailureCodes.UnionWith(RootPlacementBlockedFailureCodes);
             var placement = await RuntimeOwnerHttpTransport.SendRuntimeRunStartAsync<RuntimeRunStartPlacementReceipt>(
                 clients.CreateClient("runtime-run-start-environment"),
                 options.EnvironmentOwnerAddress,
@@ -636,7 +663,7 @@ internal sealed partial class RuntimeRunStartContinuation(
                 new RuntimeRunStartPlacementRequest(isChild ? 2 : 1, owner, null, intent.BootstrapOperationId),
                 placementDeadline.Token,
                 additionalFailureCodes: null,
-                forbiddenFailureCodes: PlacementFailureCodes).ConfigureAwait(false);
+                forbiddenFailureCodes: placementForbiddenFailureCodes).ConfigureAwait(false);
             placement.Validate();
             if (placement.EnvironmentId != RuntimeRunStartKeys.EnvironmentId(owner) ||
                 placement.WorkspaceVolumeId != RuntimeRunStartKeys.WorkspaceVolumeId(owner) ||
@@ -766,30 +793,38 @@ internal sealed partial class RuntimeRunStartContinuation(
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            var failureCode = FailureCode(exception);
-            var blocked = exception is RuntimeAuthorizationException authorization &&
-                authorization.Code is "runtime_start_actor_expired" or "runtime_start_owner_context_stale" or
-                    "runtime_start_workspace_capacity_unavailable" or "runtime_start_workspace_spec_invalid" or
-                    "runtime_delivery_unavailable";
             try
             {
-                var current = await store.ReadAsync(intent, CancellationToken.None).ConfigureAwait(false) ?? intent;
-                if (!current.CleanupObligation && current.State != "ready")
-                    _ = await store.UpdateAsync(
-                        current, current.RowVersion,
-                        blocked ? "blocked" : "pending",
-                        current.CurrentStep,
-                        failureCode,
-                        current.EnvironmentId,
-                        current.RuntimeInstanceId,
-                        ReadReceiptLinks(current),
-                        CancellationToken.None).ConfigureAwait(false);
+                await RecordFailureAsync(intent, exception, isChild).ConfigureAwait(false);
             }
             catch (CoordinationException)
             {
             }
             throw;
         }
+    }
+
+    internal async Task RecordFailureAsync(
+        RuntimeRunStartIntent intent, Exception exception, bool isChild)
+    {
+        var failureCode = FailureCode(exception);
+        var current = await store.ReadAsync(intent, CancellationToken.None).ConfigureAwait(false) ?? intent;
+        var blocked = exception is RuntimeAuthorizationException authorization &&
+            (!isChild && current.CurrentStep == "placement" &&
+                 RootPlacementBlockedFailureCodes.Contains(authorization.Code) ||
+             authorization.Code is "runtime_start_actor_expired" or "runtime_start_owner_context_stale" or
+                "runtime_start_workspace_capacity_unavailable" or "runtime_start_workspace_spec_invalid" or
+                "runtime_delivery_unavailable");
+        if (!current.CleanupObligation && current.State != "ready")
+            _ = await store.UpdateAsync(
+                current, current.RowVersion,
+                blocked ? "blocked" : "pending",
+                current.CurrentStep,
+                failureCode,
+                current.EnvironmentId,
+                current.RuntimeInstanceId,
+                ReadReceiptLinks(current),
+                CancellationToken.None).ConfigureAwait(false);
     }
 
     internal (CancellationTokenSource Deadline, CancellationTokenSource PlacementDeadline)
@@ -1809,6 +1844,12 @@ internal sealed partial class RuntimeRunStartContinuation(
         OperationCanceledException => "runtime_start_cancelled",
         _ => "runtime_start_unavailable"
     };
+
+    internal static bool IsRootPlacementBlocked(RuntimeRunStartIntent intent) =>
+        intent.State == "blocked" &&
+        intent.CurrentStep == "placement" &&
+        intent.FailureCode is not null &&
+        RootPlacementBlockedFailureCodes.Contains(intent.FailureCode);
 
     private async Task<RuntimeRunStartIntent> SaveAsync(
         RuntimeRunStartIntent intent,

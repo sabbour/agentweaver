@@ -743,17 +743,22 @@ public sealed class RuntimeRunStartOrchestrationTests
     }
 
     [Theory]
-    [InlineData(false, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded")]
-    [InlineData(true, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded")]
-    [InlineData(false, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied")]
-    [InlineData(true, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied")]
-    [InlineData(false, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed")]
-    [InlineData(true, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed")]
-    public async Task PlacementSchedulingBudgetExceededPersistsReasonAndStopsBeforeRegistration(
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded", "pending")]
+    [InlineData(true, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded", "pending")]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_model_source_mode_unavailable", "runtime_model_source_mode_unavailable", "blocked")]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_copilot_connection_unavailable", "runtime_copilot_connection_unavailable", "blocked")]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_model_credential_unavailable", "runtime_model_credential_unavailable", "blocked")]
+    [InlineData(true, HttpStatusCode.Forbidden, "runtime_model_credential_unavailable", "runtime_owner_denied", "pending")]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied", "pending")]
+    [InlineData(true, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied", "pending")]
+    [InlineData(false, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed", "pending")]
+    [InlineData(true, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed", "pending")]
+    public async Task PlacementFailurePersistsReasonAndStopsBeforeRegistration(
         bool isChild,
         HttpStatusCode statusCode,
         string returnedCode,
-        string expectedCode)
+        string expectedCode,
+        string expectedState)
     {
         const string issuer = "https://identity.example/";
         const string actorId = "owner-actor";
@@ -856,6 +861,11 @@ public sealed class RuntimeRunStartOrchestrationTests
                 : continuation.ContinueAsync(
                     owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None));
             Assert.Equal(expectedCode, failure.Code);
+            if (expectedState == "blocked")
+            {
+                await continuation.ContinueAsync(
+                    owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None);
+            }
         }
         finally
         {
@@ -868,9 +878,74 @@ public sealed class RuntimeRunStartOrchestrationTests
         Assert.Equal([$"POST {expectedPath}"], requests);
         var savedIntent = await store.ReadIntentForStatusAsync(project, run, sessionId, CancellationToken.None);
         Assert.NotNull(savedIntent);
-        Assert.Equal("pending", savedIntent.State);
+        Assert.Equal(expectedState, savedIntent.State);
         Assert.Equal("placement", savedIntent.CurrentStep);
         Assert.Equal(expectedCode, savedIntent.FailureCode);
+    }
+
+    [Fact]
+    public async Task ModelPlacementFailureAfterPlacementStaysPendingAtTheDownstreamStep()
+    {
+        const string issuer = "https://identity.example/";
+        const string actorId = "owner-actor";
+        const string tenant = "tenant-downstream";
+        const string project = "project-downstream";
+        const string run = "run-downstream";
+        const string root = "root";
+        var selectionHash = new string('a', 64);
+        var connectionString = await _postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        const string schema = "runtime_downstream_model_failure_test";
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, schema);
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var seed = new NpgsqlCommand($"""
+            INSERT INTO {schema}.accepted_runs
+                (project_id, run_id, tenant_id, accepted_selection, accepted_selection_hash,
+                 accepted_by_issuer, accepted_by_subject)
+            VALUES (@project, @run, @tenant, @selection_json::jsonb, @selection, @issuer, @actor);
+            INSERT INTO {schema}.coordination_sessions
+                (project_id, run_id, session_id, root_session_id, node_kind,
+                 writer_issuer, writer_subject, execution_fence)
+            VALUES (@project, @run, @root, @root, 'coordinator', @issuer, @actor, 1);
+            """, connection))
+        {
+            seed.Parameters.AddWithValue("project", project);
+            seed.Parameters.AddWithValue("run", run);
+            seed.Parameters.AddWithValue("tenant", tenant);
+            seed.Parameters.AddWithValue("selection_json", NpgsqlTypes.NpgsqlDbType.Jsonb, "{}");
+            seed.Parameters.AddWithValue("selection", selectionHash);
+            seed.Parameters.AddWithValue("issuer", issuer);
+            seed.Parameters.AddWithValue("actor", actorId);
+            seed.Parameters.AddWithValue("root", root);
+            await seed.ExecuteNonQueryAsync();
+        }
+        var owner = new RuntimeOwnerContext(
+            1, issuer, actorId, tenant, project, run, root,
+            CoordinationEndpoints.CoordinatorRuntimeAgentId,
+            "model-ref", "turn-1", 1, 1, 1, "context-1", selectionHash,
+            1, 0, 1, 1);
+        var store = new CoordinationRuntimeRunStartStore(dataSource, schema);
+        var intent = await store.EnsureIntentAsync(owner, CancellationToken.None);
+        intent = await store.UpdateAsync(
+            intent, intent.RowVersion, "pending", "bootstrap", null,
+            RuntimeRunStartKeys.EnvironmentId(owner), null,
+            new Dictionary<string, JsonElement>(StringComparer.Ordinal),
+            CancellationToken.None);
+        var continuation = new RuntimeRunStartContinuation(
+            store, null!, null!,
+            new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/")),
+            null!, TimeProvider.System);
+
+        await continuation.RecordFailureAsync(
+            intent,
+            new RuntimeAuthorizationException("runtime_model_credential_unavailable"),
+            isChild: false);
+
+        var saved = await store.ReadAsync(intent, CancellationToken.None);
+        Assert.NotNull(saved);
+        Assert.Equal("pending", saved.State);
+        Assert.Equal("bootstrap", saved.CurrentStep);
+        Assert.Equal("runtime_model_credential_unavailable", saved.FailureCode);
     }
 
     [Fact]

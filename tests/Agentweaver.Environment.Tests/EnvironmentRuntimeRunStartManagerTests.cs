@@ -880,6 +880,202 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
     }
 
     [Theory]
+    [InlineData("missing-source", "runtime_model_source_mode_unavailable")]
+    [InlineData("missing-connection", "runtime_copilot_connection_unavailable")]
+    [InlineData("missing-credential", "runtime_model_credential_unavailable")]
+    public async Task RootFirstStartBlocksIncompleteAcceptedModelBeforeAnyEnvironmentWrite(
+        string modelState, string expectedCode)
+    {
+        using var fixture = CreateFixture(database, 1, configureOwner: owner => modelState switch
+        {
+            "missing-source" => owner,
+            "missing-connection" => owner with
+            {
+                ModelSourceMode = ModelSourceMode.HostedCopilot,
+                ModelCredentialReference = null,
+            },
+            "missing-credential" => owner with
+            {
+                ModelSourceMode = ModelSourceMode.Byok,
+                ModelCredentialReference = null,
+            },
+            _ => throw new ArgumentOutOfRangeException(nameof(modelState))
+        });
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddAuthentication("test")
+            .AddScheme<AuthenticationSchemeOptions, RuntimeRunStartTestAuthenticationHandler>("test", _ => { });
+        builder.Services.AddAuthorization();
+        builder.Services.AddSingleton(fixture.Manager);
+        builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.AddScoped<EnvironmentRuntimeBootstrapDelivery>(_ =>
+            throw new NotSupportedException("The placement endpoint does not use bootstrap delivery."));
+        await using var app = builder.Build();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.MapEnvironmentRuntimeBootstrap();
+        await app.StartAsync();
+
+        var bootstrapOperationId = Guid.NewGuid();
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var request = new HttpRequestMessage(
+                HttpMethod.Post, "/internal/runtime/run-start/placement")
+            {
+                Content = JsonContent.Create(
+                    new RuntimeRunStartPlacementRequest(1, fixture.Owner, null, bootstrapOperationId),
+                    options: JsonOptions)
+            };
+            request.Headers.Authorization = new("Bearer", "first-start-token");
+            request.Headers.Add("X-Agentweaver-Tenant", fixture.Owner.TenantId);
+            using var response = await app.GetTestClient().SendAsync(request);
+
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(expectedCode, body.RootElement.GetProperty("code").GetString());
+        }
+
+        Assert.Empty(fixture.Network.Resources);
+        Assert.Equal(0, fixture.Storage.ProvisionCalls);
+        Assert.Equal(0, fixture.Sandbox.ProvisionCalls);
+        var environmentId = RuntimeRunStartKeys.EnvironmentId(fixture.Owner);
+        Assert.Null(await fixture.Store.GetAsync(
+            new EnvironmentOwnerIdentity(
+                fixture.Owner.TenantId, fixture.Owner.ProjectId, fixture.Owner.RunId, environmentId),
+            CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RootFirstStartAcceptsDirectAndSlotBackedByokImmutableCredentials(bool slotBacked)
+    {
+        ModelProviderBindingRevision? acceptedProvider = null;
+        using var fixture = CreateFixture(database, 1, configureOwner: owner =>
+        {
+            var credential = new SecretRef("model-secret", "version-7");
+            var accepted = slotBacked
+                ? AcceptedSlotBackedByokSelection(credential)
+                : AcceptedDirectByokSelection(credential);
+            acceptedProvider = accepted.ProviderBindingRevision;
+            return owner with
+            {
+                ModelSelectionReference = accepted.Reference,
+                ReasoningEffort = accepted.ReasoningEffort,
+                ModelSourceMode = accepted.SourceMode,
+                ModelCredentialReference = accepted.CredentialReference,
+                ModelCredentialIdentity = accepted.CredentialIdentity,
+                ModelBindingPin = accepted.ModelBindingPin,
+                ProviderBindingRevision = accepted.ProviderBindingRevision,
+                ModelConnectionId = accepted.ConnectionId,
+                ModelConnectionScope = accepted.ConnectionScope,
+            };
+        });
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var receipt = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, Guid.NewGuid()),
+                new RuntimeActorAuthorization(credential, fixture.Owner.TenantId),
+                CancellationToken.None);
+
+            Assert.NotNull(receipt);
+            Assert.Equal(1, fixture.Storage.ProvisionCalls);
+            Assert.Equal(1, fixture.Sandbox.ProvisionCalls);
+            Assert.Equal(new SecretRef("model-secret", "version-7"), fixture.Owner.ModelCredentialReference);
+            if (slotBacked)
+            {
+                Assert.Equal("slot-provider", fixture.Owner.ModelSelectionReference);
+                Assert.NotNull(fixture.Owner.ModelCredentialIdentity);
+                Assert.NotNull(fixture.Owner.ModelBindingPin);
+                Assert.Equal(1, fixture.Owner.ProviderBindingRevision?.ProviderRevision);
+                Assert.Equal(acceptedProvider, fixture.Owner.ProviderBindingRevision);
+            }
+            else
+            {
+                Assert.Equal("direct-provider", fixture.Owner.ModelSelectionReference);
+                Assert.Null(fixture.Owner.ModelCredentialIdentity);
+                Assert.Null(fixture.Owner.ModelBindingPin);
+                Assert.Null(fixture.Owner.ProviderBindingRevision);
+            }
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task RootFirstStartProjectsTheAcceptedInheritedHostedCopilotConnection()
+    {
+        using var fixture = CreateFixture(database, 1, configureOwner: owner =>
+        {
+            var accepted = RuntimeAcceptedModelSelection.Read(JsonSerializer.SerializeToElement(new
+            {
+                modelSelection = new
+                {
+                    reference = "hosted-model",
+                    sourceMode = "hostedCopilot",
+                    connectionId = "44444444-4444-4444-4444-444444444444",
+                },
+                projectConfiguration = new { modelSelection = (object?)null },
+            }, JsonOptions));
+            return owner with
+            {
+                ModelSelectionReference = accepted.Reference,
+                ModelSourceMode = accepted.SourceMode,
+                ModelConnectionId = accepted.ConnectionId,
+                ModelConnectionScope = accepted.ConnectionScope,
+                ModelCredentialReference = accepted.CredentialReference,
+            };
+        });
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var receipt = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, Guid.NewGuid()),
+                new RuntimeActorAuthorization(credential, fixture.Owner.TenantId),
+                CancellationToken.None);
+            Assert.Equal(
+                Guid.Parse("44444444-4444-4444-4444-444444444444"),
+                fixture.Owner.ModelConnectionId);
+            Assert.Equal(ProjectAuthorityResourceType.Platform, fixture.Owner.ModelConnectionScope);
+            Assert.Equal(ModelSourceMode.HostedCopilot, fixture.Owner.ModelSourceMode);
+            Assert.Null(fixture.Owner.ModelCredentialReference);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public async Task ChildFirstStartDoesNotApplyTheRootModelBindingPreflight()
+    {
+        using var fixture = CreateFixture(database, 1, child: true, configureOwner: owner => owner);
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var receipt = await fixture.Manager.ProvisionAsync(
+                new(2, fixture.Owner, null, Guid.NewGuid()),
+                new RuntimeActorAuthorization(credential, fixture.Owner.TenantId),
+                CancellationToken.None);
+
+            Assert.NotNull(receipt);
+            Assert.Equal(1, fixture.Storage.ProvisionCalls);
+            Assert.Equal(1, fixture.Sandbox.ProvisionCalls);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task FirstStartAuthorityLossAfterProviderReturnRecordsTheExactResourceWithoutReadiness(bool child)
@@ -1568,7 +1764,75 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
     };
 
-    private static Fixture CreateFixture(EnvironmentPostgresFixture database, long maximumCapacityGiB, bool child = false)
+    private static RuntimeAcceptedModelSelection AcceptedDirectByokSelection(SecretRef credential) =>
+        RuntimeAcceptedModelSelection.Read(JsonSerializer.SerializeToElement(new
+        {
+            modelSelection = new
+            {
+                reference = "direct-provider",
+                sourceMode = "byok",
+                credentialReference = credential,
+                reasoningEffort = "high",
+            },
+        }, JsonOptions));
+
+    private static RuntimeAcceptedModelSelection AcceptedSlotBackedByokSelection(SecretRef credential)
+    {
+        var credentialIdentity = new ModelCredentialIdentity(
+            Guid.Parse("33333333-3333-3333-3333-333333333333"),
+            ModelProviderBindingScope.Platform,
+            null,
+            "slot-provider");
+        var rateCardPin = new RuntimeRateCardPin(
+            "card-slot-provider",
+            "v1",
+            new string('c', 64),
+            new ManualRuntimeRateCardReadProvenance(
+                "https://pricing.example/rate-card", new DateOnly(2026, 1, 1)));
+        var providerBinding = new ModelProviderBindingRevision(
+            ModelProviderBindingRevision.CurrentContractVersion,
+            "slot-provider",
+            ModelProviderBindingScope.Platform,
+            null,
+            "Slot provider",
+            "openai",
+            "https://provider.example",
+            "deployment-1",
+            "responses",
+            null,
+            ["high"],
+            32768,
+            1,
+            credential.Version,
+            rateCardPin.RateCardId,
+            rateCardPin.RateCardVersion,
+            new string('d', 64))
+        {
+            CredentialIdentity = credentialIdentity,
+            CredentialReference = credential,
+            RateCardPin = rateCardPin,
+        };
+        var pin = Agentweaver.AgentRuntime.RuntimeModelBindingsResolver.Pin(providerBinding, "high");
+        return RuntimeAcceptedModelSelection.Read(JsonSerializer.SerializeToElement(new
+        {
+            modelSelection = new
+            {
+                reference = providerBinding.ProviderId,
+                sourceMode = "byok",
+                credentialReference = credential,
+                credentialIdentity,
+                reasoningEffort = "high",
+                modelBindingPin = pin,
+                providerBindingRevision = providerBinding,
+            },
+        }, JsonOptions));
+    }
+
+    private static Fixture CreateFixture(
+        EnvironmentPostgresFixture database,
+        long maximumCapacityGiB,
+        bool child = false,
+        Func<RuntimeOwnerContext, RuntimeOwnerContext>? configureOwner = null)
     {
         var id = Guid.NewGuid().ToString("N");
         var selectionBase = EnvironmentEgressManagerTests.Selection();
@@ -1626,6 +1890,12 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
                 LogicalTurnOrdinal = 1,
                 WorkflowStepId = "implementation"
             };
+        owner = configureOwner?.Invoke(owner) ?? owner with
+        {
+            ModelSourceMode = ModelSourceMode.HostedCopilot,
+            ModelConnectionId = Guid.Parse("22222222-2222-2222-2222-222222222222"),
+            ModelConnectionScope = ProjectAuthorityResourceType.Platform,
+        };
         var projects = new ProjectsClient(
             Authorization(owner, true,
                 ProjectAuthorizationPermission.ReadRunSelection,

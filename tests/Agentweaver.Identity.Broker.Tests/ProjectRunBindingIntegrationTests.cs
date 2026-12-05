@@ -1446,7 +1446,14 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
     }
 
     [Fact]
-    public async Task GenuineP1SetupAdmissionStartsOnceAndKeepsTheInitialRunTurnPending()
+    public Task GenuineP1SetupAdmissionStartsOnceAndKeepsTheInitialRunTurnPending() =>
+        RunGenuineP1SetupAdmissionAsync(blockedPlacement: false);
+
+    [Fact]
+    public Task BlockedInvocationBoundPlacementReplayPreservesP1ProjectionWithoutEnqueue() =>
+        RunGenuineP1SetupAdmissionAsync(blockedPlacement: true);
+
+    private async Task RunGenuineP1SetupAdmissionAsync(bool blockedPlacement)
     {
         var signingKey = new X509SecurityKey(_runBindingSigningCertificate);
         await using var projects = await ProjectsConfigResourceServer.StartAsync(_connectionString, signingKey);
@@ -1540,13 +1547,18 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         await EventsHost::Agentweaver.EventsAndSessions.EventsAndSessionsMigrator
             .MigrateAsync(_nativeDataSource, eventsSchema);
         EventsIntegrationFactory? eventsReference = null;
+        var placementRequests = 0;
         await using var orchestratorFactory = new OrchestratorIntegrationFactory(
             _connectionString,
             ownerSchema,
             signingKey,
             projects.CreateHandler,
             () => eventsReference!.Server.CreateHandler(),
-            environmentHandler: () => eventsReference!.Server.CreateHandler(),
+            environmentHandler: () => blockedPlacement
+                ? new BlockedPlacementHandler(
+                    eventsReference!.Server.CreateHandler(),
+                    () => Interlocked.Increment(ref placementRequests))
+                : eventsReference!.Server.CreateHandler(),
             runtimeUsageHandler: () => eventsReference!.Server.CreateHandler());
         await using var eventsFactory = new EventsIntegrationFactory(
             _connectionString,
@@ -1559,6 +1571,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         {
             BaseAddress = new Uri("https://orchestrator.test/")
         });
+        var workQueue = orchestratorFactory.Services.GetRequiredService<RuntimeRunStartWorkQueue>();
 
         using var createRequest = new HttpRequestMessage(
             HttpMethod.Post, $"/api/projects/{setup.ProjectId}/runs")
@@ -1591,6 +1604,57 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         Assert.Equal("pending", response.RuntimeStartup?.State);
         Assert.Equal("accepted", response.RuntimeStartup?.Step);
 
+        int? blockedEnqueueAttempts = null;
+        if (blockedPlacement)
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Guid coreInvocationId = Guid.Empty;
+            while (!deadline.IsCancellationRequested)
+            {
+                await using var blockedPollConnection =
+                    await _nativeDataSource.OpenConnectionAsync(deadline.Token);
+                await using var read = new NpgsqlCommand($"""
+                    SELECT i.state, i.failure_code, b.core_invocation_id, b.setup_invocation_id
+                    FROM "{ownerSchema}".runtime_run_start_intents i
+                    JOIN "{ownerSchema}".p1_invocation_bindings b
+                      ON b.project_id = i.project_id AND b.run_id = i.run_id
+                    WHERE i.project_id = @project AND i.run_id = @run
+                      AND i.root_session_id = @root
+                    """, blockedPollConnection);
+                read.Parameters.AddWithValue("project", setup.ProjectId);
+                read.Parameters.AddWithValue("run", pending.RunId);
+                read.Parameters.AddWithValue("root", pending.RootSessionId);
+                await using var pollReader = await read.ExecuteReaderAsync(deadline.Token);
+                if (await pollReader.ReadAsync(deadline.Token) && pollReader.GetString(0) == "blocked" &&
+                    pollReader.GetString(1) == "runtime_model_credential_unavailable")
+                {
+                    coreInvocationId = pollReader.GetGuid(2);
+                    Assert.Equal(invocationId, pollReader.GetGuid(3));
+                    break;
+                }
+                await Task.Yield();
+            }
+            Assert.False(deadline.IsCancellationRequested);
+            var placementRequestsBeforeReplay = Volatile.Read(ref placementRequests);
+            Assert.Equal(1, placementRequestsBeforeReplay);
+            var enqueueAttemptsBeforeReplay = workQueue.EnqueueAttempts;
+            Assert.True(enqueueAttemptsBeforeReplay >= 1);
+            blockedEnqueueAttempts = enqueueAttemptsBeforeReplay;
+            using var replay = await SendAsync(
+                orchestrator, HttpMethod.Post, runPath, runToken, [TenantId]);
+            await AssertStatusAsync(replay, HttpStatusCode.OK);
+            var replayed = await ReadJsonAsync<StartProjectRunResponse>(replay);
+            Assert.Equal("blocked", replayed.RuntimeStartup?.State);
+            Assert.Equal("placement", replayed.RuntimeStartup?.Step);
+            Assert.Equal(
+                "runtime_model_credential_unavailable",
+                replayed.RuntimeStartup?.FailureCode);
+            Assert.Equal(coreInvocationId, replayed.RuntimeStartup?.P1CoreInvocationId);
+            Assert.Equal(invocationId, replayed.RuntimeStartup?.P1SetupInvocationId);
+            Assert.Equal(placementRequestsBeforeReplay, Volatile.Read(ref placementRequests));
+            Assert.Equal(enqueueAttemptsBeforeReplay, workQueue.EnqueueAttempts);
+        }
+
         var replayResponses = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ =>
             SendAsync(orchestrator, HttpMethod.Post, runPath, runToken, [TenantId])));
         try
@@ -1606,6 +1670,11 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         {
             foreach (var replay in replayResponses)
                 replay.Dispose();
+        }
+        if (blockedPlacement)
+        {
+            Assert.Equal(1, Volatile.Read(ref placementRequests));
+            Assert.Equal(blockedEnqueueAttempts, workQueue.EnqueueAttempts);
         }
 
         await using var connection = await _nativeDataSource.OpenConnectionAsync();
@@ -1632,6 +1701,33 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         Assert.Equal(1L, reader.GetInt64(1));
         Assert.Equal(1L, reader.GetInt64(2));
         Assert.Equal(0L, reader.GetInt64(3));
+    }
+
+    private sealed class BlockedPlacementHandler(
+        HttpMessageHandler inner,
+        Action onPlacement) : DelegatingHandler(inner)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri?.AbsolutePath is
+                "/internal/runtime/run-start/placement")
+            {
+                onPlacement();
+                var response = new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    RequestMessage = request,
+                    Content = JsonContent.Create(
+                        new { code = "runtime_model_credential_unavailable" })
+                };
+                response.Headers.CacheControl = new()
+                {
+                    NoStore = true
+                };
+                return Task.FromResult(response);
+            }
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 
     private sealed class ProjectsSelectionBarrierHandler(
