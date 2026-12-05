@@ -14,17 +14,19 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery
         object request,
         CancellationToken cancellationToken,
         IReadOnlySet<string>? allowedFailureCodes = null,
-        bool preserveServiceUnavailable = false) where TResponse : class
+        bool preserveServiceUnavailable = false,
+        HttpClient? hostClient = null) where TResponse : class
     {
+        var transport = hostClient ?? client;
         if (placement.RuntimeEndpoint is not { } endpoint)
         {
             var legacyOwner = new Uri(placement.ConfigureEndpoint.GetLeftPart(UriPartial.Authority) + "/");
             if (preserveServiceUnavailable)
                 return await RuntimeOwnerHttpTransport.SendAsync<TResponse>(
-                    client, legacyOwner, path, actor, request, cancellationToken, allowedFailureCodes,
+                    transport, legacyOwner, path, actor, request, cancellationToken, allowedFailureCodes,
                     preserveServiceUnavailable: true).ConfigureAwait(false);
             return await RuntimeOwnerHttpTransport.SendAsync<TResponse>(
-                client, legacyOwner, path, actor, request, cancellationToken, allowedFailureCodes)
+                transport, legacyOwner, path, actor, request, cancellationToken, allowedFailureCodes)
                 .ConfigureAwait(false);
         }
         var configureEndpoint = endpoint.ReceiverConfigureEndpoint
@@ -42,11 +44,11 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery
         var receiverOwner = new Uri(configureEndpoint.GetLeftPart(UriPartial.Authority) + "/");
         var response = preserveServiceUnavailable
             ? await RuntimeOwnerHttpTransport.SendBoundedAsync<TResponse>(
-                client, receiverOwner, path, actor, request, SessionMaterialValidation.MaximumBytes,
+                transport, receiverOwner, path, actor, request, SessionMaterialValidation.MaximumBytes,
                 false, cancellationToken, endpoint, allowedFailureCodes,
                 preserveServiceUnavailable: true).ConfigureAwait(false)
             : await RuntimeOwnerHttpTransport.SendBoundedAsync<TResponse>(
-                client, receiverOwner, path, actor, request, SessionMaterialValidation.MaximumBytes,
+                transport, receiverOwner, path, actor, request, SessionMaterialValidation.MaximumBytes,
                 false, cancellationToken, endpoint, allowedFailureCodes).ConfigureAwait(false);
         return response
             ?? throw new RuntimeAuthorizationException("runtime_host_unavailable");
