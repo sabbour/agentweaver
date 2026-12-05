@@ -310,14 +310,22 @@ workspace claims remain counted until their owner removes them. On
 `awwus2np01` in namespace `agentweaver`, two guarded core-owner paths preserve a
 raised live `persistentvolumeclaims` limit when all other quota fields and
 labels match: a fresh core-owner upgrade when the Lease is absent, any previous
-owner upgrade is absent or closed with no pending recovery, and both
-`identity-broker` and `projects-config` have observed their current generation
-with all desired replicas ready and available; and an explicit same-original
-resume at `owners-ready` with no successor binding and exact matching candidate
-evidence. Both paths omit the quota from server admission and final apply. Under
-the maintenance Lease, the fresh path rechecks the state, service readiness,
-and live quota before writing operation state, mutating owners, or running
-migrations, and both paths recheck the live quota again before quiescing and
+owner upgrade is absent or closed (with `projectsConfig.consumeGuardPending`
+allowed only when both `projectsConfig.consumeGuardPending` and
+`projectsConfig.consumeGuardRequired` are `'true'` on a successful closed owner
+upgrade naming the `awwus2np01` target and no active, unknown, unreadable, or
+malformed Projects & Config migration, settlement, or Pair A verification Jobs
+or Job Pods exist), and both `identity-broker` and `projects-config` have
+observed their current generation with all desired replicas ready and available;
+and an explicit same-original resume at `owners-ready` with no successor binding
+and exact matching candidate evidence. Both paths omit the quota from server
+admission and final apply. When quota omission is selected on a retained
+both-true guard, the fresh path checks the namespace Jobs and Pods inventory
+before admission. Under the maintenance Lease, the fresh path rechecks the
+state, both raw consume-guard flags, the namespace inventory when pending is
+present, service readiness, and live quota before writing operation state,
+mutating owners, or running migrations (leaving both consume-guard flags
+preserved), and both paths recheck the live quota again before quiescing and
 before final apply.
 
 The owner upgrade holds its Lease for the final handoff, not only for database

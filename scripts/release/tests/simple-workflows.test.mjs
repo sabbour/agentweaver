@@ -14,6 +14,7 @@ import {
   dbMaintenanceTarget,
   imageReference,
   ownerOperationTarget,
+  projectFreshQuotaMaintenanceStateConfigMap,
   REVIEWED_PLAN_SHA256,
 } from '../../azure/lib/db-maintenance.mjs';
 import {
@@ -10457,6 +10458,11 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       'identityBroker.disableFenceRequired': 'true',
       'projectsConfig.consumeGuardRequired': 'true',
     };
+    const settledConsumeGuardState = {
+      ...closedPriorState,
+      'projectsConfig.consumeGuardPending': 'true',
+      'projectsConfig.consumeGuardRequired': 'true',
+    };
 
     const closedSuccessorHistoryState = {
       ...closedPriorState,
@@ -10536,11 +10542,15 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       failSmoke = false,
       brokerOverrides = {},
       projectsOverrides = {},
+      jobsList = { apiVersion: 'v1', kind: 'List', items: [] },
+      podsList = { apiVersion: 'v1', kind: 'List', items: [] },
       mutateQuotaAtCall,
       mutateUnderLock,
     } = {}) => {
       const calls = [];
       let currentQuota = structuredClone(liveQuota);
+      let currentJobs = structuredClone(jobsList);
+      let currentPods = structuredClone(podsList);
       let quotaReads = 0;
       const baseExec = fakeExec(calls, {
         distinctDigests: true,
@@ -10706,6 +10716,12 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
         if (cmd === 'kubectl' && args[0] === 'annotate' && args[1]?.startsWith('deployment/')) {
           return { status: 0, stdout: '', stderr: '' };
         }
+        if (cmd === 'kubectl' && args[0] === 'get' && (args[1] === 'jobs' || args[1] === 'pods') && args.includes('-o') && args.includes('json')) {
+          const entry = args[1] === 'jobs' ? currentJobs : currentPods;
+          if (typeof entry?.status === 'number') return entry;
+          const stdout = JSON.stringify(typeof opts?.projectJson === 'function' ? opts.projectJson(entry) : entry);
+          return { status: 0, stdout, stderr: '' };
+        }
         if (cmd === 'kubectl' && args[0] === 'logs' && args[1]?.startsWith('pod/agentweaver-install-smoke-')) {
           smokeCalled = true;
           events.push('smoke');
@@ -10727,8 +10743,24 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
         getEvents: () => events,
         runLockedVerify: async mOpts => {
           leasePresent = true;
-          if (mutateUnderLock) mutateUnderLock({ state, liveDeps, setQuota: q => { currentQuota = structuredClone(q); } });
-          await mOpts.ownerUpgrade.verifyUnderLock({ liveStateData: state ?? {} });
+          if (mutateUnderLock) {
+            mutateUnderLock({
+              state,
+              liveDeps,
+              setQuota: q => { currentQuota = structuredClone(q); },
+              setJobs: j => { currentJobs = structuredClone(j); },
+              setPods: p => { currentPods = structuredClone(p); },
+            });
+          }
+          const projected = projectFreshQuotaMaintenanceStateConfigMap({
+            apiVersion: 'v1',
+            kind: 'ConfigMap',
+            data: state ?? {},
+          });
+          await mOpts.ownerUpgrade.verifyUnderLock({
+            liveStateData: projected.data,
+            consumeGuardFingerprints: projected.consumeGuardFingerprints,
+          });
         },
       };
     };
@@ -10764,6 +10796,7 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
     // verifies under lock, runs smoke before closure, and closes.
     for (const [label, mState] of [
       ['closed prior state', closedPriorState],
+      ['settled both-true consumeGuard state', settledConsumeGuardState],
       ['closed successor history', closedSuccessorHistoryState],
       ['absent maintenance state', undefined],
     ]) {
@@ -10813,6 +10846,10 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
         assert.deepEqual(pos.getEvents(), ['smoke', 'closed'], `${label}: smoke precedes closure`);
         assert.equal(pos.state['ownerUpgrade.phase'], 'closed', `${label}: closed`);
         assert.equal(pos.state['ownerUpgrade.finalSourceSha'], candidateSha, `${label}: closed sha`);
+        if (mState?.['projectsConfig.consumeGuardPending'] === 'true') {
+          assert.equal(pos.state['projectsConfig.consumeGuardPending'], 'true', `${label}: pending flag preserved`);
+          assert.equal(pos.state['projectsConfig.consumeGuardRequired'], 'true', `${label}: required flag preserved`);
+        }
       }
     }
 
@@ -10864,7 +10901,35 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       ['open prior operation', {}, { maintenanceState: { ...closedPriorState, 'ownerUpgrade.phase': 'owners-ready' } }, /has 11 in use and an effective hard limit of 10/],
       ['incomplete successor history', {}, { maintenanceState: { ...closedSuccessorHistoryState, 'ownerUpgrade.successorFinalSpecSha256': undefined } }, /has 11 in use and an effective hard limit of 10/],
       ['pending rollForward', {}, { maintenanceState: { ...closedPriorState, 'rollForward.runId': 'run1' } }, /has 11 in use and an effective hard limit of 10/],
-      ['pending consumeGuardPending', {}, { maintenanceState: { ...closedPriorState, 'projectsConfig.consumeGuardPending': 'true' } }, /has 11 in use and an effective hard limit of 10/],
+      ['pending consumeGuardPending (without required)', {}, { maintenanceState: { ...closedPriorState, 'projectsConfig.consumeGuardRequired': undefined, 'projectsConfig.consumeGuardPending': 'true' } }, /has 11 in use and an effective hard limit of 10/],
+      ['malformed consumeGuardPending', {}, { maintenanceState: { ...settledConsumeGuardState, 'projectsConfig.consumeGuardPending': 'true ' } }, /has 11 in use and an effective hard limit of 10/],
+      ['malformed consumeGuardRequired', {}, { maintenanceState: { ...settledConsumeGuardState, 'projectsConfig.consumeGuardRequired': 'false' } }, /has 11 in use and an effective hard limit of 10/],
+      ['closed-refusal with both consumeGuard flags', {}, {
+        maintenanceState: {
+          ...settledConsumeGuardState,
+          'ownerUpgrade.finalSourceSha': undefined,
+          'ownerUpgrade.finalSourceTree': undefined,
+          'ownerUpgrade.refusalReason': 'startup-cutover-unresolved',
+        },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['absent ownerUpgrade with both consumeGuard flags', {}, {
+        maintenanceState: { 'projectsConfig.consumeGuardPending': 'true', 'projectsConfig.consumeGuardRequired': 'true' },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['missing target with both consumeGuard flags', {}, {
+        maintenanceState: { ...settledConsumeGuardState, 'ownerUpgrade.target': undefined },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['active Pair A Job without label', {}, {
+        maintenanceState: settledConsumeGuardState,
+        jobsList: { apiVersion: 'v1', kind: 'List', items: [{ metadata: { name: 'projects-config-paira-run1' }, status: { active: 1 } }] },
+      }, /Projects & Config Job projects-config-paira-run1 is active or unsettled/],
+      ['malformed Pod ownerReferences in List', {}, {
+        maintenanceState: settledConsumeGuardState,
+        podsList: { apiVersion: 'v1', kind: 'List', items: [{ metadata: { name: 'pod-bad-ref', ownerReferences: [{ kind: 'Job', name: '' }] }, status: { phase: 'Succeeded' } }] },
+      }, /Malformed ownerReferences on Pod pod-bad-ref/],
+      ['unreadable Jobs inventory', {}, {
+        maintenanceState: settledConsumeGuardState,
+        jobsList: { status: 1, stdout: '', stderr: 'forbidden' },
+      }, /Could not inspect namespace Jobs/],
       ['stale Broker observedGeneration', {}, { brokerOverrides: { status: { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, /has 11 in use and an effective hard limit of 10/],
       ['old Broker replicas (updatedReplicas < desired)', {}, { brokerOverrides: { status: { observedGeneration: 3, replicas: 1, updatedReplicas: 0, readyReplicas: 1, availableReplicas: 1 } } }, /has 11 in use and an effective hard limit of 10/],
       ['Broker surge replicas (status.replicas > desired)', {}, { brokerOverrides: { status: { observedGeneration: 3, replicas: 2, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } } }, /has 11 in use and an effective hard limit of 10/],
@@ -10910,14 +10975,26 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
     }
 
     // 3. Drift under the maintenance Lease aborts before writes/migrations and never falls back to lowering quota.
-    for (const [driftLabel, mutateUnderLock, pattern] of [
-      ['quota limit lowered to 10', ({ setQuota }) => setQuota(makeQuota({ hard: '10', used: '10' })), /persistentvolumeclaims limit decreased from 12 to 10/],
-      ['quota full 12/12', ({ setQuota }) => setQuota(makeQuota({ hard: '12', used: '12' })), /no longer has a free persistentvolumeclaim slot/],
-      ['maintenance state drifted', ({ state }) => { state['ownerUpgrade.phase'] = 'owners-ready'; }, /Maintenance state drifted before acquiring the maintenance lock/],
-      ['Broker readiness drifted', ({ liveDeps }) => { liveDeps.get('identity-broker').status.availableReplicas = 0; }, /deployment\/identity-broker readiness or identity drifted/],
-      ['Projects Config generation drifted', ({ liveDeps }) => { liveDeps.get('projects-config').metadata.generation = 4; }, /deployment\/projects-config readiness or identity drifted/],
+    for (const [driftLabel, scenarioOpts, mutateUnderLock, pattern] of [
+      ['quota limit lowered to 10', {}, ({ setQuota }) => setQuota(makeQuota({ hard: '10', used: '10' })), /persistentvolumeclaims limit decreased from 12 to 10/],
+      ['quota full 12/12', {}, ({ setQuota }) => setQuota(makeQuota({ hard: '12', used: '12' })), /no longer has a free persistentvolumeclaim slot/],
+      ['maintenance state drifted', {}, ({ state }) => { state['ownerUpgrade.phase'] = 'owners-ready'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['consumeGuardPending drifted under Lease', { maintenanceState: settledConsumeGuardState }, ({ state }) => { state['projectsConfig.consumeGuardPending'] = 'false'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['consumeGuardRequired drifted under Lease', { maintenanceState: settledConsumeGuardState }, ({ state }) => { delete state['projectsConfig.consumeGuardRequired']; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['consumeGuardRequired redaction-colliding token drift under Lease', {
+        maintenanceState: {
+          ...closedPriorState,
+          'projectsConfig.consumeGuardRequired': 'Bearer secret-token-1',
+        },
+      }, ({ state }) => {
+        state['projectsConfig.consumeGuardRequired'] = 'Bearer secret-token-2';
+      }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['active Pair A Job under Lease', { maintenanceState: settledConsumeGuardState }, ({ setJobs }) => setJobs({ apiVersion: 'v1', kind: 'List', items: [{ metadata: { name: 'projects-config-paira-run2' }, status: { active: 1 } }] }), /Projects & Config Job projects-config-paira-run2 is active or unsettled/],
+      ['malformed Pod label under Lease', { maintenanceState: settledConsumeGuardState }, ({ setPods }) => setPods({ apiVersion: 'v1', kind: 'List', items: [{ metadata: { name: 'pod-bad-label', labels: { 'job-name': '' } }, status: { phase: 'Succeeded' } }] }), /Malformed label job-name on Pod pod-bad-label/],
+      ['Broker readiness drifted', {}, ({ liveDeps }) => { liveDeps.get('identity-broker').status.availableReplicas = 0; }, /deployment\/identity-broker readiness or identity drifted/],
+      ['Projects Config generation drifted', {}, ({ liveDeps }) => { liveDeps.get('projects-config').metadata.generation = 4; }, /deployment\/projects-config readiness or identity drifted/],
     ]) {
-      const drifted = makeScenario({ mutateUnderLock });
+      const drifted = makeScenario({ ...scenarioOpts, mutateUnderLock });
       await assert.rejects(
         realDeployKustomize({
           agentHostEgressAudit: 'off',

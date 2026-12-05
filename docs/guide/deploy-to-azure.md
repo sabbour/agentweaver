@@ -1570,8 +1570,13 @@ On the registered non-production test target `awwus2np01` in namespace
 rendered fields and labels and leaves at least one free slot:
 
 - A fresh core-owner upgrade when the maintenance Lease is absent, any previous
-  owner upgrade is absent or closed (with no pending recovery or incomplete
-  successor state), and both `identity-broker` and `projects-config` have
+  owner upgrade is absent or closed (without roll-forward or incomplete
+  successor state, and with `projectsConfig.consumeGuardPending` allowed only
+  when both `projectsConfig.consumeGuardPending` and
+  `projectsConfig.consumeGuardRequired` are `'true'` on a successful closed owner
+  upgrade naming the `awwus2np01` target and no active, unknown, unreadable, or
+  malformed Projects & Config migration, settlement, or Pair A verification Jobs
+  or Job Pods exist), and both `identity-broker` and `projects-config` have
   observed their current generation with all desired replicas ready and
   available.
 - An explicit same-original resume at `owners-ready` with no successor binding
@@ -1579,10 +1584,13 @@ rendered fields and labels and leaves at least one free slot:
 
 Both paths keep the rendered quota in the candidate hash and omit
 `ResourceQuota/agentweaver-quota` from server admission and final workload
-apply. Under the maintenance Lease, the fresh path rechecks the maintenance
-state, `identity-broker` and `projects-config` readiness, and the live quota
-UID, limit, labels, fields, and free slot before writing operation state,
-mutating owners, or running migrations. Both paths recheck the live quota again
+apply. When quota omission is selected on a retained both-true guard, the fresh
+path validates the namespace Jobs and Pods inventory before admission. Under the
+maintenance Lease, the fresh path rechecks the maintenance state, both raw
+consume-guard flags, the namespace inventory when pending is present,
+`identity-broker` and `projects-config` readiness, and the live quota UID,
+limit, labels, fields, and free slot before writing operation state, mutating
+owners, or running migrations, and leaves both consume-guard flags preserved. Both paths recheck the live quota again
 before quiescing services and before final apply, and stop on drift without
 lowering the live limit. On the same-original resume omission path, Projects &
 Config stays stopped during runtime configuration activation so late quota drift
