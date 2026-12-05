@@ -689,6 +689,18 @@ public interface IEnvironmentLifecycleStore
         bool effectVerified,
         CancellationToken cancellationToken);
 
+    /// <summary>Completes provisioning, optionally reconciling an ambiguous non-P1 provision from read-only inspection.</summary>
+    Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeProvisionAsync(
+        Guid operationId,
+        EnvironmentGenerationFence environmentFence,
+        bool effectMayHaveApplied,
+        ProviderResourceRef? providerResource,
+        WorkspaceVolumeProviderBindingSnapshot? providerBinding,
+        bool effectVerified,
+        bool allowProvisionReconciliation,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException("The Environment owner cannot reconcile disposable workspace provisioning.");
+
     /// <summary>Commits a P1 volume resource and its binding link atomically after current-binding revalidation.</summary>
     Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteP1WorkspaceVolumeProvisionAsync(
         Guid operationId,

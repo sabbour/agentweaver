@@ -713,6 +713,7 @@ public sealed class WorkspaceVolumeService
                 inspected.Resource,
                 inspected.ProviderBinding,
                 effectVerified: true,
+                allowProvisionReconciliation: true,
                 CancellationToken.None).ConfigureAwait(false);
             if (completedProvision.TransitionState != EnvironmentWorkspaceVolumeTransitionState.Completed)
                 return DisposableWorkspaceCleanupOutcome.Pending;
