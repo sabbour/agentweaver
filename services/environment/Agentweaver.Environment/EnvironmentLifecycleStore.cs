@@ -1208,6 +1208,28 @@ public sealed class EnvironmentLifecycleStore(
             durableFlushVerified: false,
             cancellationToken);
 
+    /// <summary>Records the provider resource, optionally reconciling an ambiguous non-P1 provision.</summary>
+    public Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteWorkspaceVolumeProvisionAsync(
+        Guid operationId,
+        EnvironmentGenerationFence environmentFence,
+        bool effectMayHaveApplied,
+        ProviderResourceRef? providerResource,
+        WorkspaceVolumeProviderBindingSnapshot? providerBinding,
+        bool effectVerified,
+        bool allowProvisionReconciliation,
+        CancellationToken cancellationToken) =>
+        CompleteWorkspaceVolumeTransitionCoreAsync(
+            operationId,
+            environmentFence,
+            EnvironmentWorkspaceVolumeOperation.Provision,
+            effectMayHaveApplied,
+            providerResource,
+            providerBinding,
+            effectVerified,
+            durableFlushVerified: false,
+            cancellationToken,
+            allowProvisionReconciliation: allowProvisionReconciliation);
+
     /// <summary>Commits the provider result with its invocation link; verified results require an authority recheck.</summary>
     public Task<EnvironmentWorkspaceVolumeTransitionResult> CompleteP1WorkspaceVolumeProvisionAsync(
         Guid operationId,
@@ -2332,7 +2354,8 @@ public sealed class EnvironmentLifecycleStore(
         WorkspaceVolumeFlushEvidence? flushEvidence = null,
         Func<CancellationToken, Task>? beforeCommitCheck = null,
         P1InvocationBinding? p1Binding = null,
-        SandboxReleaseDetachGuard? releaseGuard = null)
+        SandboxReleaseDetachGuard? releaseGuard = null,
+        bool allowProvisionReconciliation = false)
     {
         ArgumentNullException.ThrowIfNull(fence);
         if (expectedOperation == EnvironmentWorkspaceVolumeOperation.Flush && effectVerified && flushEvidence is null)
@@ -2398,7 +2421,9 @@ public sealed class EnvironmentLifecycleStore(
                     "environment_volume_flush_evidence_conflict",
                     "The flush evidence does not match the exact reserved operation or its saved receipt.");
         }
-        var provisionRetry = expectedOperation == EnvironmentWorkspaceVolumeOperation.Provision &&
+        var provisionRetry = allowProvisionReconciliation &&
+            p1Binding is null &&
+            expectedOperation == EnvironmentWorkspaceVolumeOperation.Provision &&
             effectVerified &&
             operation.State == EnvironmentWorkspaceVolumeTransitionState.ReconciliationRequired;
         var releaseRetry = expectedOperation == EnvironmentWorkspaceVolumeOperation.Release &&
