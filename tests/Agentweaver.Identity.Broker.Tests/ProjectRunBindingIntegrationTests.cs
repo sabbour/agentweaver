@@ -508,6 +508,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             sessions,
             TimeProvider.System);
         var runtimeHostConfigureRequests = 0;
+        var runtimeHostActivationRequests = 0;
         var refusedHealthCallsAtConfigure = 0;
         var successfulHealthCallsAtConfigure = 0;
         using var runtimeReceiverHost = await new HostBuilder().ConfigureWebHost(web =>
@@ -539,6 +540,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                     }
                     if (context.Request.Path.Value?.EndsWith("/activate", StringComparison.Ordinal) == true)
                     {
+                        Interlocked.Increment(ref runtimeHostActivationRequests);
                         runtimeOwnerFailures.Enqueue(
                             $"Host activation request scheme={context.Request.Scheme}, host={context.Request.Host}, " +
                             $"expected={runtimeAgentHost.ConfigureEndpoint.Scheme}://" +
@@ -582,6 +584,10 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         Assert.NotNull(startedIntent);
         Assert.Contains(runtimeRunStartOwners.ObservedPaths,
             path => path.Contains("/internal/runtime/v1/activate", StringComparison.Ordinal));
+        Assert.True(
+            runtimeHostActivationRequests > 0,
+            "The fake Host did not receive an activation request. " +
+            string.Join(" | ", runtimeOwnerFailures.TakeLast(20)));
         Assert.DoesNotContain(runtimeRunStartOwners.ObservedPaths,
             path => path.Contains("/internal/runtime/observations", StringComparison.Ordinal));
         Assert.False(sdk.TurnReceived.Task.IsCompleted);
