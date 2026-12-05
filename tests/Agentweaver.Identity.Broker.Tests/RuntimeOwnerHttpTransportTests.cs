@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Agentweaver.Abstractions;
@@ -149,6 +150,115 @@ public sealed class RuntimeOwnerHttpTransportTests
                 }));
 
         Assert.Equal(failureCode, failure.Code);
+    }
+
+    [Theory]
+    [InlineData("absent")]
+    [InlineData("malformed")]
+    [InlineData("unapproved")]
+    public async Task BoundedTransportPreservesPlainActivationServiceUnavailableWithoutReadingTheBody(
+        string bodyKind)
+    {
+        var handler = new RecordingHandler(request =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                RequestMessage = request,
+                Content = bodyKind switch
+                {
+                    "absent" => new ByteArrayContent([]),
+                    "malformed" => new StringContent("{", Encoding.UTF8, "application/json"),
+                    _ => JsonContent.Create(
+                        new { code = "arbitrary_host_detail", detail = "secret" })
+                }
+            };
+            response.Headers.CacheControl = new() { NoStore = true };
+            return Task.FromResult(response);
+        });
+        using var client = new HttpClient(handler);
+
+        var failure = await Assert.ThrowsAnyAsync<HttpRequestException>(() =>
+            RuntimeOwnerHttpTransport.SendBoundedAsync<RuntimeHostReadinessReceipt>(
+                client,
+                new Uri("https://runtime.test/"),
+                "/runtime/v1/configure/activate",
+                new(new SecretCredential("actor", DateTimeOffset.UtcNow.AddMinutes(1)), null),
+                new RuntimeBootstrapRequest(Guid.NewGuid(), Guid.NewGuid(), new string('a', 64)),
+                4096,
+                false,
+                default,
+                sandboxEndpoint: null,
+                allowedFailureCodes: null,
+                preserveServiceUnavailable: true));
+
+        Assert.True(RuntimeOwnerHttpTransport.IsPreservedServiceUnavailable(failure));
+        Assert.Single(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("absent")]
+    [InlineData("malformed")]
+    [InlineData("unapproved")]
+    public async Task LegacyTransportPreservesPlainActivationServiceUnavailableWithoutReadingTheBody(
+        string bodyKind)
+    {
+        var handler = new RecordingHandler(request =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                RequestMessage = request,
+                Content = bodyKind switch
+                {
+                    "absent" => new ByteArrayContent([]),
+                    "malformed" => new StringContent("{", Encoding.UTF8, "application/json"),
+                    _ => JsonContent.Create(
+                        new { code = "arbitrary_host_detail", detail = "secret" })
+                }
+            };
+            return Task.FromResult(response);
+        });
+        using var client = new HttpClient(handler);
+
+        var failure = await Assert.ThrowsAnyAsync<HttpRequestException>(() =>
+            RuntimeOwnerHttpTransport.SendAsync<RuntimeHostReadinessReceipt>(
+                client,
+                new Uri("https://runtime.test/"),
+                "/runtime/v1/configure/activate",
+                new(new SecretCredential("actor", DateTimeOffset.UtcNow.AddMinutes(1)), null),
+                new RuntimeBootstrapRequest(Guid.NewGuid(), Guid.NewGuid(), new string('a', 64)),
+                default,
+                allowedFailureCodes: null,
+                preserveServiceUnavailable: true));
+
+        Assert.True(RuntimeOwnerHttpTransport.IsPreservedServiceUnavailable(failure));
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task BoundedTransportDoesNotMarkThrownNetworkServiceUnavailableAsHostResponse()
+    {
+        using var client = new HttpClient(new RecordingHandler(_ =>
+            throw new HttpRequestException(
+                "Network failure.",
+                null,
+                HttpStatusCode.ServiceUnavailable)));
+
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            RuntimeOwnerHttpTransport.SendBoundedAsync<RuntimeHostReadinessReceipt>(
+                client,
+                new Uri("https://runtime.test/"),
+                "/runtime/v1/configure/activate",
+                new(new SecretCredential("actor", DateTimeOffset.UtcNow.AddMinutes(1)), null),
+                new RuntimeBootstrapRequest(Guid.NewGuid(), Guid.NewGuid(), new string('a', 64)),
+                4096,
+                false,
+                default,
+                sandboxEndpoint: null,
+                allowedFailureCodes: null,
+                preserveServiceUnavailable: true));
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, failure.StatusCode);
+        Assert.False(RuntimeOwnerHttpTransport.IsPreservedServiceUnavailable(failure));
     }
 
     [Fact]

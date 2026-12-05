@@ -72,14 +72,26 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
             throw new RuntimeAuthorizationException("runtime_configuration_version_unavailable");
         if (request.ResumeBootstrap is { } beforeDelivery)
             await RequireCurrentResumeBootstrapAsync(beforeDelivery, actor, cancellationToken).ConfigureAwait(false);
-        var receipt = await SendToHostAsync<RuntimeHostReadinessReceipt>(
-            placement,
-            endpoint.AbsolutePath + "/activate", actor,
-            request with { McpServer = placement.McpServer },
-            cancellationToken,
-            request.CheckpointRecoveryOperationId is null
-                ? null
-                : CheckpointRecoveryActivationFailureCodes).ConfigureAwait(false);
+        var plainFirstActivation = IsPlainFirstActivation(request);
+        RuntimeHostReadinessReceipt receipt;
+        try
+        {
+            receipt = await SendToHostAsync<RuntimeHostReadinessReceipt>(
+                placement,
+                endpoint.AbsolutePath + "/activate", actor,
+                request with { McpServer = placement.McpServer },
+                cancellationToken,
+                request.CheckpointRecoveryOperationId is null
+                    ? null
+                    : CheckpointRecoveryActivationFailureCodes,
+                preserveServiceUnavailable: plainFirstActivation).ConfigureAwait(false);
+        }
+        catch (HttpRequestException failure)
+            when (plainFirstActivation &&
+                RuntimeOwnerHttpTransport.IsPreservedServiceUnavailable(failure))
+        {
+            throw new RuntimeHostActivationUnavailableException();
+        }
         var currentPlacement = await ReadPlacementAsync(
             registration, actor, cancellationToken, request.CheckpointRecoveryOperationId).ConfigureAwait(false);
         var current = await ReadCurrentAsync(
@@ -109,6 +121,11 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
         }
         return receipt;
     }
+
+    internal static bool IsPlainFirstActivation(RuntimeHostConfigureRequest request) =>
+        request.ResumeBootstrap is null &&
+        request.ReplacementRecovery is null &&
+        request.CheckpointRecoveryOperationId is null;
 
     /// <summary>Delivers a short-lived configuration credential only while its broker grant and placement remain current.</summary>
     public async Task<RuntimeBootstrapDeliveryReceipt> DeliverAsync(
@@ -230,3 +247,5 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
         public void Dispose() => Credential.Invalidate();
     }
 }
+
+internal sealed class RuntimeHostActivationUnavailableException : Exception;

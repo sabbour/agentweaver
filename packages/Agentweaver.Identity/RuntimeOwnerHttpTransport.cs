@@ -103,6 +103,10 @@ public static class RuntimeOwnerHttpTransport
         return address;
     }
 
+    /// <summary>Identifies an HTTP 503 response retained by an opted-in owner call.</summary>
+    public static bool IsPreservedServiceUnavailable(Exception exception) =>
+        exception is PreservedServiceUnavailableException;
+
     /// <summary>Sends a JSON request and requires a valid non-null JSON response.</summary>
     /// <exception cref="RuntimeAuthorizationException">The owner response is denied, redirected, cached, or malformed.</exception>
     public static Task<TResponse> SendAsync<TResponse>(
@@ -110,12 +114,22 @@ public static class RuntimeOwnerHttpTransport
         object? body, CancellationToken cancellationToken) where TResponse : class =>
         SendAsync<TResponse>(client, ownerAddress, path, actor, body, cancellationToken, null);
 
+    public static Task<TResponse> SendAsync<TResponse>(
+        HttpClient client, Uri ownerAddress, string path, RuntimeActorAuthorization actor,
+        object? body, CancellationToken cancellationToken,
+        IReadOnlySet<string>? allowedFailureCodes) where TResponse : class =>
+        SendAsync<TResponse>(
+            client, ownerAddress, path, actor, body, cancellationToken,
+            allowedFailureCodes, preserveServiceUnavailable: false);
+
     public static async Task<TResponse> SendAsync<TResponse>(
         HttpClient client, Uri ownerAddress, string path, RuntimeActorAuthorization actor,
         object? body, CancellationToken cancellationToken,
-        IReadOnlySet<string>? allowedFailureCodes) where TResponse : class
-        => await SendCoreAsync<TResponse>(client, ownerAddress, path, actor, body,
-            allowNotFound: false, cancellationToken, allowedFailureCodes: allowedFailureCodes)
+        IReadOnlySet<string>? allowedFailureCodes,
+        bool preserveServiceUnavailable) where TResponse : class =>
+        await SendCoreAsync<TResponse>(client, ownerAddress, path, actor, body,
+            allowNotFound: false, cancellationToken, allowedFailureCodes: allowedFailureCodes,
+            preserveServiceUnavailable: preserveServiceUnavailable)
             .ConfigureAwait(false)
             ?? throw new RuntimeAuthorizationException("runtime_owner_contract_invalid");
 
@@ -199,12 +213,22 @@ public static class RuntimeOwnerHttpTransport
             client, ownerAddress, path, actor, body, maximumBytes, allowNotFound,
             cancellationToken, sandboxEndpoint, null);
 
+    public static Task<TResponse?> SendBoundedAsync<TResponse>(
+        HttpClient client, Uri ownerAddress, string path, RuntimeActorAuthorization actor,
+        object? body, int maximumBytes, bool allowNotFound, CancellationToken cancellationToken,
+        SandboxRuntimeHttpsEndpoint? sandboxEndpoint,
+        IReadOnlySet<string>? allowedFailureCodes) where TResponse : class =>
+        SendBoundedAsync<TResponse>(
+            client, ownerAddress, path, actor, body, maximumBytes, allowNotFound,
+            cancellationToken, sandboxEndpoint, allowedFailureCodes,
+            preserveServiceUnavailable: false);
+
     public static async Task<TResponse?> SendBoundedAsync<TResponse>(
         HttpClient client, Uri ownerAddress, string path, RuntimeActorAuthorization actor,
         object? body, int maximumBytes, bool allowNotFound, CancellationToken cancellationToken,
         SandboxRuntimeHttpsEndpoint? sandboxEndpoint,
-        IReadOnlySet<string>? allowedFailureCodes)
-        where TResponse : class
+        IReadOnlySet<string>? allowedFailureCodes,
+        bool preserveServiceUnavailable) where TResponse : class
     {
         if (maximumBytes is < 1 or > 4 * SessionMaterialValidation.MaximumBytes)
             throw new ArgumentOutOfRangeException(nameof(maximumBytes));
@@ -264,6 +288,9 @@ public static class RuntimeOwnerHttpTransport
             return null;
         if (!response.IsSuccessStatusCode)
         {
+            if (preserveServiceUnavailable &&
+                response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable)
+                throw new PreservedServiceUnavailableException();
             if (allowedFailureCodes is not null &&
                 await ReadAllowedFailureCodeAsync(response, allowedFailureCodes, token).ConfigureAwait(false)
                     is { } failureCode)
@@ -453,7 +480,8 @@ public static class RuntimeOwnerHttpTransport
         object? body, bool allowNotFound, CancellationToken cancellationToken,
         int runtimeRunStartCleanupVersion = 0,
         IReadOnlySet<string>? allowedFailureCodes = null,
-        IReadOnlySet<string>? forbiddenFailureCodes = null) where TResponse : class
+        IReadOnlySet<string>? forbiddenFailureCodes = null,
+        bool preserveServiceUnavailable = false) where TResponse : class
     {
         var endpoint = new Uri(RequireOwnerAddress(ownerAddress), path);
         using var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, endpoint);
@@ -483,6 +511,9 @@ public static class RuntimeOwnerHttpTransport
             throw new RuntimeAuthorizationException("runtime_model_turn_limit_exhausted");
         if (!response.IsSuccessStatusCode)
         {
+            if (preserveServiceUnavailable &&
+                response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable)
+                throw new PreservedServiceUnavailableException();
             var effectiveFailureCodes = allowedFailureCodes;
             if (response.StatusCode == System.Net.HttpStatusCode.Forbidden &&
                 forbiddenFailureCodes is not null)
@@ -560,6 +591,8 @@ public static class RuntimeOwnerHttpTransport
             return null;
         }
     }
+
+    private sealed class PreservedServiceUnavailableException : HttpRequestException;
 
     /// <summary>
     /// Returns true only for a no-store JSON response within the size and depth limits whose object has
