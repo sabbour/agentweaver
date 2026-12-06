@@ -152,7 +152,7 @@
       "type": "message",
       "from": "agenthost",
       "to": "environment",
-      "label": "Return startup phases and exact readiness evidence after Environment revalidates registration, placement, lease, fences, and Pod UID",
+      "label": "Return startup phases and exact readiness evidence; shipped Ready and lease-to-Ready budgets are 180 seconds",
       "line": "dashed",
       "arrow": "open"
     },
