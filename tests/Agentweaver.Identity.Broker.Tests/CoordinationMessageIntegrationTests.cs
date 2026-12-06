@@ -7800,7 +7800,10 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         Func<HttpMessageHandler>? runtimeUsageHandler = null,
         ILoggerProvider? loggerProvider = null,
         Func<HttpMessageHandler>? runtimeHostHandler = null,
-        Func<HttpMessageHandler>? ownerHandler = null)
+        Func<HttpMessageHandler>? ownerHandler = null,
+        TimeSpan? runtimePlacementTimeout = null,
+        TimeSpan? runtimeContinuationTimeout = null,
+        TimeProvider? runtimeTimeProvider = null)
         : WebApplicationFactory<OrchestratorHost::Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -7891,6 +7894,31 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                     services.AddSingleton<IObjectStore>(objectStore);
                 if (sandboxProvider is not null)
                     services.AddSingleton<ICoordinatorSandboxResourceProvider>(sandboxProvider);
+                if (runtimePlacementTimeout is not null || runtimeContinuationTimeout is not null)
+                {
+                    services.RemoveAll<RuntimeRunStartOptions>();
+                    var defaults = new RuntimeRunStartOptions(
+                        new Uri("https://environment.test/"), new Uri("https://broker.test/"));
+                    services.AddSingleton(defaults with
+                    {
+                        PlacementTimeout = runtimePlacementTimeout ?? defaults.PlacementTimeout,
+                        ContinuationTimeout = runtimeContinuationTimeout ?? defaults.ContinuationTimeout,
+                        StartupDeadlineTimeProvider =
+                            runtimeTimeProvider ?? defaults.StartupDeadlineTimeProvider
+                    });
+                }
+                if (runtimeTimeProvider is not null &&
+                    runtimePlacementTimeout is null &&
+                    runtimeContinuationTimeout is null)
+                {
+                    services.RemoveAll<RuntimeRunStartOptions>();
+                    var defaults = new RuntimeRunStartOptions(
+                        new Uri("https://environment.test/"), new Uri("https://broker.test/"));
+                    services.AddSingleton(defaults with
+                    {
+                        StartupDeadlineTimeProvider = runtimeTimeProvider
+                    });
+                }
             });
         }
     }

@@ -164,6 +164,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         }
         EventsIntegrationFactory? eventsReference = null;
         var runtimeRunStartOwners = new RuntimeRunStartOwnerProbe();
+        var startupClock = new RuntimeStartupTestTimeProvider(DateTimeOffset.UtcNow);
         var runtimeRoutes = new Dictionary<string, Func<HttpMessageHandler>>(StringComparer.Ordinal)
         {
             ["projects.test"] = projects.CreateHandler
@@ -186,7 +187,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 () => new RuntimeServiceRouter(runtimeRoutes, runtimeOwnerFailures)),
             runtimeUsageHandler: () => new RuntimeServiceRouter(runtimeRoutes, runtimeOwnerFailures),
             loggerProvider: runtimeRunStartOwners.LoggerProvider,
-            runtimeHostHandler: () => new RuntimeServiceRouter(runtimeRoutes, runtimeOwnerFailures));
+            runtimeHostHandler: () => new RuntimeServiceRouter(runtimeRoutes, runtimeOwnerFailures),
+            runtimeTimeProvider: startupClock);
         var sessionMaterialObjects = new RuntimeMaterialObjects();
         await using var eventsFactory = new EventsIntegrationFactory(
             _connectionString, eventsSchema, signingKey, projects.CreateHandler,
@@ -252,6 +254,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                     options: OrchestratorJsonOptions)
             };
             AddBearerAndTenant(placementRequest, bearer, startingOwner.TenantId);
+            startupClock.Advance(TimeSpan.FromSeconds(131));
             using var placementResponse = await environmentClient.SendAsync(placementRequest, token);
             if (placementResponse.StatusCode != HttpStatusCode.OK)
                 Assert.Fail(
@@ -540,6 +543,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                     }
                     if (context.Request.Path.Value?.EndsWith("/activate", StringComparison.Ordinal) == true)
                     {
+                        startupClock.Advance(TimeSpan.FromSeconds(60));
                         Interlocked.Increment(ref runtimeHostActivationRequests);
                         runtimeOwnerFailures.Enqueue(
                             $"Host activation request scheme={context.Request.Scheme}, host={context.Request.Host}, " +
@@ -1831,6 +1835,57 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         return intent;
     }
 
+    private sealed class RuntimeStartupTestTimeProvider(DateTimeOffset initial) : TimeProvider
+    {
+        private DateTimeOffset _now = initial;
+        private readonly List<RuntimeStartupTimer> _timers = [];
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan elapsed)
+        {
+            _now += elapsed;
+            foreach (var timer in _timers.ToArray())
+                timer.Fire(_now);
+        }
+
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period)
+        {
+            var timer = new RuntimeStartupTimer(callback, state, _now + dueTime);
+            _timers.Add(timer);
+            return timer;
+        }
+
+        private sealed class RuntimeStartupTimer(
+            TimerCallback callback,
+            object? state,
+            DateTimeOffset dueAt) : ITimer
+        {
+            private bool _disposed;
+            private bool _fired;
+
+            public void Fire(DateTimeOffset now)
+            {
+                if (_disposed || _fired || now < dueAt)
+                    return;
+                _fired = true;
+                callback(state);
+            }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() => _disposed = true;
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+
     private sealed class RuntimeRunStartOwnerProbe
     {
         private readonly ConcurrentDictionary<string, RuntimeRunStartPlacementReceipt> _placements =
@@ -1847,11 +1902,13 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly SemaphoreSlim _cleanupSignal = new(0);
         private int _cleanupCount;
+        private int _activationCount;
         private int _dropChildPlacementReply;
         private bool _replayPlacementToOwner;
 
         public int UniquePlacementCount => _placements.Count;
         public int CleanupCount => Volatile.Read(ref _cleanupCount);
+        public int ActivationCount => Volatile.Read(ref _activationCount);
         public RuntimeRunStartPlacementReceipt FirstPlacement => _placements.Values.First();
         public IReadOnlyCollection<string> ObservedPaths => _observedPaths.ToArray();
         public IEnumerable<string> ReadinessDiagnostics => _readinessDiagnostics;
@@ -1869,6 +1926,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             new Handler(inner(), this, onlyChildStart);
 
         public void DropNextChildPlacementReply() => Interlocked.Exchange(ref _dropChildPlacementReply, 1);
+        public void ObserveActivation() => Interlocked.Increment(ref _activationCount);
 
         public void SetProvisioner(
             Func<RuntimeOwnerContext, RuntimeRunStartPlacementRequest, HttpRequestMessage, CancellationToken,

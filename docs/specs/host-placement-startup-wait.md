@@ -18,9 +18,15 @@ authentication, add provider actions, or change later startup phase limits.
 ## Intended behavior and requirements
 
 - Orchestrator sends one placement POST for each root or child first start.
-- The placement portion has a 120-second deadline measured from the start of the
-  existing 180-second continuation. The deadline is not restarted after
-  provisioning.
+- The placement portion has a 180-second linked request deadline that starts
+  before Orchestrator saves the placement step. The deadline is not restarted
+  after provisioning.
+- After Orchestrator validates the placement receipt, registration, bootstrap,
+  activation, and readiness use a separate fresh 180-second linked request
+  deadline. A root or child first start sends one placement POST and one
+  activation request.
+- Root retirement replay and ready replay keep a separate linked 180-second
+  request deadline. Neither replay consumes either first-start placement window.
 - Environment provisions once, then polls one current owned Sandbox and Pod
   observation at a time.
 - The same Sandbox and Pod remain pending while the Pod lacks an address or the
@@ -119,7 +125,7 @@ reads remain unchanged.
 
 ## Failure and recovery
 
-Placement deadline expiry reaches Orchestrator as
+Provider placement deadline expiry reaches Orchestrator as
 `runtime_startup_time_budget_exceeded`. When the placement poll observes a typed
 `PhaseExceeded` failure on the `Scheduled` phase from the existing provider for
 the same nonterminal Pod (with verified owner, active unexpired lease, resource,
@@ -128,8 +134,13 @@ evidence, and settled `Reobserve = false`), Environment stops polling without
 requiring a ready endpoint and returns HTTP 403 (`no-store`) with
 `runtime_startup_time_budget_exceeded`. Orchestrator allows
 `runtime_startup_time_budget_exceeded` only on its root and child first-start
-placement POST calls and persists that failure code without advancing to
-registration or Host activation.
+placement POST calls and persists the provider-returned failure as `pending`
+without advancing to registration or Host activation.
+
+Expiry of Orchestrator's local placement request deadline stores the same
+failure code as `blocked` on the placement step. This distinguishes work that
+stopped locally from a provider-reported startup budget. Caller cancellation
+still cancels both startup windows without writing a timeout failure.
 
 Other owner failure classifications stay unchanged. Keep `runtime_start_placement_stale`
 and authorization errors for missing or incomplete evidence, drift, expired
@@ -239,7 +250,10 @@ the Ready pair to change.
 | Plain first activation preserves AgentHost 503 as the fixed `runtime_owner_unavailable` response and leaves the Orchestrator run pending at activation; Host 403 and other statuses keep their existing mappings | Focused Environment endpoint and Orchestrator tests |
 | Host startup warning carries only the stable code, typed budget failure fields, and trace identifier without changing the JSON/503 response | Focused RuntimeAgentHost endpoint test |
 | Plain root and child first activation waits on the dedicated 180-second transport; caller cancellation reaches that transport, and Configure, resume, replacement, recovery, and suspend retain the shared 20-second client | Controlled Environment transport and existing route regressions |
-| Expiry and caller cancellation stop placement | Focused orchestration and Environment tests |
+| Root and child placement share a 180-second linked request window from before the placement save; a validated receipt starts a fresh 180-second window for registration through readiness | Focused orchestration tests |
+| Root and child placement delayed past the former 120-second point reaches Ready without replacing the owned Sandbox; the root path uses one placement request and one activation | Focused end-to-end root and child startup integration tests |
+| A Sandbox scheduled at 98 seconds, image-ready at 110 seconds, and started at 131 seconds reaches Ready at the unchanged 180-second total boundary | Focused RuntimeAgentHost test |
+| Local placement expiry blocks the first-start placement; provider-returned budget failure keeps its existing state; caller cancellation does not write a timeout | Focused orchestration and Environment tests |
 | Same-Pod `Scheduled` budget expiry returns `runtime_startup_time_budget_exceeded` (HTTP 403 `no-store`) and stops root/child placement before registration while stale/incomplete/terminal evidence and post-liveness endpoint changes keep `runtime_start_placement_stale` | Focused Environment and orchestration tests |
 | Changed Pod identity and invalid placement stop startup | Focused Environment tests |
 | Configured scheduling budget is `100` for new leases | Runtime configuration test and release manifest test |

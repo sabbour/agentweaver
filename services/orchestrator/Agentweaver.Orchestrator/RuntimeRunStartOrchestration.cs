@@ -16,7 +16,8 @@ namespace Agentweaver.Orchestrator;
 internal sealed record RuntimeRunStartOptions(Uri EnvironmentOwnerAddress, Uri BrokerOwnerAddress)
 {
     internal TimeSpan ContinuationTimeout { get; init; } = TimeSpan.FromSeconds(180);
-    internal TimeSpan PlacementTimeout { get; init; } = TimeSpan.FromSeconds(120);
+    internal TimeSpan PlacementTimeout { get; init; } = TimeSpan.FromSeconds(180);
+    internal TimeProvider StartupDeadlineTimeProvider { get; init; } = TimeProvider.System;
 }
 
 internal static class RuntimeRunStartComposition
@@ -243,7 +244,9 @@ internal sealed class RuntimeRunStartDispatcher(
                 actor.Bearer.Invalidate();
                 return summary;
             }
-            if (intent.CleanupObligation || intent.State == "blocked" && intent.CurrentStep == "retirement")
+            if (intent.CleanupObligation ||
+                intent.State == "blocked" && intent.CurrentStep == "retirement" ||
+                RuntimeRunStartContinuation.IsPlacementEnqueueBlocked(intent, isChild: true))
             {
                 actor.Bearer.Invalidate();
                 return intent.Summary;
@@ -284,7 +287,7 @@ internal sealed class RuntimeRunStartDispatcher(
                 actor.Bearer.Invalidate();
                 return intent.Summary;
             }
-            if (RuntimeRunStartContinuation.IsRootPlacementBlocked(intent))
+            if (RuntimeRunStartContinuation.IsPlacementEnqueueBlocked(intent, isChild: false))
             {
                 var summary = await AddP1ProjectionAsync(
                     context, intent, intent.Summary, null, cancellationToken).ConfigureAwait(false);
@@ -624,30 +627,35 @@ internal sealed partial class RuntimeRunStartContinuation(
         intent = await store.ReadAsync(intent, cancellationToken).ConfigureAwait(false) ?? intent;
         if (intent.CleanupObligation || isChild && intent.CurrentStep == "retirement")
             return;
-        if (!isChild && IsRootPlacementBlocked(intent))
+        if ((!isChild && IsRootPlacementBlocked(intent)) || IsLocalPlacementTimeoutBlocked(intent))
             return;
 
         var callerToken = cancellationToken;
-        var startupDeadlines = CreateStartupDeadlines(callerToken);
-        using var deadline = startupDeadlines.Deadline;
-        using var placementDeadline = startupDeadlines.PlacementDeadline;
-        cancellationToken = deadline.Token;
+        RuntimeStartupDeadline? placementDeadline = null;
+        var placementReceiptValidated = false;
         try
         {
             RequireUsable(actor);
             if (!isChild && intent.CurrentStep == "retirement")
             {
+                using var retirementDeadline =
+                    CreateStartupDeadline(callerToken, options.ContinuationTimeout);
                 var replacement = await RetireFailedBootstrapAsync(
-                    intent, owner, actor, cancellationToken).ConfigureAwait(false);
+                    intent, owner, actor, retirementDeadline.Token).ConfigureAwait(false);
                 if (replacement is null)
                     return;
                 intent = replacement;
             }
             if (intent.State == "ready")
             {
-                _ = await RevalidateReadyAsync(intent, actor, cancellationToken).ConfigureAwait(false);
+                using var readyReplayDeadline =
+                    CreateStartupDeadline(callerToken, options.ContinuationTimeout);
+                _ = await RevalidateReadyAsync(
+                    intent, actor, readyReplayDeadline.Token).ConfigureAwait(false);
                 return;
             }
+            placementDeadline = CreateStartupDeadline(callerToken, options.PlacementTimeout);
+            cancellationToken = placementDeadline.Token;
             intent = await SaveAsync(
                 intent, owner, "placement", null, RuntimeRunStartKeys.EnvironmentId(owner), null, cancellationToken)
                 .ConfigureAwait(false);
@@ -671,6 +679,10 @@ internal sealed partial class RuntimeRunStartContinuation(
                     RuntimeRunStartKeys.SandboxIdempotencyKey(owner, intent.BootstrapOperationId) ||
                 placement.NetworkPolicyGeneration < 1)
                 throw new RuntimeAuthorizationException("runtime_start_placement_receipt_invalid");
+            placementReceiptValidated = true;
+            using var continuationDeadline =
+                CreateStartupDeadline(callerToken, options.ContinuationTimeout);
+            cancellationToken = continuationDeadline.Token;
             intent = await SaveAsync(
                 intent, owner, "registration", null, placement.EnvironmentId, null,
                 cancellationToken, ("placement", placement)).ConfigureAwait(false);
@@ -747,9 +759,13 @@ internal sealed partial class RuntimeRunStartContinuation(
         catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
         {
             var current = await store.ReadAsync(intent, CancellationToken.None).ConfigureAwait(false) ?? intent;
+            var placementTimedOut =
+                !placementReceiptValidated && placementDeadline?.IsCancellationRequested == true;
             if (!current.CleanupObligation && current.State != "ready")
                 _ = await store.UpdateAsync(
-                    current, current.RowVersion, "pending", current.CurrentStep,
+                    current, current.RowVersion,
+                    placementTimedOut ? "blocked" : "pending",
+                    placementTimedOut ? "placement" : current.CurrentStep,
                     "runtime_startup_time_budget_exceeded", current.EnvironmentId,
                     current.RuntimeInstanceId, ReadReceiptLinks(current), CancellationToken.None)
                     .ConfigureAwait(false);
@@ -802,6 +818,10 @@ internal sealed partial class RuntimeRunStartContinuation(
             }
             throw;
         }
+        finally
+        {
+            placementDeadline?.Dispose();
+        }
     }
 
     internal async Task RecordFailureAsync(
@@ -827,14 +847,36 @@ internal sealed partial class RuntimeRunStartContinuation(
                 CancellationToken.None).ConfigureAwait(false);
     }
 
-    internal (CancellationTokenSource Deadline, CancellationTokenSource PlacementDeadline)
-        CreateStartupDeadlines(CancellationToken callerToken)
+    internal RuntimeStartupDeadline CreateStartupDeadline(
+        CancellationToken callerToken,
+        TimeSpan timeout)
     {
-        var deadline = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
-        deadline.CancelAfter(options.ContinuationTimeout);
-        var placementDeadline = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-        placementDeadline.CancelAfter(options.PlacementTimeout);
-        return (deadline, placementDeadline);
+        return new RuntimeStartupDeadline(
+            callerToken, timeout, options.StartupDeadlineTimeProvider);
+    }
+
+    internal sealed class RuntimeStartupDeadline : IDisposable
+    {
+        private readonly CancellationTokenSource _timer;
+        private readonly CancellationTokenSource _linked;
+
+        internal RuntimeStartupDeadline(
+            CancellationToken callerToken,
+            TimeSpan timeout,
+            TimeProvider timeProvider)
+        {
+            _timer = new CancellationTokenSource(timeout, timeProvider);
+            _linked = CancellationTokenSource.CreateLinkedTokenSource(callerToken, _timer.Token);
+        }
+
+        public CancellationToken Token => _linked.Token;
+        public bool IsCancellationRequested => _linked.IsCancellationRequested;
+
+        public void Dispose()
+        {
+            _linked.Dispose();
+            _timer.Dispose();
+        }
     }
 
     public async Task<RuntimeReplacementSummary> ReplaceAsync(
@@ -1866,6 +1908,17 @@ internal sealed partial class RuntimeRunStartContinuation(
         intent.CurrentStep == "placement" &&
         intent.FailureCode is not null &&
         RootPlacementBlockedFailureCodes.Contains(intent.FailureCode);
+
+    internal static bool IsPlacementEnqueueBlocked(
+        RuntimeRunStartIntent intent,
+        bool isChild) =>
+        IsLocalPlacementTimeoutBlocked(intent) ||
+        !isChild && IsRootPlacementBlocked(intent);
+
+    internal static bool IsLocalPlacementTimeoutBlocked(RuntimeRunStartIntent intent) =>
+        intent.State == "blocked" &&
+        intent.CurrentStep == "placement" &&
+        intent.FailureCode == "runtime_startup_time_budget_exceeded";
 
     private async Task<RuntimeRunStartIntent> SaveAsync(
         RuntimeRunStartIntent intent,

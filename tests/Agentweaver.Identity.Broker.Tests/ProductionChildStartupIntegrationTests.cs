@@ -49,7 +49,9 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         HttpClient client,
         NpgsqlDataSource dataSource,
         string ownerSchema,
-        RuntimeRunStartOwnerProbe starts)
+        RuntimeRunStartOwnerProbe starts,
+        bool cleanDelayedStartup = false,
+        RuntimeStartupTestTimeProvider? startupClock = null)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var cancellationToken = timeout.Token;
@@ -60,8 +62,10 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         var lostHostReply = new LostChildHostReply();
         var bootstrapFault = new LostBootstrapReply();
         var endpoint = new Uri($"https://child-{Guid.NewGuid():N}.test:8443/runtime/v1/configure");
-        routes[endpoint.Host] = () => readinessFault.CreateHandler(
-            lostHostReply.CreateHandler(new RuntimeRunStartDeferredHandler(receiverReady.Task)));
+        routes[endpoint.Host] = () => cleanDelayedStartup
+            ? new RuntimeRunStartDeferredHandler(receiverReady.Task)
+            : readinessFault.CreateHandler(
+                lostHostReply.CreateHandler(new RuntimeRunStartDeferredHandler(receiverReady.Task)));
         RuntimePlacementTestServer? childEnvironment = null;
         RuntimeAgentHost? host = null;
         IHost? receiver = null;
@@ -108,8 +112,11 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         {
             BaseAddress = new Uri("https://broker.test/"), AllowAutoRedirect = false
         });
-        routes["broker.test"] = () => bootstrapFault.CreateHandler(brokerFactory.Server.CreateHandler());
-        starts.DropNextChildPlacementReply();
+        routes["broker.test"] = () => cleanDelayedStartup
+            ? brokerFactory.Server.CreateHandler()
+            : bootstrapFault.CreateHandler(brokerFactory.Server.CreateHandler());
+        if (!cleanDelayedStartup)
+            starts.DropNextChildPlacementReply();
         starts.SetProvisioner(async (owner, request, incoming, token) =>
         {
             var environmentId = RuntimeRunStartKeys.EnvironmentId(owner);
@@ -139,6 +146,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 Content = JsonContent.Create(request, options: OrchestratorJsonOptions)
             };
             AddBearerAndTenant(placementRequest, incoming.Headers.Authorization!.Parameter!, owner.TenantId);
+            startupClock?.Advance(TimeSpan.FromSeconds(131));
             using var placementResponse = await environmentClient.SendAsync(placementRequest, token);
             await AssertStatusAsync(placementResponse, HttpStatusCode.OK, string.Join('\n', failures));
             return await ReadJsonAsync<RuntimeRunStartPlacementReceipt>(placementResponse);
@@ -192,46 +200,48 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             var firstPlacement = Assert.Single(starts.PlacementAttempts);
             var owner = Assert.IsType<RuntimeOwnerContext>(firstPlacement.Owner);
             var store = new CoordinationRuntimeRunStartStore(dataSource, ownerSchema);
-            RuntimeRunStartIntent? intent;
-            do
+            RuntimeRunStartIntent? intent = null;
+            if (!cleanDelayedStartup)
             {
-                intent = await store.ReadIntentForStatusAsync(
-                    projectId, RunId, owner.SessionId, cancellationToken);
-                if (intent?.FailureCode is null)
-                    await Task.Delay(50, cancellationToken);
-            }
-            while (intent?.FailureCode is null);
-            Assert.Equal("placement", intent.CurrentStep);
-            Assert.Equal(0, await ChildRegistrationCountAsync());
-            Assert.False(sdk.TurnReceived.Task.IsCompleted);
-            foreach (var staleOwner in new[]
-            {
-                owner with { ActorId = "foreign-owner" },
-                owner with { AgentId = "foreign-agent" },
-                owner with { ModelSelectionReference = "foreign-model" },
-                owner with { AcceptedSelectionHash = new string('b', 64) },
-                owner with { ExecutionFence = owner.ExecutionFence + 1 },
-                owner with { OwnerStateVersion = owner.OwnerStateVersion + 1 }
-            })
-                await Assert.ThrowsAsync<CoordinationException>(() =>
-                    store.EnsureChildIntentAsync(staleOwner, cancellationToken));
-            Assert.Equal(1, childEnvironment!.SandboxClaimCreateCount);
-            Assert.False(sdk.TurnReceived.Task.IsCompleted);
+                do
+                {
+                    intent = await store.ReadIntentForStatusAsync(
+                        projectId, RunId, owner.SessionId, cancellationToken);
+                    if (intent?.FailureCode is null)
+                        await Task.Delay(50, cancellationToken);
+                }
+                while (intent?.FailureCode is null);
+                Assert.Equal("placement", intent.CurrentStep);
+                Assert.Equal(0, await ChildRegistrationCountAsync());
+                Assert.False(sdk.TurnReceived.Task.IsCompleted);
+                foreach (var staleOwner in new[]
+                {
+                    owner with { ActorId = "foreign-owner" },
+                    owner with { AgentId = "foreign-agent" },
+                    owner with { ModelSelectionReference = "foreign-model" },
+                    owner with { AcceptedSelectionHash = new string('b', 64) },
+                    owner with { ExecutionFence = owner.ExecutionFence + 1 },
+                    owner with { OwnerStateVersion = owner.OwnerStateVersion + 1 }
+                })
+                    await Assert.ThrowsAsync<CoordinationException>(() =>
+                        store.EnsureChildIntentAsync(staleOwner, cancellationToken));
+                Assert.Equal(1, childEnvironment!.SandboxClaimCreateCount);
+                Assert.False(sdk.TurnReceived.Task.IsCompleted);
 
-            // Dispatch must return pending while the startup intent is leased.
-            await using (var held = await store.AcquireAsync(intent, cancellationToken))
-            {
-                using var busyTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                busyTimeout.CancelAfter(TimeSpan.FromSeconds(20));
-                using var busy = await DispatchAsync(busyTimeout.Token);
-                await AssertStatusAsync(busy, HttpStatusCode.OK, string.Join('\n', failures));
-                var busyResult = await ReadJsonAsync<MafExecutionDispatchResponse>(busy);
-                Assert.Equal("pending", Assert.Single(busyResult.ChildRuntimeStartup).Value.State);
-                Assert.Single(starts.PlacementAttempts);
+                // Dispatch must return pending while the startup intent is leased.
+                await using (var held = await store.AcquireAsync(intent, cancellationToken))
+                {
+                    using var busyTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    busyTimeout.CancelAfter(TimeSpan.FromSeconds(20));
+                    using var busy = await DispatchAsync(busyTimeout.Token);
+                    await AssertStatusAsync(busy, HttpStatusCode.OK, string.Join('\n', failures));
+                    var busyResult = await ReadJsonAsync<MafExecutionDispatchResponse>(busy);
+                    Assert.Equal("pending", Assert.Single(busyResult.ChildRuntimeStartup).Value.State);
+                    Assert.Single(starts.PlacementAttempts);
+                }
+                using var replay = await DispatchAsync(cancellationToken);
+                await AssertStatusAsync(replay, HttpStatusCode.OK, string.Join('\n', failures));
             }
-
-            using var replay = await DispatchAsync(cancellationToken);
-            await AssertStatusAsync(replay, HttpStatusCode.OK, string.Join('\n', failures));
             RuntimeRegistration? registration = null;
             var registrationPath = $"/internal/projects/{projectId}/runs/{RunId}" +
                 $"/coordination/sessions/{owner.SessionId}/runtime-registrations";
@@ -305,12 +315,38 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 web.Configure(app =>
                 {
                     app.UseRouting();
+                    app.Use(async (context, next) =>
+                    {
+                        if (context.Request.Path.Value?.EndsWith("/activate", StringComparison.Ordinal) == true)
+                        {
+                            if (cleanDelayedStartup)
+                                startupClock!.Advance(TimeSpan.FromSeconds(60));
+                            starts.ObserveActivation();
+                        }
+                        await next();
+                    });
                     app.UseAuthentication();
                     app.UseAuthorization();
                     app.UseEndpoints(endpoints => endpoints.MapRuntimeAgentHost(host, TimeProvider.System));
                 });
             }).StartAsync(cancellationToken);
             receiverReady.SetResult(receiver.GetTestServer().CreateHandler());
+            if (cleanDelayedStartup)
+            {
+                do
+                {
+                    intent = await store.ReadIntentForStatusAsync(
+                        projectId, RunId, owner.SessionId, cancellationToken);
+                    if (intent?.State != "ready")
+                        await Task.Delay(50, cancellationToken);
+                }
+                while (intent?.State != "ready");
+                Assert.Single(starts.PlacementAttempts);
+                Assert.Equal(1, starts.ActivationCount);
+                Assert.Equal(firstPlacement.BootstrapOperationId, intent.BootstrapOperationId);
+                Assert.Equal(1, childEnvironment!.SandboxClaimCreateCount);
+                return;
+            }
             await bootstrapFault.Dropped.Task.WaitAsync(cancellationToken);
             do
             {
