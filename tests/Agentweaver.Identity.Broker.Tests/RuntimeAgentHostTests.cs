@@ -2887,12 +2887,17 @@ public sealed class RuntimeAgentHostTests
     }
 
     [Theory]
-    [InlineData(120, true)]
-    [InlineData(121, false)]
+    [InlineData(31, true)]
+    [InlineData(60, true)]
+    [InlineData(61, false)]
     public async Task ReadyPhaseAcceptsItsExactTimeCeilingButNotOneSecondOver(int seconds, bool accepted)
     {
         await using var fixture = new HostFixture();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        fixture.Readiness = fixture.Readiness with
+        {
+            StartupBudgets = fixture.Readiness.StartupBudgets with { ReadySeconds = 60 }
+        };
         var configuredAt = fixture.Time.GetUtcNow();
         fixture.AfterMaterialWrite = material =>
         {
@@ -2926,9 +2931,70 @@ public sealed class RuntimeAgentHostTests
         }
     }
 
+    [Fact]
+    public async Task ActivationStartupFailureLogsOneSafeStructuredWarningWithoutChangingResponse()
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var loggerProvider = new RecordingLoggerProvider();
+        string? capturedTraceId = null;
+        using var server = await fixture.StartHttpAsync(loggerProvider, traceId => capturedTraceId = traceId);
+        using var client = server.GetTestClient();
+        client.BaseAddress = fixture.Registration.Binding.ConfigureEndpoint;
+        client.DefaultRequestHeaders.Authorization = new("Bearer", fixture.Token);
+        client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+
+        using var configure = await client.PostAsJsonAsync(
+            "/runtime/v1/configure", fixture.CreateDeliveryRequest(), HostFixture.Json, timeout.Token);
+        Assert.Equal(HttpStatusCode.OK, configure.StatusCode);
+
+        fixture.Readiness = fixture.Readiness with
+        {
+            StartupBudgets = fixture.Readiness.StartupBudgets with { ReadySeconds = 1 }
+        };
+        fixture.AfterMaterialWrite = material =>
+        {
+            if (material.Kind == SessionMaterialKind.RuntimeConfiguration)
+                fixture.BeforeNextRegistrationRead = _ =>
+                {
+                    fixture.Time.Now = fixture.Time.Now.AddSeconds(2);
+                    return Task.CompletedTask;
+                };
+        };
+        using var activation = await client.PostAsJsonAsync(
+            "/runtime/v1/configure/activate", fixture.Configure, HostFixture.Json, timeout.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, activation.StatusCode);
+        Assert.True(activation.Headers.CacheControl?.NoStore);
+        using (var error = JsonDocument.Parse(await activation.Content.ReadAsStringAsync(timeout.Token)))
+        {
+            Assert.Equal(2, error.RootElement.EnumerateObject().Count());
+            Assert.Equal("runtime_startup_time_budget_exceeded", error.RootElement.GetProperty("code").GetString());
+            var failure = error.RootElement.GetProperty("failure");
+            Assert.Equal("phaseExceeded", failure.GetProperty("kind").GetString());
+            Assert.Equal("ready", failure.GetProperty("phase").GetString());
+            Assert.Equal(1, failure.GetProperty("budgetSeconds").GetInt32());
+        }
+
+        var warning = Assert.Single(loggerProvider.Entries,
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) && entry.Level == LogLevel.Warning);
+        Assert.Null(warning.Exception);
+        Assert.Equal("runtime_startup_time_budget_exceeded",
+            warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
+        Assert.Equal(SandboxStartupBudgetFailureKind.PhaseExceeded,
+            warning.Properties.Single(pair => pair.Key == "FailureKind").Value);
+        Assert.Equal(SandboxStartupPhase.Ready,
+            warning.Properties.Single(pair => pair.Key == "Phase").Value);
+        Assert.Equal(1, warning.Properties.Single(pair => pair.Key == "BudgetSeconds").Value);
+        Assert.Equal(capturedTraceId, warning.Properties.Single(pair => pair.Key == "TraceId").Value);
+        Assert.DoesNotContain(fixture.Token, warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(nameof(RuntimeStartupException), warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("tenant", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("accepted-model-reference", warning.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
-    [InlineData(10, true)]
-    [InlineData(11, false)]
+    [InlineData(180, true)]
+    [InlineData(181, false)]
     public async Task TotalBudgetUsesReadyAtTheExactBoundary(int elapsedSeconds, bool accepted)
     {
         await using var fixture = new HostFixture();
@@ -2941,14 +3007,20 @@ public sealed class RuntimeAgentHostTests
             {
                 StartupPhases =
                 [
-                    new(SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(1)),
-                    new(SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(2),
+                    new(SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(60)),
+                    new(SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(90),
                         fixture.Image.Digest, fixture.Image.CompressedPullBytes),
-                    new(SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(3))
+                    new(SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(120))
                 ]
             },
-            StartupBudgets = fixture.Readiness.StartupBudgets with { TotalSeconds = 10 }
+            StartupBudgets = fixture.Readiness.StartupBudgets with
+            {
+                ConfiguredSeconds = 30,
+                ReadySeconds = 60,
+                TotalSeconds = 180
+            }
         };
+        fixture.Time.Now = leaseCreatedAt.AddSeconds(150);
         fixture.AfterMaterialWrite = material =>
         {
             if (material.Kind == SessionMaterialKind.RuntimeConfiguration)
@@ -2962,9 +3034,9 @@ public sealed class RuntimeAgentHostTests
         if (accepted)
         {
             var ready = await fixture.ConfigureAsync(timeout.Token);
-            Assert.Equal(leaseCreatedAt.AddSeconds(10), ready.StartupPhases.Last().ObservedAt);
+            Assert.Equal(leaseCreatedAt.AddSeconds(180), ready.StartupPhases.Last().ObservedAt);
 
-            fixture.Time.Now = leaseCreatedAt.AddSeconds(20);
+            fixture.Time.Now = leaseCreatedAt.AddSeconds(181);
             var laterReadiness = await fixture.Host.ReadinessAsync(timeout.Token);
             Assert.Equal(
                 ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Ready).ObservedAt,

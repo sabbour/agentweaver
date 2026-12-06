@@ -5041,7 +5041,13 @@ test('startup cutover check runs ordered after drain, before candidate staging, 
         candidateSha,
         candidateTree,
         resumeOwnerUpgrade: true,
-        startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+        startupCutoverCheck: {
+          required: true,
+          oldScheduledSeconds: 100,
+          newScheduledSeconds: 100,
+          oldReadySeconds: 30,
+          newReadySeconds: 60,
+        },
         finalImages,
         finalSpecSha256: 'f'.repeat(64),
         deployments: {
@@ -5063,7 +5069,11 @@ test('startup cutover check runs ordered after drain, before candidate staging, 
     const state = fake.cluster.get(`configmap/${STATE_NAME}`).data;
     assert.equal(state['ownerUpgrade.startupCutoverVerifiedOperationId'], opId);
     assert.equal(state['ownerUpgrade.startupCutoverVerifiedRunId'], receipt.runId);
-    assert.equal(state['ownerUpgrade.startupCutoverVerifiedBudgets'], '30->100');
+    assert.equal(state['ownerUpgrade.startupCutoverVerifiedBudgets'], '100->100');
+    assert.equal(state['ownerUpgrade.startupCutoverPlannedReadyBudgets'], '30->60');
+    assert.equal(state['ownerUpgrade.startupCutoverVerifiedReadyBudgets'], '30->60');
+    assert.equal(receipt.ownerUpgrade.startupCutoverCheck.oldReadySeconds, 30);
+    assert.equal(receipt.ownerUpgrade.startupCutoverCheck.newReadySeconds, 60);
   } finally {
     fake.done();
   }
@@ -5115,7 +5125,13 @@ test('startup cutover early refusal cleans check Job, verifies unchanged owners,
       ownerUpgrade: {
         candidateSha,
         candidateTree,
-        startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 },
+        startupCutoverCheck: {
+          required: true,
+          oldScheduledSeconds: 100,
+          newScheduledSeconds: 100,
+          oldReadySeconds: 60,
+          newReadySeconds: 30,
+        },
         finalImages,
         finalSpecSha256: 'f'.repeat(64),
         deployments: {
@@ -5469,7 +5485,8 @@ test('settled-origin successor resume refuses before mutation when effective sch
         },
         prepareOwnerRuntime: async () => { prepareRuntimeCalled = true; },
       },
-    }, { ...fake.deps, readPlan: () => plan }), /Settled-origin successor resume cannot change the effective scheduling budget/);
+    }, { ...fake.deps, readPlan: () => plan }),
+    /Settled-origin successor resume cannot change the effective scheduling or Ready budget/);
     assert.equal(prepareRuntimeCalled, false);
     assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.successorOperationId'], undefined);
   } finally {
@@ -5990,13 +6007,85 @@ test('same-original final handoff passes dry-run and execute with CAS takeover, 
   try {
     await assert.rejects(
       runDbMaintenance(
-        budgetNeg.opts(true, { startupCutoverCheck: { required: true, oldScheduledSeconds: 30, newScheduledSeconds: 100 } }),
+        budgetNeg.opts(true, {
+          startupCutoverCheck: {
+            required: true,
+            oldScheduledSeconds: 100,
+            newScheduledSeconds: 100,
+            oldReadySeconds: 30,
+            newReadySeconds: 60,
+          },
+        }),
         { ...budgetNeg.fake.deps, exec: budgetNeg.exec, readPlan: () => plan },
       ),
-      /Same-original final handoff cannot change the effective scheduling budget/,
+      /Same-original final handoff cannot change the effective scheduling or Ready budget/,
     );
   } finally {
     budgetNeg.fake.done();
+  }
+
+  const historical = makeFixture();
+  try {
+    const historicalReceipt = await runDbMaintenance(
+      historical.opts(true, {
+        startupCutoverCheck: {
+          required: false,
+          historicalTransition: true,
+          oldScheduledSeconds: 100,
+          newScheduledSeconds: 100,
+          oldReadySeconds: 30,
+          newReadySeconds: 60,
+        },
+      }),
+      { ...historical.fake.deps, exec: historical.exec, readPlan: () => plan },
+    );
+    assert.equal(historicalReceipt.result, 'succeeded');
+  } finally {
+    historical.fake.done();
+  }
+
+  const invalidReadyMetadata = [
+    [
+      { required: true, oldScheduledSeconds: 100, newScheduledSeconds: 100, oldReadySeconds: 30 },
+      /requires both oldReadySeconds and newReadySeconds/,
+    ],
+    [
+      {
+        required: true,
+        oldScheduledSeconds: 100,
+        newScheduledSeconds: 100,
+        oldReadySeconds: 30,
+        newReadySeconds: 0,
+      },
+      /requires positive oldReadySeconds and newReadySeconds/,
+    ],
+    [
+      {
+        required: true,
+        oldScheduledSeconds: 100,
+        newScheduledSeconds: 100,
+        oldReadySeconds: 30,
+        newReadySeconds: 30,
+      },
+      /required must match a scheduling or Ready budget change/,
+    ],
+  ];
+  for (const [startupCutoverCheck, pattern] of invalidReadyMetadata) {
+    const invalid = makeFixture();
+    try {
+      const invalidOpts = invalid.opts(false, { startupCutoverCheck });
+      delete invalidOpts.ownerUpgrade.sameOriginalFinalHandoff;
+      delete invalidOpts.ownerUpgrade.stoppedWorkloadsGuard;
+      await assert.rejects(
+        runDbMaintenance(
+          invalidOpts,
+          { ...invalid.fake.deps, exec: invalid.exec, readPlan: () => plan },
+        ),
+        pattern,
+      );
+    } finally {
+      invalid.fake.done();
+    }
   }
 });
 

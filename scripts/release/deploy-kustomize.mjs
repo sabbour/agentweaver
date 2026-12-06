@@ -79,24 +79,69 @@ const PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION = 'agentweaver.io/local-deploy
 const AGENTHOST_RUNTIME_CONFIG = 'agenthost-runtime-v1';
 const ENVIRONMENT_RUNTIME_CONFIG = 'environment-runtime-config';
 const SCHEDULING_BUDGET_KEY = 'Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds';
+const READY_BUDGET_KEY = 'Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds';
 
-export function effectiveSchedulingBudgetSeconds(deployment, runtimeConfigMap, label = 'environment') {
+function effectiveStartupBudgetSeconds(deployment, runtimeConfigMap, key, label) {
   const container = deployment?.spec?.template?.spec?.containers?.find(c => c.name === 'environment')
     ?? deployment?.spec?.template?.spec?.containers?.[0];
-  const envEntry = container?.env?.find(entry => entry.name === SCHEDULING_BUDGET_KEY);
+  const envEntry = container?.env?.find(entry => entry.name === key);
+  if (!envEntry && Array.isArray(container?.envFrom) && container.envFrom.length > 0) {
+    const lastSource = container.envFrom.at(-1);
+    const lastMapName = lastSource?.configMapRef?.name;
+    if (lastSource?.prefix !== undefined || lastSource?.secretRef !== undefined ||
+        lastMapName !== runtimeConfigMap?.metadata?.name) {
+      fail(`Effective ${label} ${key} cannot be resolved safely from envFrom; ` +
+        'the canonical runtime ConfigMap must be the last source.');
+    }
+  }
   let rawValue;
   if (envEntry) {
     if (envEntry.valueFrom !== undefined || typeof envEntry.value !== 'string') {
-      fail(`Effective ${label} ${SCHEDULING_BUDGET_KEY} cannot be resolved from env valueFrom.`);
+      fail(`Effective ${label} ${key} cannot be resolved from env valueFrom.`);
     }
     rawValue = envEntry.value;
   } else {
-    rawValue = runtimeConfigMap?.data?.[SCHEDULING_BUDGET_KEY];
+    rawValue = runtimeConfigMap?.data?.[key];
   }
   if (typeof rawValue !== 'string' || !/^[1-9]\d*$/.test(rawValue)) {
-    fail(`Effective ${label} ${SCHEDULING_BUDGET_KEY} is missing or invalid ("${rawValue ?? ''}").`);
+    fail(`Effective ${label} ${key} is missing or invalid ("${rawValue ?? ''}").`);
   }
   return Number(rawValue);
+}
+
+export function effectiveSchedulingBudgetSeconds(deployment, runtimeConfigMap, label = 'environment') {
+  return effectiveStartupBudgetSeconds(deployment, runtimeConfigMap, SCHEDULING_BUDGET_KEY, label);
+}
+
+export function effectiveReadyBudgetSeconds(deployment, runtimeConfigMap, label = 'environment') {
+  return effectiveStartupBudgetSeconds(deployment, runtimeConfigMap, READY_BUDGET_KEY, label);
+}
+
+function parseStartupBudgetTransition(raw, label) {
+  const match = /^([1-9]\d*)->([1-9]\d*)$/.exec(raw ?? '');
+  if (!match) fail(`${label} is missing or invalid ("${raw ?? ''}").`);
+  return { oldSeconds: Number(match[1]), newSeconds: Number(match[2]) };
+}
+
+export function startupCutoverCheckForBudgets(
+  liveScheduledSeconds, desiredScheduledSeconds, liveReadySeconds, desiredReadySeconds,
+) {
+  const readyChanged = liveReadySeconds !== desiredReadySeconds;
+  return {
+    required: liveScheduledSeconds !== desiredScheduledSeconds || readyChanged,
+    oldScheduledSeconds: liveScheduledSeconds,
+    newScheduledSeconds: desiredScheduledSeconds,
+    ...(readyChanged ? {
+      oldReadySeconds: liveReadySeconds,
+      newReadySeconds: desiredReadySeconds,
+    } : {}),
+  };
+}
+
+function startupCutoverCandidateMutationStarted(state) {
+  return ['staging-candidates', 'owners-staged-at-zero', 'runtime-configs-ready']
+    .includes(state?.['ownerUpgrade.phase']) ||
+    Boolean(state?.['ownerUpgrade.candidateMutationStartedAt']);
 }
 const EVENTS_RUNTIME_CONFIG = 'events-and-sessions-runtime-config';
 const RUNTIME_CONFIG_MAPS = new Set([AGENTHOST_RUNTIME_CONFIG, ENVIRONMENT_RUNTIME_CONFIG]);
@@ -6008,15 +6053,88 @@ export async function deployKustomize(options, overrides = {}) {
         resource => resource.metadata.name === ENVIRONMENT_RUNTIME_CONFIG);
       const desiredScheduledSeconds = effectiveSchedulingBudgetSeconds(
         ownerDeployments.environment, desiredEnvironmentConfig, 'candidate environment');
+      const desiredReadySeconds = effectiveReadyBudgetSeconds(
+        ownerDeployments.environment, desiredEnvironmentConfig, 'candidate environment');
       let startupCutoverCheck;
       if (environmentDeployment !== undefined || liveEnvironmentConfig !== undefined) {
         const liveScheduledSeconds = effectiveSchedulingBudgetSeconds(
           environmentDeployment, liveEnvironmentConfig, 'live environment');
-        startupCutoverCheck = liveScheduledSeconds !== desiredScheduledSeconds
-          ? { required: true, oldScheduledSeconds: liveScheduledSeconds, newScheduledSeconds: desiredScheduledSeconds }
-          : { required: false, oldScheduledSeconds: liveScheduledSeconds, newScheduledSeconds: desiredScheduledSeconds };
+        const liveReadySeconds = effectiveReadyBudgetSeconds(
+          environmentDeployment, liveEnvironmentConfig, 'live environment');
+        startupCutoverCheck = startupCutoverCheckForBudgets(
+          liveScheduledSeconds, desiredScheduledSeconds, liveReadySeconds, desiredReadySeconds);
       } else {
         startupCutoverCheck = { required: false };
+      }
+      const currentStartupCutoverRequired = startupCutoverCheck.required;
+      const finalHandoffCandidate = Boolean(
+        options.resumeCoreOwnerUpgrade &&
+        !options.resumeCoreOwnerUpgradeFrom &&
+        priorState?.['ownerUpgrade.phase'] === 'owners-ready' &&
+        liveBrokerDeployment?.spec?.replicas === 0 &&
+        projectsConfigDeployment?.spec?.replicas === 0,
+      );
+      if (options.resumeCoreOwnerUpgrade && startupCutoverCandidateMutationStarted(priorState)) {
+        const plannedReady = priorState?.['ownerUpgrade.startupCutoverPlannedReadyBudgets'];
+        const verifiedReady = priorState?.['ownerUpgrade.startupCutoverVerifiedReadyBudgets'];
+        const verifiedScheduled = priorState?.['ownerUpgrade.startupCutoverVerifiedBudgets'];
+        const resumeHasStartupProof = plannedReady !== undefined ||
+          verifiedReady !== undefined || verifiedScheduled !== undefined;
+        if (resumeHasStartupProof) {
+          const exactOperation =
+            priorState?.['ownerUpgrade.operationId'] ===
+              priorState?.['ownerUpgrade.startupCutoverVerifiedOperationId'] &&
+            priorState?.['ownerUpgrade.target'] &&
+            priorState?.['ownerUpgrade.startupCutoverVerifiedTarget'] ===
+              priorState?.['ownerUpgrade.target'] &&
+            priorState?.['ownerUpgrade.startupCutoverVerifiedCandidateSha'] === options.candidateSha &&
+            priorState?.['ownerUpgrade.startupCutoverVerifiedCandidateTree'] === options.candidateTree &&
+            priorState?.['ownerUpgrade.startupCutoverVerifiedOrchestratorDigest'] ===
+              digests.get('agentweaver.orchestrator') &&
+            priorState?.['ownerUpgrade.candidateSha'] === options.candidateSha &&
+            priorState?.['ownerUpgrade.candidateTree'] === options.candidateTree &&
+            priorState?.['ownerUpgrade.finalImages'] === JSON.stringify(Object.fromEntries(digests)) &&
+            priorState?.['ownerUpgrade.finalSpecSha256'] === computeCoreOwnerCandidateSpecSha256(
+              workloads, renderedProjectsConfigReplicas);
+          if (!exactOperation) {
+            fail('Startup cutover resume proof does not match the recorded core owner operation and candidate.');
+          }
+          if ((plannedReady === undefined) !== (verifiedReady === undefined) ||
+              plannedReady !== verifiedReady) {
+            fail('Startup cutover resume is missing the matching operation-bound Ready transition proof.');
+          }
+          const scheduled = parseStartupBudgetTransition(
+            verifiedScheduled, 'Recorded startup cutover scheduling transition');
+          const ready = plannedReady === undefined
+            ? undefined
+            : parseStartupBudgetTransition(plannedReady, 'Recorded startup cutover Ready transition');
+          startupCutoverCheck = {
+            required: scheduled.oldSeconds !== scheduled.newSeconds ||
+              ready !== undefined && ready.oldSeconds !== ready.newSeconds,
+            oldScheduledSeconds: scheduled.oldSeconds,
+            newScheduledSeconds: scheduled.newSeconds,
+            ...(ready ? {
+              oldReadySeconds: ready.oldSeconds,
+              newReadySeconds: ready.newSeconds,
+            } : {}),
+          };
+          if (startupCutoverCheck.required === false ||
+              startupCutoverCheck.newScheduledSeconds !== desiredScheduledSeconds ||
+              ready && startupCutoverCheck.newReadySeconds !== desiredReadySeconds) {
+            fail('Startup cutover resume transition does not match the approved candidate budgets.');
+          }
+          if (finalHandoffCandidate && !currentStartupCutoverRequired) {
+            startupCutoverCheck = {
+              ...startupCutoverCheck,
+              required: false,
+              historicalTransition: true,
+            };
+          } else if (finalHandoffCandidate) {
+            fail('Same-original final handoff cannot introduce a new effective startup budget transition.');
+          }
+        } else if (startupCutoverCheck.required) {
+          fail('Startup cutover candidate mutation resumed without operation-bound transition proof.');
+        }
       }
       const brokerStopped = liveBrokerDeployment?.spec?.replicas === 0;
       const projectsStopped = projectsConfigDeployment?.spec?.replicas === 0;

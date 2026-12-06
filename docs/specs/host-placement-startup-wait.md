@@ -90,9 +90,11 @@ the existing endpoint and owner-transport checks. It returns HTTP 503 to
 Orchestrator with only `runtime_owner_unavailable`. The Host response body does
 not change that result when it is absent, malformed, or unapproved.
 
-New leases use a 100-second scheduling budget. Existing leases keep the saved
-options snapshot and deadlines. A reused operation key with changed options still
-returns `sandbox_idempotency_conflict`.
+New leases use a 100-second scheduling budget and a 60-second Ready budget.
+The image-ready value remains 90 seconds; Started and Configured remain
+30 seconds; the lease-to-Ready total remains 180 seconds. Existing leases keep
+the saved options snapshot and deadlines. A reused operation key with changed
+options still returns `sandbox_idempotency_conflict`.
 
 Default provider reads, strict reads without `AllowPodStatusReread`, the
 existing missing-address wait, checkpoint recovery reads, and workspace resume
@@ -130,13 +132,20 @@ their existing timeout and retry behavior keep their current classifications.
 When Environment returns HTTP 503 with `runtime_owner_unavailable`, Orchestrator
 leaves the run pending at the activation step with that reason.
 
+An AgentHost activation startup failure emits one structured warning with a
+stable failure code and trace identifier. A typed budget failure adds the
+failure kind, phase, and positive budget duration in seconds. The warning
+contains no exception object, payload, identities, credentials, or request
+details. The Host keeps the existing HTTP 503 body and status.
+
 Before a rollout changes provider options, inspect rendered and effective
 overrides. Drain or settle every unfinished startup, including one whose Sandbox
 lease is already `Active`. Reconcile its provider observations and cleanup. The
 existing immutable Environment ConfigMap requires a replacement handoff.
 
 When a guarded core owner rollout changes the effective
-`Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds` value,
+`Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds` or
+`Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds` value,
 the maintenance runner executes `Agentweaver.Orchestrator.dll --check-startup-cutover`
 as a read-only Job under the existing `p1-postgres-migration` ServiceAccount
 after `environment` and `orchestrator` stop and before staging candidate
@@ -152,6 +161,11 @@ back the original replicas, closes only that operation in
 `p1-db-maintenance-state` with CAS preconditions, and releases
 `p1-db-maintenance-lock`. On any recovery uncertainty, the runner keeps the
 state and lock.
+Scheduled-only rollouts keep the existing proof format. A Ready transition
+adds the old and new Ready values to the cutover receipt and binds the exact
+transition in the recorded proof. Ready metadata must contain both positive
+old and new values, and a guarded check requires either the scheduling pair or
+the Ready pair to change.
 
 ## Acceptance and validation
 
@@ -162,13 +176,15 @@ state and lock.
 | Timely placement remains Pending with its verified endpoint after Host-only deadlines and the full elapsed total | Focused Agent Sandbox provider test |
 | Plain first start uses the original accepted delivery time through a later placement read and exact replay; a late initial delivery fails before SDK configuration | Focused RuntimeAgentHost tests with fake time |
 | Placement rejects missing or late earlier phases, applies the exact Started total boundary, and omits endpoints for failed Pods | Focused startup budget and provider tests |
-| Host rejects exact-over-budget Ready and total observations while retaining Configured boundary behavior | Focused RuntimeAgentHost tests |
+| Host accepts Ready after more than 30 seconds and at the exact 60-second boundary, rejects 61 seconds, and keeps the 180-second total boundary | Focused RuntimeAgentHost tests and deployed runtime configuration test |
 | Plain first activation preserves AgentHost 503 as the fixed `runtime_owner_unavailable` response and leaves the Orchestrator run pending at activation; Host 403 and other statuses keep their existing mappings | Focused Environment endpoint and Orchestrator tests |
+| Host startup warning carries only the stable code, typed budget failure fields, and trace identifier without changing the JSON/503 response | Focused RuntimeAgentHost endpoint test |
 | Plain root and child first activation waits on the dedicated 180-second transport; caller cancellation reaches that transport, and Configure, resume, replacement, recovery, and suspend retain the shared 20-second client | Controlled Environment transport and existing route regressions |
 | Expiry and caller cancellation stop placement | Focused orchestration and Environment tests |
 | Same-Pod `Scheduled` budget expiry returns `runtime_startup_time_budget_exceeded` (HTTP 403 `no-store`) and stops root/child placement before registration while stale/incomplete/terminal evidence and post-liveness endpoint changes keep `runtime_start_placement_stale` | Focused Environment and orchestration tests |
 | Changed Pod identity and invalid placement stop startup | Focused Environment tests |
 | Configured scheduling budget is `100` for new leases | Runtime configuration test and release manifest test |
+| Ready-only guarded rollout and rollback run the cutover check, bind proof and receipt, and refuse unresolved startup state before candidate changes | Focused database-maintenance and deploy cutover tests |
 | Status-only Pod churn returns the new `resourceVersion` only after a full reread | Focused `AgentSandboxProvider` test |
 | Drift between retries (including replacement Service), expiry, and cancellation fail as specified | Focused `AgentSandboxProvider` tests |
 | Strict, checkpoint-recovery, readiness, and static reads stay opted out | Focused `EnvironmentRuntimePlacementReader` and `AgentSandboxProvider` tests |

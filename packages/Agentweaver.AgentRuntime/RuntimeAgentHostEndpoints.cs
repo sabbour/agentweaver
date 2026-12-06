@@ -218,6 +218,18 @@ public static class RuntimeAgentHostEndpoints
             ? code
             : "runtime_owner_denied";
 
+    private static readonly HashSet<string> SafeStartupFailureCodes = new(StringComparer.Ordinal)
+    {
+        "runtime_startup_evidence_invalid",
+        "runtime_startup_phase_missing_or_image_mismatch",
+        "runtime_startup_time_budget_exceeded"
+    };
+
+    private static string SafeStartupFailureCode(string? code) =>
+        code is not null && SafeStartupFailureCodes.Contains(code)
+            ? code
+            : "runtime_startup_failed";
+
     /// <summary>Authenticates one request, invokes its host operation, and maps failures to safe status codes.</summary>
     private static async Task<IResult> ExecuteAsync<T>(
         HttpContext context, Uri audience, TimeProvider time,
@@ -269,6 +281,25 @@ public static class RuntimeAgentHostEndpoints
         }
         catch (RuntimeStartupException failure)
         {
+            if (logActivationDenial)
+            {
+                var logger = context.RequestServices.GetRequiredService<ILoggerFactory>()
+                    .CreateLogger(nameof(RuntimeAgentHostEndpoints));
+                if (failure.Failure is { } budget)
+                {
+                    logger.LogWarning(
+                        "AgentHost activation startup failed: reason {ReasonCode}, failure kind {FailureKind}, " +
+                        "phase {Phase}, budget {BudgetSeconds} seconds, trace {TraceId}.",
+                        SafeStartupFailureCode(failure.Code), budget.Kind, budget.Phase, budget.BudgetSeconds,
+                        context.TraceIdentifier);
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "AgentHost activation startup failed: reason {ReasonCode}, trace {TraceId}.",
+                        SafeStartupFailureCode(failure.Code), context.TraceIdentifier);
+                }
+            }
             return Results.Json(new { code = failure.Code, failure.Failure },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
