@@ -246,21 +246,43 @@ non-terminal owner pods to exit, and—when the rollout changes the effective
 `Agentweaver.Orchestrator.dll --check-startup-cutover` under the
 `p1-postgres-migration` ServiceAccount. That Job reads both the `orchestrator`
 and `environment` schemas in one `REPEATABLE READ READ ONLY` snapshot and
-prints aggregate counts only. If any unresolved root or child start (including
-one with an `Active` lease), startup provider attempt, or startup cleanup
-remains, the runner stops before staging candidate templates or changing runtime
-ConfigMaps: it removes the check Job, verifies zero active Job pods and
-unchanged owner Deployments, restores and reads back original replicas, closes
-only that operation in `p1-db-maintenance-state`, and releases
-`p1-db-maintenance-lock` (keeping state and lock if any recovery check is
-uncertain). Once the current owners settle the unfinished work, start a fresh
-run. A Ready rollout, such as 30-to-60 seconds, and a rollback, such as
-60-to-30 seconds, use the same check. Scheduling-only operations keep their
-existing proof format. Before any candidate template changes, the installer
-records the planned Ready transition separately from the completed check
-proof. An exact guarded resume uses that recorded transition even if a
-candidate Deployment or the immutable Environment ConfigMap was already
-changed, and it rejects a missing or different proof.
+prints the required aggregate counts. If the snapshot contains exactly one
+unresolved root start, the Job also prints a bounded,
+`STARTUP_CUTOVER_BLOCKER_DIAGNOSTIC` marker in the existing authorized pod-log
+and Azure Monitor collection path. The marker reports only versioned,
+allowlisted intent, fence, work and Environment category values. Run values
+distinguish cancelled, terminal non-cancelled, and nonterminal exact-owner
+evidence, with same- or newer-fence variants. Work values are `native`,
+`child`, `registration`, and `replacement`; Environment values are `lease`,
+`provider`, `late`, and `workspace`. Values can be `none` or an ordered
+comma-separated subset with a final `unknown`. The marker excludes IDs,
+fingerprints, timestamps, errors, payloads, schema names and free text. The
+runner records validated categories only in its existing local receipt. It
+does not write them to the maintenance ConfigMap or normal console output.
+
+The diagnostic read is optional and cannot change the required aggregate
+result. The check uses the same snapshot and isolates this read with a
+savepoint and bounded timeout. The runner ignores a missing, old, malformed,
+duplicate or oversized diagnostic marker and emits no detail for multiple
+unresolved roots. Missing, ambiguous or unreadable optional evidence is
+represented by the finite `unknown` category. A shared Environment ID does not
+prove a lease, provider attempt or late cleanup belongs to the saved startup;
+those categories require an exact saved Sandbox operation and generation.
+
+If any unresolved root or child start (including one with an `Active` lease),
+startup provider attempt, or startup cleanup remains, the runner stops before
+staging candidate templates or changing runtime ConfigMaps: it removes the
+check Job, verifies zero active Job pods and unchanged owner Deployments,
+restores and reads back original replicas, closes only that operation in
+`p1-db-maintenance-state`, and releases `p1-db-maintenance-lock` (keeping state
+and lock if any recovery check is uncertain). Once the current owners settle
+the unfinished work, start a fresh run. A Ready rollout, such as 30-to-60
+seconds, and a rollback, such as 60-to-30 seconds, use the same check.
+Scheduling-only operations keep their existing proof format. Before any
+candidate template changes, the installer records the planned Ready transition
+separately from the completed check proof. An exact guarded resume uses that
+recorded transition even if a candidate Deployment or the immutable Environment
+ConfigMap was already changed, and it rejects a missing or different proof.
 
 When the check passes, the runner stages the three candidate owner
 templates at zero replicas. It then verifies or repairs the approved immutable

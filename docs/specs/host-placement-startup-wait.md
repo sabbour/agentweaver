@@ -151,13 +151,45 @@ as a read-only Job under the existing `p1-postgres-migration` ServiceAccount
 after `environment` and `orchestrator` stop and before staging candidate
 templates, replacing runtime ConfigMaps, or running migrations. The Job reads
 both the `orchestrator` and `environment` schemas in one
-`REPEATABLE READ READ ONLY` snapshot and reports aggregate counts only. If any
-unresolved root or child continuation (including one with an `Active` lease),
-unresolved startup provider attempt, unresolved late cleanup, or non-ready
-lease remains—or if required schemas or reads fail—the runner stops before
-candidate changes, removes the check Job and verifies zero active Job pods,
-verifies unchanged owner Deployment identities and templates, restores and reads
-back the original replicas, closes only that operation in
+`REPEATABLE READ READ ONLY` snapshot and reports the required aggregate counts.
+When exactly one unresolved root continuation exists, the same snapshot also
+prints a bounded `STARTUP_CUTOVER_BLOCKER_DIAGNOSTIC` marker. The marker uses
+versioned, allowlisted categories for the intent state and step, exact
+run-cancellation fence evidence, native, child, registration and replacement
+work, and exact Environment lease, provider-attempt, late-cleanup and
+workspace-cleanup evidence. Intent states are `pending`, `ready`, `blocked`,
+`cleanup_pending`, `cleanup_complete` and `unknown`. Intent steps are
+`accepted`, `placement`, `registration`, `bootstrap`, `activation`,
+`readiness`, `ready`, `retirement`, `cleanup`, `replacement-retirement`,
+`replacement-placement`, `replacement-registration`, `replacement-bootstrap`,
+`replacement-activation`, `replacement-readiness`,
+`child-recovery-unavailable` and `unknown`. Run evidence is
+`cancelled_newer_fence`, `cancelled_same_fence`, `terminal_newer_fence`,
+`terminal_same_fence`, `nonterminal_newer_fence`, `nonterminal_same_fence` or
+`unknown`. Work categories are `native`, `child`, `registration` and
+`replacement`; Environment categories are `lease`, `provider`, `late` and
+`workspace`. Work and Environment values can be `none` or an ordered
+comma-separated subset with a final `unknown`. The marker contains no IDs,
+fingerprints, timestamps, errors, payloads, schema names or free text. It uses
+`unknown` when evidence identity does not match or optional evidence is
+missing, ambiguous or unreadable. Environment provider, lease and cleanup
+categories require one exact saved Sandbox operation and its current
+generation; a shared Environment ID is not enough.
+
+Job stdout is available through the existing authorized pod-log and Azure
+Monitor collection paths. The runner retains only validated category values in
+its local receipt. The diagnostic read runs after the required census, in the
+same snapshot, behind a savepoint with a bounded timeout. A failed diagnostic
+read cannot gate, skip or change the aggregate result. The runner also keeps
+the aggregate result when the diagnostic marker is missing, old, malformed,
+duplicate or oversized, or when multiple unresolved roots exist.
+
+If any unresolved root or child continuation (including one with an `Active`
+lease), unresolved startup provider attempt, unresolved late cleanup, or
+non-ready lease remains—or if required schemas or reads fail—the runner stops
+before candidate changes, removes the check Job and verifies zero active Job
+pods, verifies unchanged owner Deployment identities and templates, restores
+and reads back the original replicas, closes only that operation in
 `p1-db-maintenance-state` with CAS preconditions, and releases
 `p1-db-maintenance-lock`. On any recovery uncertainty, the runner keeps the
 state and lock.
@@ -185,6 +217,7 @@ the Ready pair to change.
 | Changed Pod identity and invalid placement stop startup | Focused Environment tests |
 | Configured scheduling budget is `100` for new leases | Runtime configuration test and release manifest test |
 | Ready-only guarded rollout and rollback run the cutover check, bind proof and receipt, and refuse unresolved startup state before candidate changes | Focused database-maintenance and deploy cutover tests |
+| Exactly one unresolved root emits bounded anonymous categories from the same snapshot; overlapping lease evidence, multiple roots and unavailable optional evidence preserve the aggregate gate | Focused PostgreSQL census and database-maintenance marker tests |
 | Status-only Pod churn returns the new `resourceVersion` only after a full reread | Focused `AgentSandboxProvider` test |
 | Drift between retries (including replacement Service), expiry, and cancellation fail as specified | Focused `AgentSandboxProvider` tests |
 | Strict, checkpoint-recovery, readiness, and static reads stay opted out | Focused `EnvironmentRuntimePlacementReader` and `AgentSandboxProvider` tests |

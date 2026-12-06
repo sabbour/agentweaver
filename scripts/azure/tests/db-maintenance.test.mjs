@@ -5,8 +5,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, MAINTENANCE_STATE_READ_OPTIONS, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STATE_NAME,
-  connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, isSettledConsumeGuardClosedOwnerUpgradeState, parseDbMaintenanceArgs, planServiceOrder, prepareJob, projectFreshQuotaMaintenanceStateConfigMap, readImageSchemaRange, runDbMaintenance,
+  CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, MAINTENANCE_STATE_READ_OPTIONS, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STARTUP_CUTOVER_DIAGNOSTIC_MARKER, STATE_NAME,
+  connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, isSettledConsumeGuardClosedOwnerUpgradeState, parseDbMaintenanceArgs, parseStartupCutoverMarker, planServiceOrder, prepareJob, projectFreshQuotaMaintenanceStateConfigMap, readImageSchemaRange, runDbMaintenance,
   requireGuardAwareOwnerPods, schemaRangeFromSource, verifyGrantsMarker, verifyNoActiveFreshProjectsConsumeGuardWork,
 } from '../lib/db-maintenance.mjs';
 import { p1PostgresPlanHash } from '../lib/p1-postgres-plan.mjs';
@@ -369,6 +369,63 @@ test('arguments require exact digests and reject unknown or malformed flags', ()
     /--prepare-only cannot be combined with --migrations-only/);
   assert.equal(parseDbMaintenanceArgs(['--release-lock=abcdef123456']).releaseLock, 'abcdef123456');
   assert.throws(() => parseDbMaintenanceArgs(['--release-lock', 'someone']), /12-character run ID/);
+});
+
+test('startup cutover diagnostic accepts only one bounded finite marker for one root', () => {
+  const aggregate =
+    'STARTUP_CUTOVER_CHECK_RESULT status=blocked orchestratorSchema=orchestrator environmentSchema=environment ' +
+    'unresolvedRootContinuations=1 unresolvedChildContinuations=0 unresolvedProviderAttempts=0 ' +
+    'unresolvedLateCleanups=0 unresolvedNonReadyLeases=1 healthyReadyPlacements=0 settledHistory=0';
+  const diagnostic =
+    `${STARTUP_CUTOVER_DIAGNOSTIC_MARKER} version=1 unresolvedRoots=1 intentState=pending ` +
+    'intentStep=activation runCancellation=cancelled_newer_fence work=native,registration ' +
+    'environment=lease,unknown';
+
+  assert.deepEqual(parseStartupCutoverMarker(`${aggregate}\n${diagnostic}`).blockerDiagnostic, {
+    version: 1,
+    intentState: 'pending',
+    intentStep: 'activation',
+    runCancellation: 'cancelled_newer_fence',
+    work: 'native,registration',
+    environment: 'lease,unknown',
+  });
+  for (const value of [
+    'cancelled_same_fence',
+    'terminal_newer_fence',
+    'terminal_same_fence',
+    'nonterminal_newer_fence',
+    'nonterminal_same_fence',
+  ]) {
+    const accepted = diagnostic.replace('runCancellation=cancelled_newer_fence',
+      `runCancellation=${value}`);
+    assert.equal(parseStartupCutoverMarker(`${aggregate}\n${accepted}`)
+      .blockerDiagnostic.runCancellation, value);
+  }
+  const readyStep = diagnostic.replace('intentStep=activation', 'intentStep=ready');
+  assert.equal(parseStartupCutoverMarker(`${aggregate}\n${readyStep}`)
+    .blockerDiagnostic.intentStep, 'ready');
+
+  const ignored = [
+    diagnostic.replace('version=1', 'version=0'),
+    diagnostic.replace('work=native,registration', 'work=registration,native'),
+    diagnostic.replace('environment=lease,unknown', 'environment=secret_payload'),
+    diagnostic.replace('intentStep=activation', 'intentStep=activation intentStep=placement'),
+    `${diagnostic} padding=${'x'.repeat(512)}`,
+    `${diagnostic}\n${diagnostic}`,
+  ];
+  for (const value of ignored) {
+    const parsed = parseStartupCutoverMarker(`${aggregate}\n${value}`);
+    assert.equal(parsed.blockerDiagnostic, undefined, value);
+    assert.equal(parsed.unresolvedRootContinuations, 1);
+  }
+
+  const aggregateWithoutOneRoot = aggregate.replace(
+    'unresolvedRootContinuations=1',
+    'unresolvedRootContinuations=2');
+  assert.equal(
+    parseStartupCutoverMarker(`${aggregateWithoutOneRoot}\n${diagnostic}`).blockerDiagnostic,
+    undefined);
+  assert.equal(parseStartupCutoverMarker(aggregate).blockerDiagnostic, undefined);
 });
 
 test('image references pin the published component repository by digest', () => {
@@ -5103,8 +5160,10 @@ test('startup cutover early refusal cleans check Job, verifies unchanged owners,
   const oldEvents = imageReference('Agentweaver.EventsAndSessions', digest('b'));
   const blockedMarker =
     'STARTUP_CUTOVER_CHECK_RESULT status=blocked orchestratorSchema=orchestrator environmentSchema=environment ' +
-    'unresolvedRootContinuations=0 unresolvedChildContinuations=1 unresolvedProviderAttempts=0 ' +
-    'unresolvedLateCleanups=0 unresolvedNonReadyLeases=1 healthyReadyPlacements=0 settledHistory=0';
+    'unresolvedRootContinuations=1 unresolvedChildContinuations=0 unresolvedProviderAttempts=0 ' +
+    'unresolvedLateCleanups=0 unresolvedNonReadyLeases=1 healthyReadyPlacements=0 settledHistory=0\n' +
+    `${STARTUP_CUTOVER_DIAGNOSTIC_MARKER} version=1 unresolvedRoots=1 intentState=pending ` +
+    'intentStep=activation runCancellation=cancelled_newer_fence work=native,registration environment=lease';
   const fake = world({
     appImages: { environment: oldEnv, orchestrator: oldOrch, 'events-and-sessions': oldEvents },
     appReplicas: { environment: 2, orchestrator: 1, 'events-and-sessions': 1 },
@@ -5113,6 +5172,7 @@ test('startup cutover early refusal cleans check Job, verifies unchanged owners,
     state: { kind: 'ConfigMap', metadata: { name: STATE_NAME, resourceVersion: '1' }, data: { handoverPrincipalObjectId: PRINCIPAL_ID } },
   });
   let prepareRuntimeCalled = false;
+  const consoleMessages = [];
   try {
     await assert.rejects(runDbMaintenance({
       ...parseDbMaintenanceArgs([
@@ -5141,9 +5201,10 @@ test('startup cutover early refusal cleans check Job, verifies unchanged owners,
         },
         prepareOwnerRuntime: async () => { prepareRuntimeCalled = true; },
       },
-    }, { ...fake.deps, readPlan: () => plan }), err => {
+    }, { ...fake.deps, readPlan: () => plan, log: message => consoleMessages.push(message) }), err => {
       assert.match(err.message, /Startup cutover check refused rollout/);
       assert.doesNotMatch(err.message, /early-refusal recovery kept state and lock/);
+      assert.doesNotMatch(err.message, /cancelled_newer_fence|native,registration|environment=lease/);
       return true;
     });
 
@@ -5157,6 +5218,18 @@ test('startup cutover early refusal cleans check Job, verifies unchanged owners,
     const state = fake.cluster.get(`configmap/${STATE_NAME}`).data;
     assert.equal(state['ownerUpgrade.phase'], 'closed');
     assert.equal(state['ownerUpgrade.refusalReason'], 'startup-cutover-unresolved');
+    assert.deepEqual(fake.receipts[0].receipt.ownerUpgrade.startupCutoverCheck.blockerDiagnostic, {
+      version: 1,
+      intentState: 'pending',
+      intentStep: 'activation',
+      runCancellation: 'cancelled_newer_fence',
+      work: 'native,registration',
+      environment: 'lease',
+    });
+    assert.equal(
+      Object.keys(state).some(key => key.includes('blockerDiagnostic') || key.includes('runCancellation')),
+      false);
+    assert.equal(consoleMessages.some(message => /cancelled_newer_fence|native,registration/.test(message)), false);
   } finally {
     fake.done();
   }

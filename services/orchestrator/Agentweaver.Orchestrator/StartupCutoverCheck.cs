@@ -15,6 +15,11 @@ internal sealed record StartupCutoverCensus(
     long HealthyReadyPlacements,
     long SettledHistory)
 {
+    internal Guid? DiagnosticRootIntentId { get; init; }
+    internal string? DiagnosticIntentState { get; init; }
+    internal string? DiagnosticIntentStep { get; init; }
+    public StartupCutoverDiagnostic? Diagnostic { get; init; }
+
     public bool IsReady =>
         UnresolvedRootContinuations == 0 &&
         UnresolvedChildContinuations == 0 &&
@@ -32,6 +37,21 @@ internal sealed record StartupCutoverCensus(
         $"unresolvedNonReadyLeases={UnresolvedNonReadyLeases} " +
         $"healthyReadyPlacements={HealthyReadyPlacements} " +
         $"settledHistory={SettledHistory}";
+
+    public string? FormatDiagnosticMarker() => Diagnostic?.FormatMarker();
+}
+
+internal sealed record StartupCutoverDiagnostic(
+    string IntentState,
+    string IntentStep,
+    string RunCancellation,
+    string Work,
+    string Environment)
+{
+    public string FormatMarker() =>
+        "STARTUP_CUTOVER_BLOCKER_DIAGNOSTIC version=1 unresolvedRoots=1 " +
+        $"intentState={IntentState} intentStep={IntentStep} " +
+        $"runCancellation={RunCancellation} work={Work} environment={Environment}";
 }
 
 /// <summary>
@@ -63,6 +83,29 @@ internal static class StartupCutoverCheck
         "sandbox_leases",
         "sandbox_provider_attempts",
         "sandbox_late_resource_cleanups",
+    ];
+
+    private static readonly HashSet<string> DiagnosticIntentStates =
+        ["pending", "ready", "blocked", "cleanup_pending", "cleanup_complete"];
+
+    private static readonly HashSet<string> DiagnosticIntentSteps =
+    [
+        "accepted",
+        "placement",
+        "registration",
+        "bootstrap",
+        "activation",
+        "readiness",
+        "ready",
+        "retirement",
+        "cleanup",
+        "replacement-retirement",
+        "replacement-placement",
+        "replacement-registration",
+        "replacement-bootstrap",
+        "replacement-activation",
+        "replacement-readiness",
+        "child-recovery-unavailable",
     ];
 
     public static async Task<StartupCutoverCensus> RunAsync(
@@ -106,6 +149,9 @@ internal static class StartupCutoverCheck
                     i.project_id,
                     i.run_id,
                     i.environment_id,
+                    i.intent_id,
+                    i.state AS intent_state,
+                    i.current_step AS intent_step,
                     (i.receipt_links -> 'placement' ->> 'sandboxOperationId') AS operation_id_text,
                     (i.receipt_links ? 'childStart') AS is_child,
                     (
@@ -272,10 +318,14 @@ internal static class StartupCutoverCheck
                         )
                     ) AS is_healthy_ready
                 FROM {{o}}.runtime_run_start_intents i
+            ),
+            unresolved_roots AS (
+                SELECT *
+                FROM intent_status
+                WHERE NOT is_child AND NOT is_settled_history AND NOT is_healthy_ready
             )
             SELECT
-                (SELECT COUNT(*)::bigint FROM intent_status
-                 WHERE NOT is_child AND NOT is_settled_history AND NOT is_healthy_ready),
+                (SELECT COUNT(*)::bigint FROM unresolved_roots),
                 (SELECT COUNT(*)::bigint FROM intent_status
                  WHERE is_child AND NOT is_settled_history AND NOT is_healthy_ready),
                 (SELECT COUNT(*)::bigint FROM {{e}}.sandbox_provider_attempts pa
@@ -306,14 +356,20 @@ internal static class StartupCutoverCheck
                        )
                    )),
                 (SELECT COUNT(*)::bigint FROM intent_status WHERE is_healthy_ready),
-                (SELECT COUNT(*)::bigint FROM intent_status WHERE is_settled_history)
+                (SELECT COUNT(*)::bigint FROM intent_status WHERE is_settled_history),
+                CASE WHEN (SELECT COUNT(*) FROM unresolved_roots) = 1
+                    THEN (SELECT intent_id FROM unresolved_roots) END,
+                CASE WHEN (SELECT COUNT(*) FROM unresolved_roots) = 1
+                    THEN (SELECT intent_state FROM unresolved_roots) END,
+                CASE WHEN (SELECT COUNT(*) FROM unresolved_roots) = 1
+                    THEN (SELECT intent_step FROM unresolved_roots) END
             """, connection, transaction);
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             throw new InvalidOperationException("Startup cutover census returned no result.");
 
-        return new StartupCutoverCensus(
+        var census = new StartupCutoverCensus(
             orchestratorSchema,
             environmentSchema,
             reader.GetInt64(0),
@@ -322,7 +378,356 @@ internal static class StartupCutoverCheck
             reader.GetInt64(3),
             reader.GetInt64(4),
             reader.GetInt64(5),
-            reader.GetInt64(6));
+            reader.GetInt64(6))
+        {
+            DiagnosticRootIntentId = reader.IsDBNull(7) ? null : reader.GetGuid(7),
+            DiagnosticIntentState = reader.IsDBNull(8) ? null : reader.GetString(8),
+            DiagnosticIntentStep = reader.IsDBNull(9) ? null : reader.GetString(9),
+        };
+        await reader.DisposeAsync().ConfigureAwait(false);
+        if (census.DiagnosticRootIntentId is not null)
+            census = census with
+            {
+                Diagnostic = await ReadDiagnosticAsync(
+                    connection,
+                    transaction,
+                    orchestratorSchema,
+                    environmentSchema,
+                    census.DiagnosticRootIntentId.Value,
+                    census.DiagnosticIntentState,
+                    census.DiagnosticIntentStep,
+                    cancellationToken).ConfigureAwait(false),
+            };
+        return census;
+    }
+
+    private static async Task<StartupCutoverDiagnostic> ReadDiagnosticAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string orchestratorSchema,
+        string environmentSchema,
+        Guid rootIntentId,
+        string? intentState,
+        string? intentStep,
+        CancellationToken cancellationToken)
+    {
+        var allowedState = MapAllowed(intentState, DiagnosticIntentStates);
+        var allowedStep = MapAllowed(intentStep, DiagnosticIntentSteps);
+        var fallback = new StartupCutoverDiagnostic(
+            allowedState, allowedStep, "unknown", "unknown", "unknown");
+
+        try
+        {
+            await using (var savepoint = new NpgsqlCommand(
+                "SAVEPOINT startup_cutover_blocker_diagnostic", connection, transaction))
+                await savepoint.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await using (var timeout = new NpgsqlCommand(
+                "SET LOCAL statement_timeout = '2000ms'", connection, transaction))
+                await timeout.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+            var optionalTables = await ReadOptionalTableSupportAsync(
+                connection,
+                transaction,
+                orchestratorSchema,
+                environmentSchema,
+                cancellationToken).ConfigureAwait(false);
+            var o = Quote(orchestratorSchema);
+            var e = Quote(environmentSchema);
+            var nativeSupported = optionalTables.Dispatches &&
+                optionalTables.RootAdmissions && optionalTables.NativeReceipts;
+            var nativeJobs = optionalTables.WorkflowJobs
+                ? $$"""
+                    OR EXISTS (
+                        SELECT 1 FROM {{o}}.workflow_generation_jobs j
+                        WHERE j.project_id = i.project_id AND j.run_id = i.run_id
+                          AND j.execution_phase = 'send-admitted'
+                          AND j.status IN ('running', 'cancelled', 'failed')
+                    )
+                    """
+                : string.Empty;
+            var jobsQuiesced = optionalTables.WorkflowJobs
+                ? $$"""
+                    AND NOT EXISTS (
+                        SELECT 1 FROM {{o}}.workflow_generation_jobs j
+                        WHERE j.project_id = a.project_id AND j.run_id = a.run_id
+                          AND j.native_request_id = a.request_id AND j.execution_phase = 'quiesced'
+                    )
+                    """
+                : string.Empty;
+            var nativeEvidence = nativeSupported
+                ? $$"""
+                    EXISTS (
+                        SELECT 1 FROM {{o}}.maf_execution_dispatches d
+                        WHERE d.project_id = i.project_id AND d.run_id = i.run_id
+                          AND d.dispatch_state IN ('sending', 'terminal_pending_accounting', 'indeterminate')
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM {{o}}.maf_root_model_turn_admissions a
+                        WHERE a.project_id = i.project_id AND a.run_id = i.run_id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM {{o}}.maf_runtime_evidence_receipts e
+                              WHERE e.project_id = a.project_id AND e.run_id = a.run_id
+                                AND e.attempt_id = a.request_id
+                                AND e.receipt_kind IN ('native-root-turn-completion', 'numeric-limit-native-no-send')
+                          )
+                          {{jobsQuiesced}}
+                    )
+                    {{nativeJobs}}
+                    """
+                : "NULL";
+            var workspaceEvidence = optionalTables.WorkspaceCleanup
+                ? $$"""
+                    EXISTS (
+                        SELECT 1 FROM {{e}}.workspace_volume_cleanup w
+                        WHERE w.tenant_id = i.tenant_id AND w.project_id = i.project_id
+                          AND w.run_id = i.run_id AND w.environment_id = i.environment_id
+                          AND w.state <> 'Completed'
+                    )
+                    """
+                : "NULL";
+
+            await using var command = new NpgsqlCommand($$"""
+                WITH root AS (
+                    SELECT
+                        i.*,
+                        CASE
+                            WHEN jsonb_typeof(i.receipt_links -> 'placement') = 'object'
+                                 AND (i.receipt_links -> 'placement' ->> 'environmentId') = i.environment_id
+                                 AND (i.receipt_links -> 'placement' ->> 'sandboxOperationId')
+                                     ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                THEN (i.receipt_links -> 'placement' ->> 'sandboxOperationId')
+                            ELSE NULL
+                        END AS saved_sandbox_operation_id,
+                        CASE
+                            WHEN jsonb_typeof(i.receipt_links -> 'placement') = 'object'
+                                 AND (i.receipt_links -> 'placement' ->> 'sandboxIdempotencyKey')
+                                     ~ '^coordinator-start-[0-9a-f]{64}:sandbox:[0-9a-f]{32}$'
+                                THEN (i.receipt_links -> 'placement' ->> 'sandboxIdempotencyKey')
+                            ELSE NULL
+                        END AS saved_sandbox_idempotency_key
+                    FROM {{o}}.runtime_run_start_intents i
+                    WHERE i.intent_id = @intentId
+                ),
+                exact_leases AS (
+                    SELECT l.*
+                    FROM {{e}}.sandbox_leases l
+                    JOIN root i
+                      ON i.tenant_id = l.tenant_id AND i.project_id = l.project_id
+                     AND i.run_id = l.run_id AND i.environment_id = l.environment_id
+                     AND i.saved_sandbox_operation_id = l.operation_id::text
+                     AND (
+                         i.saved_sandbox_idempotency_key IS NULL
+                         OR i.saved_sandbox_idempotency_key = l.provision_idempotency_key
+                     )
+                ),
+                exact_lease_counts AS (
+                    SELECT i.intent_id, COUNT(el.operation_id) AS matching_count
+                    FROM root i
+                    LEFT JOIN exact_leases el ON TRUE
+                    GROUP BY i.intent_id
+                )
+                SELECT
+                    CASE
+                        WHEN r.tenant_id IS DISTINCT FROM i.tenant_id
+                             OR r.accepted_selection_hash IS DISTINCT FROM i.accepted_selection_hash
+                            THEN 'unknown'
+                        WHEN r.execution_state = 'cancelled' AND r.execution_fence > i.execution_fence
+                            THEN 'cancelled_newer_fence'
+                        WHEN r.execution_state = 'cancelled' AND r.execution_fence = i.execution_fence
+                            THEN 'cancelled_same_fence'
+                        WHEN r.execution_state IN ('completed', 'failed', 'indeterminate')
+                             AND r.execution_fence > i.execution_fence
+                            THEN 'terminal_newer_fence'
+                        WHEN r.execution_state IN ('completed', 'failed', 'indeterminate')
+                             AND r.execution_fence = i.execution_fence
+                            THEN 'terminal_same_fence'
+                        WHEN r.execution_state IN ('idle', 'active', 'blocked')
+                             AND r.execution_fence > i.execution_fence
+                            THEN 'nonterminal_newer_fence'
+                        WHEN r.execution_state IN ('idle', 'active', 'blocked')
+                             AND r.execution_fence = i.execution_fence
+                            THEN 'nonterminal_same_fence'
+                        ELSE 'unknown'
+                    END,
+                    {{nativeEvidence}},
+                    (
+                        EXISTS (
+                            SELECT 1 FROM {{o}}.coordination_sessions s
+                            JOIN {{o}}.runtime_run_start_intents ci
+                              ON ci.project_id = s.project_id AND ci.run_id = s.run_id
+                             AND ci.root_session_id = s.session_id AND ci.receipt_links ? 'childStart'
+                            WHERE s.project_id = i.project_id AND s.run_id = i.run_id
+                              AND s.root_session_id = i.root_session_id
+                              AND s.node_kind = 'child_work'
+                              AND NOT (ci.cleanup_obligation AND ci.state = 'cleanup_complete')
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM {{o}}.runtime_registration_heads h
+                            JOIN {{o}}.runtime_registration_revisions v
+                              ON v.runtime_instance_id = h.runtime_instance_id
+                             AND v.revision = h.current_revision
+                            WHERE v.state = 0
+                              AND (v.binding_json::jsonb ->> 'TenantId') = i.tenant_id
+                              AND (v.binding_json::jsonb ->> 'ProjectId') = i.project_id
+                              AND (v.binding_json::jsonb ->> 'RunId') = i.run_id
+                              AND (v.binding_json::jsonb ->> 'SessionId') IS DISTINCT FROM i.root_session_id
+                        )
+                    ),
+                    EXISTS (
+                        SELECT 1 FROM {{o}}.runtime_registration_heads h
+                        JOIN {{o}}.runtime_registration_revisions v
+                          ON v.runtime_instance_id = h.runtime_instance_id
+                         AND v.revision = h.current_revision
+                        WHERE v.state = 0
+                          AND (v.binding_json::jsonb ->> 'TenantId') = i.tenant_id
+                          AND (v.binding_json::jsonb ->> 'ProjectId') = i.project_id
+                          AND (v.binding_json::jsonb ->> 'RunId') = i.run_id
+                          AND (v.binding_json::jsonb ->> 'SessionId') = i.root_session_id
+                    ),
+                    EXISTS (
+                        SELECT 1 FROM {{o}}.runtime_replacement_operations ro
+                        WHERE ro.tenant_id = i.tenant_id AND ro.project_id = i.project_id
+                          AND ro.run_id = i.run_id AND ro.root_session_id = i.root_session_id
+                          AND ro.state IN ('pending', 'cleanup_pending')
+                    ),
+                    CASE WHEN lc.matching_count <> 1 THEN NULL ELSE EXISTS (
+                        SELECT 1 FROM exact_leases l
+                        WHERE l.is_current = TRUE
+                          AND (
+                              l.lease_state IN ('Provisioning', 'Releasing', 'ReconciliationRequired')
+                              OR l.lease_state = 'Active'
+                          )
+                    ) END,
+                    CASE WHEN lc.matching_count <> 1 THEN NULL ELSE EXISTS (
+                        SELECT 1 FROM {{e}}.sandbox_provider_attempts pa
+                        JOIN exact_leases l
+                          ON l.tenant_id = pa.tenant_id AND l.project_id = pa.project_id
+                         AND l.run_id = pa.run_id AND l.environment_id = pa.environment_id
+                         AND l.resource_generation = pa.resource_generation
+                        WHERE pa.attempt_state IN ('InProgress', 'ResultRecorded', 'Unknown', 'LegacyUnknown')
+                    ) END,
+                    CASE WHEN lc.matching_count <> 1 THEN NULL ELSE EXISTS (
+                        SELECT 1 FROM {{e}}.sandbox_late_resource_cleanups lrc
+                        JOIN exact_leases l
+                          ON l.tenant_id = lrc.tenant_id AND l.project_id = lrc.project_id
+                         AND l.run_id = lrc.run_id AND l.environment_id = lrc.environment_id
+                         AND l.resource_generation = lrc.resource_generation
+                        WHERE lrc.release_receipt_json IS NULL
+                    ) END,
+                    CASE WHEN lc.matching_count <> 1 THEN NULL ELSE {{workspaceEvidence}} END
+                FROM root i
+                LEFT JOIN {{o}}.accepted_runs r
+                  ON r.project_id = i.project_id AND r.run_id = i.run_id
+                JOIN exact_lease_counts lc
+                  ON lc.intent_id = i.intent_id
+                """, connection, transaction);
+            command.Parameters.AddWithValue("intentId", rootIntentId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                return fallback;
+
+            var runCancellation = reader.IsDBNull(0) ? "unknown" : MapAllowed(
+                reader.GetString(0),
+                [
+                    "cancelled_newer_fence",
+                    "cancelled_same_fence",
+                    "terminal_newer_fence",
+                    "terminal_same_fence",
+                    "nonterminal_newer_fence",
+                    "nonterminal_same_fence",
+                ]);
+            var work = FormatEvidence(
+                ["native", "child", "registration", "replacement"],
+                Enumerable.Range(1, 4).Select(index =>
+                    reader.IsDBNull(index) ? (bool?)null : reader.GetBoolean(index)).ToArray(),
+                !(nativeSupported && optionalTables.WorkflowJobs));
+            var environment = FormatEvidence(
+                ["lease", "provider", "late", "workspace"],
+                Enumerable.Range(5, 4).Select(index =>
+                    reader.IsDBNull(index) ? (bool?)null : reader.GetBoolean(index)).ToArray());
+            var diagnostic = new StartupCutoverDiagnostic(
+                allowedState, allowedStep, runCancellation, work, environment);
+            await reader.DisposeAsync().ConfigureAwait(false);
+            await using (var release = new NpgsqlCommand(
+                "RELEASE SAVEPOINT startup_cutover_blocker_diagnostic", connection, transaction))
+                await release.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return diagnostic;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            try
+            {
+                await using var rollback = new NpgsqlCommand(
+                    "ROLLBACK TO SAVEPOINT startup_cutover_blocker_diagnostic",
+                    connection, transaction);
+                await rollback.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+                await using var release = new NpgsqlCommand(
+                    "RELEASE SAVEPOINT startup_cutover_blocker_diagnostic",
+                    connection, transaction);
+                await release.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // The required census is already in memory. A failed optional read is never a gate.
+            }
+            return fallback;
+        }
+    }
+
+    private static async Task<(
+        bool Dispatches,
+        bool RootAdmissions,
+        bool NativeReceipts,
+        bool WorkflowJobs,
+        bool WorkspaceCleanup)> ReadOptionalTableSupportAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string orchestratorSchema,
+        string environmentSchema,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT
+                to_regclass(@dispatches) IS NOT NULL,
+                to_regclass(@admissions) IS NOT NULL,
+                to_regclass(@receipts) IS NOT NULL,
+                to_regclass(@jobs) IS NOT NULL,
+                to_regclass(@workspace) IS NOT NULL
+            """, connection, transaction);
+        command.Parameters.AddWithValue("dispatches", $"{Quote(orchestratorSchema)}.maf_execution_dispatches");
+        command.Parameters.AddWithValue("admissions", $"{Quote(orchestratorSchema)}.maf_root_model_turn_admissions");
+        command.Parameters.AddWithValue("receipts", $"{Quote(orchestratorSchema)}.maf_runtime_evidence_receipts");
+        command.Parameters.AddWithValue("jobs", $"{Quote(orchestratorSchema)}.workflow_generation_jobs");
+        command.Parameters.AddWithValue("workspace", $"{Quote(environmentSchema)}.workspace_volume_cleanup");
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException("Optional startup cutover table support returned no result.");
+        return (
+            reader.GetBoolean(0),
+            reader.GetBoolean(1),
+            reader.GetBoolean(2),
+            reader.GetBoolean(3),
+            reader.GetBoolean(4));
+    }
+
+    private static string MapAllowed(string? value, IReadOnlyCollection<string> allowed) =>
+        value is not null && allowed.Contains(value) ? value : "unknown";
+
+    private static string FormatEvidence(
+        IReadOnlyList<string> categories,
+        IReadOnlyList<bool?> evidence,
+        bool additionalUnknown = false)
+    {
+        var present = categories
+            .Where((_, index) => evidence[index] is true)
+            .ToList();
+        var hasUnknown = additionalUnknown || evidence.Any(value => value is null);
+        if (hasUnknown) present.Add("unknown");
+        return present.Count == 0 ? "none" : string.Join(',', present);
     }
 
     private static async Task RequireTableAsync(
