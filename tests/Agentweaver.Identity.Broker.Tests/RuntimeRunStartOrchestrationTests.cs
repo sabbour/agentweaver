@@ -274,9 +274,12 @@ public sealed class RuntimeRunStartOrchestrationTests
     }
 
     [Theory]
-    [InlineData("not-ready")]
-    [InlineData("unavailable")]
-    public async Task ReadyReplayRequiresCurrentHostReadiness(string hostState)
+    [InlineData("not-ready", "runtime_host_not_ready")]
+    [InlineData("placement-not-ready", "runtime_placement_not_ready")]
+    [InlineData("unavailable", "runtime_owner_unavailable")]
+    [InlineData("service-unavailable", "runtime_owner_unavailable")]
+    [InlineData("timeout", "runtime_owner_timeout")]
+    public async Task ReadyReplayRequiresCurrentHostReadiness(string hostState, string expectedCode)
     {
         var (continuation, intent, actor, clients, credential) = CreateReadyReplay(hostState);
         using (clients)
@@ -287,15 +290,24 @@ public sealed class RuntimeRunStartOrchestrationTests
 
                 Assert.Equal("pending", summary.State);
                 Assert.Equal("readiness", summary.Step);
-                Assert.Contains(clients.Requests, request =>
+                Assert.Equal(expectedCode, summary.FailureCode);
+                var preReadRequest = Assert.Single(clients.Requests, request =>
                     request.Method == HttpMethod.Get &&
+                    request.RequestUri!.AbsolutePath.EndsWith(
+                        "/runtime-bootstrap/profiles/profile/readiness", StringComparison.Ordinal));
+                Assert.Equal("?includeRuntimeEndpoint=true", preReadRequest.RequestUri!.Query);
+                var relayRequest = Assert.Single(clients.Requests, request =>
+                    request.Method == HttpMethod.Get &&
+                    request.RequestUri!.AbsolutePath ==
+                        $"/internal/runtime/v1/readiness/{intent.RuntimeInstanceId:D}/1");
+                Assert.Equal("?expectedPodUid=pod-uid-1", relayRequest.RequestUri!.Query);
+                Assert.DoesNotContain(clients.Requests, request =>
                     request.RequestUri!.AbsolutePath == "/runtime/v1/readiness");
                 Assert.Equal(2, clients.Requests.Count);
                 Assert.All(clients.Requests, request =>
                 {
                     Assert.Equal(HttpMethod.Get, request.Method);
                     Assert.NotNull(request.Headers.Authorization);
-                    Assert.EndsWith("/readiness", request.RequestUri!.AbsolutePath);
                 });
             }
             finally
@@ -320,12 +332,63 @@ public sealed class RuntimeRunStartOrchestrationTests
                 Assert.Equal("blocked", summary.State);
                 Assert.Equal("maf_execution_host_readiness_invalid", summary.FailureCode);
                 Assert.Equal(2, clients.Requests.Count);
+                Assert.Contains(clients.Requests, request =>
+                    request.RequestUri!.AbsolutePath ==
+                        $"/internal/runtime/v1/readiness/{intent.RuntimeInstanceId:D}/1");
                 Assert.All(clients.Requests, request =>
                 {
                     Assert.Equal(HttpMethod.Get, request.Method);
                     Assert.NotNull(request.Headers.Authorization);
-                    Assert.EndsWith("/readiness", request.RequestUri!.AbsolutePath);
                 });
+            }
+            finally
+            {
+                credential.Invalidate();
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("denied", "runtime_owner_denied")]
+    [InlineData("forbidden-laundered-unavailable", "runtime_owner_denied")]
+    [InlineData("stale-pod", "runtime_start_readiness_stale")]
+    [InlineData("created-not-ok", "runtime_start_readiness_receipt_invalid")]
+    [InlineData("missing-no-store", "runtime_owner_cache_contract_invalid")]
+    [InlineData("redirect", "runtime_owner_redirect_rejected")]
+    public async Task ReadyReplayBlocksDeniedInvalidOrUncachedRelayResponses(
+        string hostState,
+        string expectedCode)
+    {
+        var (continuation, intent, actor, clients, credential) = CreateReadyReplay(hostState);
+        using (clients)
+        {
+            try
+            {
+                var summary = await continuation.RevalidateReadyAsync(intent, actor, CancellationToken.None);
+
+                Assert.Equal("blocked", summary.State);
+                Assert.Equal("readiness", summary.Step);
+                Assert.Equal(expectedCode, summary.FailureCode);
+            }
+            finally
+            {
+                credential.Invalidate();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ReadyReplayPropagatesCallerCancellation()
+    {
+        var (continuation, intent, actor, clients, credential) = CreateReadyReplay("caller-cancel");
+        using var cts = new CancellationTokenSource();
+        clients.OnRelayRequest = () => cts.Cancel();
+        using (clients)
+        {
+            try
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    continuation.RevalidateReadyAsync(intent, actor, cts.Token));
             }
             finally
             {
@@ -1008,7 +1071,9 @@ public sealed class RuntimeRunStartOrchestrationTests
         ReadyReplayClientFactory Clients,
         SecretCredential Credential) CreateReadyReplay(string hostState)
     {
-        var clients = new ReadyReplayClientFactory(hostState);
+        var now = DateTimeOffset.UtcNow;
+        var timeProvider = new AdjustableTimeProvider(now);
+        var clients = new ReadyReplayClientFactory(hostState, timeProvider);
         var source = RuntimeCopilotSessionTests.Registration();
         var image = new SandboxImageIdentity($"sha256:{new string('b', 64)}", "linux/amd64", 1024);
         var binding = source.Binding with
@@ -1035,7 +1100,7 @@ public sealed class RuntimeRunStartOrchestrationTests
             binding.EnvironmentLeaseRevision,
             binding.EnvironmentCurrentFencingGeneration,
             binding.EnvironmentProviderFencingGeneration,
-            DateTimeOffset.UtcNow.AddMinutes(2));
+            now.AddMinutes(2));
         var links = JsonSerializer.Serialize(new Dictionary<string, JsonElement>
         {
             ["placement"] = JsonSerializer.SerializeToElement(placement, JsonOptions),
@@ -1060,7 +1125,7 @@ public sealed class RuntimeRunStartOrchestrationTests
             links,
             false,
             1);
-        var credential = new SecretCredential("ready-replay-token", DateTimeOffset.UtcNow.AddMinutes(1));
+        var credential = new SecretCredential("ready-replay-token", now.AddMinutes(1), timeProvider);
         var actor = new RuntimeActorAuthorization(credential, binding.TenantId);
         var environment = new RuntimeEnvironmentContextClient(
             clients.CreateClient("runtime-run-start-environment"),
@@ -1073,20 +1138,96 @@ public sealed class RuntimeRunStartOrchestrationTests
                 new Uri("https://environment.test/"),
                 new Uri("https://broker.test/")),
             clients,
-            TimeProvider.System);
+            timeProvider);
+        var owner = new EnvironmentOwnerIdentity(
+            binding.TenantId,
+            binding.ProjectId,
+            binding.RunId,
+            binding.EnvironmentId);
+        var runtimeEndpoint = new SandboxRuntimeHttpsEndpoint(
+            new Uri("https://runtime.test/"),
+            "10.0.0.42",
+            "pod-uid-1",
+            "service-uid-1");
+        var podObservation = new SandboxPodObservation(
+            1,
+            now,
+            new EnvironmentGenerationFence(owner, binding.EnvironmentLifecycleGeneration),
+            placement.SandboxResource,
+            placement.ProviderFencingGeneration,
+            placement.SandboxOperationId,
+            new string('e', 64),
+            "namespace",
+            placement.SandboxResource.ResourceId,
+            "sandbox-uid-1",
+            "pod-name",
+            "pod-uid-1",
+            "42",
+            1,
+            "Running",
+            new SandboxPodWorkspaceAttachment(
+                "namespace",
+                "workspace",
+                placement.SandboxResource.ResourceId,
+                "/workspace",
+                false),
+            true);
+        var hostPhases = ImmutableArray.CreateRange(Enum.GetValues<SandboxStartupPhase>().Select(phase =>
+            new SandboxStartupPhaseObservation(
+                phase,
+                1,
+                now,
+                phase == SandboxStartupPhase.ImageReady ? image.Digest : null,
+                phase == SandboxStartupPhase.ImageReady ? image.CompressedPullBytes : null)));
+        var providerPhases = hostPhases.Where(phase => phase.Phase is
+            SandboxStartupPhase.Scheduled or SandboxStartupPhase.Started or SandboxStartupPhase.ImageReady)
+            .ToImmutableArray();
+        clients.EnvironmentReadiness = new EnvironmentRuntimeReadinessContext(
+            1,
+            new EnvironmentRuntimeBootstrapContext(
+                1,
+                binding.TenantId,
+                binding.ProjectId,
+                binding.RunId,
+                binding.EnvironmentId,
+                binding.EnvironmentLifecycleGeneration,
+                binding.EnvironmentCurrentFencingGeneration,
+                binding.EnvironmentProviderFencingGeneration,
+                binding.EnvironmentLeaseRevision,
+                now.AddMinutes(2),
+                placement.SandboxResource,
+                new(Guid.NewGuid()),
+                new("zone-a"),
+                binding.ProfileId,
+                binding.ConfigureEndpoint,
+                binding.ObservationEndpoint)
+            {
+                Image = image,
+                RuntimeEndpoint = runtimeEndpoint
+            },
+            now.AddMinutes(-1),
+            new SandboxObservation(
+                placement.SandboxResource,
+                SandboxObservedState.Ready,
+                placement.ProviderFencingGeneration,
+                true,
+                true,
+                placement.NetworkPolicyGeneration,
+                providerPhases,
+                ProvisionOperationId: placement.SandboxOperationId)
+            {
+                RuntimeEndpoint = runtimeEndpoint,
+                PodObservation = podObservation
+            },
+            new SandboxStartupTimeBudgets(100, 90, 30, 30, 60, 180),
+            "/workspace");
         clients.Readiness = new RuntimeHostReadinessReceipt(
             1,
             registration.RuntimeInstanceId,
             registration.Revision,
             binding.ExecutionFence,
             image,
-            ImmutableArray.CreateRange(Enum.GetValues<SandboxStartupPhase>().Select(phase =>
-                new SandboxStartupPhaseObservation(
-                    phase,
-                    1,
-                    DateTimeOffset.UtcNow,
-                    phase == SandboxStartupPhase.ImageReady ? image.Digest : null,
-                    phase == SandboxStartupPhase.ImageReady ? image.CompressedPullBytes : null))),
+            hostPhases,
             new RuntimeGrantReceipt(
                 Guid.NewGuid(),
                 hostState == "wrong-runtime" ? Guid.NewGuid() : registration.RuntimeInstanceId,
@@ -1097,8 +1238,8 @@ public sealed class RuntimeRunStartOrchestrationTests
                 binding.ObservationEndpoint,
                 hostState == "revoked" ? RuntimeCredentialState.Revoked : RuntimeCredentialState.Active,
                 "configuration-hash",
-                DateTimeOffset.UtcNow.AddMinutes(2),
-                DateTimeOffset.UtcNow));
+                now.AddMinutes(2),
+                now));
         return (continuation, intent, actor, clients, credential);
     }
 
@@ -1192,16 +1333,20 @@ public sealed class RuntimeRunStartOrchestrationTests
             Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
         };
         private readonly HttpClient _client;
+        private readonly AdjustableTimeProvider _timeProvider;
 
-        public ReadyReplayClientFactory(string hostState)
+        public ReadyReplayClientFactory(string hostState, AdjustableTimeProvider timeProvider)
         {
             HostState = hostState;
+            _timeProvider = timeProvider;
             _client = new HttpClient(new Handler(this), disposeHandler: true);
         }
 
         public string HostState { get; }
         public List<HttpRequestMessage> Requests { get; } = [];
+        public EnvironmentRuntimeReadinessContext EnvironmentReadiness { get; set; } = null!;
         public RuntimeHostReadinessReceipt Readiness { get; set; } = null!;
+        public Action? OnRelayRequest { get; set; }
 
         public HttpClient CreateClient(string name) => _client;
 
@@ -1209,30 +1354,78 @@ public sealed class RuntimeRunStartOrchestrationTests
 
         private sealed class Handler(ReadyReplayClientFactory owner) : HttpMessageHandler
         {
-            protected override Task<HttpResponseMessage> SendAsync(
+            protected override async Task<HttpResponseMessage> SendAsync(
                 HttpRequestMessage request,
                 CancellationToken cancellationToken)
             {
                 owner.Requests.Add(request);
                 var path = request.RequestUri!.AbsolutePath;
-                if (path == "/runtime/v1/readiness")
+                if (path.StartsWith("/internal/runtime/v1/readiness/", StringComparison.Ordinal))
                 {
+                    owner.OnRelayRequest?.Invoke();
+                    if (owner.HostState == "caller-cancel")
+                    {
+                        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                    }
+                    if (owner.HostState == "timeout")
+                    {
+                        owner._timeProvider.Advance(TimeSpan.FromSeconds(30));
+                        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                    }
                     if (owner.HostState == "unavailable")
-                        throw new HttpRequestException("Host readiness is unavailable.");
+                        throw new HttpRequestException("Environment readiness relay is unavailable.");
+                    if (owner.HostState == "service-unavailable")
+                        return JsonResponse(
+                            new { code = "runtime_owner_unavailable" },
+                            request,
+                            HttpStatusCode.ServiceUnavailable);
                     if (owner.HostState == "not-ready")
-                        return Task.FromResult(JsonResponse(
+                        return JsonResponse(
                             new { code = "runtime_host_not_ready" },
                             request,
-                            HttpStatusCode.Forbidden));
-                    return Task.FromResult(JsonResponse(owner.Readiness, request));
+                            HttpStatusCode.Forbidden);
+                    if (owner.HostState == "placement-not-ready")
+                        return JsonResponse(
+                            new { code = "runtime_placement_not_ready" },
+                            request,
+                            HttpStatusCode.Forbidden);
+                    if (owner.HostState == "denied")
+                        return JsonResponse(
+                            new { code = "runtime_owner_denied" },
+                            request,
+                            HttpStatusCode.Forbidden);
+                    if (owner.HostState == "forbidden-laundered-unavailable")
+                        return JsonResponse(
+                            new { code = "runtime_owner_unavailable" },
+                            request,
+                            HttpStatusCode.Forbidden);
+                    if (owner.HostState == "stale-pod")
+                        return JsonResponse(
+                            new { code = "runtime_start_readiness_stale" },
+                            request,
+                            HttpStatusCode.Forbidden);
+                    if (owner.HostState == "created-not-ok")
+                        return JsonResponse(owner.Readiness, request, HttpStatusCode.Created);
+                    if (owner.HostState == "missing-no-store")
+                    {
+                        var uncached = JsonResponse(owner.Readiness, request, HttpStatusCode.OK);
+                        uncached.Headers.CacheControl = null;
+                        return uncached;
+                    }
+                    if (owner.HostState == "redirect")
+                    {
+                        var redirect = new HttpResponseMessage(HttpStatusCode.Found) { RequestMessage = request };
+                        redirect.Headers.Location = new Uri("https://other.test/readiness");
+                        redirect.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+                        return redirect;
+                    }
+                    return JsonResponse(owner.Readiness, request);
                 }
 
                 if (path.EndsWith("/runtime-bootstrap/profiles/profile/readiness", StringComparison.Ordinal))
-                    return Task.FromResult(JsonResponse(
-                        new EnvironmentRuntimeReadinessContext(1, null!, DateTimeOffset.UtcNow, null!, null!, "/workspace"),
-                        request));
+                    return JsonResponse(owner.EnvironmentReadiness, request);
 
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request });
+                return new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request };
             }
 
             private static HttpResponseMessage JsonResponse<T>(
@@ -1254,9 +1447,48 @@ public sealed class RuntimeRunStartOrchestrationTests
     private sealed class AdjustableTimeProvider(DateTimeOffset now) : TimeProvider
     {
         private DateTimeOffset _now = now;
+        private readonly List<ManualTimer> _timers = [];
 
         public override DateTimeOffset GetUtcNow() => _now;
 
-        public void Advance(TimeSpan duration) => _now += duration;
+        public void Advance(TimeSpan duration)
+        {
+            _now += duration;
+            foreach (var timer in _timers.ToArray())
+                timer.Check(_now);
+        }
+
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period)
+        {
+            var timer = new ManualTimer(callback, state, _now + dueTime);
+            _timers.Add(timer);
+            return timer;
+        }
+
+        private sealed class ManualTimer(TimerCallback callback, object? state, DateTimeOffset fireAt) : ITimer
+        {
+            private bool _disposed;
+            private bool _fired;
+
+            public void Check(DateTimeOffset now)
+            {
+                if (_disposed || _fired || now < fireAt)
+                    return;
+                _fired = true;
+                callback(state);
+            }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() => _disposed = true;
+            public ValueTask DisposeAsync()
+            {
+                _disposed = true;
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 }

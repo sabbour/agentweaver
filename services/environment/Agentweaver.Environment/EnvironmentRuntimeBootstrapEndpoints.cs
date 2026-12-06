@@ -33,6 +33,28 @@ public static class EnvironmentRuntimeBootstrapEndpoints
             await ExecuteAsync(context, timeProvider,
                 actor => delivery.ActivateAsync(request, actor, token), token).ConfigureAwait(false))
             .RequireAuthorization();
+        endpoints.MapGet("/internal/runtime/v1/readiness/{runtimeInstanceId:guid}/{revision:long}", async (
+            Guid runtimeInstanceId,
+            long revision,
+            HttpContext context,
+            EnvironmentRuntimeBootstrapDelivery delivery,
+            TimeProvider timeProvider,
+            CancellationToken token) =>
+        {
+            var podUidQuery = context.Request.Query["expectedPodUid"];
+            if (podUidQuery.Count != 1 || string.IsNullOrWhiteSpace(podUidQuery[0]))
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                return Results.BadRequest(new { code = "runtime_start_readiness_stale" });
+            }
+            var expectedPodUid = podUidQuery[0]!;
+            return await ExecuteAsync(context, timeProvider,
+                actor => delivery.ReadHostReadinessAsync(
+                    runtimeInstanceId, revision, expectedPodUid, actor, token),
+                token,
+                "runtime_start_readiness_stale",
+                preserveOwnerUnavailable: true).ConfigureAwait(false);
+        }).RequireAuthorization();
         endpoints.MapPost("/internal/runtime/run-start/placement", async (
             RuntimeRunStartPlacementRequest request,
             HttpContext context,
@@ -199,7 +221,8 @@ public static class EnvironmentRuntimeBootstrapEndpoints
 
     private static async Task<IResult> ExecuteAsync<T>(
         HttpContext context, TimeProvider time, Func<RuntimeActorAuthorization, Task<T>> action,
-        CancellationToken cancellationToken, string invalidCode = "runtime_activation_invalid")
+        CancellationToken cancellationToken, string invalidCode = "runtime_activation_invalid",
+        bool preserveOwnerUnavailable = false)
     {
         context.Response.Headers.CacheControl = "no-store";
         var authentication = await context.AuthenticateAsync().ConfigureAwait(false);
@@ -216,7 +239,9 @@ public static class EnvironmentRuntimeBootstrapEndpoints
                 context.Request.Headers["X-Agentweaver-Tenant"].SingleOrDefault())).ConfigureAwait(false));
         }
         catch (RuntimeAuthorizationException failure)
-            when (failure.Code is "upstream_unavailable" or "upstream_timeout")
+            when (failure.Code is "upstream_unavailable" or "upstream_timeout" ||
+                preserveOwnerUnavailable &&
+                failure.Code is "runtime_owner_unavailable" or "runtime_owner_timeout")
         {
             return Results.Json(new { code = failure.Code }, statusCode: StatusCodes.Status503ServiceUnavailable);
         }
@@ -247,12 +272,14 @@ public static class EnvironmentRuntimeBootstrapEndpoints
         }
         catch (HttpRequestException)
         {
-            return Results.Json(new { code = "runtime_activation_owner_unavailable" },
+            return Results.Json(
+                new { code = preserveOwnerUnavailable ? "runtime_owner_unavailable" : "runtime_activation_owner_unavailable" },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return Results.Json(new { code = "runtime_activation_owner_timeout" },
+            return Results.Json(
+                new { code = preserveOwnerUnavailable ? "runtime_owner_timeout" : "runtime_activation_owner_timeout" },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
         finally

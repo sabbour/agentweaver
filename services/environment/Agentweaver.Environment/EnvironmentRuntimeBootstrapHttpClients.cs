@@ -21,6 +21,10 @@ internal static class EnvironmentRuntimeBootstrapHttpClients
                 client.Timeout = EnvironmentRuntimeBootstrapDelivery.FirstActivationTransportTimeout)
             .ConfigurePrimaryHttpMessageHandler(() =>
                 createHandler(EnvironmentRuntimeBootstrapDelivery.FirstActivationHttpClientName));
+        services.AddHttpClient(EnvironmentRuntimeBootstrapDelivery.HostReadinessHttpClientName, client =>
+                client.Timeout = Timeout.InfiniteTimeSpan)
+            .ConfigurePrimaryHttpMessageHandler(() =>
+                createHandler(EnvironmentRuntimeBootstrapDelivery.HostReadinessHttpClientName));
         return services;
     }
 

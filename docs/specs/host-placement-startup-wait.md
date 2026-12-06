@@ -90,6 +90,23 @@ the existing endpoint and owner-transport checks. It returns HTTP 503 to
 Orchestrator with only `runtime_owner_unavailable`. The Host response body does
 not change that result when it is absent, malformed, or unapproved.
 
+For root status and root or child ready replay, `RuntimeRunStartContinuation.RevalidateReadyAsync`
+keeps the existing Environment placement read, `ValidateHostReadiness`, and
+`RequireCurrentReadiness`. Instead of calling the registered Host receiver name
+over DNS, Orchestrator sends `GET /internal/runtime/v1/readiness/{runtimeInstanceId}/{revision}`
+with `expectedPodUid` derived from the Environment placement observation and
+forwards the current actor bearer. The route accepts no network address or
+target path. Environment validates current registration, owner, and placement,
+resolves the current endpoint even for a directly configured profile
+(`AllowPodStatusReread = false`, `RequireRuntimeEndpoint = true`), checks
+`expectedPodUid` before the Host call, releases owner locks before calling the
+pinned Pod IP over `RuntimeSandboxHttpTransport` (preserving the backend CA,
+registered TLS receiver name, and Environment client certificate, with no DNS
+fallback), and rechecks the same registration and endpoint before returning the
+receipt. Both hops require HTTP 200, `Cache-Control: no-store`, bounded JSON,
+and no redirects. A single 30-second budget covers the relay and its checks,
+with caller cancellation passed through.
+
 New leases use a 100-second scheduling budget and a 60-second Ready budget.
 The image-ready value remains 90 seconds; Started and Configured remain
 30 seconds; the lease-to-Ready total remains 180 seconds. Existing leases keep
@@ -131,6 +148,13 @@ Host statuses, network exceptions, checkpoint recovery, replacement, resume, and
 their existing timeout and retry behavior keep their current classifications.
 When Environment returns HTTP 503 with `runtime_owner_unavailable`, Orchestrator
 leaves the run pending at the activation step with that reason.
+
+During ready replay and status revalidation, both hops preserve only the two
+AgentHost HTTP 403 not-ready codes (`runtime_host_not_ready` and
+`runtime_placement_not_ready`) as `pending`, and keep unavailability and
+30-second relay timeouts as `pending`. Other denials, stale registration or
+Pod identity, endpoint drift, missing endpoints, redirects, uncached responses,
+and malformed receipts become `blocked`.
 
 An AgentHost activation startup failure emits one structured warning with a
 stable failure code and trace identifier. A typed budget failure adds the
@@ -224,6 +248,7 @@ the Ready pair to change.
 | Status-only Pod churn returns the new `resourceVersion` only after a full reread | Focused `AgentSandboxProvider` test |
 | Drift between retries (including replacement Service), expiry, and cancellation fail as specified | Focused `AgentSandboxProvider` tests |
 | Strict, checkpoint-recovery, readiness, and static reads stay opted out | Focused `EnvironmentRuntimePlacementReader` and `AgentSandboxProvider` tests |
+| Ready replay and root status relay Host readiness through Environment's Pod-pinned transport for directly configured profiles, release owner locks before the Host call, reject wrong Pod UID or endpoint drift, preserve only Host 403 not-ready codes as pending, and enforce the 30-second relay budget | Focused Environment endpoint and Orchestrator orchestration tests |
 
 ## Rollout and compatibility
 
@@ -245,8 +270,10 @@ the disposable test-run workspace reclamation design is recorded in
 [#3232](https://github.com/sabbour/agentweaver/issues/3232#issuecomment-7426822189),
 and plain first-activation Host unavailability is recorded in
 [#3233](https://github.com/sabbour/agentweaver/issues/3233#issuecomment-7426909854),
-and the first-activation transport budget is recorded in
-[#3244](https://github.com/sabbour/agentweaver/issues/3244#issuecomment-7439057418).
+the first-activation transport budget is recorded in
+[#3244](https://github.com/sabbour/agentweaver/issues/3244#issuecomment-7439057418),
+and the exact startup readiness relay is recorded in
+[#3255](https://github.com/sabbour/agentweaver/issues/3255#issuecomment-7454822914).
 
 ## Disposable run-start workspace reclamation
 

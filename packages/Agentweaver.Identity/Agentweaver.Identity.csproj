@@ -8,6 +8,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <InternalsVisibleTo Include="Agentweaver.Identity.Tests" />
+    <InternalsVisibleTo Include="Agentweaver.Environment" />
     <ProjectReference Include="..\Agentweaver.Abstractions\Agentweaver.Abstractions.csproj" />
   </ItemGroup>
 </Project>
