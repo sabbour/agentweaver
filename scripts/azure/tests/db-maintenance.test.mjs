@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, MAINTENANCE_STATE_READ_OPTIONS, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STARTUP_CUTOVER_DIAGNOSTIC_MARKER, STATE_NAME,
-  connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, isSettledConsumeGuardClosedOwnerUpgradeState, parseDbMaintenanceArgs, parseStartupCutoverMarker, planServiceOrder, prepareJob, projectFreshQuotaMaintenanceStateConfigMap, readImageSchemaRange, runDbMaintenance,
+  connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, isRecoveredStartupRefusalFreshOwnerUpgradeState, isSettledConsumeGuardClosedOwnerUpgradeState, parseDbMaintenanceArgs, parseStartupCutoverMarker, planServiceOrder, prepareJob, projectFreshQuotaMaintenanceStateConfigMap, readImageSchemaRange, runDbMaintenance,
   requireGuardAwareOwnerPods, schemaRangeFromSource, verifyGrantsMarker, verifyNoActiveFreshProjectsConsumeGuardWork,
 } from '../lib/db-maintenance.mjs';
 import { p1PostgresPlanHash } from '../lib/p1-postgres-plan.mjs';
@@ -5436,9 +5436,18 @@ test('same-candidate retry after early refusal starts a fresh attempt (never set
     assert.equal(fake.cluster.has(`lease/${LOCK_NAME}`), false);
 
     // Attempt 3: work settled -> starts fresh attempt, clears refusalReason, passes check, and completes.
+    fake.deps.exec('kubectl', [
+      '', '', '', '', 'patch', 'deployment', 'events-and-sessions',
+      '--type', 'merge', '-p', JSON.stringify({ spec: { replicas: 2 } }),
+    ]);
     checkResolved = true;
     const receipt = await runDbMaintenance(makeOpts(), { ...fake.deps, exec: dynamicExec, readPlan: () => plan });
     assert.equal(receipt.result, 'succeeded');
+    assert.equal(receipt.ownerUpgrade.originalReplicas['events-and-sessions'], 2);
+    assert.equal(
+      fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.deployment.events-and-sessions.replicas'],
+      '2',
+    );
     const stepNames = receipt.steps.map(s => s.name);
     assert.ok(stepNames.includes('owner-upgrade-recorded'));
     assert.ok(stepNames.includes('startup-cutover-verified'));
@@ -6214,6 +6223,11 @@ test('isClosedOrAbsentFreshOwnerUpgradeState and verifyUnderLock guard fresh quo
     'ownerUpgrade.completedAt': '2026-12-04T06:00:00.000Z',
     'ownerUpgrade.refusalReason': 'startup-cutover-unresolved',
   };
+  const validRecoveredStartupRefusal = {
+    ...validClosedRefused,
+    'projectsConfig.consumeGuardPending': 'true',
+    'projectsConfig.consumeGuardRequired': 'true',
+  };
 
   assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(undefined, targetId), true);
   assert.equal(isClosedOrAbsentFreshOwnerUpgradeState({}, targetId), true);
@@ -6221,6 +6235,14 @@ test('isClosedOrAbsentFreshOwnerUpgradeState and verifyUnderLock guard fresh quo
   assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(validClosed, targetId), true);
   assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(validClosedSuccessor, targetId), true);
   assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(validClosedRefused, targetId), true);
+  assert.equal(
+    isRecoveredStartupRefusalFreshOwnerUpgradeState(validRecoveredStartupRefusal, targetId),
+    true,
+  );
+  assert.equal(
+    isClosedOrAbsentFreshOwnerUpgradeState(validRecoveredStartupRefusal, targetId),
+    false,
+  );
 
   for (const badState of [
     { ...validClosed, 'ownerUpgrade.phase': 'owners-ready' },
@@ -6233,6 +6255,30 @@ test('isClosedOrAbsentFreshOwnerUpgradeState and verifyUnderLock guard fresh quo
     { ...validClosedRefused, 'ownerUpgrade.finalSourceSha': '1'.repeat(40) },
   ]) {
     assert.equal(isClosedOrAbsentFreshOwnerUpgradeState(badState, targetId), false);
+  }
+  for (const badState of [
+    undefined,
+    {},
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.refusalReason': 'startup-cutover-blocked' },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.target': undefined },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.target': 'other/target' },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.startedAt': 'not-a-timestamp' },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.completedAt': '2026-12-04T04:59:59.000Z' },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.operationId': 'upgrade-invalid' },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.phase': 'owners-ready' },
+    { ...validRecoveredStartupRefusal, 'projectsConfig.consumeGuardPending': undefined },
+    { ...validRecoveredStartupRefusal, 'projectsConfig.consumeGuardPending': 'false' },
+    { ...validRecoveredStartupRefusal, 'projectsConfig.consumeGuardRequired': undefined },
+    { ...validRecoveredStartupRefusal, 'projectsConfig.consumeGuardRequired': '1' },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.finalSourceSha': '1'.repeat(40) },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.finalSourceTree': '2'.repeat(40) },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.candidateMutationStartedAt': '2026-12-04T05:30:00.000Z' },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.job.environment': 'environment-migration-old' },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.completed.orchestrator': 'true' },
+    { ...validRecoveredStartupRefusal, 'ownerUpgrade.successorOperationId': succOpId },
+    { ...validRecoveredStartupRefusal, 'rollForward.runId': 'run1' },
+  ]) {
+    assert.equal(isRecoveredStartupRefusalFreshOwnerUpgradeState(badState, targetId), false);
   }
 
   // verifyUnderLock runs under the acquired maintenance Lease before any ownerUpgrade state writes, owner mutations, or Jobs,
@@ -6458,11 +6504,17 @@ test('isSettledConsumeGuardClosedOwnerUpgradeState and verifyNoActiveFreshProjec
     kind: 'ConfigMap',
     data: {
       'projectsConfig.consumeGuardPending': 'Bearer tok1',
+      'ownerUpgrade.candidateMutationStartedAt': '2026-12-04T05:30:00.000Z',
+      'ownerUpgrade.job.environment': 'environment-migration-old',
+      'ownerUpgrade.completed.orchestrator': 'true',
       secretToken: 'Bearer secret-token-value',
     },
     consumeGuardFingerprints: { pending: 'not-a-sha256', required: 'spoofed' },
   });
   assert.equal(spoofed.data['projectsConfig.consumeGuardPending'], '<invalid>');
+  assert.equal(spoofed.data['ownerUpgrade.candidateMutationStartedAt'], '<present>');
+  assert.equal(spoofed.data['ownerUpgrade.job.environment'], '<present>');
+  assert.equal(spoofed.data['ownerUpgrade.completed.orchestrator'], '<present>');
   assert.notEqual(spoofed.data.secretToken, 'Bearer secret-token-value');
   assert.match(spoofed.consumeGuardFingerprints.pending, /^[0-9a-f]{64}$/);
   assert.equal(spoofed.consumeGuardFingerprints.required, undefined);

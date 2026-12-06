@@ -10775,6 +10775,10 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
     const priorOpId = `upgrade-${'5'.repeat(20)}`;
     const priorSuccOpId = `upgrade-${'6'.repeat(20)}`;
     const leaseRunId = `${priorOpId}-111122223333`;
+    const recoveredOwnerUids = {
+      environment: '00000000-0000-4000-8000-000000000001',
+      orchestrator: '00000000-0000-4000-8000-000000000002',
+    };
     const awwus2Server = 'https://awwus2np01-aks-88n4s6n7.hcp.westus2.azmk8s.io:443';
     const plan = buildIdentityBrokerProviderPlan(providerSetupInput, root, 'awwus2np01');
 
@@ -10855,6 +10859,16 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       'projectsConfig.consumeGuardPending': 'true',
       'projectsConfig.consumeGuardRequired': 'true',
     };
+    const recoveredStartupRefusalState = {
+      ...settledConsumeGuardState,
+      'ownerUpgrade.finalSourceSha': undefined,
+      'ownerUpgrade.finalSourceTree': undefined,
+      'ownerUpgrade.refusalReason': 'startup-cutover-unresolved',
+      'ownerUpgrade.deployment.environment.uid': recoveredOwnerUids.environment,
+      'ownerUpgrade.deployment.environment.replicas': '1',
+      'ownerUpgrade.deployment.orchestrator.uid': recoveredOwnerUids.orchestrator,
+      'ownerUpgrade.deployment.orchestrator.replicas': '1',
+    };
 
     const closedSuccessorHistoryState = {
       ...closedPriorState,
@@ -10873,7 +10887,7 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       'ownerUpgrade.successorBoundAt': '2026-12-03T05:30:00.000Z',
     };
 
-    // Baseline candidate hash and admission resource list with normal 5/12 quota (no omission).
+    // Baseline candidate hash and admission resource list with normal 5/10 quota (no omission).
     let baselineFinalSpecSha256;
     let baselineDryRunYaml;
     const baselineBase = fakeExec([], { distinctDigests: true, liveProviderSetup: plan, selectedContextServer: awwus2Server });
@@ -10889,7 +10903,7 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       root: directory,
       exec: (cmd, args, opts) => {
         if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'resourcequota' && args[2] === 'agentweaver-quota') {
-          return { status: 0, stdout: JSON.stringify(makeQuota({ used: '5' })), stderr: '' };
+          return { status: 0, stdout: JSON.stringify(makeQuota({ hard: '10', used: '5' })), stderr: '' };
         }
         if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && args[2] && seededDeps.has(args[2])) {
           const dep = seededDeps.get(args[2]);
@@ -10934,6 +10948,8 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       failSmoke = false,
       brokerOverrides = {},
       projectsOverrides = {},
+      environmentOverrides = {},
+      orchestratorOverrides = {},
       jobsList = { apiVersion: 'v1', kind: 'List', items: [] },
       podsList = { apiVersion: 'v1', kind: 'List', items: [] },
       mutateQuotaAtCall,
@@ -10975,7 +10991,7 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
         );
         cloned.metadata = {
           ...(cloned.metadata ?? {}),
-          uid: `uid-${name}`,
+          uid: recoveredOwnerUids[name] ?? `uid-${name}`,
           generation: 3,
           resourceVersion: name === 'identity-broker' ? '42' : name === 'projects-config' ? '43' : '1',
         };
@@ -10988,7 +11004,15 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
           availableReplicas: 1,
           conditions: [{ type: 'Available', status: 'True' }],
         };
-        const ov = name === 'identity-broker' ? brokerOverrides : name === 'projects-config' ? projectsOverrides : {};
+        const ov = name === 'identity-broker'
+          ? brokerOverrides
+          : name === 'projects-config'
+            ? projectsOverrides
+            : name === 'environment'
+              ? environmentOverrides
+              : name === 'orchestrator'
+                ? orchestratorOverrides
+                : {};
         if (ov.metadata) cloned.metadata = { ...cloned.metadata, ...ov.metadata };
         if (ov.spec) cloned.spec = { ...cloned.spec, ...ov.spec };
         if (ov.status) cloned.status = { ...cloned.status, ...ov.status };
@@ -11207,6 +11231,7 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
     for (const [label, mState] of [
       ['closed prior state', closedPriorState],
       ['settled both-true consumeGuard state', settledConsumeGuardState],
+      ['recovered startup refusal', recoveredStartupRefusalState],
       ['closed successor history', closedSuccessorHistoryState],
       ['absent maintenance state', undefined],
     ]) {
@@ -11314,14 +11339,68 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       ['pending consumeGuardPending (without required)', {}, { maintenanceState: { ...closedPriorState, 'projectsConfig.consumeGuardRequired': undefined, 'projectsConfig.consumeGuardPending': 'true' } }, /has 11 in use and an effective hard limit of 10/],
       ['malformed consumeGuardPending', {}, { maintenanceState: { ...settledConsumeGuardState, 'projectsConfig.consumeGuardPending': 'true ' } }, /has 11 in use and an effective hard limit of 10/],
       ['malformed consumeGuardRequired', {}, { maintenanceState: { ...settledConsumeGuardState, 'projectsConfig.consumeGuardRequired': 'false' } }, /has 11 in use and an effective hard limit of 10/],
-      ['closed-refusal with both consumeGuard flags', {}, {
+      ['recovered refusal reason changed', {}, {
+        maintenanceState: { ...recoveredStartupRefusalState, 'ownerUpgrade.refusalReason': 'startup-cutover-blocked' },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['recovered refusal target changed', {}, {
+        maintenanceState: { ...recoveredStartupRefusalState, 'ownerUpgrade.target': 'other/target' },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['recovered refusal startedAt invalid', {}, {
+        maintenanceState: { ...recoveredStartupRefusalState, 'ownerUpgrade.startedAt': 'not-a-timestamp' },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['recovered refusal phase open', {}, {
+        maintenanceState: { ...recoveredStartupRefusalState, 'ownerUpgrade.phase': 'owners-ready' },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['recovered refusal pending flag changed', {}, {
+        maintenanceState: { ...recoveredStartupRefusalState, 'projectsConfig.consumeGuardPending': 'false' },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['recovered refusal required flag missing', {}, {
+        maintenanceState: { ...recoveredStartupRefusalState, 'projectsConfig.consumeGuardRequired': undefined },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['invalid state cannot silently lower a higher quota with room in rendered limit', {}, {
+        maintenanceState: { ...recoveredStartupRefusalState, 'projectsConfig.consumeGuardPending': 'false' },
+        liveQuota: makeQuota({ hard: '12', used: '2' }),
+      }, /but the required omission evidence is invalid/],
+      ['recovered refusal final SHA present', {}, {
+        maintenanceState: { ...recoveredStartupRefusalState, 'ownerUpgrade.finalSourceSha': '1'.repeat(40) },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['recovered refusal successor binding present', {}, {
+        maintenanceState: { ...recoveredStartupRefusalState, 'ownerUpgrade.successorOperationId': priorSuccOpId },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['recovered refusal candidate mutation marker present', {}, {
         maintenanceState: {
-          ...settledConsumeGuardState,
-          'ownerUpgrade.finalSourceSha': undefined,
-          'ownerUpgrade.finalSourceTree': undefined,
-          'ownerUpgrade.refusalReason': 'startup-cutover-unresolved',
+          ...recoveredStartupRefusalState,
+          'ownerUpgrade.candidateMutationStartedAt': '2026-12-03T05:45:00.000Z',
         },
       }, /has 11 in use and an effective hard limit of 10/],
+      ['recovered refusal migration Job marker present', {}, {
+        maintenanceState: {
+          ...recoveredStartupRefusalState,
+          'ownerUpgrade.job.environment': 'environment-migration-old',
+        },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['recovered refusal migration completion marker present', {}, {
+        maintenanceState: {
+          ...recoveredStartupRefusalState,
+          'ownerUpgrade.completed.orchestrator': 'true',
+        },
+      }, /has 11 in use and an effective hard limit of 10/],
+      ['active Pair A Job on recovered refusal', {}, {
+        maintenanceState: recoveredStartupRefusalState,
+        jobsList: { apiVersion: 'v1', kind: 'List', items: [{ metadata: { name: 'projects-config-paira-recovered' }, status: { active: 1 } }] },
+      }, /Projects & Config Job projects-config-paira-recovered is active or unsettled/],
+      ['recovered Environment UID mismatch', {}, {
+        maintenanceState: recoveredStartupRefusalState,
+        environmentOverrides: { metadata: { uid: '00000000-0000-4000-8000-000000000099' } },
+      }, /deployment\/environment does not match the recovered startup refusal/],
+      ['recovered Orchestrator replicas mismatch', {}, {
+        maintenanceState: recoveredStartupRefusalState,
+        orchestratorOverrides: { spec: { replicas: 2 } },
+      }, /deployment\/orchestrator does not match the recovered startup refusal/],
+      ['recovered Environment not ready', {}, {
+        maintenanceState: recoveredStartupRefusalState,
+        environmentOverrides: { status: { observedGeneration: 2 } },
+      }, /deployment\/environment does not match the recovered startup refusal/],
       ['absent ownerUpgrade with both consumeGuard flags', {}, {
         maintenanceState: { 'projectsConfig.consumeGuardPending': 'true', 'projectsConfig.consumeGuardRequired': 'true' },
       }, /has 11 in use and an effective hard limit of 10/],
@@ -11389,6 +11468,13 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       ['quota limit lowered to 10', {}, ({ setQuota }) => setQuota(makeQuota({ hard: '10', used: '10' })), /persistentvolumeclaims limit decreased from 12 to 10/],
       ['quota full 12/12', {}, ({ setQuota }) => setQuota(makeQuota({ hard: '12', used: '12' })), /no longer has a free persistentvolumeclaim slot/],
       ['maintenance state drifted', {}, ({ state }) => { state['ownerUpgrade.phase'] = 'owners-ready'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['recovered refusal reason drifted under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ state }) => { state['ownerUpgrade.refusalReason'] = 'other'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['recovered refusal target drifted under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ state }) => { state['ownerUpgrade.target'] = 'other/target'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['recovered refusal startedAt drifted under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ state }) => { state['ownerUpgrade.startedAt'] = '2026-12-03T05:01:00.000Z'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['recovered refusal completedAt drifted under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ state }) => { state['ownerUpgrade.completedAt'] = '2026-12-03T06:01:00.000Z'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['recovered refusal candidate mutation marker appeared under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ state }) => { state['ownerUpgrade.candidateMutationStartedAt'] = '2026-12-03T05:45:00.000Z'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['recovered refusal migration Job marker appeared under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ state }) => { state['ownerUpgrade.job.environment'] = 'environment-migration-old'; }, /Maintenance state drifted before acquiring the maintenance lock/],
+      ['recovered refusal migration completion marker appeared under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ state }) => { state['ownerUpgrade.completed.orchestrator'] = 'true'; }, /Maintenance state drifted before acquiring the maintenance lock/],
       ['consumeGuardPending drifted under Lease', { maintenanceState: settledConsumeGuardState }, ({ state }) => { state['projectsConfig.consumeGuardPending'] = 'false'; }, /Maintenance state drifted before acquiring the maintenance lock/],
       ['consumeGuardRequired drifted under Lease', { maintenanceState: settledConsumeGuardState }, ({ state }) => { delete state['projectsConfig.consumeGuardRequired']; }, /Maintenance state drifted before acquiring the maintenance lock/],
       ['consumeGuardRequired redaction-colliding token drift under Lease', {
@@ -11401,6 +11487,9 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       }, /Maintenance state drifted before acquiring the maintenance lock/],
       ['active Pair A Job under Lease', { maintenanceState: settledConsumeGuardState }, ({ setJobs }) => setJobs({ apiVersion: 'v1', kind: 'List', items: [{ metadata: { name: 'projects-config-paira-run2' }, status: { active: 1 } }] }), /Projects & Config Job projects-config-paira-run2 is active or unsettled/],
       ['malformed Pod label under Lease', { maintenanceState: settledConsumeGuardState }, ({ setPods }) => setPods({ apiVersion: 'v1', kind: 'List', items: [{ metadata: { name: 'pod-bad-label', labels: { 'job-name': '' } }, status: { phase: 'Succeeded' } }] }), /Malformed label job-name on Pod pod-bad-label/],
+      ['active Pair A Job under Lease on recovered refusal', { maintenanceState: recoveredStartupRefusalState }, ({ setJobs }) => setJobs({ apiVersion: 'v1', kind: 'List', items: [{ metadata: { name: 'projects-config-paira-recovered-lock' }, status: { active: 1 } }] }), /Projects & Config Job projects-config-paira-recovered-lock is active or unsettled/],
+      ['recovered Environment UID drifted under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ liveDeps }) => { liveDeps.get('environment').metadata.uid = '00000000-0000-4000-8000-000000000099'; }, /deployment\/environment does not match the recovered startup refusal/],
+      ['recovered Orchestrator replicas drifted under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ liveDeps }) => { liveDeps.get('orchestrator').spec.replicas = 2; }, /deployment\/orchestrator does not match the recovered startup refusal/],
       ['Broker readiness drifted', {}, ({ liveDeps }) => { liveDeps.get('identity-broker').status.availableReplicas = 0; }, /deployment\/identity-broker readiness or identity drifted/],
       ['Projects Config generation drifted', {}, ({ liveDeps }) => { liveDeps.get('projects-config').metadata.generation = 4; }, /deployment\/projects-config readiness or identity drifted/],
     ]) {
@@ -11429,6 +11518,54 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
         driftLabel,
       );
       assert.equal(drifted.getAppliedWorkloadsYaml(), undefined, `${driftLabel}: must not apply workloads`);
+    }
+
+    for (const [driftLabel, callIndex] of [
+      ['raised quota under Lease after equal preflight', 2],
+      ['raised quota immediately before final apply', 4],
+    ]) {
+      const equal = makeScenario({
+        liveQuota: makeQuota({ hard: '10', used: '5' }),
+        maintenanceState: closedPriorState,
+        mutateQuotaAtCall: {
+          at: callIndex,
+          mutate: q => makeQuota({ hard: '13', used: '5' }),
+        },
+      });
+      let nowMs = Date.now();
+      await assert.rejects(
+        realDeployKustomize({
+          agentHostEgressAudit: 'off',
+          imageManifest: manifestPath,
+          resourceGroup: 'awwus2np01',
+          coreOwnerUpgrade: true,
+          candidateSha,
+          candidateTree,
+          execute: true,
+        }, {
+          root: directory,
+          exec: equal.exec,
+          fetchImpl: equal.exec.fetchImpl,
+          now: () => nowMs,
+          sleep: async ms => { nowMs += ms; },
+          deleteMaintenanceLease: async () => {},
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async mOpts => {
+            await equal.runLockedVerify(mOpts);
+            return {
+              ownerUpgrade: {
+                operationId: `upgrade-${'a'.repeat(20)}`,
+                leaseHolder: leaseRunId,
+                originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+              },
+            };
+          },
+          log() {},
+        }),
+        /required omission evidence is invalid/,
+        driftLabel,
+      );
+      assert.equal(equal.getAppliedWorkloadsYaml(), undefined, `${driftLabel}: must not apply workloads`);
     }
 
     // 4. Late quota drift (pre-quiesce and pre-apply) aborts without falling back to lowering quota.
