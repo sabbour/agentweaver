@@ -159,6 +159,8 @@ const STARTUP_CUTOVER_PROOF_KEYS = [
   'ownerUpgrade.startupCutoverVerifiedCandidateTree',
   'ownerUpgrade.startupCutoverVerifiedOrchestratorDigest',
   'ownerUpgrade.startupCutoverVerifiedBudgets',
+  'ownerUpgrade.startupCutoverVerifiedReadyBudgets',
+  'ownerUpgrade.startupCutoverPlannedReadyBudgets',
   'ownerUpgrade.startupCutoverVerifiedAt',
   'ownerUpgrade.refusalReason',
   'ownerUpgrade.candidateMutationStartedAt',
@@ -2291,7 +2293,7 @@ export async function runDbMaintenance(options, overrides = {}) {
       priorOwnerPhase !== 'closed';
     if ((isSuccessorResume || isSameOriginalFinalHandoff) && ownerBinding?.startupCutoverCheck?.required) {
       throw new Error(
-        `${isSuccessorResume ? 'Settled-origin successor resume' : 'Same-original final handoff'} cannot change the effective scheduling budget without a fresh guarded rollout; ` +
+        `${isSuccessorResume ? 'Settled-origin successor resume' : 'Same-original final handoff'} cannot change the effective scheduling or Ready budget without a fresh guarded rollout; ` +
         'complete or close the settled owner upgrade first, then run a fresh --core-owner-upgrade.');
     }
     if (isSameOriginalFinalHandoff) {
@@ -2677,10 +2679,36 @@ export async function runDbMaintenance(options, overrides = {}) {
         if (!Number.isInteger(startupCutoverCheck.oldScheduledSeconds) ||
             startupCutoverCheck.oldScheduledSeconds <= 0 ||
             !Number.isInteger(startupCutoverCheck.newScheduledSeconds) ||
-            startupCutoverCheck.newScheduledSeconds <= 0 ||
-            startupCutoverCheck.oldScheduledSeconds === startupCutoverCheck.newScheduledSeconds) {
-          throw new Error('Startup cutover check requires distinct positive oldScheduledSeconds and newScheduledSeconds.');
+            startupCutoverCheck.newScheduledSeconds <= 0) {
+          throw new Error('Startup cutover check requires positive oldScheduledSeconds and newScheduledSeconds.');
         }
+      }
+      if (Object.hasOwn(startupCutoverCheck, 'historicalTransition') &&
+          (typeof startupCutoverCheck.historicalTransition !== 'boolean' ||
+           startupCutoverCheck.historicalTransition &&
+             (!isSameOriginalFinalHandoff || startupCutoverCheck.required))) {
+        throw new Error('Historical startup cutover transition is valid only for a same-original final handoff.');
+      }
+      const hasOldReady = Object.hasOwn(startupCutoverCheck, 'oldReadySeconds');
+      const hasNewReady = Object.hasOwn(startupCutoverCheck, 'newReadySeconds');
+      if (hasOldReady !== hasNewReady) {
+        throw new Error('Startup cutover check requires both oldReadySeconds and newReadySeconds.');
+      }
+      if (hasOldReady && (!Number.isInteger(startupCutoverCheck.oldReadySeconds) ||
+          startupCutoverCheck.oldReadySeconds <= 0 ||
+          !Number.isInteger(startupCutoverCheck.newReadySeconds) ||
+          startupCutoverCheck.newReadySeconds <= 0)) {
+        throw new Error('Startup cutover check requires positive oldReadySeconds and newReadySeconds.');
+      }
+      const budgetChanged = startupCutoverCheck.oldScheduledSeconds !==
+          startupCutoverCheck.newScheduledSeconds ||
+        hasOldReady && startupCutoverCheck.oldReadySeconds !== startupCutoverCheck.newReadySeconds;
+      const historicalFinalHandoffTransition =
+        isSameOriginalFinalHandoff &&
+        startupCutoverCheck.required === false &&
+        startupCutoverCheck.historicalTransition === true;
+      if (startupCutoverCheck.required !== budgetChanged && !historicalFinalHandoffTransition) {
+        throw new Error('Startup cutover check required must match a scheduling or Ready budget change.');
       }
     }
     if (!options.execute) {
@@ -3104,6 +3132,10 @@ export async function runDbMaintenance(options, overrides = {}) {
               ...OWNER_CLOSURE_KEYS,
               ...STARTUP_CUTOVER_PROOF_KEYS,
             ].map(key => [key, null])),
+            'ownerUpgrade.startupCutoverPlannedReadyBudgets':
+              Object.hasOwn(startupCutoverCheck ?? {}, 'oldReadySeconds')
+                ? `${startupCutoverCheck.oldReadySeconds}->${startupCutoverCheck.newReadySeconds}`
+                : null,
             ...Object.fromEntries(P1_JOBS.flatMap(job => [
               [`ownerUpgrade.job.${job.key}`, null],
               [`ownerUpgrade.completed.${job.key}`, null],
@@ -3427,12 +3459,17 @@ export async function runDbMaintenance(options, overrides = {}) {
       if (candidateMutationStarted) {
         if (startupCutoverCheck?.required) {
           const expectedBudgets = `${startupCutoverCheck.oldScheduledSeconds}->${startupCutoverCheck.newScheduledSeconds}`;
+          const expectedReadyBudgets = Object.hasOwn(startupCutoverCheck, 'oldReadySeconds')
+            ? `${startupCutoverCheck.oldReadySeconds}->${startupCutoverCheck.newReadySeconds}`
+            : undefined;
           if (ownerOperationState['ownerUpgrade.startupCutoverVerifiedOperationId'] !== ownerBinding.operationId ||
               ownerOperationState['ownerUpgrade.startupCutoverVerifiedTarget'] !== ownerBinding.target ||
               ownerOperationState['ownerUpgrade.startupCutoverVerifiedCandidateSha'] !== ownerBinding.candidateSha ||
               ownerOperationState['ownerUpgrade.startupCutoverVerifiedCandidateTree'] !== ownerBinding.candidateTree ||
               ownerOperationState['ownerUpgrade.startupCutoverVerifiedOrchestratorDigest'] !== options.orchestratorDigest ||
-              ownerOperationState['ownerUpgrade.startupCutoverVerifiedBudgets'] !== expectedBudgets) {
+              ownerOperationState['ownerUpgrade.startupCutoverVerifiedBudgets'] !== expectedBudgets ||
+              ownerOperationState['ownerUpgrade.startupCutoverPlannedReadyBudgets'] !== expectedReadyBudgets ||
+              ownerOperationState['ownerUpgrade.startupCutoverVerifiedReadyBudgets'] !== expectedReadyBudgets) {
             throw new Error(
               'Core owner upgrade already entered candidate mutation without matching startup cutover proof; retaining state and lock.');
           }
@@ -3498,6 +3535,10 @@ export async function runDbMaintenance(options, overrides = {}) {
           ...parsedCheck,
           oldScheduledSeconds: startupCutoverCheck.oldScheduledSeconds,
           newScheduledSeconds: startupCutoverCheck.newScheduledSeconds,
+          ...(Object.hasOwn(startupCutoverCheck, 'oldReadySeconds') ? {
+            oldReadySeconds: startupCutoverCheck.oldReadySeconds,
+            newReadySeconds: startupCutoverCheck.newReadySeconds,
+          } : {}),
         };
         if (outcome !== 'complete' || parsedCheck.status !== 'ready') {
           refuseStartupCutoverBeforeCandidateChanges(
@@ -3535,6 +3576,14 @@ export async function runDbMaintenance(options, overrides = {}) {
           'ownerUpgrade.startupCutoverVerifiedOrchestratorDigest': options.orchestratorDigest,
           'ownerUpgrade.startupCutoverVerifiedBudgets':
             `${startupCutoverCheck.oldScheduledSeconds}->${startupCutoverCheck.newScheduledSeconds}`,
+          ...(Object.hasOwn(startupCutoverCheck, 'oldReadySeconds') ? {
+            'ownerUpgrade.startupCutoverPlannedReadyBudgets':
+              `${startupCutoverCheck.oldReadySeconds}->${startupCutoverCheck.newReadySeconds}`,
+          } : {}),
+          ...(Object.hasOwn(startupCutoverCheck, 'oldReadySeconds') ? {
+            'ownerUpgrade.startupCutoverVerifiedReadyBudgets':
+              `${startupCutoverCheck.oldReadySeconds}->${startupCutoverCheck.newReadySeconds}`,
+          } : {}),
           'ownerUpgrade.startupCutoverVerifiedAt': deps.now().toISOString(),
         };
         const proofPatch = [

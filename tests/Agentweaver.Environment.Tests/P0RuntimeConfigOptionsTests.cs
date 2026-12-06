@@ -58,6 +58,7 @@ public sealed class P0RuntimeConfigOptionsTests
 
         Assert.Equal("1", sandbox.CpuRequest);
         Assert.Equal("2Gi", sandbox.MemoryRequest);
+        Assert.Equal(new AgentSandboxStartupBudgets(100, 90, 30, 30, 60, 180), sandbox.StartupBudgets);
         Assert.Equal(100, storage.MaximumCapacityGiB);
     }
 }

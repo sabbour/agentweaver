@@ -16,6 +16,7 @@ import {
   ownerOperationTarget,
   projectFreshQuotaMaintenanceStateConfigMap,
   REVIEWED_PLAN_SHA256,
+  STATE_NAME,
 } from '../../azure/lib/db-maintenance.mjs';
 import {
   assertTargetContext,
@@ -24,7 +25,9 @@ import {
   deleteContainerNetworkLog,
   deleteKubernetesResourceWithPreconditions,
   deployKustomize as realDeployKustomize,
+  effectiveReadyBudgetSeconds,
   effectiveSchedulingBudgetSeconds,
+  startupCutoverCheckForBudgets,
   ENVIRONMENT_RBAC_REQUIREMENTS,
   verifyImageCapability,
   ensureAgentHostPlatformEgressSeed,
@@ -3944,6 +3947,8 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
   };
   try {
     state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
+    state.configMaps['environment-runtime-config'].data
+      .Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds = '30';
     for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
       deployment.spec.replicas = 1;
       deployment.metadata.resourceVersion = String(21 + index);
@@ -3954,6 +3959,131 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
     applyCount = 0;
     missingFinalMap = false;
     changedEnvironmentMap = false;
+    let startupCutoverCheck;
+    let firstMaintenanceOptions;
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: false,
+    }, {
+      ...runOptions,
+      runDbMaintenance: async mOpts => {
+        firstMaintenanceOptions = mOpts;
+        startupCutoverCheck = mOpts.ownerUpgrade.startupCutoverCheck;
+        return {
+          ownerUpgrade: {
+            leaseHolder: 'lease-holder',
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+    });
+    assert.deepEqual(startupCutoverCheck, {
+      required: true,
+      oldScheduledSeconds: 100,
+      newScheduledSeconds: 100,
+      oldReadySeconds: 30,
+      newReadySeconds: 60,
+    });
+    const originalFinalSpecSha256 = firstMaintenanceOptions.ownerUpgrade.finalSpecSha256;
+    const originalFinalImages = firstMaintenanceOptions.ownerUpgrade.finalImages;
+    const resumeState = {
+      'ownerUpgrade.operationId': 'upgrade-ready-resume',
+      'ownerUpgrade.holder': 'upgrade-ready-resume-run123',
+      'ownerUpgrade.phase': 'staging-candidates',
+      'ownerUpgrade.candidateMutationStartedAt': '2026-12-06T00:00:00.000Z',
+      'ownerUpgrade.candidateSha': candidateSha,
+      'ownerUpgrade.candidateTree': candidateTree,
+      'ownerUpgrade.target': ownerOperationTarget(DB_MAINTENANCE_TARGET),
+      'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
+      'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
+      'ownerUpgrade.startupCutoverPlannedReadyBudgets': '45->60',
+      'ownerUpgrade.startupCutoverVerifiedOperationId': 'upgrade-ready-resume',
+      'ownerUpgrade.startupCutoverVerifiedTarget': ownerOperationTarget(DB_MAINTENANCE_TARGET),
+      'ownerUpgrade.startupCutoverVerifiedCandidateSha': candidateSha,
+      'ownerUpgrade.startupCutoverVerifiedCandidateTree': candidateTree,
+      'ownerUpgrade.startupCutoverVerifiedOrchestratorDigest':
+        originalFinalImages['agentweaver.orchestrator'],
+      'ownerUpgrade.startupCutoverVerifiedBudgets': '100->100',
+      'ownerUpgrade.startupCutoverVerifiedReadyBudgets': '45->60',
+    };
+    state.configMaps[STATE_NAME] = {
+      apiVersion: 'v1',
+      kind: 'ConfigMap',
+      metadata: { name: STATE_NAME, namespace: 'agentweaver', uid: 'state-uid', resourceVersion: '9' },
+      data: resumeState,
+    };
+    for (const verifiedReady of ['30->60', undefined]) {
+      for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
+        deployment.spec.replicas = 1;
+        deployment.metadata.resourceVersion = String(21 + index);
+        deployment.metadata.uid = `${name}-uid`;
+      }
+      const prior = structuredClone(resumeState);
+      if (verifiedReady === undefined) delete prior['ownerUpgrade.startupCutoverVerifiedReadyBudgets'];
+      else prior['ownerUpgrade.startupCutoverVerifiedReadyBudgets'] = verifiedReady;
+      state.configMaps[STATE_NAME].data = prior;
+      await assert.rejects(realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        coreOwnerUpgrade: true,
+        resumeCoreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: false,
+      }, {
+        ...runOptions,
+        runDbMaintenance: async () => { throw new Error('maintenance must not run'); },
+        log() {},
+      }), /Startup cutover resume .*proof/);
+    }
+    state.configMaps[STATE_NAME].data = resumeState;
+    state.configMaps['environment-runtime-config'].data
+      .Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds = '60';
+    for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
+      deployment.spec.replicas = 1;
+      deployment.metadata.resourceVersion = String(21 + index);
+      deployment.metadata.uid = `${name}-uid`;
+    }
+    let resumedStartupCutoverCheck;
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: false,
+    }, {
+      ...runOptions,
+      runDbMaintenance: async mOpts => {
+        resumedStartupCutoverCheck = mOpts.ownerUpgrade.startupCutoverCheck;
+        return {
+          ownerUpgrade: {
+            leaseHolder: 'upgrade-ready-resume-run123',
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    });
+    assert.deepEqual(resumedStartupCutoverCheck, {
+      required: true,
+      oldScheduledSeconds: 100,
+      newScheduledSeconds: 100,
+      oldReadySeconds: 45,
+      newReadySeconds: 60,
+    });
+    delete state.configMaps[STATE_NAME];
+    state.configMaps['environment-runtime-config'] = structuredClone(environmentRuntimeConfig);
+    for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
+      deployment.spec.replicas = 1;
+      deployment.metadata.resourceVersion = String(21 + index);
+      deployment.metadata.uid = `${name}-uid`;
+    }
     await realDeployKustomize({
       agentHostEgressAudit: 'off',
       imageManifest: manifestPath,
@@ -8605,6 +8735,64 @@ test('effectiveSchedulingBudgetSeconds resolves direct env or ConfigMap and reje
   ), /missing or invalid/);
 });
 
+test('effectiveReadyBudgetSeconds resolves direct env or ConfigMap and rejects invalid values', () => {
+  assert.equal(effectiveReadyBudgetSeconds(
+    undefined,
+    { data: { Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds: '60' } },
+    'live environment',
+  ), 60);
+  assert.equal(effectiveReadyBudgetSeconds(
+    {
+      spec: {
+        template: {
+          spec: {
+            containers: [{
+              name: 'environment',
+              env: [{ name: 'Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds', value: '45' }],
+            }],
+          },
+        },
+      },
+    },
+    { data: { Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds: '30' } },
+    'candidate environment',
+  ), 45);
+  assert.throws(() => effectiveReadyBudgetSeconds(
+    undefined,
+    { data: { Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds: '0' } },
+    'live environment',
+  ), /missing or invalid/);
+  assert.throws(() => effectiveReadyBudgetSeconds(
+    {
+      spec: {
+        template: {
+          spec: {
+            containers: [{
+              name: 'environment',
+              envFrom: [
+                { configMapRef: { name: 'environment-runtime-config' } },
+                { configMapRef: { name: 'external-runtime-config' } },
+              ],
+            }],
+          },
+        },
+      },
+    },
+    {
+      metadata: { name: 'environment-runtime-config' },
+      data: { Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds: '60' },
+    },
+    'live environment',
+  ), /cannot be resolved safely from envFrom/);
+  assert.deepEqual(startupCutoverCheckForBudgets(100, 100, 60, 30), {
+    required: true,
+    oldScheduledSeconds: 100,
+    newScheduledSeconds: 100,
+    oldReadySeconds: 60,
+    newReadySeconds: 30,
+  });
+});
+
 test('same-original final handoff in deployKustomize projects stopped Broker, skips runtime-map and owner writes, guards final apply, and closes original operation', async () => {
   const directory = scratch();
   try {
@@ -8630,6 +8818,7 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
     const plan = buildIdentityBrokerProviderPlan(providerSetupInput, root);
     const seededMaps = new Map();
     const seededDeps = new Map();
+    let historicalReadyProof = {};
 
     const makeScenarioExec = (calls, {
       maintenanceState = {},
@@ -8640,6 +8829,7 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
       projectsRestore = '1',
       projectsRv = '43',
       driftRuntimeMap = false,
+      liveReadySeconds,
       mutateBeforeFinalApply,
       failSmoke = false,
       failLeaseRenewal = false,
@@ -8653,6 +8843,7 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
         'ownerUpgrade.completedAt': '2026-12-04T06:00:00.000Z',
         'ownerUpgrade.holder': leaseRunId,
         'identityBroker.disableFenceRequired': 'true',
+        ...historicalReadyProof,
         ...maintenanceState,
       };
       let leaseRv = 10;
@@ -8803,6 +8994,13 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
             if (driftRuntimeMap && mapName === 'orchestrator-runtime-config') {
               obj.data = { ...(obj.data ?? {}), Drifted: 'true' };
             }
+            if (liveReadySeconds !== undefined && mapName === 'environment-runtime-config') {
+              obj.data = {
+                ...(obj.data ?? {}),
+                Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds:
+                  String(liveReadySeconds),
+              };
+            }
             return {
               status: 0,
               stdout: JSON.stringify(opts?.projectJson ? opts.projectJson(obj) : obj),
@@ -8945,6 +9143,52 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
       log() {},
     });
 
+    let guardedCandidateOptions;
+    const candidateCapture = makeScenarioExec([], {
+      brokerReplicas: 1,
+      projectsReplicas: 1,
+      brokerRestore: undefined,
+      projectsRestore: undefined,
+    });
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: false,
+    }, {
+      root: directory,
+      exec: candidateCapture.exec,
+      fetchImpl: candidateCapture.exec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async options => {
+        guardedCandidateOptions = options.ownerUpgrade;
+        return {
+          ownerUpgrade: {
+            leaseHolder: leaseRunId,
+            originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 },
+          },
+        };
+      },
+      log() {},
+    });
+    historicalReadyProof = {
+      'ownerUpgrade.target': ownerOperationTarget(DB_MAINTENANCE_TARGET),
+      'ownerUpgrade.finalSpecSha256': guardedCandidateOptions.finalSpecSha256,
+      'ownerUpgrade.finalImages': JSON.stringify(guardedCandidateOptions.finalImages),
+      'ownerUpgrade.candidateMutationStartedAt': '2026-12-04T05:59:00.000Z',
+      'ownerUpgrade.startupCutoverPlannedReadyBudgets': '30->60',
+      'ownerUpgrade.startupCutoverVerifiedOperationId': originalOpId,
+      'ownerUpgrade.startupCutoverVerifiedTarget': ownerOperationTarget(DB_MAINTENANCE_TARGET),
+      'ownerUpgrade.startupCutoverVerifiedCandidateSha': candidateSha,
+      'ownerUpgrade.startupCutoverVerifiedCandidateTree': candidateTree,
+      'ownerUpgrade.startupCutoverVerifiedOrchestratorDigest':
+        guardedCandidateOptions.finalImages['agentweaver.orchestrator'],
+      'ownerUpgrade.startupCutoverVerifiedBudgets': '100->100',
+      'ownerUpgrade.startupCutoverVerifiedReadyBudgets': '30->60',
+    };
+
     // 1. Positive execute: projects stopped Broker, skips runtime-map and owner writes, patches Broker with UID/RV, closes original operation.
     const posCalls = [];
     const pos = makeScenarioExec(posCalls);
@@ -8983,6 +9227,12 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
     });
     assert.equal(result.coreOwnerUpgrade, true);
     assert.equal(capturedMaintOpts.ownerUpgrade.sameOriginalFinalHandoff, true);
+    assert.equal(capturedMaintOpts.ownerUpgrade.startupCutoverCheck.required, false);
+    assert.equal(capturedMaintOpts.ownerUpgrade.startupCutoverCheck.historicalTransition, true);
+    assert.equal(
+      capturedMaintOpts.ownerUpgrade.startupCutoverCheck.oldReadySeconds, 30);
+    assert.equal(
+      capturedMaintOpts.ownerUpgrade.startupCutoverCheck.newReadySeconds, 60);
     assert.deepEqual(capturedMaintOpts.ownerUpgrade.stoppedWorkloadsGuard, {
       'identity-broker': { uid: 'uid-identity-broker', resourceVersion: '42', restoreReplicas: '1' },
       'projects-config': { uid: 'uid-projects-config', resourceVersion: '43', restoreReplicas: '1' },
@@ -9008,6 +9258,25 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
     assert.equal(pos.state['ownerUpgrade.finalSourceSha'], candidateSha);
     assert.equal(pos.state['ownerUpgrade.finalSourceTree'], candidateTree);
     assert.equal(pos.state['ownerUpgrade.successorOperationId'], undefined);
+
+    const driftCalls = [];
+    const drift = makeScenarioExec(driftCalls, { liveReadySeconds: 45 });
+    await assert.rejects(realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      resumeCoreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: true,
+    }, {
+      root: directory,
+      exec: drift.exec,
+      fetchImpl: drift.exec.fetchImpl,
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async () => { throw new Error('maintenance must not run'); },
+      log() {},
+    }), /cannot introduce a new effective startup budget transition/);
 
     // 2. Exhausted renewal at the real final-handoff fence prevents the next forward action.
     const renewalCalls = [];
