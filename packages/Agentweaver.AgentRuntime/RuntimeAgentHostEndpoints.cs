@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net.Http.Headers;
 using System.Text.Json.Serialization;
 using Agentweaver.Abstractions;
@@ -41,6 +42,7 @@ public static class RuntimeAgentHostEndpoints
         TimeProvider timeProvider,
         Func<HttpContext, bool>? requireServiceCaller = null)
     {
+        var readinessDiagnostics = new RuntimeReadinessDiagnostics();
         var configure = host.ConfigureEndpoint;
         endpoints.MapPost(configure.AbsolutePath,
             (HttpContext context, RuntimeBootstrapDeliveryRequest request, CancellationToken token) =>
@@ -82,7 +84,8 @@ public static class RuntimeAgentHostEndpoints
         endpoints.MapGet("/runtime/v1/readiness",
             (HttpContext context, CancellationToken token) =>
                 ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
-                    actor => host.ReadinessAsync(actor, token))).RequireAuthorization();
+                    actor => host.ReadinessAsync(actor, token),
+                    readinessDiagnostics: readinessDiagnostics)).RequireAuthorization();
         endpoints.MapGet("/runtime/v1/readiness/evidence",
             (HttpContext context, CancellationToken token) =>
                 ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
@@ -119,7 +122,19 @@ public static class RuntimeAgentHostEndpoints
             catch (Exception failure) when (failure is RuntimeAuthorizationException or RuntimeStartupException or
                 HttpRequestException or ObjectDisposedException)
             {
+                readinessDiagnostics.TryWarn(context.RequestServices, failure);
                 return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
+            catch (OperationCanceledException failure) when (!token.IsCancellationRequested)
+            {
+                readinessDiagnostics.TryWarn(context.RequestServices, failure);
+                throw;
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException &&
+                !token.IsCancellationRequested)
+            {
+                readinessDiagnostics.TryWarn(context.RequestServices, failure);
+                throw;
             }
         });
         return endpoints;
@@ -234,7 +249,7 @@ public static class RuntimeAgentHostEndpoints
     private static async Task<IResult> ExecuteAsync<T>(
         HttpContext context, Uri audience, TimeProvider time,
         Func<HttpContext, bool>? requireServiceCaller, Func<RuntimeActorAuthorization, Task<T>> action,
-        bool logActivationDenial = false)
+        bool logActivationDenial = false, RuntimeReadinessDiagnostics? readinessDiagnostics = null)
     {
         context.Response.Headers.CacheControl = "no-store";
         if (requireServiceCaller is not null && !requireServiceCaller(context))
@@ -257,6 +272,7 @@ public static class RuntimeAgentHostEndpoints
         }
         catch (RuntimeAuthorizationException failure)
         {
+            LogReadinessFailure(context, readinessDiagnostics, failure);
             var statusCode = failure.Code is
                 "runtime_fixed_credit_guard_unavailable" or "runtime_fixed_credit_no_send_unavailable" or
                 "runtime_usage_source_unavailable" or "runtime_owner_unavailable" or
@@ -281,6 +297,7 @@ public static class RuntimeAgentHostEndpoints
         }
         catch (RuntimeStartupException failure)
         {
+            LogReadinessFailure(context, readinessDiagnostics, failure);
             if (logActivationDenial)
             {
                 var logger = context.RequestServices.GetRequiredService<ILoggerFactory>()
@@ -305,30 +322,41 @@ public static class RuntimeAgentHostEndpoints
         }
         catch (ArgumentException)
         {
+            LogReadinessFailure(context, readinessDiagnostics, "other");
             return Results.BadRequest(new { code = "runtime_request_invalid" });
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException failure)
         {
+            LogReadinessFailure(context, readinessDiagnostics, failure);
             return Results.Json(new { code = "runtime_owner_unavailable" },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
-        catch (PlatformNotSupportedException)
+        catch (PlatformNotSupportedException failure)
         {
+            LogReadinessFailure(context, readinessDiagnostics, failure);
             return Results.Json(new { code = "runtime_workspace_flush_unsupported" },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
-        catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested)
+        catch (OperationCanceledException failure) when (!context.RequestAborted.IsCancellationRequested)
         {
+            LogReadinessFailure(context, readinessDiagnostics, failure);
             return Results.Json(new { code = "runtime_owner_timeout" },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
         catch (Exception failure) when (failure is not OutOfMemoryException &&
             !context.RequestAborted.IsCancellationRequested)
         {
-            context.RequestServices.GetRequiredService<ILoggerFactory>()
-                .CreateLogger(nameof(RuntimeAgentHostEndpoints))
-                .LogError("AgentHost request failed: {FailureType}, trace {TraceId}.",
-                    failure.GetType().Name, context.TraceIdentifier);
+            if (readinessDiagnostics is null)
+            {
+                context.RequestServices.GetRequiredService<ILoggerFactory>()
+                    .CreateLogger(nameof(RuntimeAgentHostEndpoints))
+                    .LogError("AgentHost request failed: {FailureType}, trace {TraceId}.",
+                        failure.GetType().Name, context.TraceIdentifier);
+            }
+            else
+            {
+                LogReadinessFailure(context, readinessDiagnostics, failure);
+            }
             return Results.Json(new { code = "runtime_execution_failed", traceId = context.TraceIdentifier },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
@@ -336,6 +364,66 @@ public static class RuntimeAgentHostEndpoints
         {
             // The bearer is request-scoped, so invalidate it when Host processing ends, including on failure.
             bearer.Invalidate();
+        }
+    }
+
+    private static void LogReadinessFailure(
+        HttpContext context, RuntimeReadinessDiagnostics? diagnostics, Exception failure) =>
+        diagnostics?.TryWarn(context.RequestServices, failure);
+
+    private static void LogReadinessFailure(
+        HttpContext context, RuntimeReadinessDiagnostics? diagnostics, string reason) =>
+        diagnostics?.TryWarn(context.RequestServices, reason);
+
+    private sealed class RuntimeReadinessDiagnostics
+    {
+        private static readonly HashSet<string> AllowedReasons = new(StringComparer.Ordinal)
+        {
+            "runtime_credential_unavailable",
+            "runtime_host_not_ready",
+            "runtime_owner_denied",
+            "runtime_owner_timeout",
+            "runtime_owner_unavailable",
+            "runtime_registration_stale",
+            "runtime_registration_unavailable",
+            "runtime_usage_persistence_failed"
+        };
+
+        private readonly ConcurrentDictionary<string, byte> _warned =
+            new(StringComparer.Ordinal);
+
+        public void TryWarn(IServiceProvider services, Exception failure)
+        {
+            var reason = RuntimeDiagnosticFailure.Reason(failure) ?? failure switch
+            {
+                RuntimeAuthorizationException authorization =>
+                    authorization.Code is "runtime_credential_unavailable" or
+                        "runtime_model_credential_unavailable"
+                        ? "runtime_credential_unavailable"
+                        : authorization.Code,
+                RuntimeStartupException startup => startup.Code,
+                HttpRequestException => "runtime_owner_unavailable",
+                ObjectDisposedException => "runtime_host_not_ready",
+                OperationCanceledException => "runtime_owner_timeout",
+                _ => "other"
+            };
+            TryWarn(services, reason);
+        }
+
+        public void TryWarn(IServiceProvider services, string? reason)
+        {
+            var safeReason = reason is not null && AllowedReasons.Contains(reason) ? reason : "other";
+            if (!_warned.TryAdd(safeReason, 0))
+                return;
+            try
+            {
+                services.GetRequiredService<ILoggerFactory>()
+                    .CreateLogger(nameof(RuntimeAgentHostEndpoints))
+                    .LogWarning("AgentHost readiness failed: reason {ReasonCode}.", safeReason);
+            }
+            catch
+            {
+            }
         }
     }
 }

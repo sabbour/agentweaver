@@ -239,6 +239,29 @@ model request.
 The authenticated readiness route does not reuse the configured actor as permission for a different caller.
 The health route remains a process probe, not caller authorization.
 
+AgentHost writes one process-local warning for each distinct readiness failure
+reason across `GET /runtime/v1/readiness` and `GET /health/ready`. Both routes
+share a concurrency-safe warning set. The allowed `ReasonCode` values are
+`runtime_usage_persistence_failed`, `runtime_credential_unavailable`,
+`runtime_registration_unavailable`, `runtime_registration_stale`,
+`runtime_owner_denied`, `runtime_owner_unavailable`, `runtime_owner_timeout`,
+and `runtime_host_not_ready`. An unlisted reason is logged as `other`.
+HTTP transport failures use `runtime_owner_unavailable`; disposed-state failures
+use `runtime_host_not_ready`. A retained credential that expires at an owner
+request boundary is classified as `runtime_credential_unavailable`; an actual
+registration mismatch remains `runtime_registration_stale`. The warning does not
+include an exception, message, trace ID, object ID, URL, or secret value.
+Logging a diagnostic is best effort and does not change the readiness outcome.
+The health route logs owner timeouts and unexpected failures, then rethrows them
+when the route already rethrows those failures.
+
+If usage persistence fails, AgentHost also writes one fixed warning at the
+failure source with `ReasonCode=runtime_usage_persistence_failed`. This warning
+occurs separately from the readiness warning. A logger failure does not stop
+usage shutdown or replace the original exception. These warnings do not change
+endpoint status codes, response headers, response bodies, cancellation, or
+readiness state transitions.
+
 The separate readiness evidence route is an observation, not an invocation receipt.
 Environment's Pod observation supplies Kubernetes Pod and configured workspace-attachment
 identity; the Host independently binds its downward-API Pod UID and opened workspace

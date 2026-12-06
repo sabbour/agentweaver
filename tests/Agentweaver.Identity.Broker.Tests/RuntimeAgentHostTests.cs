@@ -1592,7 +1592,9 @@ public sealed class RuntimeAgentHostTests
     public async Task NativeUsageMustReachTheAccountingAcknowledgmentBeforeTheTurnSucceeds(
         bool failAccounting, bool workflowBound = false)
     {
-        await using var fixture = new HostFixture(workflowBound: workflowBound);
+        using var loggerProvider = new RecordingLoggerProvider();
+        await using var fixture = new HostFixture(
+            workflowBound: workflowBound, logger: loggerProvider.CreateLogger("HostFixture"));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ready = await fixture.ConfigureAsync(timeout.Token);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1610,6 +1612,12 @@ public sealed class RuntimeAgentHostTests
             await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
                 fixture.Host.ReadinessAsync(timeout.Token));
             await Assert.ThrowsAsync<RuntimeAuthorizationException>(() => fixture.Host.DisposeAsync().AsTask());
+            var warning = Assert.Single(loggerProvider.Entries,
+                entry => entry.Level == LogLevel.Warning);
+            Assert.Null(warning.Exception);
+            Assert.Equal("runtime_usage_persistence_failed",
+                warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
+            Assert.DoesNotContain("HttpRequestException", warning.Message, StringComparison.Ordinal);
         }
         else
         {
@@ -1617,6 +1625,7 @@ public sealed class RuntimeAgentHostTests
             Assert.Single(fixture.Usage);
             Assert.Equal(1234567.25m, fixture.Usage.Single().Usage.Measurement.ProviderUnits);
             Assert.Equal(1, fixture.Accounted);
+            Assert.Empty(loggerProvider.Entries);
         }
     }
 
@@ -2976,7 +2985,9 @@ public sealed class RuntimeAgentHostTests
         }
 
         var warning = Assert.Single(loggerProvider.Entries,
-            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) && entry.Level == LogLevel.Warning);
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning &&
+                entry.Message.StartsWith("AgentHost activation startup failed:", StringComparison.Ordinal));
         Assert.Null(warning.Exception);
         Assert.Equal("runtime_startup_time_budget_exceeded",
             warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
@@ -3161,7 +3172,9 @@ public sealed class RuntimeAgentHostTests
         Assert.Equal(HttpStatusCode.Forbidden, otherRoute.StatusCode);
 
         var warning = Assert.Single(loggerProvider.Entries,
-            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) && entry.Level == LogLevel.Warning);
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning &&
+                entry.Message.StartsWith("AgentHost activation denied:", StringComparison.Ordinal));
         Assert.Null(warning.Exception);
         Assert.Equal(3, warning.Properties.Count);
         Assert.Equal("runtime_registration_stale",
@@ -3207,7 +3220,9 @@ public sealed class RuntimeAgentHostTests
         Assert.Empty(fixture.Sdk.Requests);
 
         var warning = Assert.Single(loggerProvider.Entries,
-            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) && entry.Level == LogLevel.Warning);
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning &&
+                entry.Message.StartsWith("AgentHost activation denied:", StringComparison.Ordinal));
         Assert.Null(warning.Exception);
         Assert.Equal(3, warning.Properties.Count);
         Assert.Equal("runtime_owner_denied",
@@ -3217,6 +3232,247 @@ public sealed class RuntimeAgentHostTests
         Assert.Equal(capturedTraceId, traceId);
         Assert.DoesNotContain("unreviewed_activation_code_detail", warning.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("secret-value", warning.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("runtime_registration_stale", "runtime_registration_stale")]
+    [InlineData(
+        "unreviewed-readiness-detail https://secret.test/private?token=canary",
+        "other")]
+    public async Task ReadinessDiagnosticsUseOnlyAllowlistedReasonsWithoutChangingResponses(
+        string failureCode, string expectedReason)
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await fixture.ConfigureAsync(timeout.Token);
+        fixture.BeforeReadinessRead = (_, _) =>
+            throw new RuntimeAuthorizationException(failureCode);
+        using var loggerProvider = new RecordingLoggerProvider();
+        using var server = await fixture.StartHttpAsync(loggerProvider);
+        using var client = server.GetTestClient();
+        client.BaseAddress = fixture.Registration.Binding.ConfigureEndpoint;
+        client.DefaultRequestHeaders.Authorization = new("Bearer", fixture.Token);
+        client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+
+        using var readiness = await client.GetAsync("/runtime/v1/readiness", timeout.Token);
+        Assert.Equal(HttpStatusCode.Forbidden, readiness.StatusCode);
+        Assert.True(readiness.Headers.CacheControl?.NoStore);
+        using (var error = JsonDocument.Parse(await readiness.Content.ReadAsStringAsync(timeout.Token)))
+            Assert.Equal(failureCode, error.RootElement.GetProperty("code").GetString());
+
+        using var health = await client.GetAsync("/health/ready", timeout.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, health.StatusCode);
+        Assert.True(health.Headers.CacheControl?.NoStore);
+
+        var warning = Assert.Single(loggerProvider.Entries,
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning);
+        Assert.Null(warning.Exception);
+        Assert.Equal(expectedReason,
+            warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
+        if (expectedReason == "other")
+            Assert.DoesNotContain(failureCode, warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret.test", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("canary", warning.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReadinessDiagnosticsWarnOnceAcrossConcurrentAuthenticatedAndHealthPolls()
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await fixture.ConfigureAsync(timeout.Token);
+        fixture.BeforeReadinessRead = (_, _) =>
+            throw new RuntimeAuthorizationException("runtime_registration_stale");
+        using var loggerProvider = new RecordingLoggerProvider();
+        using var server = await fixture.StartHttpAsync(loggerProvider);
+        using var client = server.GetTestClient();
+        client.BaseAddress = fixture.Registration.Binding.ConfigureEndpoint;
+        client.DefaultRequestHeaders.Authorization = new("Bearer", fixture.Token);
+        client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+
+        using var firstHealth = await client.GetAsync("/health/ready", timeout.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, firstHealth.StatusCode);
+        var results = await Task.WhenAll(Enumerable.Range(0, 24).Select(async index =>
+        {
+            var route = index % 2 == 0 ? "/runtime/v1/readiness" : "/health/ready";
+            using var response = await client.GetAsync(route, timeout.Token);
+            return (route, response.StatusCode);
+        }));
+
+        Assert.All(results, result => Assert.Equal(
+            result.route == "/runtime/v1/readiness"
+                ? HttpStatusCode.Forbidden
+                : HttpStatusCode.ServiceUnavailable,
+            result.StatusCode));
+        var warning = Assert.Single(loggerProvider.Entries,
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning);
+        Assert.Equal("runtime_registration_stale",
+            warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
+    }
+
+    [Theory]
+    [InlineData("before-model")]
+    [InlineData("during-model")]
+    public async Task ReadinessDiagnosticsClassifyCredentialExpiryBetweenOwnerAwaits(string boundary)
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        fixture.ModelCredentialExpiresAt = fixture.Time.GetUtcNow().AddSeconds(30);
+        await fixture.ConfigureAsync(timeout.Token);
+        Action expire = () => fixture.Time.Now = fixture.ModelCredentialExpiresAt!.Value;
+        if (boundary == "before-model")
+            fixture.AfterSourceVerification = expire;
+        else
+            fixture.AfterModelVerification = expire;
+        using var loggerProvider = new RecordingLoggerProvider();
+        using var server = await fixture.StartHttpAsync(loggerProvider);
+        using var client = server.GetTestClient();
+
+        using var health = await client.GetAsync("/health/ready", timeout.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, health.StatusCode);
+        var warning = Assert.Single(loggerProvider.Entries,
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning);
+        Assert.Equal("runtime_credential_unavailable",
+            warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("unknown")]
+    public async Task HealthDiagnosticsLogThenRethrowUnmappedFailures(string fault)
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await fixture.ConfigureAsync(timeout.Token);
+        fixture.BeforeReadinessRead = (_, _) =>
+        {
+            if (fault == "cancel")
+                throw new OperationCanceledException("untrusted owner timeout");
+            throw new InvalidOperationException(
+                "untrusted detail https://secret.test/private?token=canary");
+        };
+        using var loggerProvider = new RecordingLoggerProvider();
+        using var server = await fixture.StartHttpAsync(loggerProvider);
+        using var client = server.GetTestClient();
+
+        await Assert.ThrowsAnyAsync<Exception>(
+            () => client.GetAsync("/health/ready", timeout.Token));
+        var expectedReason = fault == "cancel" ? "runtime_owner_timeout" : "other";
+        var warning = Assert.Single(loggerProvider.Entries,
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning);
+        Assert.Equal(expectedReason,
+            warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
+        Assert.Null(warning.Exception);
+        Assert.DoesNotContain("untrusted", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret.test", warning.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task HealthDiagnosticsDoNotLogRequestCancellation()
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await fixture.ConfigureAsync(timeout.Token);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.BeforeReadinessRead = async (_, token) =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        };
+        using var loggerProvider = new RecordingLoggerProvider();
+        using var server = await fixture.StartHttpAsync(loggerProvider);
+        using var client = server.GetTestClient();
+        using var callerCancellation = new CancellationTokenSource();
+
+        var request = client.GetAsync("/health/ready", callerCancellation.Token);
+        await started.Task.WaitAsync(timeout.Token);
+        callerCancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        Assert.DoesNotContain(loggerProvider.Entries,
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task ReadinessAndUsageDiagnosticsDoNotChangeOutcomesWhenLoggingThrows()
+    {
+        await using var readinessFixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await readinessFixture.ConfigureAsync(timeout.Token);
+        readinessFixture.BeforeReadinessRead = (_, _) =>
+            throw new RuntimeAuthorizationException("runtime_registration_stale");
+        using var throwing = new ThrowingWarningLoggerProvider();
+        using (var server = await readinessFixture.StartHttpAsync(throwing))
+        using (var client = server.GetTestClient())
+        {
+            using var health = await client.GetAsync("/health/ready", timeout.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, health.StatusCode);
+        }
+
+        await using var usageFixture = new HostFixture(logger: throwing.CreateLogger("HostFixture"));
+        var ready = await usageFixture.ConfigureAsync(timeout.Token);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        usageFixture.BeforeAccounting = token => release.Task.WaitAsync(token);
+        usageFixture.FailAccounting = true;
+        usageFixture.Sdk.BeforeTurnResponse = _ =>
+            usageFixture.Sdk.EmitUsageAsync(usageFixture.Sdk.UsageData());
+        var response = usageFixture.Host.SendAsync(
+            usageFixture.Message(usageFixture.Proof(ready)), usageFixture.Actor, timeout.Token);
+        await usageFixture.AccountingReceived.Task.WaitAsync(timeout.Token);
+        release.TrySetResult();
+        Assert.Equal("runtime_usage_persistence_failed",
+            (await Assert.ThrowsAsync<RuntimeAuthorizationException>(() => response)).Code);
+        await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+            () => usageFixture.Host.ReadinessAsync(timeout.Token));
+        await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+            () => usageFixture.Host.DisposeAsync().AsTask());
+    }
+
+    [Theory]
+    [InlineData("http", "runtime_owner_unavailable")]
+    [InlineData("disposed", "runtime_host_not_ready")]
+    public async Task ReadinessDiagnosticsUseFixedNamesForHttpAndDisposedFailures(
+        string fault, string expectedReason)
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await fixture.ConfigureAsync(timeout.Token);
+        fixture.BeforeReadinessRead = (_, _) =>
+            fault == "http"
+                ? throw new HttpRequestException(
+                    "untrusted transport detail https://secret.test/private?token=canary")
+                : throw new ObjectDisposedException(
+                    "untrusted-object", "untrusted disposal detail https://secret.test/private?token=canary");
+        using var loggerProvider = new RecordingLoggerProvider();
+        using var server = await fixture.StartHttpAsync(loggerProvider);
+        using var client = server.GetTestClient();
+        client.BaseAddress = fixture.Registration.Binding.ConfigureEndpoint;
+        client.DefaultRequestHeaders.Authorization = new("Bearer", fixture.Token);
+        client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+
+        using var readiness = await client.GetAsync("/runtime/v1/readiness", timeout.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, readiness.StatusCode);
+        using (var error = JsonDocument.Parse(await readiness.Content.ReadAsStringAsync(timeout.Token)))
+            Assert.Equal(
+                fault == "http" ? "runtime_owner_unavailable" : "runtime_execution_failed",
+                error.RootElement.GetProperty("code").GetString());
+        using var health = await client.GetAsync("/health/ready", timeout.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, health.StatusCode);
+
+        var warning = Assert.Single(loggerProvider.Entries,
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning);
+        Assert.Null(warning.Exception);
+        Assert.Equal(expectedReason,
+            warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
+        Assert.DoesNotContain("untrusted", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret.test", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("canary", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("ObjectDisposedException", warning.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -3721,7 +3977,8 @@ public sealed class RuntimeAgentHostTests
             bool hostedCatalogIdentityAvailable = true,
             bool coordinatorRoot = false,
             RuntimeRegistration? registrationOverride = null,
-            string? hostPodUid = null)
+            string? hostPodUid = null,
+            ILogger? logger = null)
         {
             Time = new() { Now = DateTimeOffset.UtcNow };
             Token = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
@@ -3852,6 +4109,7 @@ public sealed class RuntimeAgentHostTests
                     new("https://projects-config.test/"), Image, 8),
                 _http, new RuntimeRegistrationHttpClient(_http, new("https://orchestrator.test/")), factory, Time,
                 static (_, request, _) => Task.FromResult(CreateWorkspaceFlushReceipt(request)),
+                logger: logger,
                 hostedCatalogCredentialHttp: hostedCatalogIdentityAvailable
                     ? new HttpClient(new Handler(SendOwnerAsync))
                     : null,
@@ -3917,6 +4175,9 @@ public sealed class RuntimeAgentHostTests
         public TaskCompletionSource AccountingReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Func<CancellationToken, Task>? BeforeAccounting { get; set; }
         public bool FailAccounting { get; set; }
+        public DateTimeOffset? ModelCredentialExpiresAt { get; set; }
+        public Action? AfterSourceVerification { get; set; }
+        public Action? AfterModelVerification { get; set; }
         public bool MaterialPromptCapacityChanged { get; set; }
         public string? ResumeFault { get; set; }
         public Guid? ResumeProvenanceRuntimeInstanceId { get; set; }
@@ -4417,7 +4678,10 @@ public sealed class RuntimeAgentHostTests
                 return Response(request, new RuntimeCredentialExchangeResponse(
                     Grant(_source, RuntimeCredentialPurpose.Observe), new string('d', 64), false));
             if (path == "/internal/runtime/source/verify")
+            {
+                AfterSourceVerification?.Invoke();
                 return Response(request, Grant(_source, RuntimeCredentialPurpose.Observe, revision: _sourceRevision));
+            }
             if (path == "/internal/runtime/turns/root-completion")
             {
                 var record = await ReadAsync<RuntimeRootTurnCompletionRecordRequest>(request, token);
@@ -4453,9 +4717,13 @@ public sealed class RuntimeAgentHostTests
                 return Response(request, _model);
             }
             if (path == "/internal/runtime/model-session/redeem")
-                return Response(request, new RuntimeModelCredentialResponse(_model!, _model!.ExpiresAt, Sdk.SdkCredential));
+                return Response(request, new RuntimeModelCredentialResponse(
+                    _model!, ModelCredentialExpiresAt ?? _model!.ExpiresAt, Sdk.SdkCredential));
             if (path == "/internal/runtime/model-session/verify")
+            {
+                AfterModelVerification?.Invoke();
                 return Response(request, _model!);
+            }
             if (path.Contains("/actions/", StringComparison.Ordinal))
             {
                 if (path.EndsWith("/authorize", StringComparison.Ordinal))
@@ -5046,6 +5314,26 @@ public sealed class RuntimeAgentHostTests
                     : [];
                 entries.Enqueue(new RecordedLogEntry(
                     category, logLevel, exception, formatter(state, exception), properties));
+            }
+        }
+    }
+
+    private sealed class ThrowingWarningLoggerProvider : ILoggerProvider
+    {
+        public ILogger CreateLogger(string categoryName) => new ThrowingWarningLogger(categoryName);
+        public void Dispose() { }
+
+        private sealed class ThrowingWarningLogger(string category) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(
+                LogLevel logLevel, EventId eventId, TState state,
+                Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                if (category == nameof(RuntimeAgentHostEndpoints) && logLevel == LogLevel.Warning ||
+                    category == "HostFixture" && logLevel == LogLevel.Warning)
+                    throw new InvalidOperationException("logger failed");
             }
         }
     }
