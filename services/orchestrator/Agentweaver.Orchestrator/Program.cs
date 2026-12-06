@@ -38,6 +38,8 @@ if (checkStartupCutover)
         migration.ConnectionString, migrationCredential);
     var census = await StartupCutoverCheck.RunAsync(migrationDataSource, schema, environmentSchema);
     Console.WriteLine(census.FormatMarker());
+    if (census.FormatDiagnosticMarker() is { } diagnosticMarker)
+        Console.WriteLine(diagnosticMarker);
     if (!census.IsReady)
         Environment.ExitCode = 1;
     return;

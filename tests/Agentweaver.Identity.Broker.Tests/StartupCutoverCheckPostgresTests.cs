@@ -18,6 +18,331 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
     private const string EnvironmentSchema = "environment";
 
     [Fact]
+    public async Task OneArchivedCancelledRootReportsFiniteAnonymousDiagnosticOnce()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+
+        var operationId = Guid.NewGuid();
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-private", "project-private", "run-private", "root-private", null,
+            isChild: false, runState: "cancelled",
+            completedAt: DateTimeOffset.UtcNow.AddSeconds(5),
+            sessionState: "active", executionFence: 2);
+        await SeedEnvironmentLeaseAsync(
+            dataSource, "tenant-private", "project-private", "run-private", "env-private",
+            operationId, leaseState: "Active", resourceGeneration: 1);
+        await SeedIntentAsync(
+            dataSource, "tenant-private", "project-private", "run-private", "root-private",
+            state: "pending", currentStep: "activation", cleanupObligation: false,
+            environmentId: "env-private", runtimeInstanceId: null,
+            receiptLinksJson: JsonSerializer.Serialize(new
+            {
+                placement = new { environmentId = "env-private", sandboxOperationId = operationId }
+            }));
+        await using (var conn = await dataSource.OpenConnectionAsync())
+        await using (var cmd = new NpgsqlCommand("""
+            UPDATE orchestrator.coordination_sessions
+            SET lifecycle_state = 'archived', archived_at = clock_timestamp()
+            WHERE project_id = 'project-private' AND run_id = 'run-private'
+              AND session_id = 'root-private';
+            """, conn))
+            await cmd.ExecuteNonQueryAsync();
+
+        var census = await StartupCutoverCheck.RunAsync(
+            dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(1, census.UnresolvedNonReadyLeases);
+        Assert.NotNull(census.Diagnostic);
+        var marker = census.FormatDiagnosticMarker();
+        Assert.NotNull(marker);
+        Assert.True(marker!.Length <= 512);
+        Assert.Equal(
+            "STARTUP_CUTOVER_BLOCKER_DIAGNOSTIC version=1 unresolvedRoots=1 " +
+            "intentState=pending intentStep=activation " +
+            "runCancellation=cancelled_newer_fence work=none environment=lease",
+            marker);
+        Assert.DoesNotContain("tenant-private", marker);
+        Assert.DoesNotContain("project-private", marker);
+        Assert.DoesNotContain("run-private", marker);
+        Assert.DoesNotContain("root-private", marker);
+        Assert.DoesNotContain("env-private", marker);
+        Assert.DoesNotContain(operationId.ToString(), marker, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task MultipleUnresolvedRootsDoNotReportRootDiagnostic()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+
+        for (var index = 0; index < 2; index++)
+        {
+            var suffix = index.ToString();
+            await SeedRunAndSessionAsync(
+                dataSource, $"tenant-{suffix}", $"project-{suffix}", $"run-{suffix}",
+                $"root-{suffix}", null, isChild: false);
+            await SeedIntentAsync(
+                dataSource, $"tenant-{suffix}", $"project-{suffix}", $"run-{suffix}",
+                $"root-{suffix}", state: "pending", currentStep: "placement",
+                cleanupObligation: false, environmentId: null, runtimeInstanceId: null,
+                receiptLinksJson: "{}");
+        }
+
+        var census = await StartupCutoverCheck.RunAsync(
+            dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.Equal(2, census.UnresolvedRootContinuations);
+        Assert.Null(census.Diagnostic);
+        Assert.Null(census.FormatDiagnosticMarker());
+    }
+
+    [Fact]
+    public async Task MissingOptionalEvidenceUsesUnknownWithoutChangingCensus()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+        await using (var conn = await dataSource.OpenConnectionAsync())
+        await using (var cmd = new NpgsqlCommand(
+            "DROP TABLE environment.workspace_volume_cleanup CASCADE", conn))
+            await cmd.ExecuteNonQueryAsync();
+
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1", null,
+            isChild: false);
+        var operationId = Guid.NewGuid();
+        await SeedEnvironmentLeaseAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "environment-1",
+            operationId, leaseState: "Releasing", resourceGeneration: 1);
+        await SeedIntentAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1",
+            state: "cleanup_pending", currentStep: "cleanup", cleanupObligation: true,
+            environmentId: "environment-1", runtimeInstanceId: null,
+            receiptLinksJson: JsonSerializer.Serialize(new
+            {
+                placement = new
+                {
+                    environmentId = "environment-1",
+                    sandboxOperationId = operationId
+                }
+            }));
+
+        var census = await StartupCutoverCheck.RunAsync(
+            dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.False(census.IsReady);
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(1, census.UnresolvedNonReadyLeases);
+        Assert.Equal("lease,unknown", census.Diagnostic?.Environment);
+        Assert.Contains("intentState=cleanup_pending", census.FormatDiagnosticMarker());
+        Assert.Contains("intentStep=cleanup", census.FormatDiagnosticMarker());
+        Assert.Contains("environment=lease,unknown", census.FormatDiagnosticMarker());
+    }
+
+    [Fact]
+    public async Task SoleUnresolvedReadyWithMismatchedPlacementUsesUnknownEnvironmentEvidence()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+
+        var savedOperationId = Guid.NewGuid();
+        var leaseOperationId = Guid.NewGuid();
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1", null,
+            isChild: false);
+        await SeedEnvironmentLeaseAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "environment-1",
+            leaseOperationId, leaseState: "Active", resourceGeneration: 1);
+        await SeedIntentAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1",
+            state: "ready", currentStep: "ready", cleanupObligation: false,
+            environmentId: "environment-1", runtimeInstanceId: null,
+            receiptLinksJson: JsonSerializer.Serialize(new
+            {
+                placement = new
+                {
+                    environmentId = "environment-1",
+                    sandboxOperationId = savedOperationId
+                }
+            }));
+        await using (var conn = await dataSource.OpenConnectionAsync())
+        await using (var cmd = new NpgsqlCommand("""
+            INSERT INTO environment.sandbox_provider_attempts
+                (attempt_id, tenant_id, project_id, run_id, environment_id,
+                 lifecycle_generation, resource_generation, provider_fencing_generation,
+                 operation_id, effect_kind, request_fingerprint, attempt_state,
+                 started_at, updated_at)
+            VALUES (@attempt, 'tenant-1', 'project-1', 'run-1', 'environment-1',
+                    1, 1, 1, @operation, 'Release', @fingerprint, 'InProgress',
+                    clock_timestamp(), clock_timestamp());
+
+            INSERT INTO environment.sandbox_late_resource_cleanups
+                (tenant_id, project_id, run_id, environment_id, resource_generation,
+                 provider_resource_fingerprint, resource_json, release_idempotency_key,
+                 created_at, updated_at)
+            VALUES ('tenant-1', 'project-1', 'run-1', 'environment-1', 1,
+                    @fingerprint, '{}'::jsonb, 'late-mismatch',
+                    clock_timestamp(), clock_timestamp());
+            """, conn))
+        {
+            cmd.Parameters.AddWithValue("attempt", Guid.NewGuid());
+            cmd.Parameters.AddWithValue("operation", leaseOperationId);
+            cmd.Parameters.AddWithValue("fingerprint", new string('f', 64));
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var census = await StartupCutoverCheck.RunAsync(
+            dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(1, census.UnresolvedProviderAttempts);
+        Assert.Equal(1, census.UnresolvedLateCleanups);
+        Assert.Equal(1, census.UnresolvedNonReadyLeases);
+        Assert.Equal("unknown", census.Diagnostic?.Environment);
+        Assert.Equal("ready", census.Diagnostic?.IntentStep);
+        Assert.Contains("intentStep=ready", census.FormatDiagnosticMarker());
+        Assert.Contains("environment=unknown", census.FormatDiagnosticMarker());
+    }
+
+    [Fact]
+    public async Task ActiveChildRegistrationUsesConnectedChildWorkPredicate()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1", "child-1",
+            isChild: true);
+        await SeedIntentAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1",
+            state: "pending", currentStep: "placement", cleanupObligation: false,
+            environmentId: null, runtimeInstanceId: null, receiptLinksJson: "{}");
+        await SeedIntentAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "child-1",
+            state: "cleanup_complete", currentStep: "cleanup", cleanupObligation: true,
+            environmentId: null, runtimeInstanceId: null,
+            receiptLinksJson: JsonSerializer.Serialize(new
+            {
+                childStart = new { childSessionId = "child-1" }
+            }));
+        await SeedRuntimeRegistrationAsync(
+            dataSource, Guid.NewGuid(), state: 0,
+            tenantId: "tenant-1", projectId: "project-1", runId: "run-1",
+            sessionId: "child-1", environmentId: "old-environment",
+            acceptedSelectionHash: new string('b', 64), executionFence: 1);
+
+        var census = await StartupCutoverCheck.RunAsync(
+            dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(0, census.UnresolvedChildContinuations);
+        Assert.Equal("child", census.Diagnostic?.Work);
+        Assert.Contains("work=child", census.FormatDiagnosticMarker());
+    }
+
+    [Theory]
+    [InlineData("active", "nonterminal_same_fence")]
+    [InlineData("completed", "terminal_same_fence")]
+    [InlineData("cancelled", "cancelled_same_fence")]
+    public async Task RunEvidenceUsesExactOwnerIdentityAndDistinctRunCategories(
+        string executionState,
+        string expectedCategory)
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1", null,
+            isChild: false, runState: executionState,
+            completedAt: executionState == "active"
+                ? null
+                : DateTimeOffset.UtcNow.AddSeconds(5));
+        await SeedIntentAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1",
+            state: "pending", currentStep: "placement", cleanupObligation: false,
+            environmentId: null, runtimeInstanceId: null, receiptLinksJson: "{}");
+
+        var census = await StartupCutoverCheck.RunAsync(
+            dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.Equal(expectedCategory, census.Diagnostic?.RunCancellation);
+    }
+
+    [Fact]
+    public async Task RunEvidenceIdentityMismatchUsesUnknown()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-run", "project-1", "run-1", "root-1", null,
+            isChild: false);
+        await SeedIntentAsync(
+            dataSource, "tenant-intent", "project-1", "run-1", "root-1",
+            state: "pending", currentStep: "placement", cleanupObligation: false,
+            environmentId: null, runtimeInstanceId: null, receiptLinksJson: "{}");
+
+        var census = await StartupCutoverCheck.RunAsync(
+            dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.Equal("unknown", census.Diagnostic?.RunCancellation);
+        Assert.Contains("runCancellation=unknown", census.FormatDiagnosticMarker());
+    }
+
+    [Fact]
+    public async Task OptionalDiagnosticSqlFailurePreservesRequiredBlockedCensus()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1", null,
+            isChild: false);
+        await SeedIntentAsync(
+            dataSource, "tenant-1", "project-1", "run-1", "root-1",
+            state: "pending", currentStep: "placement", cleanupObligation: false,
+            environmentId: null, runtimeInstanceId: null, receiptLinksJson: "{}");
+        await using (var conn = await dataSource.OpenConnectionAsync())
+        await using (var cmd = new NpgsqlCommand("""
+            ALTER TABLE orchestrator.workflow_generation_jobs
+                RENAME COLUMN execution_phase TO diagnostic_unavailable_phase;
+            """, conn))
+            await cmd.ExecuteNonQueryAsync();
+
+        var census = await StartupCutoverCheck.RunAsync(
+            dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.False(census.IsReady);
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(0, census.UnresolvedChildContinuations);
+        Assert.Equal(0, census.UnresolvedProviderAttempts);
+        Assert.Equal(0, census.UnresolvedLateCleanups);
+        Assert.Equal(0, census.UnresolvedNonReadyLeases);
+        Assert.Equal(
+            "STARTUP_CUTOVER_BLOCKER_DIAGNOSTIC version=1 unresolvedRoots=1 " +
+            "intentState=pending intentStep=placement runCancellation=unknown " +
+            "work=unknown environment=unknown",
+            census.FormatDiagnosticMarker());
+    }
+
+    [Fact]
     public async Task UnfinishedChildWithActiveLeaseBlocksCutover()
     {
         var connectionString = await postgres.CreateDatabaseAsync();
@@ -495,7 +820,8 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         bool isChild,
         string runState = "active",
         DateTimeOffset? completedAt = null,
-        string sessionState = "active")
+        string sessionState = "active",
+        long executionFence = 1)
     {
         var selectionHash = new string('b', 64);
         await using var conn = await dataSource.OpenConnectionAsync();
@@ -504,7 +830,7 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
                 (project_id, run_id, tenant_id, accepted_selection, accepted_selection_hash,
                  accepted_by_issuer, accepted_by_subject, execution_fence, execution_state, completed_at)
             VALUES (@project, @run, @tenant, '{}'::jsonb, @sel,
-                    'https://issuer.test', 'user-1', 1, @runState, @completedAt);
+                    'https://issuer.test', 'user-1', @executionFence, @runState, @completedAt);
 
             INSERT INTO orchestrator.coordination_sessions
                 (project_id, run_id, session_id, parent_session_id, root_session_id,
@@ -517,6 +843,7 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         cmd.Parameters.AddWithValue("tenant", tenantId);
         cmd.Parameters.AddWithValue("sel", selectionHash);
         cmd.Parameters.AddWithValue("runState", runState);
+        cmd.Parameters.AddWithValue("executionFence", executionFence);
         cmd.Parameters.AddWithValue("completedAt", NpgsqlDbType.TimestampTz, (object?)completedAt ?? DBNull.Value);
         cmd.Parameters.AddWithValue("root", rootSessionId);
         cmd.Parameters.AddWithValue("sessionState", sessionState);

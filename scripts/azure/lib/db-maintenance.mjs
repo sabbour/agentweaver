@@ -46,6 +46,7 @@ export const STATE_NAME = 'p1-db-maintenance-state';
 export const MIGRATION_IDENTITY = 'agentweaver-id-p1-postgres-migration';
 export const GRANTS_MARKER = 'P1_POSTGRES_RUNTIME_GRANTS_VERIFIED';
 export const STARTUP_CUTOVER_MARKER = 'STARTUP_CUTOVER_CHECK_RESULT';
+export const STARTUP_CUTOVER_DIAGNOSTIC_MARKER = 'STARTUP_CUTOVER_BLOCKER_DIAGNOSTIC';
 export const CONNECTIVITY_MARKER = 'DB_MAINTENANCE_CONNECTIVITY_OK';
 // Small Microsoft-published busybox image for the connectivity probe, pinned by digest.
 export const PROBE_IMAGE = 'mcr.microsoft.com/azurelinux/busybox:1.36.1-azl3.0.20261015@sha256:7c62d6f72fa83c79971a75c923af642701e46b3405b1a0b2002fd066d63a531b';
@@ -2038,7 +2039,84 @@ export function parseStartupCutoverMarker(logs) {
   if ((status === 'ready') !== (unresolvedTotal === 0)) {
     throw new Error(`Startup cutover check status=${status} disagrees with unresolvedTotal=${unresolvedTotal}.`);
   }
-  return { status, ...counts };
+  const blockerDiagnostic = counts.unresolvedRootContinuations === 1
+    ? parseStartupCutoverDiagnostic(logs)
+    : undefined;
+  return {
+    status,
+    ...counts,
+    ...(blockerDiagnostic ? { blockerDiagnostic } : {}),
+  };
+}
+
+const DIAGNOSTIC_INTENT_STATES = new Set([
+  'pending', 'ready', 'blocked', 'cleanup_pending', 'cleanup_complete', 'unknown',
+]);
+const DIAGNOSTIC_INTENT_STEPS = new Set([
+  'accepted', 'placement', 'registration', 'bootstrap', 'activation', 'readiness',
+  'ready', 'retirement', 'cleanup', 'replacement-retirement', 'replacement-placement',
+  'replacement-registration', 'replacement-bootstrap', 'replacement-activation',
+  'replacement-readiness', 'child-recovery-unavailable', 'unknown',
+]);
+const DIAGNOSTIC_RUN_CANCELLATIONS = new Set([
+  'cancelled_newer_fence', 'cancelled_same_fence',
+  'terminal_newer_fence', 'terminal_same_fence',
+  'nonterminal_newer_fence', 'nonterminal_same_fence', 'unknown',
+]);
+const DIAGNOSTIC_WORK = [
+  'native', 'child', 'registration', 'replacement',
+];
+const DIAGNOSTIC_ENVIRONMENT = [
+  'lease', 'provider', 'late', 'workspace',
+];
+
+function parseEvidenceCategories(raw, orderedCategories) {
+  if (!raw || raw.length > 80) return undefined;
+  if (raw === 'none') return raw;
+  const values = raw.split(',');
+  if (values.length === 0 || new Set(values).size !== values.length) return undefined;
+  if (values.some(value => !orderedCategories.includes(value) && value !== 'unknown')) return undefined;
+  const expected = [
+    ...orderedCategories.filter(value => values.includes(value)),
+    ...(values.includes('unknown') ? ['unknown'] : []),
+  ];
+  return expected.join(',') === raw ? raw : undefined;
+}
+
+function parseStartupCutoverDiagnostic(logs) {
+  const lines = String(logs ?? '').split(/\r?\n/)
+    .filter(line => line.startsWith(`${STARTUP_CUTOVER_DIAGNOSTIC_MARKER} `));
+  if (lines.length !== 1 || lines[0].length > 512) return undefined;
+  const fields = new Map();
+  for (const token of lines[0].slice(STARTUP_CUTOVER_DIAGNOSTIC_MARKER.length + 1).trim().split(/\s+/)) {
+    const eq = token.indexOf('=');
+    if (eq <= 0) return undefined;
+    const key = token.slice(0, eq);
+    if (fields.has(key)) return undefined;
+    fields.set(key, token.slice(eq + 1));
+  }
+  const expectedKeys = [
+    'version', 'unresolvedRoots', 'intentState', 'intentStep',
+    'runCancellation', 'work', 'environment',
+  ];
+  if (fields.size !== expectedKeys.length || expectedKeys.some(key => !fields.has(key)) ||
+      fields.get('version') !== '1' || fields.get('unresolvedRoots') !== '1' ||
+      !DIAGNOSTIC_INTENT_STATES.has(fields.get('intentState')) ||
+      !DIAGNOSTIC_INTENT_STEPS.has(fields.get('intentStep')) ||
+      !DIAGNOSTIC_RUN_CANCELLATIONS.has(fields.get('runCancellation'))) {
+    return undefined;
+  }
+  const work = parseEvidenceCategories(fields.get('work'), DIAGNOSTIC_WORK);
+  const environment = parseEvidenceCategories(fields.get('environment'), DIAGNOSTIC_ENVIRONMENT);
+  if (!work || !environment) return undefined;
+  return {
+    version: 1,
+    intentState: fields.get('intentState'),
+    intentStep: fields.get('intentStep'),
+    runCancellation: fields.get('runCancellation'),
+    work,
+    environment,
+  };
 }
 
 function readActiveJobPods(kubectl, jobName) {
