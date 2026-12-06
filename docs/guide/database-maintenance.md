@@ -276,8 +276,8 @@ check Job, verifies zero active Job pods and unchanged owner Deployments,
 restores and reads back original replicas, closes only that operation in
 `p1-db-maintenance-state`, and releases `p1-db-maintenance-lock` (keeping state
 and lock if any recovery check is uncertain). Once the current owners settle
-the unfinished work, start a fresh run. A Ready rollout, such as 30-to-60
-seconds, and a rollback, such as 60-to-30 seconds, use the same check.
+the unfinished work, start a fresh run. A Ready rollout from 60 to 180 seconds,
+and the reverse rollback, use the same check.
 Scheduling-only operations keep their existing proof format. Before any
 candidate template changes, the installer records the planned Ready transition
 separately from the completed check proof. An exact guarded resume uses that

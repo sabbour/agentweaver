@@ -113,11 +113,13 @@ receipt. Both hops require HTTP 200, `Cache-Control: no-store`, bounded JSON,
 and no redirects. A single 30-second budget covers the relay and its checks,
 with caller cancellation passed through.
 
-New leases use a 100-second scheduling budget and a 60-second Ready budget.
+New leases use a 100-second scheduling budget and a 180-second Ready budget.
 The image-ready value remains 90 seconds; Started and Configured remain
-30 seconds; the lease-to-Ready total remains 180 seconds. Existing leases keep
-the saved options snapshot and deadlines. A reused operation key with changed
-options still returns `sandbox_idempotency_conflict`.
+30 seconds; the lease-to-Ready total remains 180 seconds. The total therefore
+still caps the Ready phase. Configured lower Ready overrides remain in effect
+for their leases. Existing leases keep the saved options snapshot and
+deadlines. A reused operation key with changed options still returns
+`sandbox_idempotency_conflict`.
 
 Default provider reads, strict reads without `AllowPodStatusReread`, the
 existing missing-address wait, checkpoint recovery reads, and workspace resume
@@ -246,7 +248,7 @@ the Ready pair to change.
 | Timely placement remains Pending with its verified endpoint after Host-only deadlines and the full elapsed total | Focused Agent Sandbox provider test |
 | Plain first start uses the original accepted delivery time through a later placement read and exact replay; a late initial delivery fails before SDK configuration | Focused RuntimeAgentHost tests with fake time |
 | Placement rejects missing or late earlier phases, applies the exact Started total boundary, and omits endpoints for failed Pods | Focused startup budget and provider tests |
-| Host accepts Ready after more than 30 seconds and at the exact 60-second boundary, rejects 61 seconds, and keeps the 180-second total boundary | Focused RuntimeAgentHost tests and deployed runtime configuration test |
+| Host accepts Ready after more than 60 seconds since Configured, accepts the exact lease +180 boundary, rejects +181, and keeps an explicitly configured 60-second Ready override | Focused RuntimeAgentHost tests and deployed runtime configuration test |
 | Plain first activation preserves AgentHost 503 as the fixed `runtime_owner_unavailable` response and leaves the Orchestrator run pending at activation; Host 403 and other statuses keep their existing mappings | Focused Environment endpoint and Orchestrator tests |
 | Host startup warning carries only the stable code, typed budget failure fields, and trace identifier without changing the JSON/503 response | Focused RuntimeAgentHost endpoint test |
 | Plain root and child first activation waits on the dedicated 180-second transport; caller cancellation reaches that transport, and Configure, resume, replacement, recovery, and suspend retain the shared 20-second client | Controlled Environment transport and existing route regressions |
@@ -285,7 +287,9 @@ the disposable test-run workspace reclamation design is recorded in
 and plain first-activation Host unavailability is recorded in
 [#3233](https://github.com/sabbour/agentweaver/issues/3233#issuecomment-7426909854),
 the first-activation transport budget is recorded in
-[#3244](https://github.com/sabbour/agentweaver/issues/3244#issuecomment-7439057418),
+[#3244](https://github.com/sabbour/agentweaver/issues/3244#issuecomment-7439057418);
+the activation lease budget is recorded in
+[#3244](https://github.com/sabbour/agentweaver/issues/3244#issuecomment-7466908664);
 and the exact startup readiness relay is recorded in
 [#3255](https://github.com/sabbour/agentweaver/issues/3255#issuecomment-7454822914).
 

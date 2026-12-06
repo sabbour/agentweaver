@@ -3006,7 +3006,8 @@ public sealed class RuntimeAgentHostTests
     [Theory]
     [InlineData(180, true)]
     [InlineData(181, false)]
-    public async Task TotalBudgetUsesReadyAtTheExactBoundary(int elapsedSeconds, bool accepted)
+    public async Task ShippedReadyBudgetIsCappedByTheLeaseTotalAtTheExactBoundary(
+        int elapsedSeconds, bool accepted)
     {
         await using var fixture = new HostFixture();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -3018,20 +3019,20 @@ public sealed class RuntimeAgentHostTests
             {
                 StartupPhases =
                 [
-                    new(SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(60)),
-                    new(SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(90),
+                    new(SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(30)),
+                    new(SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(45),
                         fixture.Image.Digest, fixture.Image.CompressedPullBytes),
-                    new(SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(120))
+                    new(SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(60))
                 ]
             },
             StartupBudgets = fixture.Readiness.StartupBudgets with
             {
                 ConfiguredSeconds = 30,
-                ReadySeconds = 60,
+                ReadySeconds = 180,
                 TotalSeconds = 180
             }
         };
-        fixture.Time.Now = leaseCreatedAt.AddSeconds(150);
+        fixture.Time.Now = leaseCreatedAt.AddSeconds(90);
         fixture.AfterMaterialWrite = material =>
         {
             if (material.Kind == SessionMaterialKind.RuntimeConfiguration)
@@ -3046,6 +3047,13 @@ public sealed class RuntimeAgentHostTests
         {
             var ready = await fixture.ConfigureAsync(timeout.Token);
             Assert.Equal(leaseCreatedAt.AddSeconds(180), ready.StartupPhases.Last().ObservedAt);
+            Assert.Equal(
+                leaseCreatedAt.AddSeconds(90),
+                ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Configured).ObservedAt);
+            Assert.True(
+                (ready.StartupPhases.Last().ObservedAt -
+                    ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Configured).ObservedAt)
+                > TimeSpan.FromSeconds(60));
 
             fixture.Time.Now = leaseCreatedAt.AddSeconds(181);
             var laterReadiness = await fixture.Host.ReadinessAsync(timeout.Token);
@@ -3100,7 +3108,7 @@ public sealed class RuntimeAgentHostTests
                 ImageReadySeconds = 90,
                 StartedSeconds = 30,
                 ConfiguredSeconds = 30,
-                ReadySeconds = 60,
+                ReadySeconds = 180,
                 TotalSeconds = 180
             }
         };

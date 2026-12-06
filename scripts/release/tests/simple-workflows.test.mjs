@@ -3948,7 +3948,7 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
   try {
     state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
     state.configMaps['environment-runtime-config'].data
-      .Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds = '30';
+      .Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds = '60';
     for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
       deployment.spec.replicas = 1;
       deployment.metadata.resourceVersion = String(21 + index);
@@ -3985,8 +3985,8 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       required: true,
       oldScheduledSeconds: 100,
       newScheduledSeconds: 100,
-      oldReadySeconds: 30,
-      newReadySeconds: 60,
+      oldReadySeconds: 60,
+      newReadySeconds: 180,
     });
     const originalFinalSpecSha256 = firstMaintenanceOptions.ownerUpgrade.finalSpecSha256;
     const originalFinalImages = firstMaintenanceOptions.ownerUpgrade.finalImages;
@@ -4000,7 +4000,7 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       'ownerUpgrade.target': ownerOperationTarget(DB_MAINTENANCE_TARGET),
       'ownerUpgrade.finalSpecSha256': originalFinalSpecSha256,
       'ownerUpgrade.finalImages': JSON.stringify(originalFinalImages),
-      'ownerUpgrade.startupCutoverPlannedReadyBudgets': '45->60',
+      'ownerUpgrade.startupCutoverPlannedReadyBudgets': '60->180',
       'ownerUpgrade.startupCutoverVerifiedOperationId': 'upgrade-ready-resume',
       'ownerUpgrade.startupCutoverVerifiedTarget': ownerOperationTarget(DB_MAINTENANCE_TARGET),
       'ownerUpgrade.startupCutoverVerifiedCandidateSha': candidateSha,
@@ -4008,7 +4008,7 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       'ownerUpgrade.startupCutoverVerifiedOrchestratorDigest':
         originalFinalImages['agentweaver.orchestrator'],
       'ownerUpgrade.startupCutoverVerifiedBudgets': '100->100',
-      'ownerUpgrade.startupCutoverVerifiedReadyBudgets': '45->60',
+      'ownerUpgrade.startupCutoverVerifiedReadyBudgets': '60->180',
     };
     state.configMaps[STATE_NAME] = {
       apiVersion: 'v1',
@@ -4016,7 +4016,7 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       metadata: { name: STATE_NAME, namespace: 'agentweaver', uid: 'state-uid', resourceVersion: '9' },
       data: resumeState,
     };
-    for (const verifiedReady of ['30->60', undefined]) {
+    for (const verifiedReady of ['60->179', undefined]) {
       for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
         deployment.spec.replicas = 1;
         deployment.metadata.resourceVersion = String(21 + index);
@@ -4042,7 +4042,7 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
     }
     state.configMaps[STATE_NAME].data = resumeState;
     state.configMaps['environment-runtime-config'].data
-      .Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds = '60';
+      .Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds = '180';
     for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
       deployment.spec.replicas = 1;
       deployment.metadata.resourceVersion = String(21 + index);
@@ -4074,8 +4074,8 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       required: true,
       oldScheduledSeconds: 100,
       newScheduledSeconds: 100,
-      oldReadySeconds: 45,
-      newReadySeconds: 60,
+      oldReadySeconds: 60,
+      newReadySeconds: 180,
     });
     delete state.configMaps[STATE_NAME];
     state.configMaps['environment-runtime-config'] = structuredClone(environmentRuntimeConfig);
@@ -9178,7 +9178,7 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
       'ownerUpgrade.finalSpecSha256': guardedCandidateOptions.finalSpecSha256,
       'ownerUpgrade.finalImages': JSON.stringify(guardedCandidateOptions.finalImages),
       'ownerUpgrade.candidateMutationStartedAt': '2026-12-04T05:59:00.000Z',
-      'ownerUpgrade.startupCutoverPlannedReadyBudgets': '30->60',
+      'ownerUpgrade.startupCutoverPlannedReadyBudgets': '60->180',
       'ownerUpgrade.startupCutoverVerifiedOperationId': originalOpId,
       'ownerUpgrade.startupCutoverVerifiedTarget': ownerOperationTarget(DB_MAINTENANCE_TARGET),
       'ownerUpgrade.startupCutoverVerifiedCandidateSha': candidateSha,
@@ -9186,7 +9186,7 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
       'ownerUpgrade.startupCutoverVerifiedOrchestratorDigest':
         guardedCandidateOptions.finalImages['agentweaver.orchestrator'],
       'ownerUpgrade.startupCutoverVerifiedBudgets': '100->100',
-      'ownerUpgrade.startupCutoverVerifiedReadyBudgets': '30->60',
+      'ownerUpgrade.startupCutoverVerifiedReadyBudgets': '60->180',
     };
 
     // 1. Positive execute: projects stopped Broker, skips runtime-map and owner writes, patches Broker with UID/RV, closes original operation.
@@ -9230,9 +9230,9 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
     assert.equal(capturedMaintOpts.ownerUpgrade.startupCutoverCheck.required, false);
     assert.equal(capturedMaintOpts.ownerUpgrade.startupCutoverCheck.historicalTransition, true);
     assert.equal(
-      capturedMaintOpts.ownerUpgrade.startupCutoverCheck.oldReadySeconds, 30);
+      capturedMaintOpts.ownerUpgrade.startupCutoverCheck.oldReadySeconds, 60);
     assert.equal(
-      capturedMaintOpts.ownerUpgrade.startupCutoverCheck.newReadySeconds, 60);
+      capturedMaintOpts.ownerUpgrade.startupCutoverCheck.newReadySeconds, 180);
     assert.deepEqual(capturedMaintOpts.ownerUpgrade.stoppedWorkloadsGuard, {
       'identity-broker': { uid: 'uid-identity-broker', resourceVersion: '42', restoreReplicas: '1' },
       'projects-config': { uid: 'uid-projects-config', resourceVersion: '43', restoreReplicas: '1' },

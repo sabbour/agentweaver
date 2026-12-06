@@ -1259,7 +1259,7 @@ public sealed class RuntimeRunStartOrchestrationTests
                 RuntimeEndpoint = runtimeEndpoint,
                 PodObservation = podObservation
             },
-            new SandboxStartupTimeBudgets(100, 90, 30, 30, 60, 180),
+            new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
             "/workspace");
         clients.Readiness = new RuntimeHostReadinessReceipt(
             1,
