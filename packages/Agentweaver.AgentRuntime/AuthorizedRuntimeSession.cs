@@ -718,12 +718,28 @@ public sealed class AuthorizedRuntimeSession : IAsyncDisposable
             : await _owner.ReadCurrentAsync(
                 Registration.RuntimeInstanceId, _actor, cancellationToken).ConfigureAwait(false);
         RuntimeSessionBootstrap.RequireCurrent(current, _actor, _timeProvider);
-        if (!RuntimeContractValidation.SameRegistration(current, Registration) ||
+        var registrationMatches = RuntimeContractValidation.SameRegistration(current, Registration);
+        if (!registrationMatches ||
             !Proof().Credential.IsUsable() || !_modelCredential.IsUsable() ||
             Volatile.Read(ref _disposed) != 0)
-            throw new RuntimeAuthorizationException("runtime_registration_stale");
-        await _broker.VerifySourceAsync(Proof(), cancellationToken).ConfigureAwait(false);
-        await _broker.VerifyModelCredentialAsync(_modelAuthorization, cancellationToken).ConfigureAwait(false);
+        {
+            var failure = new RuntimeAuthorizationException("runtime_registration_stale");
+            if (registrationMatches && Volatile.Read(ref _disposed) == 0 &&
+                (!Proof().Credential.IsUsable() || !_modelCredential.IsUsable()))
+                RuntimeDiagnosticFailure.MarkCredentialUnavailable(failure);
+            throw failure;
+        }
+        try
+        {
+            await _broker.VerifySourceAsync(Proof(), cancellationToken).ConfigureAwait(false);
+            await _broker.VerifyModelCredentialAsync(_modelAuthorization, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException failure) when (!Proof().Credential.IsUsable() ||
+            !_modelCredential.IsUsable() || !_actor.Bearer.IsUsable())
+        {
+            RuntimeDiagnosticFailure.MarkCredentialUnavailable(failure);
+            throw;
+        }
         RuntimeSessionBootstrap.RequireCurrent(current, _actor, _timeProvider);
         if (_requireSkillContent is not null)
             await _requireSkillContent(cancellationToken).ConfigureAwait(false);

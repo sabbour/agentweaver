@@ -1401,10 +1401,19 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
         if (!RuntimeContractValidation.SameRegistration(expected, _registration))
             throw new RuntimeAuthorizationException("runtime_configuration_conflict");
         checkpointRecoveryOperationId ??= _checkpointRecoveryOperationId;
-        var current = checkpointRecoveryOperationId is { } operationId
-            ? await _owner.ReadCurrentForCheckpointRecoveryAsync(
-                expected.RuntimeInstanceId, operationId, actor, token).ConfigureAwait(false)
-            : await _owner.ReadCurrentAsync(expected.RuntimeInstanceId, actor, token).ConfigureAwait(false);
+        RuntimeRegistration current;
+        try
+        {
+            current = checkpointRecoveryOperationId is { } operationId
+                ? await _owner.ReadCurrentForCheckpointRecoveryAsync(
+                    expected.RuntimeInstanceId, operationId, actor, token).ConfigureAwait(false)
+                : await _owner.ReadCurrentAsync(expected.RuntimeInstanceId, actor, token).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException credentialFailure) when (!actor.Bearer.IsUsable())
+        {
+            RuntimeDiagnosticFailure.MarkCredentialUnavailable(credentialFailure);
+            throw;
+        }
         RequireRegistration(current, actor);
         if (!RuntimeContractValidation.SameRegistration(current, expected))
             throw new RuntimeAuthorizationException("runtime_registration_stale");
@@ -1432,14 +1441,23 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
     {
         checkpointRecoveryOperationId ??= _checkpointRecoveryOperationId;
         var binding = registration.Binding;
-        var context = await RuntimeOwnerHttpTransport.SendAsync<EnvironmentRuntimeReadinessContext>(
-            _http, _options.EnvironmentAddress,
-            $"/internal/projects/{Uri.EscapeDataString(binding.ProjectId)}/runs/{Uri.EscapeDataString(binding.RunId)}" +
-            $"/environments/{Uri.EscapeDataString(binding.EnvironmentId)}/coordination/sessions/{Uri.EscapeDataString(binding.SessionId)}" +
-            $"/runtime-bootstrap/profiles/{Uri.EscapeDataString(binding.ProfileId)}/readiness" +
-            (checkpointRecoveryOperationId is { } operationId
-                ? $"?checkpointRecoveryOperationId={operationId:D}" : string.Empty),
-            actor, null, token).ConfigureAwait(false);
+        EnvironmentRuntimeReadinessContext context;
+        try
+        {
+            context = await RuntimeOwnerHttpTransport.SendAsync<EnvironmentRuntimeReadinessContext>(
+                _http, _options.EnvironmentAddress,
+                $"/internal/projects/{Uri.EscapeDataString(binding.ProjectId)}/runs/{Uri.EscapeDataString(binding.RunId)}" +
+                $"/environments/{Uri.EscapeDataString(binding.EnvironmentId)}/coordination/sessions/{Uri.EscapeDataString(binding.SessionId)}" +
+                $"/runtime-bootstrap/profiles/{Uri.EscapeDataString(binding.ProfileId)}/readiness" +
+                (checkpointRecoveryOperationId is { } operationId
+                    ? $"?checkpointRecoveryOperationId={operationId:D}" : string.Empty),
+                actor, null, token).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException credentialFailure) when (!actor.Bearer.IsUsable())
+        {
+            RuntimeDiagnosticFailure.MarkCredentialUnavailable(credentialFailure);
+            throw;
+        }
         var placement = context.Placement;
         var observation = context.Observation;
         if (context.ContractVersion != 1 || placement is null || placement.ContractVersion != 1 ||
@@ -1634,9 +1652,23 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
         }
         catch (Exception failure) when (failure is not OutOfMemoryException)
         {
-            Volatile.Write(ref _usageFailed, 1);
+            if (Interlocked.Exchange(ref _usageFailed, 1) == 0)
+                TryLogUsagePersistenceFailure();
             await _stop.CancelAsync().ConfigureAwait(false);
             throw;
+        }
+    }
+
+    private void TryLogUsagePersistenceFailure()
+    {
+        try
+        {
+            _logger.LogWarning(
+                "AgentHost usage persistence failed: reason {ReasonCode}.",
+                "runtime_usage_persistence_failed");
+        }
+        catch
+        {
         }
     }
 

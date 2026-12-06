@@ -150,8 +150,11 @@ public sealed class RuntimeBrokerCredentialClient(
         var verified = await RuntimeOwnerHttpTransport.SendAsync<RuntimeModelCredentialGrantReceipt>(
             client, _brokerAddress, "/internal/runtime/model-session/verify", actor,
             new RuntimeModelCredentialProof(model.Receipt), cancellationToken);
-        if (verified != model.Receipt || !model.Credential.IsUsable() || !actor.Bearer.IsUsable())
+        if (verified != model.Receipt)
             throw new RuntimeAuthorizationException("runtime_model_grant_stale");
+        if (!model.Credential.IsUsable() || !actor.Bearer.IsUsable())
+            throw RuntimeDiagnosticFailure.MarkCredentialUnavailable(
+                new RuntimeAuthorizationException("runtime_model_grant_stale"));
     }
 
     private Task<RuntimeGrantReceipt> SendReceiptAsync(
