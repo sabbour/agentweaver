@@ -152,6 +152,9 @@ after `environment` and `orchestrator` stop and before staging candidate
 templates, replacing runtime ConfigMaps, or running migrations. The Job reads
 both the `orchestrator` and `environment` schemas in one
 `REPEATABLE READ READ ONLY` snapshot and reports the required aggregate counts.
+Selection-hash comparisons accept only 64 ASCII hexadecimal digits, then treat
+uppercase and lowercase spellings as the same value. They retain exact owner,
+fence, placement, and cleanup checks.
 When exactly one unresolved root continuation exists, the same snapshot also
 prints a bounded `STARTUP_CUTOVER_BLOCKER_DIAGNOSTIC` marker. The marker uses
 versioned, allowlisted categories for the intent state and step, exact

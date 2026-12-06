@@ -16,6 +16,16 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
 {
     private const string OrchestratorSchema = "orchestrator";
     private const string EnvironmentSchema = "environment";
+    private static readonly string UppercaseSelectionHash =
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("startup-selection"u8));
+    private static readonly string LowercaseSelectionHash =
+        UppercaseSelectionHash.ToLowerInvariant();
+    private static readonly string DifferentLowercaseSelectionHash =
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("different-selection"u8))
+            .ToLowerInvariant();
+    private static readonly string UppercaseMalformedSelectionHash = "G" + new string('A', 63);
+    private static readonly string LowercaseMalformedSelectionHash =
+        UppercaseMalformedSelectionHash.ToLowerInvariant();
 
     [Fact]
     public async Task OneArchivedCancelledRootReportsFiniteAnonymousDiagnosticOnce()
@@ -30,7 +40,8 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
             dataSource, "tenant-private", "project-private", "run-private", "root-private", null,
             isChild: false, runState: "cancelled",
             completedAt: DateTimeOffset.UtcNow.AddSeconds(5),
-            sessionState: "active", executionFence: 2);
+            sessionState: "active", executionFence: 2,
+            acceptedSelectionHash: UppercaseSelectionHash);
         await SeedEnvironmentLeaseAsync(
             dataSource, "tenant-private", "project-private", "run-private", "env-private",
             operationId, leaseState: "Active", resourceGeneration: 1);
@@ -41,7 +52,8 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
             receiptLinksJson: JsonSerializer.Serialize(new
             {
                 placement = new { environmentId = "env-private", sandboxOperationId = operationId }
-            }));
+            }),
+            acceptedSelectionHash: LowercaseSelectionHash);
         await using (var conn = await dataSource.OpenConnectionAsync())
         await using (var cmd = new NpgsqlCommand("""
             UPDATE orchestrator.coordination_sessions
@@ -430,7 +442,9 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         // Now add an unresolved startup provider attempt and an unresolved late cleanup.
         var envId = "env-cleanup";
         var leaseOpId = Guid.NewGuid();
-        await SeedRunAndSessionAsync(dataSource, "tenant-1", "proj-1", "run-2", "root-2", null, isChild: false);
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-1", "proj-1", "run-2", "root-2", null,
+            isChild: false, acceptedSelectionHash: UppercaseSelectionHash);
         await SeedEnvironmentLeaseAsync(
             dataSource, "tenant-1", "proj-1", "run-2", envId, leaseOpId,
             leaseState: "Releasing", resourceGeneration: 1);
@@ -438,7 +452,8 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
             dataSource, "tenant-1", "proj-1", "run-2", "root-2",
             state: "cleanup_pending", currentStep: "cleanup", cleanupObligation: true,
             environmentId: envId, runtimeInstanceId: null,
-            receiptLinksJson: "{}");
+            receiptLinksJson: "{}",
+            acceptedSelectionHash: LowercaseSelectionHash);
 
         await using (var conn = await dataSource.OpenConnectionAsync())
         await using (var cmd = new NpgsqlCommand("""
@@ -473,6 +488,7 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         Assert.Equal(1, blocked.UnresolvedProviderAttempts);
         Assert.Equal(1, blocked.UnresolvedLateCleanups);
         Assert.Equal(1, blocked.UnresolvedNonReadyLeases);
+        Assert.Equal("nonterminal_same_fence", blocked.Diagnostic?.RunCancellation);
     }
 
     [Fact]
@@ -504,12 +520,13 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         var readyProvKey = $"coordinator-start-{new string('1', 64)}:sandbox:{Guid.NewGuid():N}";
         await SeedRunAndSessionAsync(
             dataSource, "tenant-1", "proj-1", "run-ready", "root-ready", null,
-            isChild: false, runState: "active", completedAt: null, sessionState: "active");
+            isChild: false, runState: "active", completedAt: null, sessionState: "active",
+            acceptedSelectionHash: UppercaseSelectionHash);
         await SeedRuntimeRegistrationAsync(
             dataSource, runtimeInstanceId, state: 0,
             tenantId: "tenant-1", projectId: "proj-1", runId: "run-ready",
             sessionId: "root-ready", environmentId: readyEnvId,
-            acceptedSelectionHash: new string('b', 64), executionFence: 1,
+            acceptedSelectionHash: LowercaseSelectionHash, executionFence: 1,
             lifecycleGeneration: 1, leaseRevision: 1,
             currentFencingGeneration: 1, providerFencingGeneration: 1);
         await SeedEnvironmentLeaseAsync(
@@ -535,7 +552,8 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
                 placement = readyPlacement,
                 registration = new { runtimeInstanceId },
                 readiness = new { placement = readyPlacement }
-            }));
+            }),
+            acceptedSelectionHash: LowercaseSelectionHash);
 
         var census = await StartupCutoverCheck.RunAsync(dataSource, OrchestratorSchema, EnvironmentSchema);
         Assert.True(census.IsReady);
@@ -547,6 +565,118 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         Assert.Equal(1, census.HealthyReadyPlacements);
         Assert.Equal(1, census.SettledHistory);
         Assert.Contains("status=ready", census.FormatMarker(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DifferentSelectionHashBlocksReadyPlacementAndUsesUnknownRunEvidence()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+
+        var envId = "env-mismatched-hash";
+        var opId = Guid.NewGuid();
+        var runtimeInstanceId = Guid.NewGuid();
+        var provisionKey = $"coordinator-start-{new string('a', 64)}:sandbox:{Guid.NewGuid():N}";
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-1", "proj-1", "run-mismatch", "root-mismatch", null,
+            isChild: false, acceptedSelectionHash: UppercaseSelectionHash);
+        await SeedRuntimeRegistrationAsync(
+            dataSource, runtimeInstanceId, state: 0,
+            tenantId: "tenant-1", projectId: "proj-1", runId: "run-mismatch",
+            sessionId: "root-mismatch", environmentId: envId,
+            acceptedSelectionHash: DifferentLowercaseSelectionHash, executionFence: 1,
+            lifecycleGeneration: 1, leaseRevision: 1,
+            currentFencingGeneration: 1, providerFencingGeneration: 1);
+        await SeedEnvironmentLeaseAsync(
+            dataSource, "tenant-1", "proj-1", "run-mismatch", envId, opId,
+            leaseState: "Active", resourceGeneration: 1, isCurrent: true, ownerState: "Active",
+            provisionIdempotencyKey: provisionKey);
+        var placement = new
+        {
+            environmentId = envId,
+            sandboxOperationId = opId,
+            sandboxIdempotencyKey = provisionKey,
+            lifecycleGeneration = 1L,
+            leaseRevision = 1L,
+            currentFencingGeneration = 1L,
+            providerFencingGeneration = 1L
+        };
+        await SeedIntentAsync(
+            dataSource, "tenant-1", "proj-1", "run-mismatch", "root-mismatch",
+            state: "ready", currentStep: "ready", cleanupObligation: false,
+            environmentId: envId, runtimeInstanceId: runtimeInstanceId,
+            receiptLinksJson: JsonSerializer.Serialize(new
+            {
+                placement,
+                registration = new { runtimeInstanceId },
+                readiness = new { placement }
+            }),
+            acceptedSelectionHash: DifferentLowercaseSelectionHash);
+
+        var census = await StartupCutoverCheck.RunAsync(dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.False(census.IsReady);
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(0, census.HealthyReadyPlacements);
+        Assert.Equal("unknown", census.Diagnostic?.RunCancellation);
+    }
+
+    [Fact]
+    public async Task MalformedMixedCaseSelectionHashBlocksReadyPlacementAndUsesUnknownRunEvidence()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+
+        var envId = "env-malformed-hash";
+        var opId = Guid.NewGuid();
+        var runtimeInstanceId = Guid.NewGuid();
+        var provisionKey = $"coordinator-start-{new string('c', 64)}:sandbox:{Guid.NewGuid():N}";
+        await SeedRunAndSessionAsync(
+            dataSource, "tenant-1", "proj-1", "run-malformed", "root-malformed", null,
+            isChild: false, acceptedSelectionHash: UppercaseMalformedSelectionHash);
+        await SeedRuntimeRegistrationAsync(
+            dataSource, runtimeInstanceId, state: 0,
+            tenantId: "tenant-1", projectId: "proj-1", runId: "run-malformed",
+            sessionId: "root-malformed", environmentId: envId,
+            acceptedSelectionHash: LowercaseMalformedSelectionHash, executionFence: 1,
+            lifecycleGeneration: 1, leaseRevision: 1,
+            currentFencingGeneration: 1, providerFencingGeneration: 1);
+        await SeedEnvironmentLeaseAsync(
+            dataSource, "tenant-1", "proj-1", "run-malformed", envId, opId,
+            leaseState: "Active", resourceGeneration: 1, isCurrent: true, ownerState: "Active",
+            provisionIdempotencyKey: provisionKey);
+        var placement = new
+        {
+            environmentId = envId,
+            sandboxOperationId = opId,
+            sandboxIdempotencyKey = provisionKey,
+            lifecycleGeneration = 1L,
+            leaseRevision = 1L,
+            currentFencingGeneration = 1L,
+            providerFencingGeneration = 1L
+        };
+        await SeedIntentAsync(
+            dataSource, "tenant-1", "proj-1", "run-malformed", "root-malformed",
+            state: "ready", currentStep: "ready", cleanupObligation: false,
+            environmentId: envId, runtimeInstanceId: runtimeInstanceId,
+            receiptLinksJson: JsonSerializer.Serialize(new
+            {
+                placement,
+                registration = new { runtimeInstanceId },
+                readiness = new { placement }
+            }),
+            acceptedSelectionHash: LowercaseMalformedSelectionHash);
+
+        var census = await StartupCutoverCheck.RunAsync(dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.False(census.IsReady);
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(0, census.HealthyReadyPlacements);
+        Assert.Equal("unknown", census.Diagnostic?.RunCancellation);
     }
 
     [Fact]
@@ -821,9 +951,10 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         string runState = "active",
         DateTimeOffset? completedAt = null,
         string sessionState = "active",
-        long executionFence = 1)
+        long executionFence = 1,
+        string? acceptedSelectionHash = null)
     {
-        var selectionHash = new string('b', 64);
+        var selectionHash = acceptedSelectionHash ?? new string('b', 64);
         await using var conn = await dataSource.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO orchestrator.accepted_runs
@@ -878,7 +1009,8 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         bool cleanupObligation,
         string? environmentId,
         Guid? runtimeInstanceId,
-        string receiptLinksJson)
+        string receiptLinksJson,
+        string? acceptedSelectionHash = null)
     {
         await using var conn = await dataSource.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand("""
@@ -895,7 +1027,7 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         cmd.Parameters.AddWithValue("project", projectId);
         cmd.Parameters.AddWithValue("run", runId);
         cmd.Parameters.AddWithValue("session", sessionId);
-        cmd.Parameters.AddWithValue("sel", new string('b', 64));
+        cmd.Parameters.AddWithValue("sel", acceptedSelectionHash ?? new string('b', 64));
         cmd.Parameters.AddWithValue("intentId", Guid.NewGuid());
         cmd.Parameters.AddWithValue("bootId", Guid.NewGuid());
         cmd.Parameters.AddWithValue("consumeId", Guid.NewGuid());
