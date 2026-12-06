@@ -797,7 +797,7 @@ export async function setupIdentityBrokerProviders(config, dependencies = {}) {
     if (config.identityBrokerProviderConfig !== undefined) invalid('--identity-broker-provider-config');
     if (config.identityBrokerProviderOutput !== undefined) invalid('--identity-broker-provider-output');
     if (typeof config.expectedSourceConfigMap !== 'string' ||
-        !/^identity-broker-runtime-config-v3-[a-f0-9]{16}$/.test(config.expectedSourceConfigMap)) {
+        !/^identity-broker-runtime-config-v(?:3|4)-[a-f0-9]{16}$/.test(config.expectedSourceConfigMap)) {
       invalid('--identity-broker-expected-source-config-map');
     }
     if (typeof config.expectedSourceFingerprint !== 'string' ||

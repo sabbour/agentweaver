@@ -50,7 +50,7 @@
     "IdentityBroker__RuntimeBootstrap__OrchestratorOwnerAddress": "https://orchestrator.agentweaver.svc.cluster.local:8443/",
     "IdentityBroker__RuntimeBootstrap__EnvironmentOwnerAddress": "https://environment.agentweaver.svc.cluster.local:8443/",
     "IdentityBroker__RuntimeBootstrap__BootstrapLifetime": "00:01:00",
-    "IdentityBroker__RuntimeBootstrap__SourceLifetime": "00:02:00",
+    "IdentityBroker__RuntimeBootstrap__SourceLifetime": "00:10:00",
     "IdentityBroker__WebOrigin": "https://portal.6ad4aaa13923a30001c83518.eastus2euap.aksapp.io",
     "IdentityBroker__SecretRedemption__Audience": "https://agentweaver.6ad4aaa13923a30001c83518.eastus2euap.aksapp.io/",
     "IdentityBroker__SecretRedemption__ByokVaultHost": "agentweaver-byok-kv-v1.vault.azure.net",

@@ -187,7 +187,7 @@ test('Identity Broker snapshot keeps existing clients and adds versioned public 
   assert.equal(identityBroker.data.IdentityBroker__RuntimeBootstrap__EnvironmentOwnerAddress,
     serviceAddress('environment'));
   assert.equal(identityBroker.data.IdentityBroker__RuntimeBootstrap__BootstrapLifetime, '00:01:00');
-  assert.equal(identityBroker.data.IdentityBroker__RuntimeBootstrap__SourceLifetime, '00:02:00');
+  assert.equal(identityBroker.data.IdentityBroker__RuntimeBootstrap__SourceLifetime, '00:10:00');
   assert.equal(identityBroker.data.IdentityBroker__ExternalProvider__ClientId,
     '3b682024-2c59-4497-aff2-fc6335d12d97');
   assert.equal(identityBroker.data.IdentityBroker__Clients__1__ClientId, 'agentweaver-web');

@@ -14,6 +14,7 @@ import { installTarget } from './targets.mjs';
 const NAMESPACE = 'agentweaver';
 const BASE_CONFIG_MAP = 'identity-broker-runtime-config-v4';
 const PRIOR_BASE_CONFIG_MAP = 'identity-broker-runtime-config-v3';
+const HISTORICAL_SOURCE_LIFETIME = '00:02:00';
 const PRIOR_BASE_OMITTED_KEYS = [
   'IdentityBroker__SecretRedemption__ByokVaultHost',
   'IdentityBroker__SecretRedemption__ByokVaultUri',
@@ -285,12 +286,22 @@ function sourceBase(source) {
   return data;
 }
 
-function priorBaseData(baseData) {
-  const data = { ...baseData };
+function priorV3BaseData(baseData) {
+  const data = {
+    ...baseData,
+    IdentityBroker__RuntimeBootstrap__SourceLifetime: HISTORICAL_SOURCE_LIFETIME,
+  };
   for (const key of PRIOR_BASE_OMITTED_KEYS) {
     delete data[key];
   }
   return data;
+}
+
+function priorV4BaseData(baseData) {
+  return {
+    ...baseData,
+    IdentityBroker__RuntimeBootstrap__SourceLifetime: HISTORICAL_SOURCE_LIFETIME,
+  };
 }
 
 function providerEnvironment(values, secretKeyRef) {
@@ -1080,7 +1091,7 @@ function migrationPlan(config, dependencies) {
   if (config.identityBrokerProviderConfig !== undefined) invalid('--identity-broker-provider-config');
   if (config.identityBrokerProviderOutput !== undefined) invalid('--identity-broker-provider-output');
   if (typeof config.expectedSourceConfigMap !== 'string' ||
-      !/^identity-broker-runtime-config-v3-[a-f0-9]{16}$/.test(config.expectedSourceConfigMap)) {
+      !/^identity-broker-runtime-config-v(?:3|4)-[a-f0-9]{16}$/.test(config.expectedSourceConfigMap)) {
     invalid('--identity-broker-expected-source-config-map');
   }
   if (typeof config.expectedSourceFingerprint !== 'string' ||
@@ -1138,13 +1149,15 @@ function migrateInCluster(plan, base, { execKubectl }, config) {
     const parts = deploymentParts(current.deployment);
     const activeName = parts.configRefs[0].configMapRef.name;
     const v4Base = sourceBase(plan.source);
-    const v3Base = priorBaseData(v4Base);
     const expectedSourceName = plan.expectedSourceConfigMap;
+    const isV3Source = expectedSourceName.startsWith(`${PRIOR_BASE_CONFIG_MAP}-`);
+    const sourceBaseName = isV3Source ? PRIOR_BASE_CONFIG_MAP : BASE_CONFIG_MAP;
+    const sourceBaseData = isV3Source ? priorV3BaseData(v4Base) : priorV4BaseData(v4Base);
 
-    if (activeName.startsWith(`${BASE_CONFIG_MAP}-`)) {
+    if (activeName !== expectedSourceName && activeName.startsWith(`${BASE_CONFIG_MAP}-`)) {
       const priorMap = read('configmaps', expectedSourceName, true);
       if (!priorMap) conflict(`ConfigMap/${expectedSourceName}`);
-      assertProviderMap(priorMap, expectedSourceName, v3Base, PRIOR_BASE_CONFIG_MAP);
+      assertProviderMap(priorMap, expectedSourceName, sourceBaseData, sourceBaseName);
       const activeMap = read('configmaps', activeName, true);
       const currentState = readProviderSetupState(current.deployment, activeMap, plan.source, v4Base);
       if (providerFingerprint(expectedSourceName, priorMap.data, currentState.secretKeyRef) !==
@@ -1178,7 +1191,7 @@ function migrateInCluster(plan, base, { execKubectl }, config) {
 
     const activeMap = read('configmaps', expectedSourceName, true);
     const currentState = readProviderSetupState(
-      current.deployment, activeMap, plan.source, v3Base, PRIOR_BASE_CONFIG_MAP);
+      current.deployment, activeMap, plan.source, sourceBaseData, sourceBaseName);
     if (current.deployment.spec?.template?.metadata?.annotations?.[PROVIDER_SETUP_ANNOTATION] !==
         plan.expectedSourceFingerprint) {
       conflict(`Deployment.metadata.annotations.${PROVIDER_SETUP_ANNOTATION}`);

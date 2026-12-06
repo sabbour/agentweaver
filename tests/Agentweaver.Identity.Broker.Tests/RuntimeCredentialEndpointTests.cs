@@ -169,12 +169,24 @@ public sealed class RuntimeCredentialEndpointTests(PostgresContainerFixture post
             Guid.NewGuid(), default);
         var exchangeCompletedAt = DateTimeOffset.UtcNow;
         Assert.NotNull(exchange.Credential);
-        Assert.InRange(
-            exchange.Credential.ExpiresAt,
-            exchangeStartedAt.AddMinutes(2),
-            exchangeCompletedAt.AddMinutes(2));
+        static DateTimeOffset TruncateMicroseconds(DateTimeOffset value) =>
+            new(value.UtcTicks - value.UtcTicks % 10, TimeSpan.Zero);
+        var tokenExpiresAt = new DateTimeOffset(tokenExpiry, TimeSpan.Zero);
+        var minExpiry = TruncateMicroseconds(new[]
+        {
+            owner.Registration.ExpiresAt,
+            tokenExpiresAt,
+            exchangeStartedAt + runtimeBootstrap.Options.SourceLifetime
+        }.Min());
+        var maxExpiry = TruncateMicroseconds(new[]
+        {
+            owner.Registration.ExpiresAt,
+            tokenExpiresAt,
+            exchangeCompletedAt + runtimeBootstrap.Options.SourceLifetime
+        }.Min());
+        Assert.InRange(exchange.Credential.ExpiresAt, minExpiry, maxExpiry);
         Assert.True(exchange.Credential.ExpiresAt <= owner.Registration.ExpiresAt);
-        Assert.True(exchange.Credential.ExpiresAt <= new DateTimeOffset(tokenExpiry, TimeSpan.Zero));
+        Assert.True(exchange.Credential.ExpiresAt <= tokenExpiresAt);
         var source = new RuntimeCredentialProof(
             exchange.Receipt.GrantId, exchange.Receipt.RuntimeInstanceId, exchange.Receipt.Revision,
             RuntimeCredentialPurpose.Observe, exchange.Receipt.Audience,
@@ -505,7 +517,7 @@ public sealed class RuntimeCredentialEndpointTests(PostgresContainerFixture post
             $"Expected configuration binding or explicit-positive lifetime validation to fail. Details: {details}");
     }
 
-    private static (Dictionary<string, string?> Settings, RuntimeBootstrapOptions Options)
+    internal static (Dictionary<string, string?> Settings, RuntimeBootstrapOptions Options)
         ReadRuntimeBootstrapConfiguration()
     {
         var mapPath = Path.Combine(AppContext.BaseDirectory, "runtime-configs", "identity-broker-runtime-config.json");

@@ -1366,14 +1366,18 @@ fingerprint. It keeps the checked-in v4 ConfigMap drift guard and stops before
 workload writes if provider state is unknown or conflicts with source. It does
 not read Secret data. See the [release deployment reference](../reference/releases.md#kubernetes-workload-deployment).
 
-### Upgrade an active v3 provider map to v4
+### Upgrade an active Broker provider map
 
-When an existing cluster still points `Deployment/identity-broker` to a
-generated `identity-broker-runtime-config-v3-<hash>` ConfigMap and the
-approved source uses `identity-broker-runtime-config-v4`, upgrade the provider
-map before running the release deployment.
+Before release deployment, upgrade a Broker that uses a generated
+`identity-broker-runtime-config-v3-<hash>` ConfigMap or a generated v4 map
+with a two-minute Observe credential limit.
 
-1. Read the current resource versions, active `v3` ConfigMap name, and
+1. Compare the live base `identity-broker-runtime-config-v4` ConfigMap with
+   the approved, rendered base map. If they differ, use the
+   [stop-and-replace procedure](#replace-an-immutable-runtime-configmap) for
+   the base map. Apply only the rendered base ConfigMap at this step, and
+   leave the active generated provider map in place.
+2. Read the current resource versions, active predecessor ConfigMap name, and
    non-secret provider fingerprint from the approved `<target>-aks` cluster
    (`$ConfigResourceVersion` from `configmap identity-broker-runtime-config-v4`,
    and `$DeploymentResourceVersion`, `$ExpectedSourceConfigMap`, and
@@ -1388,7 +1392,7 @@ map before running the release deployment.
    running `migrate`, and reuse those original values on any retry with fresh
    resource versions.
 
-2. Run `migrate` without `--identity-broker-provider-config`,
+3. Run `migrate` without `--identity-broker-provider-config`,
    `--identity-broker-provider-output`, or `--execute`:
 
    ```powershell
@@ -1407,24 +1411,26 @@ map before running the release deployment.
 
 `migrate` binds both first execution and replay to
 `--identity-broker-expected-source-config-map` and
-`--identity-broker-expected-source-fingerprint`. It validates the active v3
-ConfigMap name, hash, contents, provider entries, Secret reference,
-fingerprint, and ready rollout before writing. It creates or reuses the exact
-generated v4 ConfigMap from the approved source and target, updates only the
-ConfigMap reference and provider fingerprint on `Deployment/identity-broker`,
-preserves existing environment variables and the running image, and retains the
-v3 ConfigMap. If the expected v4 map and fingerprint derived from that v3
-predecessor and original Secret reference are already active and ready,
-`migrate` returns `changed: false`.
+`--identity-broker-expected-source-fingerprint`. It validates the active
+predecessor (`identity-broker-runtime-config-v3-<hash>` or `00:02:00`
+`identity-broker-runtime-config-v4-<hash>`) ConfigMap name, hash, contents,
+provider entries, Secret reference, fingerprint, and ready rollout before
+writing. It creates or reuses the exact generated v4 ConfigMap from the
+approved source and target, updates only the ConfigMap reference and provider
+fingerprint on `Deployment/identity-broker`, preserves existing environment
+variables and the running image, and retains the predecessor ConfigMap. If the
+expected v4 map and fingerprint derived from that predecessor and original
+Secret reference are already active and ready, `migrate` returns
+`changed: false`.
 
 If `migrate` stops before writing (`identity_broker_provider_source_conflict`,
 `identity_broker_provider_revision_conflict`, or `existing_rollout_not_ready`),
-the active v3 ConfigMap and Deployment are unchanged; fix the drift, stale
-resource version, or unready rollout before retrying. If `migrate` returns
+the active predecessor ConfigMap and Deployment are unchanged; fix the drift,
+stale resource version, or unready rollout before retrying. If `migrate` returns
 `identity_broker_provider_activation_partial` at a post-patch phase such as
 `waiting_for_rollout` or `reading_back`, inspect the reported active ConfigMap
 and live `Deployment/identity-broker` state before retrying `migrate` or
-performing a guarded restore to the retained v3 ConfigMap.
+performing a guarded restore to the retained predecessor ConfigMap.
 
 See the [runtime configuration reference](../reference/runtime-configuration.md#identity-broker-settings)
 for the exact input fields and the [troubleshooting guide](./troubleshooting.md)
