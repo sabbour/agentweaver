@@ -1570,15 +1570,20 @@ On the registered non-production test target `awwus2np01` in namespace
 rendered fields and labels and leaves at least one free slot:
 
 - A fresh core-owner upgrade when the maintenance Lease is absent, any previous
-  owner upgrade is absent or closed (without roll-forward or incomplete
-  successor state, and with `projectsConfig.consumeGuardPending` allowed only
-  when both `projectsConfig.consumeGuardPending` and
-  `projectsConfig.consumeGuardRequired` are `'true'` on a successful closed owner
-  upgrade naming the `awwus2np01` target and no active, unknown, unreadable, or
-  malformed Projects & Config migration, settlement, or Pair A verification Jobs
-  or Job Pods exist), and both `identity-broker` and `projects-config` have
-  observed their current generation with all desired replicas ready and
-  available.
+  owner upgrade is absent or closed without roll-forward or incomplete successor
+  state, and both `identity-broker` and `projects-config` have observed their
+  current generation with all desired replicas ready and available. When
+  `projectsConfig.consumeGuardPending` and
+  `projectsConfig.consumeGuardRequired` are both `'true'`, the accepted closed
+  record is either a successful closure or an exact recovered
+  `startup-cutover-unresolved` refusal. The refusal must name the
+  `awwus2np01` target, have a valid operation ID and ordered start and
+  completion timestamps, contain no final source SHA, final source tree, or
+  successor fields, and retain the recorded Environment and Orchestrator
+  deployment UIDs and replica counts at their current ready generation. In
+  either both-true case, the runner rejects active, unknown, unreadable, or
+  malformed Projects & Config migration, settlement, or Pair A verification
+  Jobs or Job Pods.
 - An explicit same-original resume at `owners-ready` with no successor binding
   and exact matching candidate hash and image digests.
 
@@ -1586,16 +1591,23 @@ Both paths keep the rendered quota in the candidate hash and omit
 `ResourceQuota/agentweaver-quota` from server admission and final workload
 apply. When quota omission is selected on a retained both-true guard, the fresh
 path validates the namespace Jobs and Pods inventory before admission. Under the
-maintenance Lease, the fresh path rechecks the maintenance state, both raw
-consume-guard flags, the namespace inventory when pending is present,
-`identity-broker` and `projects-config` readiness, and the live quota UID,
-limit, labels, fields, and free slot before writing operation state, mutating
-owners, or running migrations, and leaves both consume-guard flags preserved. Both paths recheck the live quota again
+maintenance Lease, the fresh path reruns the same state classifier and
+rechecks the operation authority fields, both raw consume-guard flags, the
+namespace inventory, `identity-broker` and `projects-config` readiness, and the
+live quota UID, limit, labels, fields, and free slot before writing operation
+state, mutating owners, or running migrations. The recovered-refusal path also
+rechecks the refusal reason, target, start and completion times, and the
+recorded Environment and Orchestrator deployment identities and replicas. Both
+consume-guard flags remain preserved. Both paths recheck the live quota again
 before quiescing services and before final apply, and stop on drift without
 lowering the live limit. On the same-original resume omission path, Projects &
 Config stays stopped during runtime configuration activation so late quota drift
 leaves both `identity-broker` and `projects-config` stopped with their restore
 annotations for the guarded same-original retry.
+If a fresh approved `awwus2np01` upgrade starts with equal live and rendered
+limits, the helper rechecks that boundary under the maintenance Lease and
+immediately before final workload apply. A limit raised above the rendered
+limit stops the run instead of applying the lower rendered value.
 
 If the check fails or does not finish in 10 minutes, the deployment fails and
 the message names the cause. The helper always deletes the pod and claim, and

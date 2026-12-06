@@ -341,23 +341,34 @@ workspace claims remain counted until their owner removes them. On
 `awwus2np01` in namespace `agentweaver`, two guarded core-owner paths preserve a
 raised live `persistentvolumeclaims` limit when all other quota fields and
 labels match: a fresh core-owner upgrade when the Lease is absent, any previous
-owner upgrade is absent or closed (with `projectsConfig.consumeGuardPending`
-allowed only when both `projectsConfig.consumeGuardPending` and
-`projectsConfig.consumeGuardRequired` are `'true'` on a successful closed owner
-upgrade naming the `awwus2np01` target and no active, unknown, unreadable, or
-malformed Projects & Config migration, settlement, or Pair A verification Jobs
-or Job Pods exist), and both `identity-broker` and `projects-config` have
-observed their current generation with all desired replicas ready and available;
+owner upgrade is absent or closed without roll-forward or incomplete successor
+state, and both `identity-broker` and `projects-config` have observed their
+current generation with all desired replicas ready and available; when both
+consume-guard flags are `'true'`, that closure must be a successful operation
+or an exact `startup-cutover-unresolved` refusal naming the `awwus2np01` target.
+The refusal requires a valid operation ID, ordered strict timestamps, no final
+source SHA or tree, no successor fields, and the recorded Environment and
+Orchestrator UIDs and replicas restored and ready at the current generation.
+Both `projectsConfig.consumeGuardPending` and
+`projectsConfig.consumeGuardRequired` must be exactly `'true'`, with no active,
+unknown, unreadable, or malformed Projects & Config migration, settlement, or
+Pair A verification Jobs or Job Pods;
 and an explicit same-original resume at `owners-ready` with no successor binding
 and exact matching candidate evidence. Both paths omit the quota from server
 admission and final apply. When quota omission is selected on a retained
 both-true guard, the fresh path checks the namespace Jobs and Pods inventory
-before admission. Under the maintenance Lease, the fresh path rechecks the
-state, both raw consume-guard flags, the namespace inventory when pending is
-present, service readiness, and live quota before writing operation state,
-mutating owners, or running migrations (leaving both consume-guard flags
-preserved), and both paths recheck the live quota again before quiescing and
-before final apply.
+before admission. Under the maintenance Lease, the fresh path reruns the same
+state classifier and rechecks operation authority fields, both raw consume-guard
+flags, namespace inventory, service readiness, and live quota before writing
+operation state, mutating owners, or running migrations. For a recovered
+refusal, the Lease check also compares the refusal reason, target, start and
+completion times, and restored Environment and Orchestrator record. Both
+consume-guard flags remain preserved. Both paths recheck the live quota again
+before quiescing and before final apply.
+If a fresh approved `awwus2np01` upgrade starts with equal live and rendered
+limits, the helper also checks the boundary under the maintenance Lease and
+immediately before final workload apply. A later live limit above the rendered
+limit stops the run.
 
 The owner upgrade holds its Lease for the final handoff, not only for database
 maintenance. Before each final mutation and rollout, the wrapper verifies the

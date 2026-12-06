@@ -23,6 +23,7 @@ import {
   FRESH_QUOTA_STATE_READ_OPTIONS,
   hasPartialSuccessorBindingWithoutId,
   isClosedOrAbsentFreshOwnerUpgradeState,
+  isRecoveredStartupRefusalFreshOwnerUpgradeState,
   isSettledConsumeGuardClosedOwnerUpgradeState,
   isStaleSuccessorBinding,
   MAINTENANCE_STATE_READ_OPTIONS,
@@ -955,7 +956,10 @@ function readLiveSmokeQuota(exec, context, root) {
   return { live, liveHard, used };
 }
 
-export function assertInstallSmokeQuota(exec, context, root, resources, { eligibleForTestQuotaOmission = false } = {}) {
+export function assertInstallSmokeQuota(exec, context, root, resources, {
+  eligibleForTestQuotaOmission = false,
+  requireTestQuotaOmissionIfHigher = false,
+} = {}) {
   const renderedMatches = resources.filter(resource =>
     resource?.kind === 'ResourceQuota' && resource.metadata?.name === SMOKE_QUOTA_NAME);
   if (renderedMatches.length !== 1) {
@@ -1016,6 +1020,10 @@ export function assertInstallSmokeQuota(exec, context, root, resources, { eligib
       `has ${used} in use and an effective hard limit of ${limit} (live ${liveHard}, rendered ${renderedHard}). ` +
       'Retained workspaces still count. Obtain approved capacity or owner-authorized workspace cleanup, then rerun.');
   }
+  if (requireTestQuotaOmissionIfHigher && liveHard > renderedHard) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} persistentvolumeclaims limit ${liveHard} ` +
+      `exceeds rendered limit ${renderedHard}, but the required omission evidence is invalid; refusing candidate admission.`);
+  }
   return { used, liveHard, renderedHard };
 }
 
@@ -1074,6 +1082,24 @@ function isDeploymentReadyAndAvailableAtCurrentGeneration(deployment) {
     deployment.status?.updatedReplicas === replicas &&
     deployment.status?.readyReplicas === replicas &&
     deployment.status?.availableReplicas === replicas;
+}
+
+function verifyRecoveredFreshQuotaOwnerDeployments(exec, context, root, stateData) {
+  for (const name of ['environment', 'orchestrator']) {
+    const expectedUid = stateData?.[`ownerUpgrade.deployment.${name}.uid`];
+    const replicasValue = stateData?.[`ownerUpgrade.deployment.${name}.replicas`];
+    if (typeof expectedUid !== 'string' ||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(expectedUid) ||
+        typeof replicasValue !== 'string' || !/^(?:0|[1-9]\d*)$/.test(replicasValue)) {
+      fail(`Recovered startup refusal requires the recorded deployment/${name} UID and replica count.`);
+    }
+    const live = readExistingDeployment(exec, context, root, name);
+    if (live?.metadata?.uid !== expectedUid ||
+        live?.spec?.replicas !== Number(replicasValue) ||
+        !isDeploymentReadyAndAvailableAtCurrentGeneration(live)) {
+      fail(`deployment/${name} does not match the recovered startup refusal UID, replicas, and current ready state.`);
+    }
+  }
 }
 
 const AZURE_MONITOR_REMEDY = 'Run the infrastructure deployment (node scripts/azure/deploy.mjs --execute) to enable ' +
@@ -5308,6 +5334,7 @@ export async function deployKustomize(options, overrides = {}) {
   let isSameOriginalFinalHandoff = false;
   let stoppedWorkloadsGuard;
   let preservedTestQuota;
+  let freshPreflightQuota;
   try {
     const missingRepositories = IMAGE_REPOSITORIES.filter(repository => !digests.has(repository));
     let liveAgentHostSettings;
@@ -5726,7 +5753,8 @@ export async function deployKustomize(options, overrides = {}) {
         : undefined;
       let freshPreflightState;
       let freshPriorConsumeGuardFingerprints = {};
-      let freshSettledConsumeGuardCandidate = false;
+      let freshQuotaPreflightKind;
+      let freshConsumeGuardInventoryCandidate = false;
       if (mayDeferSmokeQuota) {
         let eligibleForTestQuotaOmission = false;
         if (isFreshCoreOwnerUpgrade) {
@@ -5737,14 +5765,23 @@ export async function deployKustomize(options, overrides = {}) {
           const ownersReady =
             isDeploymentReadyAndAvailableAtCurrentGeneration(liveBrokerDeployment) &&
             isDeploymentReadyAndAvailableAtCurrentGeneration(projectsConfigDeployment);
-          const closedOrAbsentState = isClosedOrAbsentFreshOwnerUpgradeState(
-            freshPreflightState, expectedCanonicalTarget);
-          freshSettledConsumeGuardCandidate = !closedOrAbsentState &&
-            isSettledConsumeGuardClosedOwnerUpgradeState(
-              freshPreflightState, expectedCanonicalTarget);
+          if (isClosedOrAbsentFreshOwnerUpgradeState(freshPreflightState, expectedCanonicalTarget)) {
+            freshQuotaPreflightKind = 'closed-or-absent';
+          } else if (isSettledConsumeGuardClosedOwnerUpgradeState(
+            freshPreflightState, expectedCanonicalTarget,
+          )) {
+            freshQuotaPreflightKind = 'settled-consume-guard';
+          } else if (isRecoveredStartupRefusalFreshOwnerUpgradeState(
+            freshPreflightState, expectedCanonicalTarget,
+          )) {
+            freshQuotaPreflightKind = 'recovered-startup-refusal';
+          }
+          freshConsumeGuardInventoryCandidate =
+            freshQuotaPreflightKind === 'settled-consume-guard' ||
+            freshQuotaPreflightKind === 'recovered-startup-refusal';
           eligibleForTestQuotaOmission = Boolean(
             leaseAbsent &&
-            (closedOrAbsentState || freshSettledConsumeGuardCandidate) &&
+            freshQuotaPreflightKind &&
             ownersReady,
           );
         } else {
@@ -5794,9 +5831,14 @@ export async function deployKustomize(options, overrides = {}) {
         }
         const quota = assertInstallSmokeQuota(exec, context, root, resources, {
           eligibleForTestQuotaOmission,
+          requireTestQuotaOmissionIfHigher: isFreshCoreOwnerUpgrade,
         });
+        freshPreflightQuota = quota;
         if (quota.omitQuota) {
-          if (freshSettledConsumeGuardCandidate) {
+          if (freshQuotaPreflightKind === 'recovered-startup-refusal') {
+            verifyRecoveredFreshQuotaOwnerDeployments(exec, context, root, freshPreflightState);
+          }
+          if (freshConsumeGuardInventoryCandidate) {
             verifyNoActiveFreshProjectsConsumeGuardWork((args, readOpts) => exec('kubectl', [
               ...args, '--namespace', NAMESPACE, '--context', context,
             ], { check: false, cwd: root, ...readOpts }));
@@ -6241,21 +6283,52 @@ export async function deployKustomize(options, overrides = {}) {
             : computeCoreOwnerCandidateSpecSha256(workloads, renderedProjectsConfigReplicas),
           deployments: ownerDeployments,
           prepareOwnerRuntime,
-          ...(isFreshCoreOwnerUpgrade && preservedTestQuota ? {
+          ...(isFreshCoreOwnerUpgrade && freshPreflightQuota ? {
             verifyUnderLock: ({ liveStateData, consumeGuardFingerprints }) => {
+              if (!preservedTestQuota) {
+                assertInstallSmokeQuota(exec, context, root, resources, {
+                  requireTestQuotaOmissionIfHigher: true,
+                });
+                return;
+              }
               const lockedFingerprints = consumeGuardFingerprints ?? {};
               if (lockedFingerprints.pending !== freshPriorConsumeGuardFingerprints.pending ||
                   lockedFingerprints.required !== freshPriorConsumeGuardFingerprints.required) {
                 fail('Maintenance state drifted before acquiring the maintenance lock; rerun the core owner upgrade.');
               }
-              const validLockedState = freshSettledConsumeGuardCandidate
-                ? isSettledConsumeGuardClosedOwnerUpgradeState(liveStateData, expectedCanonicalTarget)
-                : isClosedOrAbsentFreshOwnerUpgradeState(liveStateData, expectedCanonicalTarget);
+              const validLockedState =
+                freshQuotaPreflightKind === 'closed-or-absent'
+                  ? isClosedOrAbsentFreshOwnerUpgradeState(liveStateData, expectedCanonicalTarget)
+                  : freshQuotaPreflightKind === 'settled-consume-guard'
+                    ? isSettledConsumeGuardClosedOwnerUpgradeState(liveStateData, expectedCanonicalTarget)
+                    : freshQuotaPreflightKind === 'recovered-startup-refusal' &&
+                      isRecoveredStartupRefusalFreshOwnerUpgradeState(
+                        liveStateData, expectedCanonicalTarget,
+                      );
+              const recoveredAuthorityFields = freshQuotaPreflightKind === 'recovered-startup-refusal'
+                ? [
+                    'ownerUpgrade.refusalReason',
+                    'ownerUpgrade.target',
+                    'ownerUpgrade.startedAt',
+                    'ownerUpgrade.deployment.environment.uid',
+                    'ownerUpgrade.deployment.environment.replicas',
+                    'ownerUpgrade.deployment.orchestrator.uid',
+                    'ownerUpgrade.deployment.orchestrator.replicas',
+                  ]
+                : [];
               if (!validLockedState ||
-                  (liveStateData?.['ownerUpgrade.operationId'] ?? undefined) !== (freshPreflightState?.['ownerUpgrade.operationId'] ?? undefined) ||
-                  (liveStateData?.['ownerUpgrade.phase'] ?? undefined) !== (freshPreflightState?.['ownerUpgrade.phase'] ?? undefined) ||
-                  (liveStateData?.['ownerUpgrade.completedAt'] ?? undefined) !== (freshPreflightState?.['ownerUpgrade.completedAt'] ?? undefined)) {
+                  [
+                    'ownerUpgrade.operationId',
+                    'ownerUpgrade.phase',
+                    'ownerUpgrade.completedAt',
+                    ...recoveredAuthorityFields,
+                  ].some(key =>
+                    (liveStateData?.[key] ?? undefined) !== (freshPreflightState?.[key] ?? undefined),
+                  )) {
                 fail('Maintenance state drifted before acquiring the maintenance lock; rerun the core owner upgrade.');
+              }
+              if (freshQuotaPreflightKind === 'recovered-startup-refusal') {
+                verifyRecoveredFreshQuotaOwnerDeployments(exec, context, root, liveStateData);
               }
               const lockedBroker = readExistingDeployment(exec, context, root, 'identity-broker');
               const lockedProjectsConfig = readExistingProjectsConfigDeployment(exec, context, root);
@@ -6268,7 +6341,7 @@ export async function deployKustomize(options, overrides = {}) {
                 fail('deployment/projects-config readiness or identity drifted before acquiring the maintenance lock; rerun the core owner upgrade.');
               }
               verifyPreservedTestQuota(exec, context, root, preservedTestQuota);
-              if (freshSettledConsumeGuardCandidate) {
+              if (freshConsumeGuardInventoryCandidate) {
                 verifyNoActiveFreshProjectsConsumeGuardWork((args, readOpts) => exec('kubectl', [
                   ...args, '--namespace', NAMESPACE, '--context', context,
                 ], { check: false, cwd: root, ...readOpts }));
@@ -6425,6 +6498,10 @@ export async function deployKustomize(options, overrides = {}) {
       fenceFinalHandoff();
       if (preservedTestQuota) {
         verifyPreservedTestQuota(exec, context, root, preservedTestQuota);
+      } else if (isFreshCoreOwnerUpgrade && freshPreflightQuota) {
+        assertInstallSmokeQuota(exec, context, root, resources, {
+          requireTestQuotaOmissionIfHigher: true,
+        });
       }
       const cutover = await quiesceCredentialCutover(
         exec, context, root,
@@ -6781,6 +6858,10 @@ export async function deployKustomize(options, overrides = {}) {
         };
         if (preservedTestQuota) {
           verifyPreservedTestQuota(exec, context, root, preservedTestQuota);
+        } else if (isFreshCoreOwnerUpgrade && freshPreflightQuota) {
+          assertInstallSmokeQuota(exec, context, root, resources, {
+            requireTestQuotaOmissionIfHigher: true,
+          });
         }
         kubectl(exec, context, ['apply', '--filename', '-'], root, 'Workload apply failed',
           { input: stringify(applyWorkloads) });

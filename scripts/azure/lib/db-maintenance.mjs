@@ -167,6 +167,18 @@ const STARTUP_CUTOVER_PROOF_KEYS = [
   'ownerUpgrade.candidateMutationStartedAt',
 ];
 
+function hasOwnerCandidateMutationProgress(stateData) {
+  if (!stateData || typeof stateData !== 'object') return false;
+  return Object.hasOwn(stateData, 'ownerUpgrade.candidateMutationStartedAt') &&
+      stateData['ownerUpgrade.candidateMutationStartedAt'] !== undefined ||
+    P1_JOBS.some(job =>
+      Object.hasOwn(stateData, `ownerUpgrade.job.${job.key}`) &&
+        stateData[`ownerUpgrade.job.${job.key}`] !== undefined ||
+      Object.hasOwn(stateData, `ownerUpgrade.completed.${job.key}`) &&
+        stateData[`ownerUpgrade.completed.${job.key}`] !== undefined,
+    );
+}
+
 function templateSha256(deployment) {
   return createHash('sha256').update(JSON.stringify(deployment?.spec?.template ?? null)).digest('hex');
 }
@@ -331,6 +343,30 @@ export function isSettledConsumeGuardClosedOwnerUpgradeState(stateData, expected
   return isSuccessfulClosedOwnerUpgradeRecord(stateData, expectedCanonicalTarget, { requireTarget: true });
 }
 
+export function isRecoveredStartupRefusalFreshOwnerUpgradeState(stateData, expectedCanonicalTarget) {
+  if (!stateData || typeof stateData !== 'object' || Array.isArray(stateData)) return false;
+  if (stateData['ownerUpgrade.refusalReason'] !== 'startup-cutover-unresolved' ||
+      stateData['projectsConfig.consumeGuardPending'] !== 'true' ||
+      stateData['projectsConfig.consumeGuardRequired'] !== 'true') {
+    return false;
+  }
+  if (!parseClosedOwnerUpgradeEnvelope(stateData, expectedCanonicalTarget, { requireTarget: true })) {
+    return false;
+  }
+  if (ROLL_FORWARD_KEYS.some(key => Object.hasOwn(stateData, key) && stateData[key] !== undefined)) {
+    return false;
+  }
+  if (['ownerUpgrade.finalSourceSha', 'ownerUpgrade.finalSourceTree'].some(
+    key => Object.hasOwn(stateData, key) && stateData[key] !== undefined,
+  )) {
+    return false;
+  }
+  if (hasOwnerCandidateMutationProgress(stateData)) return false;
+  return !SUCCESSOR_BINDING_KEYS.some(
+    key => Object.hasOwn(stateData, key) && stateData[key] !== undefined,
+  );
+}
+
 export function hasPartialSuccessorBindingWithoutId(stateData) {
   if (!stateData || typeof stateData !== 'object') return false;
   return !stateData['ownerUpgrade.successorOperationId'] &&
@@ -403,6 +439,17 @@ export function projectFreshQuotaMaintenanceStateConfigMap(configMap) {
         ? existingFingerprints[prop]
         : consumeGuardValueFingerprint(rawData[key]);
       sanitizedRawData[key] = rawData[key] === 'true' ? 'true' : '<invalid>';
+    }
+    for (const key of [
+      'ownerUpgrade.candidateMutationStartedAt',
+      ...P1_JOBS.flatMap(job => [
+        `ownerUpgrade.job.${job.key}`,
+        `ownerUpgrade.completed.${job.key}`,
+      ]),
+    ]) {
+      if (Object.hasOwn(rawData, key) && rawData[key] !== undefined) {
+        sanitizedRawData[key] = '<present>';
+      }
     }
   }
   const projected = projectMaintenanceStateConfigMap({
@@ -2639,8 +2686,11 @@ export async function runDbMaintenance(options, overrides = {}) {
         }
       }
       receipt.ownerUpgrade.originalReplicas = Object.fromEntries(P1_JOBS.map(job => [
-        job.key, Number(stateData[`ownerUpgrade.deployment.${job.key}.replicas`] ??
-          ownerPreflightDeployments[job.key].spec.replicas),
+        job.key,
+        ownerBinding.resumeOwnerUpgrade || ownerBinding.resumeOwnerUpgradeFrom
+          ? Number(stateData[`ownerUpgrade.deployment.${job.key}.replicas`] ??
+              ownerPreflightDeployments[job.key].spec.replicas)
+          : Number(ownerPreflightDeployments[job.key].spec.replicas),
       ]));
       step('candidate-owner-templates-verified', { deployments: P1_JOBS.map(job => job.key) });
     }
@@ -3422,13 +3472,10 @@ export async function runDbMaintenance(options, overrides = {}) {
             d['ownerUpgrade.target'] !== ownerBinding.target ||
             d['ownerUpgrade.candidateSha'] !== ownerBinding.candidateSha ||
             d['ownerUpgrade.candidateTree'] !== ownerBinding.candidateTree ||
-            d['ownerUpgrade.candidateMutationStartedAt'] !== undefined) {
+            hasOwnerCandidateMutationProgress(d)) {
           throw new Error(`Core owner upgrade state changed before candidate staging; retaining state and lock.`);
         }
         for (const job of P1_JOBS) {
-          if (d[`ownerUpgrade.job.${job.key}`] || d[`ownerUpgrade.completed.${job.key}`]) {
-            throw new Error(`Core owner upgrade already recorded migration progress for ${job.key}; retaining state and lock.`);
-          }
           const live = readOwnerDeployment(kubectl, job.key);
           const expectedUid = d[`ownerUpgrade.deployment.${job.key}.uid`];
           const expectedTemplateHash = d[`ownerUpgrade.deployment.${job.key}.originalTemplateSha256`];
