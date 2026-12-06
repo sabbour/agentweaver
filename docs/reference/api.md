@@ -1015,11 +1015,12 @@ reports `pending`, `ready`, or `blocked`; `pending` does not mean AgentHost is
 ready. Session status can also report `cleanup_pending` or `cleanup_complete`
 after cancellation. A retry with fresh run authority can resume pending startup
 without sending the first message again.
-When a start replay checks a `ready` result, Orchestrator reads the current
-Environment placement and authenticated Host `GET /runtime/v1/readiness`.
-An unavailable or not-ready Host keeps the result `pending`; stale Host or
-placement evidence makes it `blocked`. This read does not activate the Host or
-provision a Sandbox.
+When a start replay or status read checks a `ready` result, Orchestrator reads
+the current Environment placement and relays the authenticated Host
+`GET /runtime/v1/readiness` read through Environment's private Pod-pinned
+readiness route. An unavailable or not-ready Host keeps the result `pending`;
+stale Host or placement evidence makes it `blocked`. This read does not
+activate the Host or provision a Sandbox.
 
 The create request body has `firstMessage` (1–32,768 UTF-8 bytes),
 `expectedProjectConfigRevision`, and optional `title`, `workflowId` and

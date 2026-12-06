@@ -67,7 +67,29 @@ public sealed class EnvironmentRuntimePlacementReader(
         string profileId, EnvironmentRuntimeBootstrapProfileRegistry profiles,
         CancellationToken cancellationToken,
         IEnvironmentRuntimeBootstrapProfileReplacementStore? profileReplacements = null,
-        Guid? checkpointRecoveryOperationId = null)
+        Guid? checkpointRecoveryOperationId = null) =>
+        GetBootstrapContextCoreAsync(
+            actor, projectId, runId, sessionId, environmentId, profileId, profiles,
+            cancellationToken, profileReplacements, checkpointRecoveryOperationId,
+            requireRuntimeEndpoint: false);
+
+    internal Task<EnvironmentRuntimeBootstrapContext?> GetBootstrapContextWithEndpointAsync(
+        RuntimeActorAuthorization actor, string projectId, string runId, string sessionId, string environmentId,
+        string profileId, EnvironmentRuntimeBootstrapProfileRegistry profiles,
+        CancellationToken cancellationToken,
+        IEnvironmentRuntimeBootstrapProfileReplacementStore? profileReplacements = null) =>
+        GetBootstrapContextCoreAsync(
+            actor, projectId, runId, sessionId, environmentId, profileId, profiles,
+            cancellationToken, profileReplacements, checkpointRecoveryOperationId: null,
+            requireRuntimeEndpoint: true);
+
+    private Task<EnvironmentRuntimeBootstrapContext?> GetBootstrapContextCoreAsync(
+        RuntimeActorAuthorization actor, string projectId, string runId, string sessionId, string environmentId,
+        string profileId, EnvironmentRuntimeBootstrapProfileRegistry profiles,
+        CancellationToken cancellationToken,
+        IEnvironmentRuntimeBootstrapProfileReplacementStore? profileReplacements,
+        Guid? checkpointRecoveryOperationId,
+        bool requireRuntimeEndpoint)
     {
         RuntimeContractValidation.ValidateIdentifier(sessionId);
         return placements.GetCurrentPlacementCoreAsync<EnvironmentRuntimeBootstrapContext?>(
@@ -77,9 +99,11 @@ public sealed class EnvironmentRuntimePlacementReader(
                 : ProjectBootstrapAsync(
                     actor, placement, sessionId, profileId, profiles, profileReplacements, token,
                     checkpointRecoveryOperationId),
-            cancellationToken, requireEndpointWhen: projection =>
+            cancellationToken,
+            includeRuntimeEndpoint: requireRuntimeEndpoint,
+            requireEndpointWhen: projection =>
                 RequiresReplacementEndpoint(projection, profileId, profiles),
-            allowPodStatusReread: checkpointRecoveryOperationId is null);
+            allowPodStatusReread: !requireRuntimeEndpoint && checkpointRecoveryOperationId is null);
     }
 
     /// <summary>Combines the current bootstrap context with host readiness evidence for one session.</summary>
@@ -94,13 +118,25 @@ public sealed class EnvironmentRuntimePlacementReader(
             (context, _) => Task.FromResult(context), cancellationToken, profileReplacements,
             checkpointRecoveryOperationId);
 
+    internal Task<EnvironmentRuntimeReadinessContext?> GetReadinessContextWithEndpointAsync(
+        RuntimeActorAuthorization actor, string projectId, string runId, string sessionId, string environmentId,
+        string profileId, EnvironmentRuntimeBootstrapProfileRegistry profiles,
+        CancellationToken cancellationToken,
+        IEnvironmentRuntimeBootstrapProfileReplacementStore? profileReplacements = null) =>
+        GetReadinessContextCoreAsync(
+            actor, projectId, runId, sessionId, environmentId, profileId, profiles,
+            (context, _) => Task.FromResult(context), cancellationToken, profileReplacements,
+            checkpointRecoveryOperationId: null,
+            includeRuntimeEndpoint: true);
+
     private Task<TResult> GetReadinessContextCoreAsync<TResult>(
         RuntimeActorAuthorization actor, string projectId, string runId, string sessionId, string environmentId,
         string profileId, EnvironmentRuntimeBootstrapProfileRegistry profiles,
         Func<EnvironmentRuntimeReadinessContext?, CancellationToken, Task<TResult>> project,
         CancellationToken cancellationToken,
         IEnvironmentRuntimeBootstrapProfileReplacementStore? profileReplacements,
-        Guid? checkpointRecoveryOperationId = null)
+        Guid? checkpointRecoveryOperationId = null,
+        bool includeRuntimeEndpoint = false)
     {
         RuntimeContractValidation.ValidateIdentifier(sessionId);
         return placements.GetCurrentPlacementCoreAsync(
@@ -120,6 +156,7 @@ public sealed class EnvironmentRuntimePlacementReader(
                     evidence.StartupBudgets, evidence.WorkspaceMountPath);
                 return await project(context, token).ConfigureAwait(false);
             }, cancellationToken, includeRuntimeReadiness: true,
+            includeRuntimeEndpoint: includeRuntimeEndpoint,
             requireEndpointWhen: projection => RequiresReplacementEndpoint(projection, profileId, profiles));
     }
 

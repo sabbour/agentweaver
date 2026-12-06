@@ -24,8 +24,17 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
     IHttpClientFactory? httpClientFactory = null)
 {
     public const string FirstActivationHttpClientName = "EnvironmentRuntimeFirstActivation";
+    internal const string HostReadinessHttpClientName = "EnvironmentRuntimeHostReadiness";
     internal static readonly TimeSpan SharedTransportTimeout = TimeSpan.FromSeconds(20);
     internal static readonly TimeSpan FirstActivationTransportTimeout = TimeSpan.FromSeconds(180);
+    internal static readonly TimeSpan HostReadinessRelayTimeout = TimeSpan.FromSeconds(30);
+
+    private static readonly IReadOnlySet<string> HostNotReadyFailureCodes =
+        new HashSet<string>(StringComparer.Ordinal)
+        {
+            "runtime_host_not_ready",
+            "runtime_placement_not_ready"
+        };
 
     private static readonly IReadOnlySet<string> CheckpointRecoveryActivationFailureCodes =
         new HashSet<string>(StringComparer.Ordinal)
@@ -43,6 +52,8 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
         client, options.OrchestratorOwnerAddress);
     private readonly HttpClient _firstActivationClient =
         httpClientFactory?.CreateClient(FirstActivationHttpClientName) ?? client;
+    private readonly HttpClient _hostReadinessClient =
+        httpClientFactory?.CreateClient(HostReadinessHttpClientName) ?? client;
 
     /// <summary>
     /// Activates the current runtime host and validates its readiness receipt against current registration and placement.
@@ -214,12 +225,17 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
     /// <summary>Resolves and compares all current placement, lease, profile, image, and endpoint bindings.</summary>
     private async Task<EnvironmentRuntimeBootstrapContext> ReadPlacementAsync(
         RuntimeRegistration registration, RuntimeActorAuthorization actor, CancellationToken token,
-        Guid? checkpointRecoveryOperationId = null)
+        Guid? checkpointRecoveryOperationId = null,
+        bool requireRuntimeEndpoint = false)
     {
         var binding = registration.Binding;
-        var placement = await placements.GetBootstrapContextAsync(
-            actor, binding.ProjectId, binding.RunId, binding.SessionId, binding.EnvironmentId, binding.ProfileId,
-            profiles, token, profileReplacements, checkpointRecoveryOperationId).ConfigureAwait(false)
+        var placement = (requireRuntimeEndpoint
+            ? await placements.GetBootstrapContextWithEndpointAsync(
+                actor, binding.ProjectId, binding.RunId, binding.SessionId, binding.EnvironmentId, binding.ProfileId,
+                profiles, token, profileReplacements).ConfigureAwait(false)
+            : await placements.GetBootstrapContextAsync(
+                actor, binding.ProjectId, binding.RunId, binding.SessionId, binding.EnvironmentId, binding.ProfileId,
+                profiles, token, profileReplacements, checkpointRecoveryOperationId).ConfigureAwait(false))
             ?? throw new RuntimeAuthorizationException("runtime_delivery_unavailable");
         if (placement.TenantId != binding.TenantId || placement.ProjectId != binding.ProjectId ||
             placement.RunId != binding.RunId || placement.EnvironmentId != binding.EnvironmentId ||
@@ -238,6 +254,101 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
             placement.ObservationEndpoint != binding.ObservationEndpoint)
             throw new RuntimeAuthorizationException("runtime_placement_stale");
         return placement;
+    }
+
+    internal async Task<RuntimeHostReadinessReceipt> ReadHostReadinessAsync(
+        Guid runtimeInstanceId,
+        long revision,
+        string expectedPodUid,
+        RuntimeActorAuthorization actor,
+        CancellationToken cancellationToken)
+    {
+        if (runtimeInstanceId == Guid.Empty || revision < 1 || string.IsNullOrWhiteSpace(expectedPodUid))
+            throw new RuntimeAuthorizationException("runtime_start_readiness_stale");
+        RuntimeContractValidation.ValidateIdentifier(expectedPodUid);
+
+        using var relayTimer = new CancellationTokenSource(HostReadinessRelayTimeout, timeProvider);
+        using var relayDeadline = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, relayTimer.Token);
+        var token = relayDeadline.Token;
+        try
+        {
+            var registration = await ReadCurrentAsync(runtimeInstanceId, actor, token).ConfigureAwait(false);
+            if (registration.Revision != revision)
+                throw new RuntimeAuthorizationException("runtime_registration_stale");
+
+            var placement = await ReadPlacementAsync(
+                registration, actor, token, requireRuntimeEndpoint: true).ConfigureAwait(false);
+            var (endpoint, configureEndpoint) = RequireVerifiedHostEndpoint(
+                placement, registration, expectedPodUid);
+
+            var receipt = await SendHostReadinessGetAsync(
+                endpoint, configureEndpoint, actor, token).ConfigureAwait(false);
+
+            var currentPlacement = await ReadPlacementAsync(
+                registration, actor, token, requireRuntimeEndpoint: true).ConfigureAwait(false);
+            var current = await ReadCurrentAsync(
+                registration.RuntimeInstanceId, actor, token).ConfigureAwait(false);
+            if (!RuntimeContractValidation.SameRegistration(current, registration) ||
+                current.Revision != revision ||
+                placement != currentPlacement ||
+                currentPlacement.RuntimeEndpoint != endpoint ||
+                currentPlacement.RuntimeEndpoint?.PodUid != expectedPodUid ||
+                !actor.Bearer.IsUsable())
+                throw new RuntimeAuthorizationException("runtime_placement_stale");
+            token.ThrowIfCancellationRequested();
+            return receipt;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new RuntimeAuthorizationException("runtime_owner_timeout");
+        }
+    }
+
+    private static (SandboxRuntimeHttpsEndpoint Endpoint, Uri ConfigureEndpoint) RequireVerifiedHostEndpoint(
+        EnvironmentRuntimeBootstrapContext placement,
+        RuntimeRegistration registration,
+        string expectedPodUid)
+    {
+        if (placement.RuntimeEndpoint is not { } endpoint)
+            throw new RuntimeAuthorizationException("runtime_sandbox_endpoint_invalid");
+        endpoint.Validate();
+        var configureEndpoint = endpoint.ReceiverConfigureEndpoint
+            ?? throw new RuntimeAuthorizationException("runtime_sandbox_endpoint_invalid");
+        try
+        {
+            endpoint.ValidateForConfigureEndpoint(configureEndpoint);
+        }
+        catch (ArgumentException)
+        {
+            throw new RuntimeAuthorizationException("runtime_sandbox_endpoint_invalid");
+        }
+        if (placement.ConfigureEndpoint != configureEndpoint ||
+            registration.Binding.ConfigureEndpoint != configureEndpoint)
+            throw new RuntimeAuthorizationException("runtime_sandbox_endpoint_invalid");
+        if (endpoint.PodUid != expectedPodUid)
+            throw new RuntimeAuthorizationException("runtime_start_readiness_stale");
+        return (endpoint, configureEndpoint);
+    }
+
+    private async Task<RuntimeHostReadinessReceipt> SendHostReadinessGetAsync(
+        SandboxRuntimeHttpsEndpoint endpoint,
+        Uri configureEndpoint,
+        RuntimeActorAuthorization actor,
+        CancellationToken cancellationToken)
+    {
+        var receiverOwner = RuntimeOwnerHttpTransport.RequireOwnerAddress(
+            new Uri(configureEndpoint.GetLeftPart(UriPartial.Authority) + "/"));
+        return await RuntimeOwnerHttpTransport.SendBoundedHostReadinessAsync<RuntimeHostReadinessReceipt>(
+                _hostReadinessClient,
+                receiverOwner,
+                "/runtime/v1/readiness",
+                actor,
+                SessionMaterialValidation.MaximumBytes,
+                cancellationToken,
+                endpoint,
+                HostNotReadyFailureCodes).ConfigureAwait(false)
+            ?? throw new RuntimeAuthorizationException("runtime_host_unavailable");
     }
 
     /// <summary>Requires a broker grant to remain within the registration's revision and expiry bounds.</summary>

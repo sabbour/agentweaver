@@ -368,9 +368,20 @@ public static class EnvironmentEndpoints
                     }
                     if (suffix == "/readiness")
                     {
-                        var observed = await reader.GetReadinessContextAsync(
-                            actor, projectId, runId, sessionId, environmentId, profileId, profiles, cancellationToken,
-                            profileReplacements, checkpointRecoveryOperationId)
+                        var includeEndpointQuery = context.Request.Query["includeRuntimeEndpoint"];
+                        var includeEndpoint = false;
+                        if (includeEndpointQuery.Count > 1 ||
+                            includeEndpointQuery.Count == 1 &&
+                            (!bool.TryParse(includeEndpointQuery[0], out includeEndpoint) ||
+                             includeEndpoint && checkpointRecoveryOperationId is not null))
+                            return Results.BadRequest(new { code = "runtime_start_readiness_stale" });
+                        var observed = await (includeEndpoint
+                            ? reader.GetReadinessContextWithEndpointAsync(
+                                actor, projectId, runId, sessionId, environmentId, profileId, profiles,
+                                cancellationToken, profileReplacements)
+                            : reader.GetReadinessContextAsync(
+                                actor, projectId, runId, sessionId, environmentId, profileId, profiles,
+                                cancellationToken, profileReplacements, checkpointRecoveryOperationId))
                             .ConfigureAwait(false);
                         return observed is null ? Results.NotFound() : Results.Ok(observed);
                     }

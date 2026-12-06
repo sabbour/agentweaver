@@ -1764,6 +1764,8 @@ internal sealed partial class RuntimeRunStartContinuation(
             intent, intent.RowVersion, receipt, cancellationToken).ConfigureAwait(false);
     }
 
+    private static readonly TimeSpan HostReadinessRelayTimeout = TimeSpan.FromSeconds(30);
+
     public async Task<RuntimeStartupSummary> RevalidateReadyAsync(
         RuntimeRunStartIntent intent,
         RuntimeActorAuthorization actor,
@@ -1784,17 +1786,30 @@ internal sealed partial class RuntimeRunStartContinuation(
                 intent.RootSessionId,
                 placement.EnvironmentId,
                 registration.Binding.ProfileId,
-                cancellationToken).ConfigureAwait(false);
-            var hostReadiness = await CoordinationEndpoints.SendRuntimeHostAsync<RuntimeHostReadinessReceipt>(
-                clients.CreateClient("runtime-suspend-host"),
-                CoordinationEndpoints.RuntimeHostEndpoint(
-                    registration.Binding.ConfigureEndpoint, "/runtime/v1/readiness"),
-                actor,
-                body: null,
-                allowNotReady: true,
-                cancellationToken).ConfigureAwait(false);
-            if (hostReadiness is null)
-                return new RuntimeStartupSummary("pending", "readiness", "runtime_host_not_ready");
+                cancellationToken,
+                includeRuntimeEndpoint: true).ConfigureAwait(false);
+            var expectedPodUid = readiness.Observation?.PodObservation?.PodUid;
+            if (string.IsNullOrWhiteSpace(expectedPodUid) ||
+                readiness.Observation?.RuntimeEndpoint?.PodUid != expectedPodUid)
+                throw new RuntimeAuthorizationException("runtime_start_readiness_stale");
+            using var relayTimer = new CancellationTokenSource(HostReadinessRelayTimeout, timeProvider);
+            using var relayDeadline = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken, relayTimer.Token);
+            RuntimeHostReadinessReceipt hostReadiness;
+            try
+            {
+                hostReadiness = await environment.ReadHostReadinessAsync(
+                    clients.CreateClient("runtime-suspend-host"),
+                    actor,
+                    registration.RuntimeInstanceId,
+                    registration.Revision,
+                    expectedPodUid,
+                    relayDeadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new RuntimeAuthorizationException("runtime_owner_timeout");
+            }
             CoordinationEndpoints.ValidateHostReadiness(hostReadiness, registration, timeProvider);
             RequireCurrentReadiness(timeProvider, placement, registration, hostReadiness, readiness);
             return intent.Summary;
@@ -1802,6 +1817,7 @@ internal sealed partial class RuntimeRunStartContinuation(
         catch (RuntimeAuthorizationException exception)
         {
             var state = exception.Code is "runtime_owner_unavailable" or "runtime_owner_timeout"
+                or "runtime_host_not_ready" or "runtime_placement_not_ready"
                 ? "pending"
                 : "blocked";
             return new RuntimeStartupSummary(state, "readiness", exception.Code);

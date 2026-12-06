@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Agentweaver.Abstractions;
 using Agentweaver.AgentRuntime;
 using Agentweaver.Identity;
@@ -67,15 +71,143 @@ internal sealed class RuntimeEnvironmentContextClient(
     public Task<EnvironmentRuntimeReadinessContext> ReadReadinessAsync(
         RuntimeActorAuthorization actor, string projectId, string runId, string sessionId,
         string environmentId, string profileId, CancellationToken cancellationToken,
-        Guid? checkpointRecoveryOperationId = null) =>
+        Guid? checkpointRecoveryOperationId = null,
+        bool includeRuntimeEndpoint = false) =>
         RuntimeOwnerHttpTransport.SendRuntimeRunStartAsync<EnvironmentRuntimeReadinessContext>(
             client, options.EnvironmentOwnerAddress,
             $"/internal/projects/{Uri.EscapeDataString(projectId)}/runs/{Uri.EscapeDataString(runId)}" +
             $"/environments/{Uri.EscapeDataString(environmentId)}/coordination/sessions/{Uri.EscapeDataString(sessionId)}" +
             $"/runtime-bootstrap/profiles/{Uri.EscapeDataString(profileId)}/readiness" +
             (checkpointRecoveryOperationId is { } operationId
-                ? $"?checkpointRecoveryOperationId={operationId:D}" : string.Empty),
+                ? $"?checkpointRecoveryOperationId={operationId:D}"
+                : includeRuntimeEndpoint
+                    ? "?includeRuntimeEndpoint=true"
+                    : string.Empty),
             actor, null, cancellationToken);
+
+    private static readonly JsonSerializerOptions ReadinessJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        MaxDepth = 16,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
+    };
+
+    /// <summary>Relays the current Host readiness read through Environment's pinned Pod transport.</summary>
+    public async Task<RuntimeHostReadinessReceipt> ReadHostReadinessAsync(
+        HttpClient relayClient,
+        RuntimeActorAuthorization actor,
+        Guid runtimeInstanceId,
+        long revision,
+        string expectedPodUid,
+        CancellationToken cancellationToken)
+    {
+        var owner = RuntimeOwnerHttpTransport.RequireOwnerAddress(options.EnvironmentOwnerAddress);
+        var path = $"/internal/runtime/v1/readiness/{runtimeInstanceId:D}/{revision}" +
+            $"?expectedPodUid={Uri.EscapeDataString(expectedPodUid)}";
+        var endpoint = new Uri(owner, path);
+        using var request = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", actor.Bearer.GetValue());
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true, NoCache = true };
+        if (actor.TenantSelector is not null)
+            request.Headers.Add("X-Agentweaver-Tenant", actor.TenantSelector);
+
+        using var response = await relayClient.SendAsync(
+            request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        if ((int)response.StatusCode is >= 300 and <= 399 ||
+            response.RequestMessage?.RequestUri != endpoint)
+            throw new RuntimeAuthorizationException("runtime_owner_redirect_rejected");
+        if (response.Headers.CacheControl?.NoStore != true)
+            throw new RuntimeAuthorizationException("runtime_owner_cache_contract_invalid");
+
+        if (response.StatusCode == HttpStatusCode.Forbidden)
+        {
+            var code = await ReadErrorCodeAsync(response, cancellationToken).ConfigureAwait(false);
+            if (code is "runtime_host_not_ready" or "runtime_placement_not_ready")
+                throw new RuntimeAuthorizationException(code);
+            if (!string.IsNullOrWhiteSpace(code) &&
+                code is not ("runtime_owner_unavailable" or "runtime_owner_timeout"))
+                throw new RuntimeAuthorizationException(code);
+            throw new RuntimeAuthorizationException("runtime_owner_denied");
+        }
+        if (response.StatusCode == HttpStatusCode.Unauthorized)
+            throw new RuntimeAuthorizationException("runtime_owner_denied");
+        if (response.StatusCode == HttpStatusCode.Conflict)
+            throw new RuntimeAuthorizationException("runtime_owner_binding_changed");
+        if ((int)response.StatusCode >= 500)
+        {
+            var code = await ReadErrorCodeAsync(response, cancellationToken).ConfigureAwait(false);
+            throw new RuntimeAuthorizationException(
+                code is "runtime_owner_unavailable" or "runtime_owner_timeout"
+                    ? code
+                    : "runtime_owner_unavailable");
+        }
+        if (response.StatusCode != HttpStatusCode.OK)
+            throw new RuntimeAuthorizationException("runtime_start_readiness_receipt_invalid");
+
+        if (response.Content.Headers.ContentType?.MediaType != "application/json" ||
+            response.Content.Headers.ContentLength is { } length &&
+                (length <= 0 || length > SessionMaterialValidation.MaximumBytes))
+            throw new RuntimeAuthorizationException("runtime_start_readiness_receipt_invalid");
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var bytes = new MemoryStream();
+        var buffer = new byte[8192];
+        int count;
+        while ((count = await stream.ReadAsync(
+                   buffer.AsMemory(0, (int)Math.Min(buffer.Length, SessionMaterialValidation.MaximumBytes - bytes.Length + 1)),
+                   cancellationToken).ConfigureAwait(false)) != 0)
+        {
+            if (bytes.Length + count > SessionMaterialValidation.MaximumBytes)
+                throw new RuntimeAuthorizationException("runtime_start_readiness_receipt_invalid");
+            bytes.Write(buffer, 0, count);
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<RuntimeHostReadinessReceipt>(
+                    bytes.GetBuffer().AsSpan(0, (int)bytes.Length), ReadinessJsonOptions)
+                ?? throw new RuntimeAuthorizationException("runtime_start_readiness_receipt_invalid");
+        }
+        catch (JsonException)
+        {
+            throw new RuntimeAuthorizationException("runtime_start_readiness_receipt_invalid");
+        }
+    }
+
+    private static async Task<string?> ReadErrorCodeAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        const int maximumBytes = 4096;
+        if (response.Content.Headers.ContentType?.MediaType != "application/json" ||
+            response.Content.Headers.ContentLength is > maximumBytes)
+            return null;
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var bytes = new MemoryStream();
+        var buffer = new byte[1024];
+        int count;
+        while ((count = await stream.ReadAsync(
+                   buffer.AsMemory(0, (int)Math.Min(buffer.Length, maximumBytes - bytes.Length + 1)),
+                   cancellationToken).ConfigureAwait(false)) != 0)
+        {
+            if (bytes.Length + count > maximumBytes)
+                return null;
+            bytes.Write(buffer, 0, count);
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(bytes.GetBuffer().AsMemory(0, (int)bytes.Length));
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("code", out var code) &&
+                code.ValueKind == JsonValueKind.String
+                ? code.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 }
 
 /// <summary>

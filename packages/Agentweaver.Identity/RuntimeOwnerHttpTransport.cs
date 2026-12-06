@@ -223,12 +223,34 @@ public static class RuntimeOwnerHttpTransport
             cancellationToken, sandboxEndpoint, allowedFailureCodes,
             preserveServiceUnavailable: false);
 
-    public static async Task<TResponse?> SendBoundedAsync<TResponse>(
+    public static Task<TResponse?> SendBoundedAsync<TResponse>(
         HttpClient client, Uri ownerAddress, string path, RuntimeActorAuthorization actor,
         object? body, int maximumBytes, bool allowNotFound, CancellationToken cancellationToken,
         SandboxRuntimeHttpsEndpoint? sandboxEndpoint,
         IReadOnlySet<string>? allowedFailureCodes,
-        bool preserveServiceUnavailable) where TResponse : class
+        bool preserveServiceUnavailable) where TResponse : class =>
+        SendBoundedCoreAsync<TResponse>(
+            client, ownerAddress, path, actor, body, maximumBytes, allowNotFound,
+            cancellationToken, sandboxEndpoint, allowedFailureCodes,
+            preserveServiceUnavailable, strictHostReadiness: false);
+
+    internal static Task<TResponse?> SendBoundedHostReadinessAsync<TResponse>(
+        HttpClient client, Uri ownerAddress, string path, RuntimeActorAuthorization actor,
+        int maximumBytes, CancellationToken cancellationToken,
+        SandboxRuntimeHttpsEndpoint sandboxEndpoint,
+        IReadOnlySet<string> allowedForbiddenCodes) where TResponse : class =>
+        SendBoundedCoreAsync<TResponse>(
+            client, ownerAddress, path, actor, null, maximumBytes, allowNotFound: false,
+            cancellationToken, sandboxEndpoint, allowedForbiddenCodes,
+            preserveServiceUnavailable: false, strictHostReadiness: true);
+
+    private static async Task<TResponse?> SendBoundedCoreAsync<TResponse>(
+        HttpClient client, Uri ownerAddress, string path, RuntimeActorAuthorization actor,
+        object? body, int maximumBytes, bool allowNotFound, CancellationToken cancellationToken,
+        SandboxRuntimeHttpsEndpoint? sandboxEndpoint,
+        IReadOnlySet<string>? allowedFailureCodes,
+        bool preserveServiceUnavailable,
+        bool strictHostReadiness) where TResponse : class
     {
         if (maximumBytes is < 1 or > 4 * SessionMaterialValidation.MaximumBytes)
             throw new ArgumentOutOfRangeException(nameof(maximumBytes));
@@ -286,6 +308,22 @@ public static class RuntimeOwnerHttpTransport
             throw new RuntimeAuthorizationException("runtime_owner_cache_contract_invalid");
         if (allowNotFound && response.StatusCode == System.Net.HttpStatusCode.NotFound)
             return null;
+        if (strictHostReadiness && response.StatusCode != System.Net.HttpStatusCode.OK)
+        {
+            if (response.StatusCode == System.Net.HttpStatusCode.Forbidden &&
+                allowedFailureCodes is not null &&
+                await ReadAllowedFailureCodeAsync(response, allowedFailureCodes, token).ConfigureAwait(false)
+                    is { } failureCode)
+                throw new RuntimeAuthorizationException(failureCode);
+            throw new RuntimeAuthorizationException(
+                (int)response.StatusCode switch
+                {
+                    409 => "runtime_owner_binding_changed",
+                    >= 400 and <= 499 => "runtime_owner_denied",
+                    >= 500 => "runtime_owner_unavailable",
+                    _ => "runtime_owner_contract_invalid"
+                });
+        }
         if (!response.IsSuccessStatusCode)
         {
             if (preserveServiceUnavailable &&
