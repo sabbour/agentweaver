@@ -653,8 +653,15 @@ function buildHistoricalV3State(resourceGroup = 'agentweaver', providerInput = i
     .filter(key => historicalBaseData[key] !== currentBase[key])
     .sort();
   assert.deepEqual(differingKeys, resourceGroup === 'agentweaver'
-    ? ['IdentityBroker__SecretRedemption__ByokVaultHost', 'IdentityBroker__SecretRedemption__ByokVaultUri']
-    : ['IdentityBroker__SecretRedemption__ByokVaultHost']);
+    ? [
+        'IdentityBroker__RuntimeBootstrap__SourceLifetime',
+        'IdentityBroker__SecretRedemption__ByokVaultHost',
+        'IdentityBroker__SecretRedemption__ByokVaultUri',
+      ]
+    : [
+        'IdentityBroker__RuntimeBootstrap__SourceLifetime',
+        'IdentityBroker__SecretRedemption__ByokVaultHost',
+      ]);
 
   const v3ProviderData = {};
   for (const entry of v4Plan.deployment.env) {
@@ -745,6 +752,102 @@ test('migrate upgrades historical v3 provider map to v4 for both target renderin
     assert.equal(noop.configMap, result.configMap);
     assert.deepEqual(fixture.events, ['create-configmap', 'patch-deployment', 'rollout']);
   }
+});
+
+test('migrate upgrades a 00:02:00 v4 provider map to 00:10:00, preserves provider settings, and rejects drift', async () => {
+  const pairs = targetValuePairs(repoRoot, 'agentweaver');
+  const v4Plan = buildIdentityBrokerProviderPlan(input, repoRoot, 'agentweaver');
+  const priorV4Data = {
+    ...v4Plan.configMap.data,
+    IdentityBroker__RuntimeBootstrap__SourceLifetime: '00:02:00',
+  };
+  const sortedPriorData = Object.fromEntries(
+    Object.entries(priorV4Data).sort(([a], [b]) => a.localeCompare(b)));
+  const priorV4Name = `identity-broker-runtime-config-v4-${sha256Hex(sortedPriorData).slice(0, 16)}`;
+  const priorV4Map = {
+    ...structuredClone(v4Plan.configMap),
+    metadata: {
+      ...structuredClone(v4Plan.configMap.metadata),
+      name: priorV4Name,
+      uid: 'prior-v4-map-uid',
+      resourceVersion: 'prior-v4-map-rv',
+    },
+    data: sortedPriorData,
+  };
+  const secretEntry = v4Plan.deployment.env.find(e => e.name === 'IdentityBroker__GitHubRepoApp__OAuthClientSecret');
+  const secretKeyRef = { name: secretEntry.valueFrom.secretKeyRef.name, key: secretEntry.valueFrom.secretKeyRef.key };
+  const priorV4Fingerprint = sha256Hex({
+    configMapName: priorV4Name,
+    configMapDataHash: sha256Hex(sortedPriorData),
+    secretKeyRef,
+  });
+
+  const fixture = createKubectlFixture({ activeMap: priorV4Map, activeName: priorV4Name, pairs });
+  fixture.state.deployment.spec.template.spec.containers[0].env.push(...v4Plan.deployment.env);
+  fixture.state.deployment.spec.template.metadata.annotations = {
+    ...(fixture.state.deployment.spec.template.metadata.annotations ?? {}),
+    'agentweaver.io/provider-setup-fingerprint': priorV4Fingerprint,
+  };
+
+  // Deploy preflight must reject the 00:02:00 active map against the 00:10:00 canonical source.
+  const candidateBefore = structuredClone(sourceObjects(pairs).deployment);
+  assert.throws(() => preserveIdentityBrokerProviderSetup(
+    [candidateBefore], fixture.state.deployment, name => fixture.maps.get(name), repoRoot, 'agentweaver'),
+  error => error.error === 'identity_broker_provider_source_conflict' &&
+    error.details.field === 'ConfigMap.data.IdentityBroker__RuntimeBootstrap__SourceLifetime');
+
+  const result = await setupIdentityBrokerProviders({
+    ...target,
+    identityBrokerProviderMode: 'migrate',
+    expectedSourceConfigMap: priorV4Name,
+    expectedSourceFingerprint: priorV4Fingerprint,
+  }, fixture.dependencies);
+
+  assert.equal(result.changed, true);
+  assert.equal(result.previousConfigMap, priorV4Name);
+  assert.equal(result.configMap, v4Plan.configMap.metadata.name);
+  assert.notEqual(result.configMap, priorV4Name);
+  assert.ok(fixture.maps.has(priorV4Name), 'previous v4 ConfigMap must be retained for rollback');
+  assert.equal(fixture.maps.get(result.configMap).data.IdentityBroker__RuntimeBootstrap__SourceLifetime, '00:10:00');
+  assert.equal(fixture.patchedBody.some(op => op.path.endsWith('/env')), false,
+    'migrate must preserve existing Deployment provider env and SecretKeyRef');
+
+  const candidateAfter = structuredClone(sourceObjects(pairs).deployment);
+  const preserved = preserveIdentityBrokerProviderSetup(
+    [candidateAfter], fixture.state.deployment, name => fixture.maps.get(name), repoRoot, 'agentweaver');
+  assert.equal(preserved.configMap, result.configMap);
+
+  const noop = await migrateIdentityBrokerProviderSetup({
+    ...target,
+    expectedDeploymentResourceVersion: fixture.state.deployment.metadata.resourceVersion,
+    expectedSourceConfigMap: priorV4Name,
+    expectedSourceFingerprint: priorV4Fingerprint,
+  }, fixture.dependencies);
+  assert.equal(noop.changed, false);
+  assert.equal(noop.configMap, result.configMap);
+  assert.deepEqual(fixture.events, ['create-configmap', 'patch-deployment', 'rollout']);
+
+  // Reject a v4 predecessor that does not have the exact historical 00:02:00 SourceLifetime.
+  const currentV4Fixture = createKubectlFixture({
+    activeMap: {
+      ...structuredClone(v4Plan.configMap),
+      metadata: { ...structuredClone(v4Plan.configMap.metadata), uid: 'cur-uid', resourceVersion: 'cur-rv' },
+    },
+    activeName: v4Plan.configMap.metadata.name,
+    pairs,
+  });
+  currentV4Fixture.state.deployment.spec.template.spec.containers[0].env.push(...v4Plan.deployment.env);
+  currentV4Fixture.state.deployment.spec.template.metadata.annotations = {
+    ...(currentV4Fixture.state.deployment.spec.template.metadata.annotations ?? {}),
+    'agentweaver.io/provider-setup-fingerprint': v4Plan.deployment.podTemplateAnnotations['agentweaver.io/provider-setup-fingerprint'],
+  };
+  await assert.rejects(migrateIdentityBrokerProviderSetup({
+    ...target,
+    expectedSourceConfigMap: v4Plan.configMap.metadata.name,
+    expectedSourceFingerprint: v4Plan.deployment.podTemplateAnnotations['agentweaver.io/provider-setup-fingerprint'],
+  }, currentV4Fixture.dependencies),
+  error => error.error === 'identity_broker_provider_source_conflict' &&
+    error.details.field === 'ConfigMap.data.IdentityBroker__RuntimeBootstrap__SourceLifetime');
 });
 
 test('migrate rejects v3 drift, vault tampering, unknown maps, stale revisions, and unready rollouts', async () => {

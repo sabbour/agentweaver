@@ -348,7 +348,7 @@ test('runtime configuration retains the run-owned acceptance client and seeds th
     IdentityBroker__RuntimeBootstrap__EnvironmentOwnerAddress:
       'https://environment.agentweaver.svc.cluster.local:8443/',
     IdentityBroker__RuntimeBootstrap__BootstrapLifetime: '00:01:00',
-    IdentityBroker__RuntimeBootstrap__SourceLifetime: '00:02:00',
+    IdentityBroker__RuntimeBootstrap__SourceLifetime: '00:10:00',
   };
   for (const [key, value] of Object.entries(runtimeBootstrap)) {
     assert.equal(data[key], value, key);

@@ -93,7 +93,7 @@ export function brokerAcceptanceConfiguration(config, { issuer, identity, portal
     IdentityBroker__RuntimeBootstrap__EnvironmentOwnerAddress:
       'https://environment.agentweaver.svc.cluster.local:8443/',
     IdentityBroker__RuntimeBootstrap__BootstrapLifetime: '00:01:00',
-    IdentityBroker__RuntimeBootstrap__SourceLifetime: '00:02:00',
+    IdentityBroker__RuntimeBootstrap__SourceLifetime: '00:10:00',
     IdentityBroker__ExternalProvider__Authority: `https://login.microsoftonline.com/${config.tenantId}/v2.0`,
     IdentityBroker__ExternalProvider__ClientId: config.upstreamClientId,
     IdentityBroker__SecretRedemption__Audience: issuer,

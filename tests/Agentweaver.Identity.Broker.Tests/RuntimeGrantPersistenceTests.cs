@@ -679,6 +679,101 @@ public sealed class RuntimeGrantPersistenceTests(PostgresContainerFixture postgr
         Assert.Empty(await db.RuntimeGrantOperationReceipts.ToArrayAsync());
     }
 
+    [Fact]
+    public async Task StandardObserveLifetimeRemainsValidPastTwoMinutesAndHonorsShorterActorOrRegistrationCaps()
+    {
+        var (_, bootstrapOptions) = RuntimeCredentialEndpointTests.ReadRuntimeBootstrapConfiguration();
+        var policy = new RuntimeCredentialPolicy(
+            "https://broker.test/", bootstrapOptions.BootstrapLifetime, bootstrapOptions.SourceLifetime);
+
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        var options = CreateOptions(dataSource);
+        await IdentityBrokerMigrator.MigrateAsync(dataSource, options);
+
+        static DateTimeOffset TruncateMicroseconds(DateTimeOffset value) =>
+            new(value.UtcTicks - value.UtcTicks % 10, TimeSpan.Zero);
+
+        async Task<(RuntimeGrantAuthority Authority, RuntimeCredentialProof Source, RuntimeGrantReceipt Receipt)>
+            IssueObserveAsync(
+                IdentityBrokerDbContext db, StorageOwner owner, StorageClock clock,
+                DateTimeOffset registrationExpiry, DateTimeOffset actorExpiry)
+        {
+            owner.Registration = owner.Registration with
+            {
+                RuntimeInstanceId = Guid.NewGuid(),
+                ExpiresAt = registrationExpiry
+            };
+            var delivery = new StorageDelivery { Clock = clock };
+            var actor = new RuntimeActorAuthorization(
+                new SecretCredential("storage-test-actor", actorExpiry, clock), "tenant");
+            var authority = new RuntimeGrantAuthority(db, owner, delivery, policy, actor, clock);
+            var configurationHash = new string('a', 64);
+            var delivered = await authority.DeliverBootstrapAsync(
+                owner.Registration.RuntimeInstanceId, configurationHash, Guid.NewGuid());
+            var bootstrap = Proof(delivered.GrantId, 1, RuntimeCredentialPurpose.Configure,
+                owner.Registration.Binding.ConfigureEndpoint, delivery.Credential!, owner, configurationHash);
+            await authority.ConsumeBootstrapAsync(bootstrap, Guid.NewGuid());
+            var exchanged = await authority.ExchangeBootstrapAsync(
+                Proof(delivered.GrantId, 2, RuntimeCredentialPurpose.Configure,
+                    bootstrap.Audience, delivery.Credential!, owner, configurationHash),
+                Guid.NewGuid());
+            Assert.NotNull(exchanged.Credential);
+            var source = Proof(exchanged.Receipt.GrantId, 1, RuntimeCredentialPurpose.Observe,
+                owner.Registration.Binding.ObservationEndpoint, exchanged.Credential, owner, configurationHash);
+            return (authority, source, exchanged.Receipt);
+        }
+
+        var clock = new StorageClock();
+        await using var db = new IdentityBrokerDbContext(options);
+
+        // Standard config keeps Observe valid past 120s and caps it at 10m when registration and actor are longer.
+        var fullOwner = new StorageOwner();
+        var start = clock.GetUtcNow();
+        var (fullAuthority, fullSource, fullReceipt) = await IssueObserveAsync(
+            db, fullOwner, clock, start.AddMinutes(12), start.AddMinutes(15));
+        Assert.Equal(TruncateMicroseconds(start.AddMinutes(10)), fullReceipt.ExpiresAt);
+        clock.Advance(TimeSpan.FromMinutes(3));
+        Assert.Equal(fullReceipt, await fullAuthority.VerifySourceAsync(fullSource));
+        clock.Advance(TimeSpan.FromMinutes(7));
+        var expired = await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+            () => fullAuthority.VerifySourceAsync(fullSource));
+        Assert.Equal("runtime_credential_unavailable", expired.Code);
+
+        // Shorter actor expiry caps Observe even when standard SourceLifetime and registration are longer.
+        var actorOwner = new StorageOwner();
+        start = clock.GetUtcNow();
+        var actorExpiry = start.AddMinutes(4);
+        var (actorAuthority, actorSource, actorReceipt) = await IssueObserveAsync(
+            db, actorOwner, clock, start.AddMinutes(10), actorExpiry);
+        Assert.Equal(TruncateMicroseconds(actorExpiry), actorReceipt.ExpiresAt);
+        clock.Advance(TimeSpan.FromMinutes(3));
+        Assert.Equal(actorReceipt, await actorAuthority.VerifySourceAsync(actorSource));
+        clock.Advance(TimeSpan.FromMinutes(2));
+        var freshActorAuthority = new RuntimeGrantAuthority(
+            db, actorOwner, new StorageDelivery { Clock = clock }, policy,
+            new RuntimeActorAuthorization(
+                new SecretCredential("storage-test-actor", clock.GetUtcNow().AddMinutes(5), clock), "tenant"),
+            clock);
+        var actorCapped = await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+            () => freshActorAuthority.VerifySourceAsync(actorSource));
+        Assert.Equal("runtime_credential_unavailable", actorCapped.Code);
+
+        // Shorter registration expiry caps Observe even when standard SourceLifetime and actor are longer.
+        var regOwner = new StorageOwner();
+        start = clock.GetUtcNow();
+        var regExpiry = start.AddMinutes(6);
+        var (regAuthority, regSource, regReceipt) = await IssueObserveAsync(
+            db, regOwner, clock, regExpiry, start.AddMinutes(15));
+        Assert.Equal(TruncateMicroseconds(regExpiry), regReceipt.ExpiresAt);
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(regReceipt, await regAuthority.VerifySourceAsync(regSource));
+        clock.Advance(TimeSpan.FromMinutes(2));
+        var regCapped = await Assert.ThrowsAsync<RuntimeAuthorizationException>(
+            () => regAuthority.VerifySourceAsync(regSource));
+        Assert.Equal("runtime_credential_unavailable", regCapped.Code);
+    }
+
     private static DbContextOptions<IdentityBrokerDbContext> CreateOptions(NpgsqlDataSource source) =>
         new DbContextOptionsBuilder<IdentityBrokerDbContext>().UseNpgsql(
             source, npgsql => npgsql.MigrationsHistoryTable(
