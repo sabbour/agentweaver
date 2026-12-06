@@ -234,7 +234,9 @@ internal static class StartupCutoverCheck
                               AND r.execution_state NOT IN ('completed', 'failed', 'indeterminate', 'cancelled')
                               AND r.completed_at IS NULL
                               AND r.execution_fence = i.execution_fence
-                              AND r.accepted_selection_hash = i.accepted_selection_hash
+                              AND r.accepted_selection_hash ~ '^[0123456789ABCDEFabcdef]{64}$'
+                              AND i.accepted_selection_hash ~ '^[0123456789ABCDEFabcdef]{64}$'
+                              AND lower(r.accepted_selection_hash) = lower(i.accepted_selection_hash)
                         )
                         AND EXISTS (
                             SELECT 1 FROM {{o}}.coordination_sessions s
@@ -529,7 +531,11 @@ internal static class StartupCutoverCheck
                 SELECT
                     CASE
                         WHEN r.tenant_id IS DISTINCT FROM i.tenant_id
-                             OR r.accepted_selection_hash IS DISTINCT FROM i.accepted_selection_hash
+                             OR r.accepted_selection_hash IS NULL
+                             OR i.accepted_selection_hash IS NULL
+                             OR r.accepted_selection_hash !~ '^[0123456789ABCDEFabcdef]{64}$'
+                             OR i.accepted_selection_hash !~ '^[0123456789ABCDEFabcdef]{64}$'
+                             OR lower(r.accepted_selection_hash) IS DISTINCT FROM lower(i.accepted_selection_hash)
                             THEN 'unknown'
                         WHEN r.execution_state = 'cancelled' AND r.execution_fence > i.execution_fence
                             THEN 'cancelled_newer_fence'
