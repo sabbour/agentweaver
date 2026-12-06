@@ -3076,6 +3076,52 @@ public sealed class RuntimeAgentHostTests
     }
 
     [Fact]
+    public async Task MeasuredSlowPlacementCanReachReadyWithinTheUnchangedLeaseTotal()
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var leaseCreatedAt = fixture.Time.GetUtcNow().AddSeconds(-4);
+        fixture.Readiness = fixture.Readiness with
+        {
+            LeaseCreatedAt = leaseCreatedAt,
+            Observation = fixture.Readiness.Observation with
+            {
+                StartupPhases =
+                [
+                    new(SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(98)),
+                    new(SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(110),
+                        fixture.Image.Digest, fixture.Image.CompressedPullBytes),
+                    new(SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(131))
+                ]
+            },
+            StartupBudgets = fixture.Readiness.StartupBudgets with
+            {
+                ScheduledSeconds = 100,
+                ImageReadySeconds = 90,
+                StartedSeconds = 30,
+                ConfiguredSeconds = 30,
+                ReadySeconds = 60,
+                TotalSeconds = 180
+            }
+        };
+        fixture.Time.Now = leaseCreatedAt.AddSeconds(131);
+        fixture.AfterMaterialWrite = material =>
+        {
+            if (material.Kind == SessionMaterialKind.RuntimeConfiguration)
+                fixture.BeforeNextRegistrationRead = _ =>
+                {
+                    fixture.Time.Now = leaseCreatedAt.AddSeconds(180);
+                    return Task.CompletedTask;
+                };
+        };
+
+        var ready = await fixture.ConfigureAsync(timeout.Token);
+
+        Assert.Equal(leaseCreatedAt.AddSeconds(180),
+            ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Ready).ObservedAt);
+    }
+
+    [Fact]
     public async Task FinalReadyCheckFailureDoesNotPublishReadinessOrOpenTheSendGate()
     {
         await using var fixture = new HostFixture();

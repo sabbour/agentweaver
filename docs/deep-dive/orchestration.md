@@ -228,13 +228,17 @@ at `/workspace`, and provisions the first Sandbox placement. The workspace uses
 `Strict` consistency and `Retain` for both reclaim and owner deletion. The
 placement request stays open while the same owned Pod gets an address and its
 Host completes the scheduled, image-ready, and started phases. Orchestrator
-gives this request 120 seconds from the start of its 180-second continuation.
+gives this single request a linked 180-second window that starts before the
+placement save. A local timeout blocks the placement step. A provider-returned
+deadline keeps its existing pending failure classification.
 Environment retries only a refused `GET /health/live` connection, then compares
 a fresh exact placement. It returns the exact lease, placement, and selected
 default source profile.
 
-Orchestrator then creates the current runtime registration, requests Broker
-bootstrap, and calls Environment's authenticated
+After Orchestrator validates the placement receipt, a separate fresh linked
+180-second window covers registration through readiness. Orchestrator then
+creates the current runtime registration, requests Broker bootstrap, and calls
+Environment's authenticated
 `POST /internal/runtime/v1/activate` route. Environment uses a dedicated
 180-second transport for only the plain root or child
 `POST /runtime/v1/configure/activate` request. Configure delivery and all other

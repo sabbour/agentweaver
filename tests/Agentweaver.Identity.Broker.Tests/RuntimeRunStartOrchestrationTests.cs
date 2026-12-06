@@ -233,28 +233,6 @@ public sealed class RuntimeRunStartOrchestrationTests
     }
 
     [Fact]
-    public async Task PlacementDeadlineExpiresBeforeTheRemainingStartupBudget()
-    {
-        var continuation = new RuntimeRunStartContinuation(
-            null!, null!, null!,
-            new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/"))
-            {
-                ContinuationTimeout = TimeSpan.FromSeconds(5),
-                PlacementTimeout = TimeSpan.FromMilliseconds(20)
-            },
-            null!, TimeProvider.System);
-
-        var (deadline, placement) = continuation.CreateStartupDeadlines(CancellationToken.None);
-        using (deadline)
-        using (placement)
-        {
-            await Task.Delay(TimeSpan.FromMilliseconds(80));
-            Assert.True(placement.IsCancellationRequested);
-            Assert.False(deadline.IsCancellationRequested);
-        }
-    }
-
-    [Fact]
     public async Task CallerCancellationCancelsPlacementAndContinuationDeadlines()
     {
         var continuation = new RuntimeRunStartContinuation(
@@ -262,15 +240,30 @@ public sealed class RuntimeRunStartOrchestrationTests
             new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/")),
             null!, TimeProvider.System);
         using var caller = new CancellationTokenSource();
-        var (deadline, placement) = continuation.CreateStartupDeadlines(caller.Token);
-        using (deadline)
-        using (placement)
-        {
-            caller.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                () => Task.Delay(TimeSpan.FromSeconds(1), placement.Token));
-            Assert.True(deadline.IsCancellationRequested);
-        }
+        using var placement = continuation.CreateStartupDeadline(
+            caller.Token, TimeSpan.FromMinutes(3));
+        using var startup = continuation.CreateStartupDeadline(
+            caller.Token, TimeSpan.FromMinutes(3));
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => Task.Delay(TimeSpan.FromSeconds(1), placement.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => Task.Delay(TimeSpan.FromSeconds(1), startup.Token));
+        Assert.True(placement.IsCancellationRequested);
+        Assert.True(startup.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LocalPlacementTimeoutBlocksRootOrChildEnqueue(bool isChild)
+    {
+        var intent = new RuntimeRunStartIntent(
+            "tenant", "project", "run", isChild ? "child" : "root", new string('a', 64),
+            1, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            "blocked", "placement", "runtime_startup_time_budget_exceeded",
+            null, null, "{}", false, 1);
+        Assert.True(RuntimeRunStartContinuation.IsPlacementEnqueueBlocked(intent, isChild));
     }
 
     [Theory]
@@ -657,6 +650,7 @@ public sealed class RuntimeRunStartOrchestrationTests
             Assert.Equal("pending", firstRecoveryState.State);
             Assert.Equal("placement", firstRecoveryState.CurrentStep);
             Assert.Equal("runtime_delivery_pending", firstRecoveryState.FailureCode);
+            Assert.True(ownerClients.RetirementCancellationCanBeCanceled);
 
             var savedRetirement = Assert.Single(ownerClients.RetirementRequests);
             Assert.Equal(intent.BootstrapOperationId, savedRetirement.BootstrapOperationId);
@@ -806,22 +800,27 @@ public sealed class RuntimeRunStartOrchestrationTests
     }
 
     [Theory]
-    [InlineData(false, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded", "pending")]
-    [InlineData(true, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded", "pending")]
-    [InlineData(false, HttpStatusCode.Forbidden, "runtime_model_source_mode_unavailable", "runtime_model_source_mode_unavailable", "blocked")]
-    [InlineData(false, HttpStatusCode.Forbidden, "runtime_copilot_connection_unavailable", "runtime_copilot_connection_unavailable", "blocked")]
-    [InlineData(false, HttpStatusCode.Forbidden, "runtime_model_credential_unavailable", "runtime_model_credential_unavailable", "blocked")]
-    [InlineData(true, HttpStatusCode.Forbidden, "runtime_model_credential_unavailable", "runtime_owner_denied", "pending")]
-    [InlineData(false, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied", "pending")]
-    [InlineData(true, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied", "pending")]
-    [InlineData(false, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed", "pending")]
-    [InlineData(true, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed", "pending")]
-    public async Task PlacementFailurePersistsReasonAndStopsBeforeRegistration(
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded", "pending", "response")]
+    [InlineData(true, HttpStatusCode.Forbidden, "runtime_startup_time_budget_exceeded", "runtime_startup_time_budget_exceeded", "pending", "response")]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_model_source_mode_unavailable", "runtime_model_source_mode_unavailable", "blocked", "response")]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_copilot_connection_unavailable", "runtime_copilot_connection_unavailable", "blocked", "response")]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_model_credential_unavailable", "runtime_model_credential_unavailable", "blocked", "response")]
+    [InlineData(true, HttpStatusCode.Forbidden, "runtime_model_credential_unavailable", "runtime_owner_denied", "pending", "response")]
+    [InlineData(false, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied", "pending", "response")]
+    [InlineData(true, HttpStatusCode.Forbidden, "runtime_start_placement_stale", "runtime_owner_denied", "pending", "response")]
+    [InlineData(false, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed", "pending", "response")]
+    [InlineData(true, HttpStatusCode.Conflict, "runtime_startup_time_budget_exceeded", "runtime_owner_binding_changed", "pending", "response")]
+    [InlineData(false, HttpStatusCode.RequestTimeout, "local-timeout", "runtime_startup_time_budget_exceeded", "blocked", "local-timeout")]
+    [InlineData(true, HttpStatusCode.RequestTimeout, "local-timeout", "runtime_startup_time_budget_exceeded", "blocked", "local-timeout")]
+    [InlineData(false, HttpStatusCode.RequestTimeout, "caller-cancel", null, "pending", "caller-cancel")]
+    [InlineData(true, HttpStatusCode.RequestTimeout, "caller-cancel", null, "pending", "caller-cancel")]
+    public async Task PlacementFailurePersistsReasonAtTheExactStartupStep(
         bool isChild,
         HttpStatusCode statusCode,
         string returnedCode,
-        string expectedCode,
-        string expectedState)
+        string? expectedCode,
+        string expectedState,
+        string behavior)
     {
         const string issuer = "https://identity.example/";
         const string actorId = "owner-actor";
@@ -908,26 +907,58 @@ public sealed class RuntimeRunStartOrchestrationTests
         };
         var store = new CoordinationRuntimeRunStartStore(dataSource, schema);
         var requests = new List<string>();
-        using var handler = new PlacementStatusHandler(statusCode, returnedCode, requests);
+        using var handler = new PlacementStatusHandler(
+            statusCode, returnedCode, requests, behavior);
         using var httpClient = new HttpClient(handler);
         using var clients = new SingleClientFactory(httpClient);
         var continuation = new RuntimeRunStartContinuation(
             store, null!, null!,
-            new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/")),
+            new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/"))
+            {
+                PlacementTimeout = behavior == "local-timeout"
+                    ? TimeSpan.FromSeconds(1)
+                    : TimeSpan.FromSeconds(180)
+            },
             clients, TimeProvider.System);
         var credential = new SecretCredential("placement-timeout-actor", DateTimeOffset.UtcNow.AddMinutes(1));
         try
         {
-            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() => isChild
-                ? continuation.ContinueChildAsync(
-                    owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None)
-                : continuation.ContinueAsync(
-                    owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None));
-            Assert.Equal(expectedCode, failure.Code);
+            if (behavior == "local-timeout")
+            {
+                await (isChild
+                    ? continuation.ContinueChildAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None)
+                    : continuation.ContinueAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None));
+            }
+            else if (behavior == "caller-cancel")
+            {
+                using var caller = new CancellationTokenSource();
+                var continuationTask = isChild
+                    ? continuation.ContinueChildAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), caller.Token)
+                    : continuation.ContinueAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), caller.Token);
+                await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                caller.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => continuationTask);
+            }
+            else
+            {
+                var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() => isChild
+                    ? continuation.ContinueChildAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None)
+                    : continuation.ContinueAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None));
+                Assert.Equal(expectedCode, failure.Code);
+            }
             if (expectedState == "blocked")
             {
-                await continuation.ContinueAsync(
-                    owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None);
+                await (isChild
+                    ? continuation.ContinueChildAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None)
+                    : continuation.ContinueAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None));
             }
         }
         finally
@@ -1041,20 +1072,29 @@ public sealed class RuntimeRunStartOrchestrationTests
     private sealed class PlacementStatusHandler(
         HttpStatusCode statusCode,
         string code,
-        List<string> requests) : HttpMessageHandler
+        List<string> requests,
+        string behavior = "response") : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(
+        public TaskCompletionSource RequestStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             requests.Add($"{request.Method.Method} {request.RequestUri?.AbsolutePath}");
+            if (behavior is "local-timeout" or "caller-cancel")
+            {
+                RequestStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
             var response = new HttpResponseMessage(statusCode)
             {
                 Content = JsonContent.Create(new { code }, options: JsonOptions),
                 RequestMessage = request
             };
             response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
-            return Task.FromResult(response);
+            return response;
         }
     }
 
@@ -1262,6 +1302,7 @@ public sealed class RuntimeRunStartOrchestrationTests
 
         public List<RuntimeRunStartRetirementRequest> RetirementRequests { get; } = [];
         public List<RuntimeRunStartPlacementRequest> PlacementRequests { get; } = [];
+        public bool RetirementCancellationCanBeCanceled { get; private set; }
 
         public RuntimeRunStartRecoveryClientFactory() =>
             _client = new HttpClient(new Handler(this), disposeHandler: true);
@@ -1278,6 +1319,7 @@ public sealed class RuntimeRunStartOrchestrationTests
             {
                 if (request.RequestUri?.AbsolutePath == "/internal/runtime/run-start/retire-failed")
                 {
+                    owner.RetirementCancellationCanBeCanceled = cancellationToken.CanBeCanceled;
                     var input = await request.Content!.ReadFromJsonAsync<RuntimeRunStartRetirementRequest>(
                         OwnerJsonOptions, cancellationToken);
                     Assert.NotNull(input);
@@ -1323,6 +1365,7 @@ public sealed class RuntimeRunStartOrchestrationTests
                 response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
                 return response;
             }
+
         }
     }
 

@@ -169,10 +169,17 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         => await RunPublicConfirmedPlanRevalidatesPrePlanRootRegistrationBeforeEgressAsync("production");
 
     [Fact]
+    public async Task DelayedNativeChildPlacementRecoversWithOnePlacementAndActivation()
+        => await RunPublicConfirmedPlanRevalidatesPrePlanRootRegistrationBeforeEgressAsync(
+            "production", cleanDelayedStartup: true);
+
+    [Fact]
     public async Task PublicNativeTaskCompletionRequiresClaimAndNoOutputWitness()
         => await RunPublicConfirmedPlanRevalidatesPrePlanRootRegistrationBeforeEgressAsync("completion");
 
-    private async Task RunPublicConfirmedPlanRevalidatesPrePlanRootRegistrationBeforeEgressAsync(string scenario)
+    private async Task RunPublicConfirmedPlanRevalidatesPrePlanRootRegistrationBeforeEgressAsync(
+        string scenario,
+        bool cleanDelayedStartup = false)
     {
         using var certificate = X509CertificateLoader.LoadPkcs12FromFile(
             _signingCertificate.PfxPath, _signingCertificate.Password, X509KeyStorageFlags.EphemeralKeySet);
@@ -381,6 +388,9 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         environments["root-environment"] = environment;
         var runtimeEnvironments = new ConcurrentDictionary<Guid, string>();
         var childStarts = new RuntimeRunStartOwnerProbe();
+        var startupClock = cleanDelayedStartup
+            ? new RuntimeStartupTestTimeProvider(DateTimeOffset.UtcNow)
+            : null;
         if (scenario == "native")
             Assert.True(routes.TryAdd("environment.test",
                 () => new NativeJoinEnvironmentRouter(environments, runtimeEnvironments)));
@@ -411,7 +421,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             () => events.Server.CreateHandler(), sandboxProvider: sandbox, providerCatalog: catalog,
             policyOptions: policy,
             environmentHandler: () => new RuntimeServiceRouter(routes, failures),
-            runtimeUsageHandler: () => new RuntimeServiceRouter(routes, failures));
+            runtimeUsageHandler: () => new RuntimeServiceRouter(routes, failures),
+            runtimeTimeProvider: startupClock);
         await using var factory = baseFactory.WithWebHostBuilder(builder =>
         {
             if (scenario is "native" or "production" or "completion")
@@ -710,7 +721,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 scenario == "production", project.ProjectId, runToken, version, plan, snapshot,
                 selectionDocument.RootElement.Clone(),
                 signingKey, projects, connection, routes, failures, environments, runtimeEnvironments,
-                factory, client, dataSource, ownerSchema, childStarts);
+                factory, client, dataSource, ownerSchema, childStarts, cleanDelayedStartup, startupClock);
             return;
         }
         using var dispatch = await SendJsonAsync(client, HttpMethod.Post, rootPath + "/actions/dispatch", runToken,

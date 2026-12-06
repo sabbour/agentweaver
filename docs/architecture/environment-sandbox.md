@@ -74,12 +74,16 @@ the same owned Sandbox and Pod until the Pod has an address, the scheduled,
 image-ready, and started phases are present, and `/health/live` succeeds.
 Environment releases its owner lock before polling sleep and the health request.
 It returns the exact UID, lease, fences, and selected default source profile
-after a fresh placement comparison. Orchestrator gives placement 120 seconds
-within its 180-second continuation; the placement timer does not restart after
-provisioning.
+after a fresh placement comparison. Orchestrator gives the single placement
+POST a linked 180-second request window that starts before it saves the
+placement step. The window does not restart after provisioning. Local expiry
+blocks the placement step. A provider-returned placement budget failure keeps
+its existing pending classification.
 
-Orchestrator creates the matching runtime registration, requests Broker
-bootstrap, and calls the authenticated
+After Orchestrator validates the placement receipt, registration, Broker
+bootstrap, activation, and readiness receive a separate fresh linked
+180-second request window. Orchestrator creates the matching runtime
+registration, requests Broker bootstrap, and calls the authenticated
 `POST /internal/runtime/v1/activate` route. Environment validates the Host
 receipt and current placement before Orchestrator commits `ready`. Startup
 does not send a model turn. A retry requires fresh authenticated run authority;
