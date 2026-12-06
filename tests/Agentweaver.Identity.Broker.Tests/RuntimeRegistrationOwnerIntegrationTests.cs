@@ -2577,6 +2577,10 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                             .ConfigurePrimaryHttpMessageHandler(outgoing);
                         services.AddHttpClient(EnvironmentRuntimeBootstrapDelivery.FirstActivationHttpClientName)
                             .ConfigurePrimaryHttpMessageHandler(outgoing);
+                        services.AddHttpClient(
+                                EnvironmentRuntimeBootstrapDelivery.HostReadinessHttpClientName,
+                                client => client.Timeout = Timeout.InfiniteTimeSpan)
+                            .ConfigurePrimaryHttpMessageHandler(outgoing);
                         services.AddHttpClient<EnvironmentRuntimeOwnerContextClient>()
                             .ConfigurePrimaryHttpMessageHandler(outgoing);
                         services.AddHttpClient<IProjectsConfigClient, ProjectsConfigHttpClient>(

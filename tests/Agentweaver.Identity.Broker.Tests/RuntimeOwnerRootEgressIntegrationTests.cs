@@ -1718,8 +1718,16 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            var path = request.RequestUri!.AbsolutePath;
             var environmentId = environments.Keys.FirstOrDefault(id =>
-                request.RequestUri!.AbsolutePath.Contains($"/environments/{id}/", StringComparison.Ordinal));
+                path.Contains($"/environments/{id}/", StringComparison.Ordinal));
+            if (environmentId is null &&
+                path.StartsWith("/internal/runtime/v1/readiness/", StringComparison.Ordinal))
+            {
+                var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                if (segments.Length >= 5 && Guid.TryParse(segments[4], out var runtimeId))
+                    runtimeEnvironments.TryGetValue(runtimeId, out environmentId);
+            }
             if (environmentId is null && request.Content is not null)
             {
                 using var body = JsonDocument.Parse(await request.Content.ReadAsByteArrayAsync(cancellationToken));
