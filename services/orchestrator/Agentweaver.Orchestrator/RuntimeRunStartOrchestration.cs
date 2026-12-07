@@ -1,6 +1,8 @@
 using System.Collections.Immutable;
+using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using Agentweaver.Abstractions;
 using Agentweaver.Identity;
@@ -42,6 +44,7 @@ internal static class RuntimeRunStartComposition
         services.AddSingleton(provider => new CoordinationRuntimeRunStartStore(
             provider.GetRequiredService<Npgsql.NpgsqlDataSource>(), orchestrator.Schema));
         services.AddSingleton<RuntimeRunStartWorkQueue>();
+        services.AddSingleton<RuntimeRunStartDelayedCleanupRetries>();
         services.AddScoped<RuntimeRunStartDispatcher>();
         services.AddScoped<RuntimeRunStartContinuation>();
         services.AddScoped<RuntimeRunStartCleanupContinuation>();
@@ -70,7 +73,14 @@ internal sealed record RuntimeRunStartCleanupWork(
     string RunId,
     string TenantId,
     CoordinationActor Caller,
-    RuntimeActorAuthorization Actor) : RuntimeRunStartWork(Actor);
+    RuntimeActorAuthorization Actor,
+    Guid? RetryEntryId = null) : RuntimeRunStartWork(Actor);
+
+internal enum RuntimeRunStartCleanupOutcome
+{
+    Terminal,
+    Pending
+}
 
 internal sealed class RuntimeRunStartWorkQueue
 {
@@ -98,48 +108,311 @@ internal sealed class RuntimeRunStartWorkQueue
         _channel.Reader.ReadAllAsync(cancellationToken);
 }
 
+internal sealed class RuntimeRunStartDelayedCleanupRetries
+{
+    internal static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan RetryBudget = TimeSpan.FromMinutes(1);
+    internal const int MaximumEntries = 64;
+
+    private readonly RuntimeRunStartWorkQueue _queue;
+    private readonly TimeProvider _timeProvider;
+    private readonly object _gate = new();
+    private readonly Dictionary<(string TenantId, string ProjectId, string RunId), Entry> _entries = new();
+    private CancellationTokenSource? _stop;
+    private Task _loop = Task.CompletedTask;
+    private bool _stopping;
+
+    private sealed record Entry(
+        Guid Id,
+        RuntimeRunStartCleanupWork Work,
+        DateTimeOffset FirstPendingAt,
+        DateTimeOffset NextAttemptAt,
+        bool InFlight);
+
+    public RuntimeRunStartDelayedCleanupRetries(
+        RuntimeRunStartWorkQueue queue,
+        TimeProvider timeProvider)
+    {
+        _queue = queue;
+        _timeProvider = timeProvider;
+    }
+
+    public void Start(CancellationToken stoppingToken)
+    {
+        lock (_gate)
+        {
+            if (_loop != Task.CompletedTask)
+                return;
+            _stop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            _loop = RunAsync(_stop.Token);
+        }
+    }
+
+    public bool TransferPending(RuntimeRunStartCleanupWork work)
+    {
+        var key = (work.TenantId, work.ProjectId, work.RunId);
+        lock (_gate)
+        {
+            if (_stopping)
+            {
+                work.Actor.Bearer.Invalidate();
+                return false;
+            }
+            if (_entries.TryGetValue(key, out var current))
+            {
+                if (work.RetryEntryId is { } retryEntryId && retryEntryId != current.Id)
+                {
+                    if (!ReferenceEquals(current.Work.Actor, work.Actor))
+                        work.Actor.Bearer.Invalidate();
+                    return true;
+                }
+                if (work.RetryEntryId is null)
+                {
+                    if (!ReferenceEquals(current.Work.Actor, work.Actor))
+                        work.Actor.Bearer.Invalidate();
+                    return true;
+                }
+                var now = _timeProvider.GetUtcNow();
+                if (!work.Actor.Bearer.IsUsable() ||
+                    now - current.FirstPendingAt >= RetryBudget)
+                {
+                    _entries.Remove(key);
+                    current.Work.Actor.Bearer.Invalidate();
+                    work.Actor.Bearer.Invalidate();
+                    return false;
+                }
+                _entries[key] = current with
+                {
+                    Work = work,
+                    NextAttemptAt = now + RetryInterval,
+                    InFlight = false
+                };
+                if (!ReferenceEquals(current.Work.Actor, work.Actor))
+                    work.Actor.Bearer.Invalidate();
+                return true;
+            }
+            if (work.RetryEntryId is not null)
+            {
+                work.Actor.Bearer.Invalidate();
+                return false;
+            }
+            if (_entries.Count >= MaximumEntries)
+            {
+                work.Actor.Bearer.Invalidate();
+                return false;
+            }
+            var firstPendingAt = _timeProvider.GetUtcNow();
+            _entries[key] = new Entry(
+                Guid.NewGuid(),
+                work,
+                firstPendingAt,
+                firstPendingAt + RetryInterval,
+                InFlight: false);
+            return true;
+        }
+    }
+
+    public void MarkTerminal(RuntimeRunStartCleanupWork work)
+    {
+        lock (_gate)
+        {
+            var key = (work.TenantId, work.ProjectId, work.RunId);
+            if (!_entries.TryGetValue(key, out var entry))
+            {
+                work.Actor.Bearer.Invalidate();
+                return;
+            }
+            if (work.RetryEntryId is { } retryEntryId && retryEntryId != entry.Id)
+            {
+                if (!ReferenceEquals(entry.Work.Actor, work.Actor))
+                    work.Actor.Bearer.Invalidate();
+                return;
+            }
+            if (work.RetryEntryId is null)
+            {
+                work.Actor.Bearer.Invalidate();
+                return;
+            }
+            _entries.Remove(key);
+            entry.Work.Actor.Bearer.Invalidate();
+            work.Actor.Bearer.Invalidate();
+        }
+    }
+
+    public bool TryBeginRetry(RuntimeRunStartCleanupWork work)
+    {
+        if (work.RetryEntryId is not { } entryId)
+            return true;
+        var key = (work.TenantId, work.ProjectId, work.RunId);
+        lock (_gate)
+        {
+            if (_stopping ||
+                !_entries.TryGetValue(key, out var entry) ||
+                entry.Id != entryId ||
+                !entry.InFlight)
+                return false;
+            var now = _timeProvider.GetUtcNow();
+            if (!entry.Work.Actor.Bearer.IsUsable() ||
+                now - entry.FirstPendingAt >= RetryBudget)
+            {
+                _entries.Remove(key);
+                entry.Work.Actor.Bearer.Invalidate();
+                work.Actor.Bearer.Invalidate();
+                return false;
+            }
+            return true;
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        Entry[] entries;
+        lock (_gate)
+        {
+            if (_stopping)
+            {
+                entries = [];
+            }
+            else
+            {
+                _stopping = true;
+                entries = _entries.Values.ToArray();
+                _entries.Clear();
+            }
+        }
+        foreach (var entry in entries)
+            entry.Work.Actor.Bearer.Invalidate();
+        _stop?.Cancel();
+        try
+        {
+            await _loop.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+    }
+
+    private async Task RunAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), _timeProvider, stoppingToken).ConfigureAwait(false);
+                var now = _timeProvider.GetUtcNow();
+                lock (_gate)
+                {
+                    if (stoppingToken.IsCancellationRequested)
+                        return;
+                    foreach (var pair in _entries.ToArray())
+                    {
+                        var key = pair.Key;
+                        var entry = pair.Value;
+                        if (entry.InFlight)
+                            continue;
+                        if (!entry.Work.Actor.Bearer.IsUsable() ||
+                            now - entry.FirstPendingAt >= RetryBudget)
+                        {
+                            _entries.Remove(key);
+                            entry.Work.Actor.Bearer.Invalidate();
+                            continue;
+                        }
+                        if (entry.InFlight || now < entry.NextAttemptAt)
+                            continue;
+                        var retryWork = entry.Work with { RetryEntryId = entry.Id };
+                        if (_queue.TryEnqueue(retryWork))
+                        {
+                            _entries[key] = entry with
+                            {
+                                Work = retryWork,
+                                InFlight = true
+                            };
+                        }
+                        else
+                        {
+                            _entries[key] = entry with
+                            {
+                                NextAttemptAt = now + RetryInterval
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+    }
+}
+
 internal sealed class RuntimeRunStartBackgroundService(
     RuntimeRunStartWorkQueue queue,
     IServiceScopeFactory scopes,
-    ILogger<RuntimeRunStartBackgroundService> logger) : BackgroundService
+    ILogger<RuntimeRunStartBackgroundService> logger,
+    RuntimeRunStartDelayedCleanupRetries delayedRetries) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await ProcessAsync(
-            queue.ReadAllAsync(stoppingToken),
-            async (work, token) =>
-            {
-                try
+        delayedRetries.Start(stoppingToken);
+        try
+        {
+            await ProcessAsync(
+                queue.ReadAllAsync(stoppingToken),
+                async (work, token) =>
                 {
-                    await using var scope = scopes.CreateAsyncScope();
-                    switch (work)
+                    var cleanupOutcome = RuntimeRunStartCleanupOutcome.Terminal;
+                    try
                     {
-                        case RuntimeRunStartContinueWork start:
-                            await scope.ServiceProvider.GetRequiredService<RuntimeRunStartContinuation>()
-                                .ContinueAsync(start.Owner, start.Actor, token).ConfigureAwait(false);
-                            break;
-                        case RuntimeRunStartChildWork child:
-                            await scope.ServiceProvider.GetRequiredService<RuntimeRunStartContinuation>()
-                                .ContinueChildAsync(child.Owner, child.Actor, token).ConfigureAwait(false);
-                            break;
-                        case RuntimeRunStartCleanupWork cleanup:
-                            await scope.ServiceProvider.GetRequiredService<RuntimeRunStartCleanupContinuation>()
-                                .ContinueAsync(cleanup, token).ConfigureAwait(false);
-                            break;
+                        await using var scope = scopes.CreateAsyncScope();
+                        switch (work)
+                        {
+                            case RuntimeRunStartContinueWork start:
+                                await scope.ServiceProvider.GetRequiredService<RuntimeRunStartContinuation>()
+                                    .ContinueAsync(start.Owner, start.Actor, token).ConfigureAwait(false);
+                                break;
+                            case RuntimeRunStartChildWork child:
+                                await scope.ServiceProvider.GetRequiredService<RuntimeRunStartContinuation>()
+                                    .ContinueChildAsync(child.Owner, child.Actor, token).ConfigureAwait(false);
+                                break;
+                            case RuntimeRunStartCleanupWork cleanup:
+                                if (!delayedRetries.TryBeginRetry(cleanup))
+                                    break;
+                                cleanupOutcome = await scope.ServiceProvider
+                                    .GetRequiredService<RuntimeRunStartCleanupContinuation>()
+                                    .ContinueAsync(cleanup, token).ConfigureAwait(false);
+                                break;
+                        }
                     }
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    logger.LogWarning("Runtime first-start continuation failed with {FailureCode}.",
-                        RuntimeRunStartContinuation.FailureCode(exception));
-                }
-                finally
-                {
-                    work.Actor.Bearer.Invalidate();
-                }
-            },
-            stoppingToken).ConfigureAwait(false);
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        logger.LogWarning("Runtime first-start continuation failed with {FailureCode}.",
+                            RuntimeRunStartContinuation.FailureCode(exception));
+                        cleanupOutcome = RuntimeRunStartCleanupOutcome.Terminal;
+                    }
+                    finally
+                    {
+                        if (work is RuntimeRunStartCleanupWork cleanup)
+                        {
+                            if (cleanupOutcome == RuntimeRunStartCleanupOutcome.Pending)
+                                delayedRetries.TransferPending(cleanup);
+                            else
+                                delayedRetries.MarkTerminal(cleanup);
+                        }
+                        else
+                        {
+                            work.Actor.Bearer.Invalidate();
+                        }
+                    }
+                },
+                stoppingToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            await delayedRetries.StopAsync(CancellationToken.None).ConfigureAwait(false);
+        }
     }
+
 
     internal static Task ProcessAsync(
         IAsyncEnumerable<RuntimeRunStartWork> work,
@@ -2282,16 +2555,51 @@ internal sealed class RuntimeRunStartCleanupContinuation(
     RuntimeRunStartOptions options,
     IHttpClientFactory clients)
 {
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions LinkJsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions StrictReceiptJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        MaxDepth = 16,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
+    };
 
-    public async Task ContinueAsync(RuntimeRunStartCleanupWork work, CancellationToken cancellationToken)
+    internal static bool IsWorkspaceCleanupPendingResponse(
+        int contractVersion,
+        HttpStatusCode status,
+        JsonDocument? document)
+    {
+        return contractVersion == 2 &&
+            status == HttpStatusCode.Conflict &&
+            document is not null &&
+            document.RootElement.ValueKind == JsonValueKind.Object &&
+            document.RootElement.TryGetProperty("code", out var code) &&
+            code.ValueKind == JsonValueKind.String &&
+            code.GetString() == "environment_volume_cleanup_pending";
+    }
+
+    internal static RuntimeRunStartCleanupReceipt DeserializeStrictCleanupReceipt(JsonDocument document)
+    {
+        try
+        {
+            return document.Deserialize<RuntimeRunStartCleanupReceipt>(StrictReceiptJsonOptions)
+                ?? throw new RuntimeAuthorizationException("runtime_owner_contract_invalid");
+        }
+        catch (JsonException)
+        {
+            throw new RuntimeAuthorizationException("runtime_owner_contract_invalid");
+        }
+    }
+
+    public async Task<RuntimeRunStartCleanupOutcome> ContinueAsync(
+        RuntimeRunStartCleanupWork work,
+        CancellationToken cancellationToken)
     {
         if (!work.Actor.Bearer.IsUsable())
-            return;
+            return RuntimeRunStartCleanupOutcome.Terminal;
         var intents = await store.FindCleanupIntentsAsync(
             work.TenantId, work.ProjectId, work.RunId, cancellationToken).ConfigureAwait(false);
         if (intents.Count == 0)
-            return;
+            return RuntimeRunStartCleanupOutcome.Terminal;
         if (await workflowGenerationJobs.HasUnresolvedNativeWorkAsync(
                 work.ProjectId, work.RunId, cancellationToken).ConfigureAwait(false))
         {
@@ -2312,16 +2620,18 @@ internal sealed class RuntimeRunStartCleanupContinuation(
                 }, cancellationToken).ConfigureAwait(false);
             if (await workflowGenerationJobs.HasUnresolvedNativeWorkAsync(
                     work.ProjectId, work.RunId, cancellationToken).ConfigureAwait(false))
-                return;
+                return RuntimeRunStartCleanupOutcome.Terminal;
         }
         Exception? firstFailure = null;
+        var pending = false;
         foreach (var intent in intents.OrderByDescending(IsChild))
         {
             if (intent.State == "cleanup_complete")
                 continue;
             try
             {
-                await ContinueIntentAsync(work, intent, cancellationToken).ConfigureAwait(false);
+                var outcome = await ContinueIntentAsync(work, intent, cancellationToken).ConfigureAwait(false);
+                pending |= outcome == RuntimeRunStartCleanupOutcome.Pending;
             }
             catch (Exception failure) when (failure is not OperationCanceledException)
             {
@@ -2330,6 +2640,9 @@ internal sealed class RuntimeRunStartCleanupContinuation(
         }
         if (firstFailure is not null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstFailure).Throw();
+        return pending
+            ? RuntimeRunStartCleanupOutcome.Pending
+            : RuntimeRunStartCleanupOutcome.Terminal;
     }
 
     private static bool IsChild(RuntimeRunStartIntent intent)
@@ -2338,17 +2651,17 @@ internal sealed class RuntimeRunStartCleanupContinuation(
         return links.RootElement.TryGetProperty("childStart", out _);
     }
 
-    private async Task ContinueIntentAsync(
+    private async Task<RuntimeRunStartCleanupOutcome> ContinueIntentAsync(
         RuntimeRunStartCleanupWork work,
         RuntimeRunStartIntent intent,
         CancellationToken cancellationToken)
     {
         if (!work.Actor.Bearer.IsUsable())
-            return;
+            return RuntimeRunStartCleanupOutcome.Terminal;
         await using var lease = await store.AcquireAsync(intent, cancellationToken).ConfigureAwait(false);
         intent = await store.ReadAsync(intent, cancellationToken).ConfigureAwait(false) ?? intent;
         if (!intent.CleanupObligation || intent.State == "cleanup_complete" || !work.Actor.Bearer.IsUsable())
-            return;
+            return RuntimeRunStartCleanupOutcome.Terminal;
 
         var selection = await projects.ReadSelectionForCancelAsync(
             work.Actor, work.Caller, work.ProjectId, work.RunId, cancellationToken).ConfigureAwait(false);
@@ -2361,7 +2674,7 @@ internal sealed class RuntimeRunStartCleanupContinuation(
             work.ProjectId, work.RunId, intent.RootSessionId, selection, cancellationToken, contractVersion)
             .ConfigureAwait(false);
         if (projection.CleanupDisposition == "cleanup_complete" || !work.Actor.Bearer.IsUsable())
-            return;
+            return RuntimeRunStartCleanupOutcome.Terminal;
 
         async Task RequireCurrentAsync(CancellationToken token)
         {
@@ -2375,20 +2688,62 @@ internal sealed class RuntimeRunStartCleanupContinuation(
             projection.ValidateFor(latest);
         }
 
-        var receipt = await RuntimeOwnerHttpTransport.SendAsync<RuntimeRunStartCleanupReceipt>(
-            clients.CreateClient("runtime-run-start-environment"),
-            options.EnvironmentOwnerAddress,
-            contractVersion == 2 ? "/internal/runtime/run-start/terminal-cleanup" :
+        RuntimeRunStartCleanupReceipt receipt;
+        if (contractVersion == 1)
+        {
+            receipt = await RuntimeOwnerHttpTransport.SendAsync<RuntimeRunStartCleanupReceipt>(
+                clients.CreateClient("runtime-run-start-environment"),
+                options.EnvironmentOwnerAddress,
                 "/internal/runtime/run-start/placement",
-            work.Actor,
-            new RuntimeRunStartPlacementRequest(contractVersion, null, projection),
-            cancellationToken).ConfigureAwait(false);
+                work.Actor,
+                new RuntimeRunStartPlacementRequest(contractVersion, null, projection),
+                cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var (status, document) = await RuntimeOwnerHttpTransport.SendBoundedOutcomeAsync<JsonDocument>(
+                clients.CreateClient("runtime-run-start-environment"),
+                options.EnvironmentOwnerAddress,
+                "/internal/runtime/run-start/terminal-cleanup",
+                work.Actor,
+                new RuntimeRunStartPlacementRequest(contractVersion, null, projection),
+                SessionMaterialValidation.MaximumBytes,
+                cancellationToken).ConfigureAwait(false);
+            if (IsWorkspaceCleanupPendingResponse(contractVersion, status, document))
+            {
+                document?.Dispose();
+                await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+                return RuntimeRunStartCleanupOutcome.Pending;
+            }
+            if (status != HttpStatusCode.OK)
+            {
+                document?.Dispose();
+                throw new RuntimeAuthorizationException(status switch
+                {
+                    HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden =>
+                        "runtime_owner_denied",
+                    HttpStatusCode.Conflict =>
+                        "runtime_owner_binding_changed",
+                    _ => "runtime_owner_unavailable"
+                });
+            }
+            if (document is null)
+                throw new RuntimeAuthorizationException("runtime_owner_contract_invalid");
+            try
+            {
+                receipt = DeserializeStrictCleanupReceipt(document);
+            }
+            finally
+            {
+                document.Dispose();
+            }
+        }
         receipt.Validate();
         if (receipt.ContractVersion != projection.ContractVersion || receipt.IntentId != intent.IntentId)
             throw new RuntimeAuthorizationException("runtime_start_cleanup_receipt_invalid");
         if (projection.ReceiptLinks.TryGetProperty("placement", out var savedPlacement))
         {
-            var placement = savedPlacement.Deserialize<RuntimeRunStartPlacementReceipt>(JsonOptions)
+            var placement = savedPlacement.Deserialize<RuntimeRunStartPlacementReceipt>(LinkJsonOptions)
                 ?? throw new RuntimeAuthorizationException("runtime_start_cleanup_receipt_invalid");
             if (receipt.LeaseState == "absent" ||
                 receipt.SandboxOperationId != placement.SandboxOperationId ||
@@ -2406,7 +2761,7 @@ internal sealed class RuntimeRunStartCleanupContinuation(
                 projection.BootstrapOperationId))
             throw new RuntimeAuthorizationException("runtime_start_cleanup_receipt_invalid");
         if (!work.Actor.Bearer.IsUsable())
-            return;
+            return RuntimeRunStartCleanupOutcome.Terminal;
         await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
         if (receipt.CleanupDisposition == "cleanup_complete")
         {
@@ -2415,10 +2770,16 @@ internal sealed class RuntimeRunStartCleanupContinuation(
             await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
             _ = await store.MarkCleanupCompleteAsync(
                 intent, intent.RowVersion, receipt, projection, cancellationToken).ConfigureAwait(false);
+            return RuntimeRunStartCleanupOutcome.Terminal;
         }
         else
+        {
             _ = await store.RecordCleanupPendingAsync(
                 intent, intent.RowVersion, receipt, projection, cancellationToken).ConfigureAwait(false);
+            return contractVersion == 2
+                ? RuntimeRunStartCleanupOutcome.Pending
+                : RuntimeRunStartCleanupOutcome.Terminal;
+        }
     }
 
     private async Task RevokeOwnedRegistrationsAsync(
@@ -2431,11 +2792,11 @@ internal sealed class RuntimeRunStartCleanupContinuation(
         var owned = new Dictionary<Guid, RuntimeRegistration>();
         RuntimeRunStartPlacementReceipt? savedPlacement = null;
         if (projection.ReceiptLinks.TryGetProperty("placement", out var placementElement))
-            savedPlacement = placementElement.Deserialize<RuntimeRunStartPlacementReceipt>(JsonOptions)
+            savedPlacement = placementElement.Deserialize<RuntimeRunStartPlacementReceipt>(LinkJsonOptions)
                 ?? throw new RuntimeAuthorizationException("runtime_start_cleanup_registration_invalid");
         if (projection.ReceiptLinks.TryGetProperty("registration", out var currentRegistrationElement))
         {
-            var current = currentRegistrationElement.Deserialize<RuntimeRegistration>(JsonOptions)
+            var current = currentRegistrationElement.Deserialize<RuntimeRegistration>(LinkJsonOptions)
                 ?? throw new RuntimeAuthorizationException("runtime_start_cleanup_registration_invalid");
             owned[current.RuntimeInstanceId] = current;
         }
@@ -2508,9 +2869,9 @@ internal sealed class RuntimeRunStartCleanupContinuation(
                 ?? throw new RuntimeAuthorizationException("runtime_replacement_cleanup_receipt_missing");
             using var links = JsonDocument.Parse(operation.ReceiptLinks);
             if (!links.RootElement.TryGetProperty("previousRegistration", out var previousValue) ||
-                previousValue.Deserialize<RuntimeRegistration>(JsonOptions) is not { } previous ||
+                previousValue.Deserialize<RuntimeRegistration>(LinkJsonOptions) is not { } previous ||
                 !links.RootElement.TryGetProperty("previousPlacement", out var previousPlacementValue) ||
-                previousPlacementValue.Deserialize<RuntimeRunStartPlacementReceipt>(JsonOptions) is not { } previousPlacement ||
+                previousPlacementValue.Deserialize<RuntimeRunStartPlacementReceipt>(LinkJsonOptions) is not { } previousPlacement ||
                 operation.ExpectedRuntimeInstanceId != previous.RuntimeInstanceId ||
                 operation.ExpectedRegistrationRevision != previous.Revision ||
                 previous.Binding.TenantId != intent.TenantId ||
@@ -2526,10 +2887,10 @@ internal sealed class RuntimeRunStartCleanupContinuation(
                 replacementOwner, previousPlacement, previous);
             owned[previous.RuntimeInstanceId] = previous;
             if (links.RootElement.TryGetProperty("currentRegistration", out var currentValue) &&
-                currentValue.Deserialize<RuntimeRegistration>(JsonOptions) is { } replacementRegistration)
+                currentValue.Deserialize<RuntimeRegistration>(LinkJsonOptions) is { } replacementRegistration)
             {
                 if (!links.RootElement.TryGetProperty("currentPlacement", out var currentPlacementValue) ||
-                    currentPlacementValue.Deserialize<RuntimeRunStartPlacementReceipt>(JsonOptions) is not { } currentPlacement ||
+                    currentPlacementValue.Deserialize<RuntimeRunStartPlacementReceipt>(LinkJsonOptions) is not { } currentPlacement ||
                     RuntimeRegistrationStore.CreateReplacementId(previous.RuntimeInstanceId, operationId) !=
                         replacementRegistration.RuntimeInstanceId)
                     throw new RuntimeAuthorizationException("runtime_replacement_cleanup_registration_invalid");
@@ -2543,7 +2904,7 @@ internal sealed class RuntimeRunStartCleanupContinuation(
                 owned[replacementRegistration.RuntimeInstanceId] = replacementRegistration;
             }
             else if (links.RootElement.TryGetProperty("currentPlacement", out var recoveredPlacementValue) &&
-                recoveredPlacementValue.Deserialize<RuntimeRunStartPlacementReceipt>(JsonOptions) is { } recoveredPlacement)
+                recoveredPlacementValue.Deserialize<RuntimeRunStartPlacementReceipt>(LinkJsonOptions) is { } recoveredPlacement)
             {
                 RuntimeRunStartContinuation.RequireReplacementPlacement(
                     previousPlacement,
@@ -2591,9 +2952,9 @@ internal sealed class RuntimeRunStartCleanupContinuation(
         if (!projection.ReceiptLinks.TryGetProperty("retiredBootstrap", out var retiredElement))
             return null;
         if (!retiredElement.TryGetProperty("registration", out var registrationElement) ||
-            registrationElement.Deserialize<RuntimeRegistration>(JsonOptions) is not { } saved ||
+            registrationElement.Deserialize<RuntimeRegistration>(LinkJsonOptions) is not { } saved ||
             !retiredElement.TryGetProperty("retirement", out var retirementElement) ||
-            retirementElement.Deserialize<RuntimeRunStartRetirementReceipt>(JsonOptions)?.State != "released")
+            retirementElement.Deserialize<RuntimeRunStartRetirementReceipt>(LinkJsonOptions)?.State != "released")
             throw new RuntimeAuthorizationException("runtime_start_cleanup_registration_invalid");
         var binding = saved.Binding;
         if (binding.TenantId != intent.TenantId || binding.ProjectId != intent.ProjectId ||

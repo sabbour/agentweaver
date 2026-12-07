@@ -24,9 +24,9 @@ policy objects; they do not observe packets in the datapath before startup.
 
 <figure class="aw-diagram" tabindex="0">
   <a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'">
-    <img :src="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'" alt="Orchestrator records the root start or committed child spawn before Environment provisions a retained workspace and Sandbox. A root first start requires a model source mode and the hosted connection or exact BYOK credential reference before Environment creates the lifecycle record. Missing fields block placement without resources. Environment checks current authority and generation fences. Canonical first-start also verifies the approved pinned Platform Policy, owner-scoped intent, exact Cilium policy generation, and applicable policy inventory before placement; these policy-object checks do not observe pre-start packets. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Child dispatch waits for exact readiness. Terminal cleanup processes children before the root and releases only the owned resource while retaining workspace data." />
+    <img :src="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'" alt="Orchestrator records the root start or committed child spawn before Environment provisions a retained workspace and Sandbox. A root first start requires a model source mode and the hosted connection or exact BYOK credential reference before Environment creates the lifecycle record. Missing fields block placement without resources. Environment checks current authority and generation fences. Canonical first-start also verifies the approved pinned Platform Policy, owner-scoped intent, exact Cilium policy generation, and applicable policy inventory before placement; these policy-object checks do not observe pre-start packets. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Child dispatch waits for exact readiness. Terminal cleanup processes children before the root and releases only the owned resource while retaining workspace data. A validated pending cleanup retries every five seconds for one minute." />
   </a>
-  <figcaption>Implemented startup and terminal cleanup. Root first-start blocks incomplete accepted model bindings before lifecycle registration. Canonical mode verifies the approved policy, owner-scoped intent, exact Cilium generation, and policy inventory before placement. A ready lease requires exact Workspace and network observations. Retirement releases Sandbox placement, not the Environment or its Workspace data.</figcaption>
+  <figcaption>Implemented startup and terminal cleanup. Root first-start blocks incomplete accepted model bindings before lifecycle registration. Canonical mode verifies the approved policy, owner-scoped intent, exact Cilium generation, and policy inventory before placement. A ready lease requires exact Workspace and network observations. Retirement releases Sandbox placement, not the Environment or its Workspace data. Validated pending cleanup retries for one minute.</figcaption>
 </figure>
 <p class="aw-diagram-links"><a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.png'">Open full-size PNG</a> · <a :href="'/agentweaver/v1/diagrams/flagship/v1-environment-sandbox-lifecycle.drawio'">Open editable draw.io source</a></p>
 
@@ -109,6 +109,14 @@ the saved operation key; a conflicting registration or resource remains
 pending. Cleanup does not create a placement, activate a Host, or delete
 workspace data. The separate Orchestrator runtime-start flow is described in the
 [runtime deep dive](../deep-dive/orchestration.md#start-the-root-agenthost).
+After a validated pending Sandbox receipt or an exact
+`environment_volume_cleanup_pending` terminal-cleanup response, Orchestrator
+retries every five seconds for one minute. The retry set contains at most 64
+run keys and waits outside the startup worker slots. Each retry rechecks owner
+authority and the existing cleanup lease. Authorization, denial, invalid
+response, transport, and shutdown outcomes do not retry. Pending retries stop
+after restart; the intent remains durable and an authorized operator can retry
+it.
 
 Checkpoint recovery uses a separate run operation. For the supported
 pending-gate boundary, Orchestrator advances the execution fence once,

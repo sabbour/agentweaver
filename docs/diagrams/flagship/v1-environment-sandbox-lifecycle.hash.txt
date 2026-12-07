@@ -2,11 +2,11 @@
   "version": 2,
   "source": {
     "file": "v1-environment-sandbox-lifecycle.json",
-    "sha256": "257198fd5075bc813040221c725b69143b36bea6bffcdfc0fd64973bd9938a15"
+    "sha256": "60cd38a1fb8bb7071a06ca46c99851b43e8ca58e88dc89667340f52bb0154302"
   },
   "drawio": {
     "file": "v1-environment-sandbox-lifecycle.drawio",
-    "sha256": "61fbdd63a38478c6390554c5337d2f179268e4df30b037c867aabd597f606c47"
+    "sha256": "7b705c2d21875bbdc29b8ddb0b6ddd870f989a255ce8412440c9f17dd89a3871"
   },
   "renderer": {
     "renderer": "draw.io Desktop",
@@ -17,6 +17,6 @@
   },
   "png": {
     "file": "v1-environment-sandbox-lifecycle.png",
-    "sha256": "ea555c93c4670096f2ee23a99e34b53b8a2bf2ffb4d227c8336f7fe86d6fd432"
+    "sha256": "27641b0c72236e665db5f9c6ea51df614d17c8a1e70a0a345eddf1fc429d6236"
   }
 }

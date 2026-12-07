@@ -175,6 +175,187 @@ public sealed class RuntimeRunStartOrchestrationTests
     }
 
     [Fact]
+    public async Task TrustedTransportDeserializesExactWorkspaceCleanup409AsJsonDocument()
+    {
+        var requests = new List<string>();
+        using var client = new HttpClient(new PlacementStatusHandler(
+            HttpStatusCode.Conflict,
+            "environment_volume_cleanup_pending",
+            requests));
+        var credential = new SecretCredential(
+            "pending-cleanup-token",
+            DateTimeOffset.UtcNow.AddMinutes(2));
+        var actor = new RuntimeActorAuthorization(credential, "tenant");
+        try
+        {
+            var (status, document) = await RuntimeOwnerHttpTransport.SendBoundedOutcomeAsync<JsonDocument>(
+                client,
+                new Uri("https://environment.test/"),
+                "/internal/runtime/run-start/terminal-cleanup",
+                actor,
+                new { test = true },
+                SessionMaterialValidation.MaximumBytes,
+                CancellationToken.None);
+
+            Assert.Equal(HttpStatusCode.Conflict, status);
+            Assert.NotNull(document);
+            Assert.True(RuntimeRunStartCleanupContinuation.IsWorkspaceCleanupPendingResponse(
+                2, status, document));
+            document.Dispose();
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
+    public void StrictCleanupReceiptRejectsUnknownMembers()
+    {
+        var receipt = new RuntimeRunStartCleanupReceipt(
+            2, Guid.NewGuid(), Guid.Empty, 0, 0, null, "absent", "cleanup_complete");
+        using var valid = JsonDocument.Parse(JsonSerializer.Serialize(receipt, JsonOptions));
+        Assert.Equal(receipt, RuntimeRunStartCleanupContinuation.DeserializeStrictCleanupReceipt(valid));
+
+        using var unknown = JsonDocument.Parse(
+            JsonSerializer.Serialize(receipt, JsonOptions).Replace(
+                "\"cleanupDisposition\":\"cleanup_complete\"",
+                "\"cleanupDisposition\":\"cleanup_complete\",\"unexpected\":\"value\"",
+                StringComparison.Ordinal));
+        var failure = Assert.Throws<RuntimeAuthorizationException>(
+            () => RuntimeRunStartCleanupContinuation.DeserializeStrictCleanupReceipt(unknown));
+        Assert.Equal("runtime_owner_contract_invalid", failure.Code);
+    }
+
+    [Fact]
+    public void WorkspaceCleanupPendingResponseRequiresExact409Code()
+    {
+        using var pending = JsonDocument.Parse(
+            """{"code":"environment_volume_cleanup_pending"}""");
+        Assert.True(RuntimeRunStartCleanupContinuation.IsWorkspaceCleanupPendingResponse(
+            2, HttpStatusCode.Conflict, pending));
+        Assert.False(RuntimeRunStartCleanupContinuation.IsWorkspaceCleanupPendingResponse(
+            1, HttpStatusCode.Conflict, pending));
+
+        using var other = JsonDocument.Parse("""{"code":"environment_volume_transition_busy"}""");
+        Assert.False(RuntimeRunStartCleanupContinuation.IsWorkspaceCleanupPendingResponse(
+            2, HttpStatusCode.Conflict, other));
+        Assert.False(RuntimeRunStartCleanupContinuation.IsWorkspaceCleanupPendingResponse(
+            2, HttpStatusCode.OK, pending));
+        Assert.False(RuntimeRunStartCleanupContinuation.IsWorkspaceCleanupPendingResponse(
+            2, HttpStatusCode.Conflict, null));
+    }
+
+    [Fact]
+    public async Task DelayedCleanupQueuedRetryDoesNotBeginAfterDeadline()
+    {
+        var clock = new AdjustableTimeProvider(DateTimeOffset.UtcNow);
+        var queue = new RuntimeRunStartWorkQueue();
+        var retries = new RuntimeRunStartDelayedCleanupRetries(queue, clock);
+        using var stopping = new CancellationTokenSource();
+        retries.Start(stopping.Token);
+
+        var credential = new SecretCredential(
+            "queued-retry-actor",
+            clock.GetUtcNow().AddMinutes(2),
+            clock);
+        var actor = new RuntimeActorAuthorization(credential, "tenant");
+        var work = new RuntimeRunStartCleanupWork(
+            "project", "run", "tenant",
+            new CoordinationActor("https://issuer.test/", "actor"), actor);
+
+        Assert.True(retries.TransferPending(work));
+        clock.Advance(RuntimeRunStartDelayedCleanupRetries.RetryInterval);
+        Assert.True(SpinWait.SpinUntil(() => queue.PendingCount == 1, TimeSpan.FromSeconds(1)));
+
+        await using var reader = queue.ReadAllAsync(stopping.Token).GetAsyncEnumerator();
+        Assert.True(await reader.MoveNextAsync());
+        var retry = Assert.IsType<RuntimeRunStartCleanupWork>(reader.Current);
+        Assert.NotNull(retry.RetryEntryId);
+
+        clock.Advance(RuntimeRunStartDelayedCleanupRetries.RetryBudget);
+        Assert.False(retries.TryBeginRetry(retry));
+        Assert.False(credential.IsUsable());
+
+        await retries.StopAsync(CancellationToken.None);
+        stopping.Cancel();
+    }
+
+    [Fact]
+    public async Task DelayedCleanupRetryIgnoresOrdinaryDuplicatePendingAndTerminal()
+    {
+        var clock = new AdjustableTimeProvider(DateTimeOffset.UtcNow);
+        var queue = new RuntimeRunStartWorkQueue();
+        var retries = new RuntimeRunStartDelayedCleanupRetries(
+            queue, clock);
+        using var stopping = new CancellationTokenSource();
+        retries.Start(stopping.Token);
+        var credential = new SecretCredential(
+            "delayed-cleanup-actor",
+            clock.GetUtcNow().AddMinutes(2),
+            clock);
+        var actor = new RuntimeActorAuthorization(credential, "tenant");
+        var work = new RuntimeRunStartCleanupWork(
+            "project", "run", "tenant",
+            new CoordinationActor("https://issuer.test/", "actor"), actor);
+
+        Assert.True(retries.TransferPending(work));
+        Assert.Equal(0, queue.PendingCount);
+
+        var unrelatedCredential = new SecretCredential(
+            "unrelated-start-actor",
+            clock.GetUtcNow().AddMinutes(2),
+            clock);
+        var unrelatedActor = new RuntimeActorAuthorization(unrelatedCredential, "tenant");
+        Assert.True(queue.TryEnqueue(new RuntimeRunStartContinueWork(null!, unrelatedActor)));
+
+        clock.Advance(RuntimeRunStartDelayedCleanupRetries.RetryInterval);
+        Assert.True(SpinWait.SpinUntil(() => queue.PendingCount == 2, TimeSpan.FromSeconds(1)));
+
+        await using var reader = queue.ReadAllAsync(stopping.Token).GetAsyncEnumerator();
+        Assert.True(await reader.MoveNextAsync());
+        Assert.IsType<RuntimeRunStartContinueWork>(reader.Current);
+        Assert.True(await reader.MoveNextAsync());
+        var retry = Assert.IsType<RuntimeRunStartCleanupWork>(reader.Current);
+        Assert.NotNull(retry.RetryEntryId);
+
+        var duplicateCredential = new SecretCredential(
+            "ordinary-duplicate-actor",
+            clock.GetUtcNow().AddMinutes(2),
+            clock);
+        var duplicateActor = new RuntimeActorAuthorization(duplicateCredential, "tenant");
+        var duplicate = new RuntimeRunStartCleanupWork(
+            "project", "run", "tenant",
+            new CoordinationActor("https://issuer.test/", "duplicate-actor"), duplicateActor);
+
+        Assert.True(retries.TransferPending(duplicate));
+        Assert.True(credential.IsUsable());
+        Assert.False(duplicateCredential.IsUsable());
+
+        retries.MarkTerminal(duplicate);
+        Assert.True(credential.IsUsable());
+
+        clock.Advance(RuntimeRunStartDelayedCleanupRetries.RetryInterval);
+        Assert.Equal(0, queue.PendingCount);
+
+        Assert.True(retries.TransferPending(retry));
+        Assert.True(credential.IsUsable());
+
+        clock.Advance(RuntimeRunStartDelayedCleanupRetries.RetryInterval);
+        Assert.True(SpinWait.SpinUntil(() => queue.PendingCount == 1, TimeSpan.FromSeconds(1)));
+        Assert.True(await reader.MoveNextAsync());
+        var nextRetry = Assert.IsType<RuntimeRunStartCleanupWork>(reader.Current);
+        Assert.Equal(retry.RetryEntryId, nextRetry.RetryEntryId);
+
+        retries.MarkTerminal(nextRetry);
+        Assert.False(credential.IsUsable());
+
+        await retries.StopAsync(CancellationToken.None);
+        unrelatedCredential.Invalidate();
+        stopping.Cancel();
+    }
+
+    [Fact]
     public async Task CleanupContinuationDoesNotUseAnExpiredInMemoryActor()
     {
         var clock = new AdjustableTimeProvider(DateTimeOffset.UtcNow);
