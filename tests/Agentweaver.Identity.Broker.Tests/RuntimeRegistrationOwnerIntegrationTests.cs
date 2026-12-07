@@ -811,7 +811,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 request.Secret.Id == $"copilot-user-{registration.Binding.ModelConnectionId:N}" &&
                 request.Secret.Version == $"version-{copilotConnection.Writes}" &&
                 request.Purpose == RuntimeSecretPurposes.ModelSession &&
-                request.RunId == registration.Binding.RunId);
+                request.RunId == registration.Binding.RunId &&
+                request.MaximumLifetime is null);
             else
             {
                 Assert.Contains(byokSecrets.Requests, request =>

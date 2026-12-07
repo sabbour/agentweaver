@@ -46,9 +46,11 @@ The request's `SecretRef.Id` is the Key Vault secret name and its `Version` is
 passed to `GetSecretAsync` without a latest-version fallback. The SDK returns
 text values; an application storing encoded bytes is responsible for encoding
 and decoding them outside this adapter. A returned `SecretCredential` expires
-after at most five minutes, or earlier if the vault secret expires. Disposing the
-adapter invalidates its outstanding credentials; the injected SDK client and
-credential remain owned by the host. Never log or persist `GetValue()` results.
+after at most five minutes by default, or up to ten minutes when an internal
+caller sets `MaximumLifetime` on `SecretRedemptionRequest` within `(0, 10m]`,
+and always ends earlier if the vault secret expires. Disposing the adapter
+invalidates its outstanding credentials; the injected SDK client and credential
+remain owned by the host. Never log or persist `GetValue()` results.
 
 **Trust boundary:** The adapter consumes `Purpose` and `RunId` as part of the
 contract but does not authorize either. A trusted caller must validate the run,

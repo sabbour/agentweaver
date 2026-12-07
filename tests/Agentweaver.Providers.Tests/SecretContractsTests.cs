@@ -39,6 +39,13 @@ public sealed class SecretContractsTests
         Assert.Equal("v:2", request.Secret.Version);
         Assert.Equal("source-control.checkout", request.Purpose);
         Assert.Equal("run-1", request.RunId);
+        Assert.Null(request.MaximumLifetime);
+
+        var extended = new SecretRedemptionRequest(new SecretRef("opaque-id", "v:2"), "model-session", "run-1")
+        {
+            MaximumLifetime = TimeSpan.FromMinutes(10)
+        };
+        Assert.Equal(TimeSpan.FromMinutes(10), extended.MaximumLifetime);
     }
 
     [Fact]

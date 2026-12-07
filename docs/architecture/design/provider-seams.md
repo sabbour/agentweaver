@@ -1181,7 +1181,8 @@ references (`apps/Agentweaver.Api/Auth/UserModelProviderSettingsService.cs`,
 `apps/Agentweaver.Api/Auth/GitHubConnectionsCredentialVault.cs`).
 
 The current `Agentweaver.Abstractions` contract supplies `SecretRef` (opaque ID
-and explicit version), `SecretRedemptionRequest` (purpose and run ID),
+and explicit version), `SecretRedemptionRequest` (purpose, run ID, and optional
+internal `MaximumLifetime` policy cap),
 `ISecretRedemption` (trusted Identity/control-plane implementation with cancellation),
 and `SecretCredential` (explicit value access, expiry and invalidation). Identifiers
 are nonempty, at most 256 ASCII characters, and limited to letters, digits, `.`,
@@ -1210,7 +1211,8 @@ inject a workload-identity-capable `TokenCredential` or an already configured
 `SecretClient`, or explicitly compose Azure Identity's
 `WorkloadIdentityCredential` from a tenant, client, and projected token-file path
 inside the adapter library. The adapter fetches the exact referenced version and
-returns a credential that expires within five minutes (sooner if the vault secret
+returns a credential that expires within five minutes by default, or up to ten
+minutes when explicitly requested within `(0, 10m]` (sooner if the vault secret
 expires). Azure Identity manages token caching and projected-file refresh; the
 adapter has no file watcher or immediate-rotation guarantee. SDK transport tests
 cover both OAuth exchange and Key Vault requests without contacting Azure. This

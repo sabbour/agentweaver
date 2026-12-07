@@ -298,7 +298,7 @@ sequenceDiagram
 
 The Key Vault adapter uses an injected credential or explicit `WorkloadIdentityCredentialOptions`. The AKS composition requires tenant ID, client ID, and an absolute projected token-file path. It has no `DefaultAzureCredential` fallback.
 
-The adapter requests the exact Key Vault version. A returned credential expires within five minutes or at the earlier vault expiry. The grant store keeps references and binding snapshots, not secret values.
+The adapter requests the exact Key Vault version. A returned credential expires within five minutes by default, or up to ten minutes for verified BYOK model-session redemptions (capped at the remaining grant lifetime and the earlier vault expiry). The grant store keeps references and binding snapshots, not secret values.
 
 No secret-redemption grant-management HTTP endpoint exists. Read
 [contracts and endpoints](../reference/contracts) for the implemented route

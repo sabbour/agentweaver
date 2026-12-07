@@ -36,6 +36,8 @@ public sealed class SecretRedemptionRequest
     public string Purpose { get; }
     /// <summary>Run whose authorization is checked before secret redemption.</summary>
     public string RunId { get; }
+    /// <summary>Optional internal policy cap on the issued credential lifetime; null uses the backend default.</summary>
+    public TimeSpan? MaximumLifetime { get; init; }
 }
 
 // Only the trusted Identity/control-plane implementation may implement this boundary.

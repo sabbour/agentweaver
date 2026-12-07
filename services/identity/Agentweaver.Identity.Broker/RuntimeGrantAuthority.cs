@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using System.Security.Cryptography;
 using Agentweaver.Abstractions;
 using Agentweaver.Identity;
+using Agentweaver.Secrets.AzureKeyVault;
 using Microsoft.EntityFrameworkCore;
 
 namespace Agentweaver.Identity.Broker;
@@ -266,13 +267,26 @@ public sealed class RuntimeGrantAuthority(
             : null;
         if (pinnedCredential?.VaultSource == ModelProviderCredentialVaultSource.Byok)
             backend = _credentialBackends?.Byok ?? throw Denied("runtime_model_credential_vault_unavailable");
+        TimeSpan? maximumLifetime = null;
+        if (binding.ModelSourceMode == ModelSourceMode.Byok)
+        {
+            var remaining = receipt.ExpiresAt - Now();
+            if (remaining <= TimeSpan.Zero)
+                throw Denied("runtime_model_grant_stale");
+            maximumLifetime = remaining < AzureKeyVaultSecretRedemption.MaximumCredentialLifetime
+                ? remaining
+                : AzureKeyVaultSecretRedemption.MaximumCredentialLifetime;
+        }
         // The verified receipt identifies this runtime's grant when several share one secret.
         var redemption = new AuthorizedSecretRedemption(
             new TrustedActorContext(binding.ActorId, binding.ProjectId, binding.RunId),
             new ReceiptScopedGrantAuthority(new IdentityGrantAuthority(db, timeProvider), receipt.GrantId),
             backend, timeProvider);
         var credential = await redemption.RedeemAsync(new SecretRedemptionRequest(
-            receipt.CredentialReference, RuntimeSecretPurposes.ModelSession, binding.RunId), cancellationToken);
+            receipt.CredentialReference, RuntimeSecretPurposes.ModelSession, binding.RunId)
+        {
+            MaximumLifetime = maximumLifetime
+        }, cancellationToken);
         try
         {
             await VerifyModelCredentialAsync(receipt, cancellationToken);
