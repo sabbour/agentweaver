@@ -114,6 +114,13 @@ Set the following configuration before you start the host:
 | `Gateway:WebOrigin` | The Web application's exact HTTPS origin, for example `https://portal.<managed-domain>`. |
 | `Gateway:OwnerRequestTimeoutSeconds` | Finite timeout from 1 through 120 seconds. The default is 15 seconds. |
 
+The `readRunStatus` and `readSessionStatus` owner requests use at least
+60 seconds: the deadline is the greater of the configured
+`Gateway:OwnerRequestTimeoutSeconds` value and 60 seconds. This route-specific
+floor allows the live readiness relay to finish without changing the
+operator-configured default for other routes. Caller cancellation and existing
+`owner_timeout` responses remain unchanged.
+
 `dispatchCoordinatorExecution` uses a separate ten-minute deadline because
 Orchestrator waits for child execution before it returns.
 

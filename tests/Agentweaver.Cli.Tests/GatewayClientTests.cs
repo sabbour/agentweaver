@@ -15,6 +15,19 @@ namespace Agentweaver.Cli.Tests;
 [Collection(CliEnvironmentCollection.Name)]
 public sealed class GatewayClientTests
 {
+    [Theory]
+    [InlineData("readRunStatus", 70)]
+    [InlineData("readSessionStatus", 70)]
+    [InlineData("readSessionTree", 30)]
+    [InlineData(null, 30)]
+    [InlineData("dispatchCoordinatorExecution", 600)]
+    public void OperationSelectionUsesTheBoundedCliDeadline(string? operationId, int timeoutSeconds)
+    {
+        Assert.Equal(
+            TimeSpan.FromSeconds(timeoutSeconds),
+            GatewayClient.OperationRequestTimeout(operationId, TimeSpan.FromSeconds(30)));
+    }
+
     private const string SelectionCodeHeader = "X-Agentweaver-Team-Sync-Selection";
     private static readonly CliIdentity RunIdentity = new(
         new CliTarget(

@@ -265,6 +265,7 @@ the Ready pair to change.
 | Drift between retries (including replacement Service), expiry, and cancellation fail as specified | Focused `AgentSandboxProvider` tests |
 | Strict, checkpoint-recovery, readiness, and static reads stay opted out | Focused `EnvironmentRuntimePlacementReader` and `AgentSandboxProvider` tests |
 | Ready replay and root status relay Host readiness through Environment's Pod-pinned transport for directly configured profiles, release owner locks before the Host call, reject wrong Pod UID or endpoint drift, preserve only Host 403 not-ready codes as pending, and enforce the 30-second relay budget | Focused Environment endpoint and Orchestrator orchestration tests |
+| Run and session status reads use 60 seconds or the longer configured Gateway deadline, native discovered operations use 70 seconds, and unrelated reads keep their configured Gateway and CLI defaults | Focused Gateway route and CLI operation timeout tests |
 
 ## Rollout and compatibility
 
