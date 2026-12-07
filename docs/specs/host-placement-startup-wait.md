@@ -317,3 +317,17 @@ and the exact startup readiness relay is recorded in
   pending.
 - Enable `RunWorkspaceReclaimPolicy = Delete` only after all serving instances
   support this contract; finish pending disposable cleanup before rolling back.
+
+## Terminal cleanup retry
+
+- One cancelled run sends at most one initial terminal-cleanup pass.
+- For contract version 2, if Environment returns a validated pending Sandbox
+  receipt or HTTP 409 with `code: environment_volume_cleanup_pending`, Orchestrator retries the same run
+  without a second cancel request.
+- Retries use the existing cleanup lease and recheck cancel authority and exact
+  owner projection before each Environment call.
+- Delayed retries wait outside the four runtime-start worker slots. They run
+  every five seconds for one minute from the first pending result.
+- The in-process retry set holds at most 64 run keys. It does not recover after
+  an Orchestrator restart. An authorized operator can still retry unfinished
+  cleanup after restart.

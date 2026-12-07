@@ -1576,6 +1576,19 @@ and run the focused Orchestrator, Gateway, and CLI suites
 `WorkflowGenerationIntegrationTests`, `RuntimeNumericLimitsPostgresTests`,
 `GatewayWorkflowGenerationTests`, and `GatewayOpenApiParityTests`).
 
+## Test terminal cleanup retry
+
+Run the focused Orchestrator and Environment regressions with:
+
+```powershell
+dotnet test tests\Agentweaver.Identity.Broker.Tests\Agentweaver.Identity.Broker.Tests.csproj --configuration Release --filter "FullyQualifiedName~TrustedTransportDeserializesExactWorkspaceCleanup409AsJsonDocument|FullyQualifiedName~StrictCleanupReceiptRejectsUnknownMembers|FullyQualifiedName~WorkspaceCleanupPendingResponseRequiresExact409Code|FullyQualifiedName~DelayedCleanupQueuedRetryDoesNotBeginAfterDeadline|FullyQualifiedName~DelayedCleanupRetryIgnoresOrdinaryDuplicatePendingAndTerminal"
+dotnet test tests\Agentweaver.Environment.Tests\Agentweaver.Environment.Tests.csproj --configuration Release --filter "FullyQualifiedName~DisposableWorkspaceLostReleaseReplyAndChangedClaimIdentityBlockCompletionUntilConfirmed|FullyQualifiedName~DisposableWorkspaceRealPlacementDelayedDisappearanceReplaysSameReservationToComplete"
+```
+
+These checks cover exact pending response filtering, bounded in-process retry
+deduplication, shutdown, and existing disposable workspace replay evidence.
+They do not add restart recovery or replace live Kubernetes acceptance.
+
 ## Test task dispatch and completion through the Gateway
 
 The `task-model-completion` case dispatches a claimed task through the public

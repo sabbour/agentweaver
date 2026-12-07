@@ -2,7 +2,7 @@
   "$schema": "../sequence-spec.schema.json",
   "kind": "sequence",
   "title": "Root and child AgentHost startup, readiness, and terminal cleanup",
-  "alt": "Orchestrator records the root start or committed child spawn and stable operation IDs before Environment provisions placement. For a root first start, Environment checks the accepted model binding before it creates the lifecycle record. Hosted Copilot needs a connection; BYOK needs an exact credential reference. Missing fields block placement without creating resources. Environment checks current authority, selection, and fences, then creates a retained workspace and Sandbox. Canonical first-start reads the approved pinned Platform Policy and verifies the owner-scoped intent, exact Cilium policy generation, and applicable policy inventory before placement; these policy-object checks do not observe pre-start packets. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Readiness requires current registration, placement, and Host evidence before child dispatch. Terminal cleanup processes children before the root, releases only the exact owned resource, and retains workspace data. Unknown or unresolved calls remain pending.",
+  "alt": "Orchestrator records the root start or committed child spawn and stable operation IDs before Environment provisions placement. For a root first start, Environment checks the accepted model binding before it creates the lifecycle record. Hosted Copilot needs a connection; BYOK needs an exact credential reference. Missing fields block placement without creating resources. Environment checks current authority, selection, and fences, then creates a retained workspace and Sandbox. Canonical first-start reads the approved pinned Platform Policy and verifies the owner-scoped intent, exact Cilium policy generation, and applicable policy inventory before placement; these policy-object checks do not observe pre-start packets. Orchestrator registers the runtime, requests Broker bootstrap, and activates AgentHost through Environment. Readiness requires current registration, placement, and Host evidence before child dispatch. Terminal cleanup processes children before the root, releases only the exact owned resource, and retains workspace data. A validated pending result retries every five seconds for one minute. Unknown or unresolved calls remain pending.",
   "autonumber": true,
   "participants": [
     {
@@ -175,7 +175,7 @@
     {
       "type": "note",
       "over": ["orchestrator", "agenthost"],
-      "label": "Terminal runs keep their outcome. Prove native quiescence; clean children before root. Failed delivery stays a cleanup obligation until retirement is confirmed."
+      "label": "Terminal runs keep their outcome. Prove native quiescence; clean children before root. A validated pending cleanup retries every five seconds for one minute."
     },
     {
       "type": "message",
