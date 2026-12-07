@@ -13,7 +13,10 @@ session tree.
 - Agentweaver signs in separately for each exact project and run.
 
 You do not type a run ID. Select **Open** on a run list or open a run link. If
-silent run sign-in fails, select **Sign in for this project and run**.
+silent run sign-in fails, the page opens read-only run history with your
+project sign-in and keeps **Sign in for this project and run** for live access.
+If a live run read fails, select **View history** to open the read-only
+history.
 
 **Sessions** lists runs started by the signed-in user across the projects that
 user can read. The newest runs appear first.

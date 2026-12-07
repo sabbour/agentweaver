@@ -44,8 +44,9 @@ Open a run from a link or notification, or select **Open** on **Sessions**,
 
 1. Open the run. **Opening this run…** appears while Agentweaver signs in to
    the exact project and run.
-2. If the silent sign-in fails, select
-   **Sign in for this project and run** and complete sign-in.
+2. If the silent sign-in fails, the page opens read-only run history with your
+   project sign-in. Select **Sign in for this project and run** when you need
+   live run access.
 3. If the Broker shows **Review access**, select **Approve** or **Decline**.
 
 Each run uses a separate run sign-in. When you leave the run page, Agentweaver
