@@ -9,11 +9,29 @@ namespace Agentweaver.Identity.Broker.Tests;
 public sealed class IdentityBrokerPostgresDataSourceTests(PostgresContainerFixture postgres)
 {
     [Fact]
+    public async Task PerTestDatabaseConnectionDisconnectsWhileDataSourceIsAlive()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT 1";
+            Assert.Equal(1, await command.ExecuteScalarAsync());
+        }
+
+        var remaining = await PostgresContainerFixture.WaitForNoConnectionsAsync(connectionString);
+        Assert.Equal(0, remaining);
+    }
+
+    [Fact]
     public async Task AcquiresEntraPasswordForEachPhysicalConnectionAndReusesPooledConnections()
     {
         var connection = new NpgsqlConnectionStringBuilder(await postgres.CreateDatabaseAsync())
         {
             MaxPoolSize = 2,
+            Pooling = true,
         };
         connection.Remove("Password");
         var generatedPassword = new NpgsqlConnectionStringBuilder(postgres.GetConnectionString()).Password

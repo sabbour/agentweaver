@@ -978,11 +978,16 @@ public sealed class IdentityBrokerEndpointTests : IAsyncLifetime
     public async Task RepeatedBrokerHostsDisposeTheirOwnedConnectionPools()
     {
         var connectionString = await _postgres.CreateMigratedDatabaseAsync();
+        var pooledConnection = new NpgsqlConnectionStringBuilder(connectionString)
+        {
+            Pooling = true,
+        };
+        var pooledConnectionString = pooledConnection.ConnectionString;
         var before = await PostgresContainerFixture.CountConnectionsAsync(connectionString);
         for (var iteration = 0; iteration < 3; iteration++)
         {
             var factory = new IdentityBrokerWebApplicationFactory(
-                connectionString, _fakeIdp, signingCertificate: _signingCertificate);
+                pooledConnectionString, _fakeIdp, signingCertificate: _signingCertificate);
             long during;
             await using (factory)
             {
