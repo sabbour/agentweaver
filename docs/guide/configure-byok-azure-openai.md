@@ -119,6 +119,7 @@ Create `byok.json` outside the repository. It contains no secrets.
   "wireApi": "<responses-or-completions>",
   "reasoningEfforts": ["low", "medium", "high"],
   "defaultReasoningEffort": "medium",
+  "promptCapacityTokens": 20000,
   "revision": "<new-model-bindings-revision>",
   "credentialReference": {
     "id": "<key-vault-secret-name>",
@@ -149,7 +150,7 @@ Create `byok.json` outside the repository. It contains no secrets.
 | `wireApi` | Required: `responses` or `completions`. |
 | `reasoningEfforts` | The verified efforts, from `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`. |
 | `defaultReasoningEffort` | The effort for the project. It must be in `reasoningEfforts`. |
-| `promptCapacityTokens` | Optional. The positive prompt token limit of the deployment. |
+| `promptCapacityTokens` | Required. The positive prompt token limit of the deployment. |
 | `revision` | A new model-binding revision. It must differ from the current revision. |
 | `credentialReference` | The Key Vault secret name and exact version. |
 | `pricing` | Retail meters, as shown, or manual prices. |

@@ -472,7 +472,7 @@ internal static class ByokModelCommands
         string? AzureApiVersion,
         IReadOnlyList<string> ReasoningEfforts,
         string DefaultReasoningEffort,
-        int? PromptCapacityTokens,
+        int PromptCapacityTokens,
         string Revision,
         SecretRef Credential,
         ByokPricing Pricing,
@@ -529,10 +529,10 @@ internal static class ByokModelCommands
             var defaultEffort = String(input, "defaultReasoningEffort");
             if (!efforts.Contains(defaultEffort))
                 throw new CliUsageException("'defaultReasoningEffort' must be one of 'reasoningEfforts'.");
-            int? capacity = input["promptCapacityTokens"] is null ? null
-                : input["promptCapacityTokens"] is JsonValue capacityValue &&
-                  capacityValue.TryGetValue<int>(out var tokens) && tokens > 0
-                    ? tokens : throw new CliUsageException("'promptCapacityTokens' must be a positive integer.");
+            var capacity = input["promptCapacityTokens"] is JsonValue capacityValue &&
+                           capacityValue.TryGetValue<int>(out var tokens) && tokens > 0
+                ? tokens
+                : throw new CliUsageException("'promptCapacityTokens' must be a positive integer.");
 
             var credentialNode = input["credentialReference"] as JsonObject
                 ?? throw new CliUsageException("'credentialReference' must be an object with id and version.");
@@ -568,9 +568,8 @@ internal static class ByokModelCommands
                 ["SourceMode"] = "Byok",
                 ["Provider"] = provider,
                 ["SupportedReasoningEfforts"] = new JsonArray(ReasoningEfforts.Select(item => (JsonNode)item).ToArray()),
+                ["PromptCapacityTokens"] = PromptCapacityTokens,
             };
-            if (PromptCapacityTokens is { } capacity)
-                binding["PromptCapacityTokens"] = capacity;
             return binding;
         }
 
@@ -587,8 +586,8 @@ internal static class ByokModelCommands
             };
             if (AzureApiVersion is not null)
                 keys.Add(new(prefix + "Provider__AzureApiVersion", AzureApiVersion));
-            if (PromptCapacityTokens is { } capacity)
-                keys.Add(new(prefix + "PromptCapacityTokens", capacity.ToString(CultureInfo.InvariantCulture)));
+            keys.Add(new(prefix + "PromptCapacityTokens",
+                PromptCapacityTokens.ToString(CultureInfo.InvariantCulture)));
             keys.AddRange(ReasoningEfforts.Select((effort, index) =>
                 new KeyValuePair<string, string>($"{prefix}SupportedReasoningEfforts__{index}", effort)));
             return keys;

@@ -1,8 +1,10 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Agentweaver.Abstractions;
 using Agentweaver.AgentRuntime;
 using Microsoft.Extensions.Configuration;
@@ -69,6 +71,7 @@ public sealed class ByokModelCommandsTests : IDisposable
             var binding = resolver.Resolve("azure-gpt", ModelSourceMode.Byok, pin);
             Assert.Equal(new RuntimeByokProvider(providerType, new Uri(endpoint), wireApi, apiVersion), binding.Provider);
             Assert.Equal(["none", "minimal", "low", "medium", "high"], binding.SupportedReasoningEfforts.ToArray());
+            Assert.Equal(20000, binding.PromptCapacityTokens);
             Assert.Equal(providerType == "openai", binding.Provider!.IsAzureOpenAIV1Endpoint);
         }
 
@@ -134,6 +137,7 @@ public sealed class ByokModelCommandsTests : IDisposable
         Assert.Equal("byok-r1", overlay["revision"]!.GetValue<string>());
         Assert.Equal(["azure-gpt"], overlay["modelBindings"]!.AsObject().Select(item => item.Key));
         Assert.Equal("Byok", overlay["modelBindings"]!["azure-gpt"]!["SourceMode"]!.GetValue<string>());
+        Assert.Equal(20000, overlay["modelBindings"]!["azure-gpt"]!["PromptCapacityTokens"]!.GetValue<int>());
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"gpt-5.4":{"input":"2.5","cachedInput":"0.25","output":"15"}}"""),
             overlay["modelRates"]));
         Assert.DoesNotContain("fedcba9876543210fedcba9876543210", overlay.ToJsonString(), StringComparison.Ordinal);
@@ -147,6 +151,83 @@ public sealed class ByokModelCommandsTests : IDisposable
         var rejected = await RunAsync(plan);
         Assert.Equal(1, rejected.Code);
         Assert.Contains("already has a BYOK binding", rejected.Error, StringComparison.Ordinal);
+        Assert.False(File.Exists(OverlayPath));
+    }
+
+    [Fact]
+    public async Task ApplyAcceptsPreviouslyGeneratedPlanWithoutPromptCapacity()
+    {
+        var input = Input("openai", V1Endpoint, "responses", null);
+        var inputPath = Path.Combine(_directory, "byok.json");
+        await File.WriteAllTextAsync(inputPath, input.ToJsonString());
+
+        var generated = await RunAsync(["models", "byok", "plan", "--input", inputPath,
+            "--source", Path.Combine(_directory, "k8s"), "--output", PlanPath]);
+        Assert.True(generated.Code == 0, generated.Error);
+
+        var plan = JsonNode.Parse(await File.ReadAllTextAsync(PlanPath))!.AsObject();
+        foreach (var file in plan["files"]!.AsArray())
+        {
+            var relative = file!["path"]!.GetValue<string>();
+            var content = file!["content"]!.GetValue<string>();
+            if (relative == ByokModelCommands.AgentHostFile)
+            {
+                content = Regex.Replace(
+                    content,
+                    @",\r?\n\s*""PromptCapacityTokens""\s*:\s*20000",
+                    "");
+            }
+            else
+            {
+                var document = JsonNode.Parse(content)!.AsObject();
+                var data = document["data"]!.AsObject();
+                foreach (var key in data.Select(item => item.Key).Where(key =>
+                    key.EndsWith("__PromptCapacityTokens", StringComparison.Ordinal)).ToArray())
+                    data.Remove(key);
+                content = document.ToJsonString();
+            }
+
+            file["content"] = content;
+            file["afterSha256"] = Convert.ToHexStringLower(
+                SHA256.HashData(Encoding.UTF8.GetBytes(content)));
+        }
+        await File.WriteAllTextAsync(PlanPath, plan.ToJsonString());
+
+        var applied = await RunAsync(["models", "byok", "apply", "--plan", PlanPath]);
+        Assert.True(applied.Code == 0, applied.Error);
+
+        foreach (var file in plan["files"]!.AsArray())
+        {
+            var relative = file!["path"]!.GetValue<string>();
+            var content = await File.ReadAllTextAsync(Path.Combine(_directory, "k8s", relative));
+            Assert.DoesNotContain("PromptCapacityTokens", content, StringComparison.Ordinal);
+            Assert.DoesNotContain("__PromptCapacityTokens", content, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlanRejectsMissingPromptCapacityBeforeWritingFiles(bool overlay)
+    {
+        var input = Input("openai", V1Endpoint, "completions", null);
+        input.Remove("promptCapacityTokens");
+        var inputPath = Path.Combine(_directory, "byok.json");
+        await File.WriteAllTextAsync(inputPath, input.ToJsonString());
+        var args = new List<string>
+        {
+            "models", "byok", "plan",
+            "--input", inputPath,
+            "--source", Path.Combine(_directory, "k8s"),
+            "--output", PlanPath,
+        };
+        if (overlay)
+            args.AddRange(["--overlay-output", OverlayPath]);
+
+        var result = await RunAsync(args.ToArray());
+        Assert.Equal(1, result.Code);
+        Assert.Contains("'promptCapacityTokens' must be a positive integer.", result.Error, StringComparison.Ordinal);
+        Assert.False(File.Exists(PlanPath));
         Assert.False(File.Exists(OverlayPath));
     }
 
@@ -255,6 +336,7 @@ public sealed class ByokModelCommandsTests : IDisposable
             ["wireApi"] = wireApi,
             ["reasoningEfforts"] = new JsonArray("high", "low", "minimal", "none", "medium"),
             ["defaultReasoningEffort"] = "none",
+            ["promptCapacityTokens"] = 20000,
             ["revision"] = "byok-r1",
             ["credentialReference"] = new JsonObject
             {
