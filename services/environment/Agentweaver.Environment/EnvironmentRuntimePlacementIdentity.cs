@@ -9,6 +9,7 @@ internal sealed class EnvironmentRuntimePlacementIdentity
     public string? PodUid { get; private set; }
     public SandboxRuntimeHttpsEndpoint? Endpoint { get; private set; }
     public bool Reobserve { get; private set; }
+    public bool AllowInitialSandboxStatusObservation { get; init; }
 
     public void Pin(
         string? sandboxUid,

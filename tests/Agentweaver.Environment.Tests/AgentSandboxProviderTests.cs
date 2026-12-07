@@ -668,6 +668,67 @@ public sealed partial class AgentSandboxProviderTests
             Assert.False(freshReread.Reobserve);
             handler.SetResourceVersion("1");
 
+            handler.RemoveSandboxStatus();
+            var missingStatus = await provider.DescribeStartupOnceAsync(
+                endpointRequest, expectedSandboxUid: null, expectedPodUid: null, default,
+                allowInitialStatusObservation: true);
+            Assert.Equal("sandbox-uid", missingStatus.SandboxUid);
+            Assert.Null(missingStatus.PodUid);
+            Assert.Equal(SandboxObservedState.Pending, missingStatus.Observation.State);
+            var replayMissingStatus = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, expectedSandboxUid: null, expectedPodUid: null, default));
+            Assert.Equal("kubernetes_response_invalid", replayMissingStatus.Code);
+            var pinnedMissingStatus = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, missingStatus.SandboxUid, missingStatus.PodUid, default));
+            Assert.Equal("kubernetes_response_invalid", pinnedMissingStatus.Code);
+            var pinnedPodStatusMissing = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, "sandbox-uid", "pod-uid", default));
+            Assert.Equal("kubernetes_response_invalid", pinnedPodStatusMissing.Code);
+            handler.RestoreSandboxStatus();
+
+            handler.SetSandboxStatus(JsonValue.Create<string?>(null));
+            var nullStatus = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, "sandbox-uid", null, default));
+            Assert.Equal("kubernetes_response_invalid", nullStatus.Code);
+            handler.SetSandboxStatus(JsonValue.Create("malformed"));
+            var malformedStatus = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, "sandbox-uid", null, default));
+            Assert.Equal("kubernetes_response_invalid", malformedStatus.Code);
+            handler.RestoreSandboxStatus();
+            var statusRestored = await provider.DescribeStartupOnceAsync(
+                endpointRequest, missingStatus.SandboxUid, missingStatus.PodUid, default);
+            Assert.Equal("sandbox-uid", statusRestored.SandboxUid);
+            Assert.NotNull(statusRestored.Observation.PodObservation);
+            Assert.NotNull(statusRestored.Observation.RuntimeEndpoint);
+
+            handler.RemoveSandboxStatus();
+            handler.RemoveSandboxOwner();
+            var missingOwner = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, expectedSandboxUid: null, expectedPodUid: null, default));
+            Assert.Equal("provider_resource_mismatch", missingOwner.Code);
+            handler.RestoreSandboxOwner(provisioned.Resource.ResourceId);
+            handler.SetSandboxOwnerUid("foreign-claim");
+            var foreignOwner = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, expectedSandboxUid: null, expectedPodUid: null, default));
+            Assert.Equal("provider_resource_mismatch", foreignOwner.Code);
+            handler.RestoreSandboxOwner(provisioned.Resource.ResourceId);
+
+            handler.SetSandboxUid("replacement-sandbox");
+            var changedSandbox = await Assert.ThrowsAsync<SandboxProviderException>(() =>
+                provider.DescribeStartupOnceAsync(
+                    endpointRequest, "sandbox-uid", null, default));
+            Assert.Equal("provider_resource_mismatch", changedSandbox.Code);
+            handler.SetSandboxUid("sandbox-uid");
+
+            handler.RestoreSandboxStatus();
+            handler.RestoreSandboxOwner(provisioned.Resource.ResourceId);
             var originalPods = handler.PodList();
             handler.SetPodList(new JsonObject { ["items"] = new JsonArray() });
             var noPod = await provider.DescribeStartupOnceAsync(
@@ -1910,6 +1971,67 @@ public sealed partial class AgentSandboxProviderTests
             var sandbox = _resources[
                 "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes/sandbox-a"];
             sandbox["metadata"]!["uid"] = uid;
+        }
+
+        public void RemoveSandboxOwner()
+        {
+            var sandbox = _resources[
+                "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes/sandbox-a"];
+            sandbox["metadata"]!.AsObject().Remove("ownerReferences");
+        }
+
+        public void SetSandboxOwnerUid(string uid)
+        {
+            var sandbox = _resources[
+                "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes/sandbox-a"];
+            sandbox["metadata"]!["ownerReferences"]![0]!["uid"] = uid;
+        }
+
+        public void RestoreSandboxOwner(string claimUid)
+        {
+            var sandbox = _resources[
+                "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes/sandbox-a"];
+            sandbox["metadata"]!["ownerReferences"] = new JsonArray(
+                new JsonObject
+                {
+                    ["uid"] = claimUid,
+                    ["controller"] = true
+                });
+        }
+
+        public void RemoveSandboxStatus()
+        {
+            var sandbox = _resources[
+                "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes/sandbox-a"];
+            sandbox.AsObject().Remove("status");
+        }
+
+        public void SetSandboxStatus(JsonNode? status)
+        {
+            var sandbox = _resources[
+                "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes/sandbox-a"];
+            if (status is null)
+                sandbox.AsObject()["status"] = null;
+            else
+                sandbox["status"] = status;
+        }
+
+        public void RestoreSandboxStatus()
+        {
+            var sandbox = _resources[
+                "apis/agents.x-k8s.io/v1beta1/namespaces/agentweaver/sandboxes/sandbox-a"];
+            sandbox["status"] = new JsonObject
+            {
+                ["conditions"] = new JsonArray(
+                    new JsonObject
+                    {
+                        ["type"] = "Ready",
+                        ["status"] = "True",
+                        ["lastTransitionTime"] = "2026-10-06T12:00:02Z"
+                    }),
+                ["service"] = "sandbox-a",
+                ["serviceFQDN"] = "sandbox-a.agentweaver.svc.cluster.local"
+            };
         }
 
         public void SetPodUid(string uid) => _podList!["items"]![0]!["metadata"]!["uid"] = uid;

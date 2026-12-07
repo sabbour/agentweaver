@@ -184,7 +184,10 @@ internal sealed class EnvironmentRuntimeRunStartManager(
         if (sandbox.Resource is null || sandbox.Resource.Seam != ProviderSeam.Sandbox ||
                 sandbox.State != SandboxLeaseState.Active)
                 throw new RuntimeAuthorizationException("runtime_start_sandbox_unavailable");
-        var placementIdentity = new EnvironmentRuntimePlacementIdentity();
+        var placementIdentity = new EnvironmentRuntimePlacementIdentity
+        {
+            AllowInitialSandboxStatusObservation = sandbox.AllowInitialSandboxStatusObservation
+        };
         EnvironmentSandboxPlacementProjectionV1 placement;
         SandboxRuntimeHttpsEndpoint endpoint;
         while (true)

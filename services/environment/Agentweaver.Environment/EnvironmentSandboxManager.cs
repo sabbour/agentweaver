@@ -72,7 +72,11 @@ public sealed record EnvironmentSandboxResult(
     ImmutableArray<SandboxStartupPhaseObservation> StartupPhases,
     SandboxRetirementReason? RetirementReason,
     SandboxObservationSummary? Observation,
-    bool ReadyForDispatch);
+    bool ReadyForDispatch)
+{
+    [JsonIgnore]
+    internal bool AllowInitialSandboxStatusObservation { get; init; }
+}
 
 /// <summary>Current owner-scoped Sandbox placement projected for runtime and workspace consumers.</summary>
 public sealed record EnvironmentSandboxPlacementProjectionV1(
@@ -684,6 +688,8 @@ public sealed class EnvironmentSandboxManager(
             await requireCurrent(cancellationToken).ConfigureAwait(false);
         if (lease.State != SandboxLeaseState.Active)
             return ToResult(lease);
+        if (firstStartContext is { FirstStartOwner: not null })
+            return ToResult(lease) with { AllowInitialSandboxStatusObservation = true };
         return await ObserveAsync(
             caller,
             context,
@@ -766,7 +772,8 @@ public sealed class EnvironmentSandboxManager(
             if (sandboxProvider is AgentSandboxProvider provider)
             {
                 var result = await provider.DescribeStartupOnceAsync(
-                    request, identity.SandboxUid, identity.PodUid, token).ConfigureAwait(false);
+                    request, identity.SandboxUid, identity.PodUid, token,
+                    identity.AllowInitialSandboxStatusObservation).ConfigureAwait(false);
                 identity.Pin(
                     result.SandboxUid,
                     result.PodUid,

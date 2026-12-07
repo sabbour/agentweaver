@@ -331,14 +331,16 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
         SandboxDescribeRequest request,
         string? expectedSandboxUid,
         string? expectedPodUid,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowInitialStatusObservation = false)
     {
         request = (request ?? throw new ArgumentNullException(nameof(request))).Validate();
         try
         {
             var observation = await DescribeOnceAsync(
                     request, expectedSandboxUid, expectedPodUid, cancellationToken,
-                    firstStartObservation: true)
+                    firstStartObservation: true,
+                    allowInitialStatusObservation: allowInitialStatusObservation)
                 .ConfigureAwait(false);
             return new(observation, expectedSandboxUid, expectedPodUid, Reobserve: false);
         }
@@ -378,7 +380,8 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
         string? expectedPodUid,
         CancellationToken cancellationToken,
         bool firstStartObservation,
-        PodStatusRereadPin? expectedStatusRereadPin = null)
+        PodStatusRereadPin? expectedStatusRereadPin = null,
+        bool allowInitialStatusObservation = false)
     {
         var clusterIdentity = await _client.GetClusterIdentityAsync(cancellationToken).ConfigureAwait(false);
         var (options, descriptor) = ReadBinding(
@@ -451,6 +454,14 @@ public sealed partial class AgentSandboxProvider : ISandboxProvider, ISandboxBui
             throw ProviderResourceMismatch("The backing Sandbox changed while its address was pending.");
         var sandboxPending = () => PendingObservation(
             request, descriptor, [], workspaceVerified: false, isolationVerified: false);
+        if (firstStartObservation && allowInitialStatusObservation && expectedPodUid is null &&
+            !sandbox.Value.TryGetProperty("status", out _))
+        {
+            throw new RuntimePodAddressPending(sandboxUid, podUid: null)
+            {
+                Observation = sandboxPending()
+            };
+        }
         if (TryReadTerminalEvidence(
                 sandbox.Value,
                 claimUid,
