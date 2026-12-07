@@ -991,7 +991,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             certificate, "https://api.test", DateTime.UtcNow.AddMinutes(5));
         using var request = new HttpRequestMessage(
             HttpMethod.Get,
-            "/api/v1/projects/gateway-project/runs/gateway-run/coordination/status");
+            "/api/v1/projects/gateway-project/runs/gateway-run/coordination/sessions/root/tree");
         AddBearerAndTenant(request, token, TenantId);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var response = await gateway.Client.SendAsync(
