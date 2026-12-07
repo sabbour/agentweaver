@@ -60,6 +60,7 @@ public sealed class PostgresContainerFixture : IAsyncLifetime
         var builder = new NpgsqlConnectionStringBuilder(_container.GetConnectionString())
         {
             Database = databaseName,
+            Pooling = false,
         };
         return builder.ConnectionString;
     }
