@@ -3196,13 +3196,13 @@ function RunPage() {
   const refreshRef = useRef<() => Promise<void>>(async () => undefined);
 
   useEffect(() => {
-    // Replace an unknown `view` value with the default tab. `replace` keeps the
-    // bad URL out of the browser history.
-    if (requestedTab === null || isRunTab(requestedTab)) return;
+    // Replace an unknown `view` value with the default tab in live mode. `replace`
+    // keeps the bad URL out of the browser history without overwriting history tabs.
+    if (!authorized || requestedTab === null || isRunTab(requestedTab)) return;
     const normalizedParams = new URLSearchParams(searchParams);
     normalizedParams.set('view', 'chat');
     setSearchParams(normalizedParams, { replace: true });
-  }, [requestedTab, searchParams, setSearchParams]);
+  }, [authorized, requestedTab, searchParams, setSearchParams]);
 
   useLayoutEffect(() => {
     // Invalidate outstanding reads synchronously when the access-token or route scope changes.
@@ -3404,12 +3404,15 @@ function RunPage() {
             Egress
           </Link>}
         />
-        {/* Show a loader while the silent sign-in runs. Ask the user only if it failed. */}
+        {/* Show a loader while the silent sign-in runs. On failure, open retained history and keep explicit live sign-in. */}
         {silentBind === 'failed' ? (
-          <Panel title="Sign in to open this run">
-            <p>Each run needs its own sign-in. Sign in again to open this run.</p>
-            <RunSignInAction binding={binding} />
-          </Panel>
+          <div className="v1-stack">
+            <Panel title="Live run sign-in">
+              <p>Showing read-only run history. Sign in for this project and run to open the live run.</p>
+              <RunSignInAction binding={binding} />
+            </Panel>
+            <RunHistoryView projectId={projectId} runId={runId} syncUrlView={false} />
+          </div>
         ) : <Loading label="Opening this run…" />}
       </>
     );
@@ -3503,6 +3506,16 @@ function RunPage() {
       {Object.entries(pageErrors).map(([key, message]) => (
         <ErrorNotice key={key} code={key}>{message}</ErrorNotice>
       ))}
+      {!currentRunStatus && !snapshotBusy && currentSnapshotErrors.run && (
+        <div className="v1-actions">
+          <Link
+            className="v1-link-button"
+            to={`/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/history`}
+          >
+            View history
+          </Link>
+        </div>
+      )}
       {(snapshotBusy || !snapshotIsCurrent) && !currentRunStatus && <Loading />}
       {currentRunStatus && (
         <>
@@ -3717,11 +3730,13 @@ function useSilentRunSession(
     // already failed. The last check stops an endless retry loop.
     // A held session activates at once; a new one is requested once, and concurrent calls share it.
     if (!binding || authorized || failedKey === key) return;
+    let cancelled = false;
     void ensureSession(binding).then((ok) => {
       // On success the auth context changes and `authorized` becomes true, so
       // only the failure needs local state.
-      if (!ok) setFailedKey(key);
+      if (!cancelled && !ok) setFailedKey(key);
     });
+    return () => { cancelled = true; };
   }, [authorized, binding, ensureSession, failedKey, key]);
   // On cleanup, activate or silently restore the unbound session used by project pages.
   useEffect(() => () => { void ensureSession(null); }, [ensureSession]);
@@ -3798,34 +3813,79 @@ function RunTree({ tree, statuses, selectedSession, onSelect }: {
   );
 }
 
-/** Reads one run's tree or event journal with project-read authority, not the accepting run actor. */
-function ProjectRunHistoryPage() {
-  const { projectId = '', runId = '' } = useParams();
-  const { apiCall, authorize, ensureSession } = useAuth();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const requestedView = searchParams.get('view');
-  const view = requestedView === 'activity' || requestedView === 'egress' ? requestedView : 'sessions';
+type RunHistoryTab = 'sessions' | 'activity' | 'egress';
+
+function toRunHistoryTab(value: string | null): RunHistoryTab {
+  return value === 'activity' || value === 'egress' ? value : 'sessions';
+}
+
+/** Project-read Session tree and Activity body; unmounts on Egress so round trips always reload fresh. */
+function RunHistoryContent({
+  projectId,
+  runId,
+  view,
+}: {
+  projectId: string;
+  runId: string;
+  view: 'sessions' | 'activity';
+}) {
+  const {
+    session,
+    authSessionGeneration,
+    unboundSessionGeneration,
+    authorizationContext,
+    apiCall,
+    authorize,
+    ensureSession,
+  } = useAuth();
   const [tree, setTree] = useState<SessionTreeSnapshot | null>(null);
   const [events, setEvents] = useState<SessionEventEnvelope[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [selectedSession, setSelectedSession] = useState('');
   const [loading, setLoading] = useState(true);
-  const [loadedKey, setLoadedKey] = useState('');
+  const [loadedScope, setLoadedScope] = useState('');
   const [needsSignIn, setNeedsSignIn] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const requestGeneration = useRef(0);
-  const historyKey = JSON.stringify([projectId, runId, view]);
+  const historyScope = useMemo(() => JSON.stringify([
+    projectId,
+    runId,
+    view,
+    session?.accessToken ?? null,
+    authSessionGeneration,
+    unboundSessionGeneration,
+    authorizationContext?.issuer ?? null,
+    authorizationContext?.actorId ?? null,
+    authorizationContext?.tenantId ?? null,
+  ]), [
+    authSessionGeneration,
+    authorizationContext?.actorId,
+    authorizationContext?.issuer,
+    authorizationContext?.tenantId,
+    projectId,
+    runId,
+    session?.accessToken,
+    unboundSessionGeneration,
+    view,
+  ]);
+  const activeScopeRef = useRef(historyScope);
 
-  useEffect(() => {
-    if (requestedView === 'sessions' || requestedView === 'activity' || requestedView === 'egress') return;
-    const normalized = new URLSearchParams(searchParams);
-    normalized.set('view', 'sessions');
-    setSearchParams(normalized, { replace: true });
-  }, [requestedView, searchParams, setSearchParams]);
+  const clearHistoryData = useCallback(() => {
+    setTree(null);
+    setEvents([]);
+    setNextCursor(null);
+    setHasMore(false);
+    setSelectedSession('');
+  }, []);
+
+  useLayoutEffect(() => {
+    // Invalidate in-flight reads synchronously when route, tab, or auth changes.
+    activeScopeRef.current = historyScope;
+    requestGeneration.current += 1;
+  }, [historyScope]);
 
   const fetchHistory = useCallback(async (cursor: string | null) => {
-    if (view === 'egress') throw new Error('Egress uses its own project authorization.');
     if (!await ensureSession(null, false)) return null;
     if (view === 'sessions') {
       const result = await apiCall((token, tenantSelector) =>
@@ -3855,6 +3915,7 @@ function ProjectRunHistoryPage() {
     cursor: string | null,
   ) => {
     if (history === null) {
+      clearHistoryData();
       setNeedsSignIn(true);
       return;
     }
@@ -3872,106 +3933,76 @@ function ProjectRunHistoryPage() {
       setNextCursor(history.page.nextCursor ?? null);
       setHasMore(history.page.hasMore);
     }
-  }, [
-    setEvents,
-    setHasMore,
-    setNeedsSignIn,
-    setNextCursor,
-    setSelectedSession,
-    setTree,
-  ]);
+  }, [clearHistoryData]);
 
   const load = useCallback(async (cursor: string | null = null) => {
+    const scope = historyScope;
     const generation = ++requestGeneration.current;
+    const isCurrent = () =>
+      generation === requestGeneration.current && activeScopeRef.current === scope;
     setLoading(true);
     setError(null);
-    if (cursor === null) {
-      setTree(null);
-      setEvents([]);
-      setNextCursor(null);
-      setHasMore(false);
-    }
+    if (cursor === null) clearHistoryData();
     try {
       const history = await fetchHistory(cursor);
-      // A response from an earlier run or tab must not replace the current history.
-      if (generation !== requestGeneration.current) return;
+      // A response from an earlier route, tab, or auth scope must not replace the current history.
+      if (!isCurrent()) return;
       applyHistory(history, cursor);
-      if (cursor === null) setLoadedKey(historyKey);
+      setLoadedScope(scope);
     } catch (caught) {
-      if (generation === requestGeneration.current) {
-        setError(caught);
-        if (cursor === null) setLoadedKey(historyKey);
-      }
+      if (!isCurrent()) return;
+      clearHistoryData();
+      setError(caught);
+      setLoadedScope(scope);
     } finally {
-      if (generation === requestGeneration.current) setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [
-    applyHistory,
-    fetchHistory,
-    historyKey,
-    setError,
-    setEvents,
-    setHasMore,
-    setLoadedKey,
-    setLoading,
-    setNextCursor,
-    setTree,
-  ]);
+  }, [applyHistory, clearHistoryData, fetchHistory, historyScope]);
 
   useEffect(() => {
-    if (view === 'egress') return;
+    const scope = historyScope;
     const generation = ++requestGeneration.current;
+    const isCurrent = () =>
+      generation === requestGeneration.current && activeScopeRef.current === scope;
     let active = true;
     void fetchHistory(null).then((history) => {
-      if (!active || generation !== requestGeneration.current) return;
+      if (!active || !isCurrent()) return;
       applyHistory(history, null);
       setError(null);
-      setLoadedKey(historyKey);
+      setLoadedScope(scope);
     }).catch((caught: unknown) => {
-      if (!active || generation !== requestGeneration.current) return;
+      if (!active || !isCurrent()) return;
+      clearHistoryData();
       setError(caught);
-      setLoadedKey(historyKey);
+      setLoadedScope(scope);
     }).finally(() => {
-      if (active && generation === requestGeneration.current) setLoading(false);
+      if (active && isCurrent()) setLoading(false);
     });
     return () => { active = false; };
-  }, [applyHistory, fetchHistory, historyKey, view]);
+  }, [applyHistory, clearHistoryData, fetchHistory, historyScope]);
 
-  const isLoading = loading || loadedKey !== historyKey;
-  const selectedNode = tree?.nodes.find((node) => node.identity.sessionId === selectedSession) ?? null;
-  const setView = (nextView: string) => {
-    const normalized = new URLSearchParams(searchParams);
-    normalized.set('view', nextView);
-    setSearchParams(normalized);
-  };
+  const scopeMatches = loadedScope === historyScope;
+  const isLoading = loading || !scopeMatches;
+  const visibleNeedsSignIn = scopeMatches && needsSignIn;
+  const visibleError = scopeMatches ? error : null;
+  const visibleTree = scopeMatches && !needsSignIn && !error ? tree : null;
+  const visibleEvents = scopeMatches && !needsSignIn && !error ? events : [];
+  const visibleHasMore = scopeMatches && !needsSignIn && !error && hasMore;
+  const selectedNode = visibleTree?.nodes.find((node) => node.identity.sessionId === selectedSession) ?? null;
 
   return (
-    <div className="v1-stack">
-      <PageHeading title="Run history" description="Project-authorized sessions and activity for this run." page="Memories" />
-      <Link className="v1-link-button" to={`/projects/${encodeURIComponent(projectId)}/memories`}>Back to Memories</Link>
-      <TabList
-        selectedValue={view}
-        onTabSelect={(_, data) => setView(String(data.value))}
-        aria-label="Run history"
-      >
-        <Tab value="sessions">Session tree</Tab>
-        <Tab value="activity">Activity</Tab>
-        <Tab value="egress">Egress</Tab>
-      </TabList>
-      {view === 'egress' ? (
-        <RunEgressPanel projectId={projectId} runId={runId} />
-      ) : <>
-      {needsSignIn && (
+    <>
+      {visibleNeedsSignIn && (
         <Panel title="Sign in for project history">
           <Button appearance="primary" onClick={() => void authorize(null).then(() => load(null))}>
             Sign in
           </Button>
         </Panel>
       )}
-      {error != null && <ErrorNotice code={errorCode(error)}>{errorMessage(error)}</ErrorNotice>}
-      {needsSignIn ? null : isLoading ? <Loading label="Loading run history" /> : view === 'sessions' ? (
+      {visibleError != null && <ErrorNotice code={errorCode(visibleError)}>{errorMessage(visibleError)}</ErrorNotice>}
+      {visibleNeedsSignIn ? null : isLoading ? <Loading label="Loading run history" /> : view === 'sessions' ? (
         <div className="v1-run-body">
-          <RunTree tree={tree} statuses={{}} selectedSession={selectedSession} onSelect={setSelectedSession} />
+          <RunTree tree={visibleTree} statuses={{}} selectedSession={selectedSession} onSelect={setSelectedSession} />
           <section className="v1-run-pane" aria-label="Selected session">
             <Panel title={selectedNode ? sessionName(selectedNode) : 'Session'}>
               {selectedNode ? (
@@ -3988,8 +4019,8 @@ function ProjectRunHistoryPage() {
         </div>
       ) : (
         <Panel title="Activity" description="Committed events, oldest first. Message text is not included.">
-          <JournalList events={events} />
-          {hasMore && (
+          <JournalList events={visibleEvents} />
+          {visibleHasMore && (
             <Button
               appearance="secondary"
               disabled={isLoading}
@@ -4000,7 +4031,72 @@ function ProjectRunHistoryPage() {
           )}
         </Panel>
       )}
-      </>}
+    </>
+  );
+}
+
+/** Shared read-only run history tabs backed by project-read and Egress APIs. */
+function RunHistoryView({
+  projectId,
+  runId,
+  syncUrlView = true,
+}: {
+  projectId: string;
+  runId: string;
+  syncUrlView?: boolean;
+}) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedView = searchParams.get('view');
+  const [localView, setLocalView] = useState<RunHistoryTab>(() => toRunHistoryTab(requestedView));
+  const view: RunHistoryTab = syncUrlView ? toRunHistoryTab(requestedView) : localView;
+
+  useEffect(() => {
+    if (!syncUrlView) return;
+    if (requestedView === 'sessions' || requestedView === 'activity' || requestedView === 'egress') return;
+    const normalized = new URLSearchParams(searchParams);
+    normalized.set('view', 'sessions');
+    setSearchParams(normalized, { replace: true });
+  }, [requestedView, searchParams, setSearchParams, syncUrlView]);
+
+  const setView = (nextView: string) => {
+    const tab = toRunHistoryTab(nextView);
+    if (!syncUrlView) {
+      setLocalView(tab);
+      return;
+    }
+    const normalized = new URLSearchParams(searchParams);
+    normalized.set('view', tab);
+    setSearchParams(normalized);
+  };
+
+  return (
+    <>
+      <TabList
+        selectedValue={view}
+        onTabSelect={(_, data) => setView(String(data.value))}
+        aria-label="Run history"
+      >
+        <Tab value="sessions">Session tree</Tab>
+        <Tab value="activity">Activity</Tab>
+        <Tab value="egress">Egress</Tab>
+      </TabList>
+      {view === 'egress' ? (
+        <RunEgressPanel projectId={projectId} runId={runId} />
+      ) : (
+        <RunHistoryContent projectId={projectId} runId={runId} view={view} />
+      )}
+    </>
+  );
+}
+
+/** Reads one run's tree or event journal with project-read authority, not the accepting run actor. */
+function ProjectRunHistoryPage() {
+  const { projectId = '', runId = '' } = useParams();
+  return (
+    <div className="v1-stack">
+      <PageHeading title="Run history" description="Project-authorized sessions and activity for this run." page="Memories" />
+      <Link className="v1-link-button" to={`/projects/${encodeURIComponent(projectId)}/memories`}>Back to Memories</Link>
+      <RunHistoryView projectId={projectId} runId={runId} syncUrlView />
     </div>
   );
 }

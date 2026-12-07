@@ -1886,8 +1886,10 @@ describe('v1 web project scoping', () => {
     render(<App />);
 
     expect(await screen.findByRole('button', { name: 'Sign in for this project and run' })).toBeTruthy();
-    // One attempt only: the page must not loop on silent sign-in.
-    expect(mocks.ensureSession).toHaveBeenCalledTimes(1);
+    // One attempt per scope only: the page must not loop on silent sign-in.
+    expect(mocks.ensureSession).toHaveBeenCalledTimes(2);
+    expect(mocks.ensureSession).toHaveBeenNthCalledWith(1, { projectId: 'p1', runId: 'r1' }, undefined);
+    expect(mocks.ensureSession).toHaveBeenNthCalledWith(2, null, false);
     // The message must not use internal terms such as Broker or grant.
     expect(screen.queryByText(/Broker|grant/i)).toBeNull();
   });
@@ -3740,6 +3742,282 @@ describe('v1 web project scoping', () => {
     const link = screen.getByRole('link', { name: 'Egress' });
     expect(link.getAttribute('href')).toBe('/projects/p1/runs/run-1/history?view=egress');
     expect(await screen.findByRole('button', { name: 'Sign in for this project and run' })).toBeTruthy();
+  });
+
+  it('opens retained run history silently at a saved run URL without live reads or another history prompt', async () => {
+    mocks.ensureSession.mockImplementation(async (binding: { projectId: string; runId?: string } | null) =>
+      binding === null);
+    mocks.getProjectRunHistorySessions.mockResolvedValue({
+      rootSessionId: 'root-1',
+      nodes: [{
+        identity: { projectId: 'p1', runId: 'work-run', sessionId: 'root-1' },
+        rootSessionId: 'root-1',
+        kind: 'coordinator',
+        detached: false,
+        lifecycle: 'completed',
+        executionFence: 1,
+        logicalTurnOrdinal: 1,
+        stateVersion: 1,
+        createdAt: '2026-01-01T00:00:00Z',
+      }],
+    });
+    window.history.replaceState({}, '', '/projects/p1/runs/work-run');
+    render(<App />);
+
+    await screen.findByText('root-1');
+    expect(screen.queryByRole('heading', { name: 'Sign in for project history' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Sign in for this project and run' })).toBeTruthy();
+    expect(mocks.getProjectRunHistorySessions).toHaveBeenCalledWith(
+      'broker-token', 'p1', 'work-run', 'tenant-1',
+    );
+    expect(mocks.getRunStatus).not.toHaveBeenCalled();
+    expect(mocks.getRunSelection).not.toHaveBeenCalled();
+    expect(mocks.getRunUsage).not.toHaveBeenCalled();
+    expect(mocks.getSessionTree).not.toHaveBeenCalled();
+    expect(mocks.sendProjectRunMessage).not.toHaveBeenCalled();
+  });
+
+  it('shows no run data when retained history is denied or returns the wrong run', async () => {
+    const { GatewayError } = await import('./api');
+    mocks.ensureSession.mockImplementation(async (binding: { projectId: string; runId?: string } | null) =>
+      binding === null);
+    mocks.getProjectRunHistorySessions.mockRejectedValueOnce(
+      new GatewayError(403, { code: 'forbidden' }, 'You do not have permission to read this project.'),
+    );
+    window.history.replaceState({}, '', '/projects/p1/runs/work-run');
+    const first = render(<App />);
+
+    expect(await screen.findByText('You do not have permission to read this project.')).toBeTruthy();
+    expect(screen.queryByText('root-1')).toBeNull();
+    first.unmount();
+
+    mocks.getProjectRunHistorySessions.mockResolvedValueOnce({
+      rootSessionId: 'wrong-root',
+      nodes: [{
+        identity: { projectId: 'p1', runId: 'other-run', sessionId: 'wrong-root' },
+        rootSessionId: 'wrong-root',
+        kind: 'coordinator',
+        detached: false,
+        lifecycle: 'completed',
+        executionFence: 1,
+        logicalTurnOrdinal: 1,
+        stateVersion: 1,
+        createdAt: '2026-01-01T00:00:00Z',
+      }],
+    });
+    render(<App />);
+
+    expect(await screen.findByText('The service returned a session tree for a different run.')).toBeTruthy();
+    expect(screen.queryByText('wrong-root')).toBeNull();
+  });
+
+  it('hides earlier activity results when loading the next page is denied', async () => {
+    const { GatewayError } = await import('./api');
+    mocks.ensureSession.mockImplementation(async (binding: { projectId: string; runId?: string } | null) =>
+      binding === null);
+    mocks.replayProjectRunHistoryEvents
+      .mockResolvedValueOnce({
+        events: [{
+          schemaVersion: 1,
+          eventVersion: 1,
+          eventId: 'event-1',
+          identity: { projectId: 'p1', runId: 'work-run', sessionId: 'root-1' },
+          position: 1,
+          occurredAt: '2026-01-01T00:01:00Z',
+          kind: 'addressedMessage',
+          payload: {},
+          objectReferences: [],
+        }],
+        nextCursor: 'cursor-2',
+        hasMore: true,
+      })
+      .mockRejectedValueOnce(
+        new GatewayError(403, { code: 'forbidden' }, 'Access denied on next page.'),
+      );
+    window.history.replaceState({}, '', '/projects/p1/runs/work-run?view=activity');
+    render(<App />);
+
+    expect(await screen.findByText('A message was recorded.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+
+    expect(await screen.findByText('Access denied on next page.')).toBeTruthy();
+    expect(screen.queryByText('A message was recorded.')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+  });
+
+  it('ignores a late history response after the route changes', async () => {
+    mocks.ensureSession.mockResolvedValue(true);
+    let resolveFirst!: (value: unknown) => void;
+    mocks.getProjectRunHistorySessions
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce({
+        rootSessionId: 'root-new',
+        nodes: [{
+          identity: { projectId: 'p1', runId: 'run-new', sessionId: 'root-new' },
+          rootSessionId: 'root-new',
+          kind: 'coordinator',
+          detached: false,
+          lifecycle: 'completed',
+          executionFence: 1,
+          logicalTurnOrdinal: 1,
+          stateVersion: 1,
+          createdAt: '2026-01-01T00:00:00Z',
+        }],
+      });
+    window.history.replaceState({}, '', '/projects/p1/runs/run-old/history?view=sessions');
+    render(<App />);
+
+    await waitFor(() => expect(mocks.getProjectRunHistorySessions).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      window.history.pushState({}, '', '/projects/p1/runs/run-new/history?view=sessions');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    await screen.findByText('root-new');
+    await act(async () => {
+      resolveFirst({
+        rootSessionId: 'root-old',
+        nodes: [{
+          identity: { projectId: 'p1', runId: 'run-old', sessionId: 'root-old' },
+          rootSessionId: 'root-old',
+          kind: 'coordinator',
+          detached: false,
+          lifecycle: 'completed',
+          executionFence: 1,
+          logicalTurnOrdinal: 1,
+          stateVersion: 1,
+          createdAt: '2026-01-01T00:00:00Z',
+        }],
+      });
+    });
+
+    expect(screen.queryByText('root-old')).toBeNull();
+    expect(screen.getByText('root-new')).toBeTruthy();
+  });
+
+  it('offers View history without inferring archive when a cached live binding fails its live read', async () => {
+    const { GatewayError } = await import('./api');
+    mocks.binding = { projectId: 'p1', runId: 'r1' };
+    mocks.getRunStatus.mockRejectedValue(
+      new GatewayError(403, { code: 'forbidden' }, 'The project and run authorization is no longer active.'),
+    );
+    mocks.getRunSelection.mockRejectedValue(
+      new GatewayError(403, { code: 'forbidden' }, 'The project and run authorization is no longer active.'),
+    );
+    mocks.getRunUsage.mockRejectedValue(
+      new GatewayError(403, { code: 'forbidden' }, 'The project and run authorization is no longer active.'),
+    );
+    window.history.replaceState({}, '', '/projects/p1/runs/r1');
+    render(<App />);
+
+    expect(await screen.findByText('The project and run authorization is no longer active.')).toBeTruthy();
+    const historyLink = await screen.findByRole('link', { name: 'View history' });
+    expect(historyLink.getAttribute('href')).toBe('/projects/p1/runs/r1/history');
+    expect(screen.queryByText(/archived|ended/i)).toBeNull();
+  });
+
+  it('clears prior activity and pagination on an Activity -> Egress -> Activity round trip', async () => {
+    const { GatewayError } = await import('./api');
+    mocks.ensureSession.mockResolvedValue(true);
+    mocks.getAuthorizationContext.mockResolvedValue({
+      contractVersion: 1,
+      issuer: 'https://broker.test',
+      actorId: 'user-1',
+      tenantId: 'tenant-1',
+      membershipRevision: 1,
+      boundProjectId: 'p1',
+      boundRunId: null,
+      effectiveAuthority: [],
+    });
+    let rejectReturnRead!: (reason: unknown) => void;
+    mocks.replayProjectRunHistoryEvents
+      .mockResolvedValueOnce({
+        events: [{
+          schemaVersion: 1,
+          eventVersion: 1,
+          eventId: 'event-1',
+          identity: { projectId: 'p1', runId: 'work-run', sessionId: 'root-1' },
+          position: 1,
+          occurredAt: '2026-01-01T00:01:00Z',
+          kind: 'addressedMessage',
+          payload: {},
+          objectReferences: [],
+        }],
+        nextCursor: 'cursor-2',
+        hasMore: true,
+      })
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectReturnRead = reject; }));
+    window.history.replaceState({}, '', '/projects/p1/runs/work-run/history?view=activity');
+    render(<App />);
+
+    expect(await screen.findByText('A message was recorded.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Egress' }));
+    await screen.findByText('Coverage unavailable. This view shows stored records only.');
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Activity' }));
+    await waitFor(() => expect(mocks.replayProjectRunHistoryEvents).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('A message was recorded.')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+
+    await act(async () => {
+      rejectReturnRead(new GatewayError(403, { code: 'forbidden' }, 'Access denied after egress.'));
+    });
+    expect(await screen.findByText('Access denied after egress.')).toBeTruthy();
+    expect(screen.queryByText('A message was recorded.')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+  });
+
+  it('preserves saved live ?view=approvals across embedded history tabs until explicit live sign-in', async () => {
+    mocks.ensureSession.mockImplementation(async (binding: { projectId: string; runId?: string } | null) =>
+      binding === null);
+    mocks.getProjectRunHistorySessions.mockResolvedValue({
+      rootSessionId: 'root-1',
+      nodes: [{
+        identity: { projectId: 'p1', runId: 'r1', sessionId: 'root-1' },
+        rootSessionId: 'root-1',
+        kind: 'coordinator',
+        detached: false,
+        lifecycle: 'completed',
+        executionFence: 1,
+        logicalTurnOrdinal: 1,
+        stateVersion: 1,
+        createdAt: '2026-01-01T00:00:00Z',
+      }],
+    });
+    mocks.replayProjectRunHistoryEvents.mockResolvedValue({
+      events: [{
+        schemaVersion: 1,
+        eventVersion: 1,
+        eventId: 'event-1',
+        identity: { projectId: 'p1', runId: 'r1', sessionId: 'root-1' },
+        position: 1,
+        occurredAt: '2026-01-01T00:01:00Z',
+        kind: 'addressedMessage',
+        payload: {},
+        objectReferences: [],
+      }],
+      nextCursor: null,
+      hasMore: false,
+    });
+    configureRunSnapshots('p1', 'r1');
+    mocks.authorize.mockImplementation(async (binding: { projectId: string; runId: string } | null) => {
+      if (binding) mocks.binding = binding;
+    });
+    window.history.replaceState({}, '', '/projects/p1/runs/r1?view=approvals');
+    const view = render(<App />);
+
+    await screen.findByText('root-1');
+    fireEvent.click(screen.getByRole('tab', { name: 'Activity' }));
+    expect(await screen.findByText('A message was recorded.')).toBeTruthy();
+    expect(new URLSearchParams(window.location.search).get('view')).toBe('approvals');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in for this project and run' }));
+    await waitFor(() => expect(mocks.authorize).toHaveBeenCalledWith({ projectId: 'p1', runId: 'r1' }));
+    view.rerender(<App />);
+    const approvalsTab = await screen.findByRole('tab', { name: /^Approvals/ });
+    expect(approvalsTab.getAttribute('aria-selected')).toBe('true');
   });
 
   it('uses the shared pager for project-wide discovery', async () => {
