@@ -76,7 +76,10 @@ public sealed class IdentityBrokerWebApplicationFactory : WebApplicationFactory<
         string? externalProviderClientSecret = "fake-idp-client-secret",
         bool registerCliClient = false)
     {
-        _connectionString = connectionString;
+        _connectionString = new NpgsqlConnectionStringBuilder(connectionString)
+        {
+            Pooling = true,
+        }.ConnectionString;
         _fakeIdp = fakeIdp;
         _signingCertificate = signingCertificate ?? TestSigningCertificate.Create();
         _ownsSigningCertificate = signingCertificate is null;
