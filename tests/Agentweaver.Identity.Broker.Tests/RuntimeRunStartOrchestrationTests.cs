@@ -24,6 +24,15 @@ public sealed class RuntimeRunStartOrchestrationTests
 
     public RuntimeRunStartOrchestrationTests(PostgresContainerFixture postgres) => _postgres = postgres;
 
+    private static void AdvanceAndWaitForRearm(
+        AdjustableTimeProvider clock,
+        TimeSpan duration)
+    {
+        var previousRegistrationCount = clock.TimerRegistrationCount;
+        clock.Advance(duration);
+        Assert.True(clock.WaitForTimerRearm(previousRegistrationCount));
+    }
+
     [Fact]
     public void RegistrationMustKeepTheSelectedProfileAndAnEmptyFirstStartWorkspace()
     {
@@ -309,7 +318,7 @@ public sealed class RuntimeRunStartOrchestrationTests
         var unrelatedActor = new RuntimeActorAuthorization(unrelatedCredential, "tenant");
         Assert.True(queue.TryEnqueue(new RuntimeRunStartContinueWork(null!, unrelatedActor)));
 
-        clock.Advance(RuntimeRunStartDelayedCleanupRetries.RetryInterval);
+        AdvanceAndWaitForRearm(clock, RuntimeRunStartDelayedCleanupRetries.RetryInterval);
         Assert.True(SpinWait.SpinUntil(() => queue.PendingCount == 2, TimeSpan.FromSeconds(1)));
 
         await using var reader = queue.ReadAllAsync(stopping.Token).GetAsyncEnumerator();
@@ -335,13 +344,13 @@ public sealed class RuntimeRunStartOrchestrationTests
         retries.MarkTerminal(duplicate);
         Assert.True(credential.IsUsable());
 
-        clock.Advance(RuntimeRunStartDelayedCleanupRetries.RetryInterval);
+        AdvanceAndWaitForRearm(clock, RuntimeRunStartDelayedCleanupRetries.RetryInterval);
         Assert.Equal(0, queue.PendingCount);
 
         Assert.True(retries.TransferPending(retry));
         Assert.True(credential.IsUsable());
 
-        clock.Advance(RuntimeRunStartDelayedCleanupRetries.RetryInterval);
+        AdvanceAndWaitForRearm(clock, RuntimeRunStartDelayedCleanupRetries.RetryInterval);
         Assert.True(SpinWait.SpinUntil(() => queue.PendingCount == 1, TimeSpan.FromSeconds(1)));
         Assert.True(await reader.MoveNextAsync());
         var nextRetry = Assert.IsType<RuntimeRunStartCleanupWork>(reader.Current);
@@ -1671,16 +1680,35 @@ public sealed class RuntimeRunStartOrchestrationTests
     private sealed class AdjustableTimeProvider(DateTimeOffset now) : TimeProvider
     {
         private DateTimeOffset _now = now;
+        private readonly object _timersGate = new();
         private readonly List<ManualTimer> _timers = [];
+        private int _timerRegistrationCount;
 
-        public override DateTimeOffset GetUtcNow() => _now;
+        public override DateTimeOffset GetUtcNow()
+        {
+            lock (_timersGate)
+                return _now;
+        }
+        public int TimerRegistrationCount => Volatile.Read(ref _timerRegistrationCount);
 
         public void Advance(TimeSpan duration)
         {
-            _now += duration;
-            foreach (var timer in _timers.ToArray())
-                timer.Check(_now);
+            ManualTimer[] timers;
+            DateTimeOffset now;
+            lock (_timersGate)
+            {
+                _now += duration;
+                now = _now;
+                timers = _timers.ToArray();
+            }
+            foreach (var timer in timers)
+                timer.Check(now);
         }
+
+        public bool WaitForTimerRearm(int previousRegistrationCount) =>
+            SpinWait.SpinUntil(
+                () => Volatile.Read(ref _timerRegistrationCount) > previousRegistrationCount,
+                TimeSpan.FromSeconds(1));
 
         public override ITimer CreateTimer(
             TimerCallback callback,
@@ -1688,29 +1716,50 @@ public sealed class RuntimeRunStartOrchestrationTests
             TimeSpan dueTime,
             TimeSpan period)
         {
-            var timer = new ManualTimer(callback, state, _now + dueTime);
-            _timers.Add(timer);
-            return timer;
+            lock (_timersGate)
+            {
+                var timer = new ManualTimer(callback, state, _now + dueTime);
+                _timers.Add(timer);
+                Interlocked.Increment(ref _timerRegistrationCount);
+                return timer;
+            }
         }
 
-        private sealed class ManualTimer(TimerCallback callback, object? state, DateTimeOffset fireAt) : ITimer
+        private sealed class ManualTimer(
+            TimerCallback callback,
+            object? state,
+            DateTimeOffset fireAt) : ITimer
         {
+            private readonly object _gate = new();
             private bool _disposed;
             private bool _fired;
+            private readonly DateTimeOffset _fireAt = fireAt;
 
             public void Check(DateTimeOffset now)
             {
-                if (_disposed || _fired || now < fireAt)
-                    return;
-                _fired = true;
+                lock (_gate)
+                {
+                    if (_disposed || _fired || now < _fireAt)
+                        return;
+                    _fired = true;
+                }
                 callback(state);
             }
 
             public bool Change(TimeSpan dueTime, TimeSpan period) => true;
-            public void Dispose() => _disposed = true;
+
+            public void Dispose()
+            {
+                lock (_gate)
+                {
+                    if (_disposed)
+                        return;
+                    _disposed = true;
+                }
+            }
             public ValueTask DisposeAsync()
             {
-                _disposed = true;
+                Dispose();
                 return ValueTask.CompletedTask;
             }
         }
