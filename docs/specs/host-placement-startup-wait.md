@@ -125,6 +125,17 @@ Default provider reads, strict reads without `AllowPodStatusReread`, the
 existing missing-address wait, checkpoint recovery reads, and workspace resume
 reads remain unchanged.
 
+For a newly provisioned root or child first start, Environment keeps the
+provider read in the placement wait. A newly created backing Sandbox may omit
+`status` before the Pod UID is known. After exact owner and Sandbox UID checks,
+this case returns a pending placement and pins the Sandbox UID. The placement
+wait observes the same identity again. Only this freshly provisioned first-start
+path enables the omitted-status exception. Replay, replacement, and strict
+provider reads reject an omitted or malformed `status` with the existing
+`kubernetes_response_invalid` response. A missing or wrong owner or a changed
+Sandbox UID remains invalid. The provider's existing HTTP response handling
+remains unchanged.
+
 ## Failure and recovery
 
 Provider placement deadline expiry reaches Orchestrator as
