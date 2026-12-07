@@ -91,7 +91,11 @@ internal sealed class ProjectsConfigResourceServer : IAsyncDisposable
             throw new ArgumentException(
                 "Projects run-binding HTTPS requires a distinct absolute HTTPS audience.");
 
-        var privilegedDataSource = NpgsqlDataSource.Create(connectionString);
+        var privilegedConnectionString = new NpgsqlConnectionStringBuilder(connectionString)
+        {
+            Pooling = true,
+        }.ConnectionString;
+        var privilegedDataSource = NpgsqlDataSource.Create(privilegedConnectionString);
         await EnsureMigrationPrincipalAsync(privilegedDataSource);
         var migrationConnectionString = new NpgsqlConnectionStringBuilder(connectionString)
         {
@@ -112,6 +116,7 @@ internal sealed class ProjectsConfigResourceServer : IAsyncDisposable
         {
             Username = runtimeRole,
             Password = runtimePassword,
+            Pooling = true,
         }.ConnectionString;
         var dataSource = NpgsqlDataSource.Create(runtimeConnectionString);
         var dbOptions = new DbContextOptionsBuilder<ProjectsConfigDbContext>()
