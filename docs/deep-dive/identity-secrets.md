@@ -154,9 +154,11 @@ cannot provide those identity claims in the body.
 5. It limits credential lifetime to the grant expiry.
 
 The Key Vault adapter requests the exact version. Credential lifetime is at
-most five minutes and ends earlier if the vault secret expires. The Broker
-invalidates the credential after writing the response, and it invalidates a
-credential before returning an error if the post-acquisition check fails.
+most five minutes by default, or up to ten minutes for verified BYOK
+model-session redemptions (capped at the remaining grant lifetime and the vault
+secret expiry). The Broker invalidates the credential after writing the response,
+and it invalidates a credential before returning an error if the
+post-acquisition check fails.
 
 The Azure Kubernetes Service (AKS) composition uses explicit workload identity
 settings and has no `DefaultAzureCredential` fallback. The adapter retrieves the secret; the
@@ -228,7 +230,7 @@ does not replace implemented Sandbox credential delivery.
 | --- | --- | --- |
 | Grant is revoked while the backend retrieves a secret | Post-acquisition recheck denies and invalidates the credential | Secret-authority controlled tests |
 | Refresh redemption loses its atomic claim | Reject the exchange, revoke the session token family and ad hoc authorization, and preserve permanent saved consent | Broker integration tests exercise the deterministic family-revocation path and consent reuse; not live upstream SSO |
-| Key Vault returns an exact-version credential | Lifetime is at most five minutes and no later than grant/vault expiry | Adapter/authority tests; not deployed vault access |
+| Key Vault returns an exact-version credential | Lifetime is at most 5 minutes by default (or up to 10 minutes for verified BYOK model-session redemptions) and no later than grant/vault expiry | Adapter/authority tests; not deployed vault access |
 
 An unexpired token can outlive a role or grant. Identity and resource owners
 must preserve rechecks and redacted errors; diagnostic backend failures must

@@ -232,6 +232,75 @@ public sealed class AzureKeyVaultSecretRedemptionTests
         Assert.Throws<InvalidOperationException>(() => result.GetValue());
     }
 
+    [Fact]
+    public async Task HonorsExplicitMaximumLifetimeUpToTenMinutesAndRejectsOutOfRangeBeforeVaultAccess()
+    {
+        var handler = new VaultHandler((_, _) => Task.FromResult(
+            VaultSecret("opaque", "v1", SensitiveValue, Now.AddMinutes(20))));
+        using var redemption = Create(handler);
+
+        var invalidZero = new SecretRedemptionRequest(new SecretRef("opaque", "v1"), "model-session", "run-1")
+        {
+            MaximumLifetime = TimeSpan.Zero
+        };
+        var invalidNegative = new SecretRedemptionRequest(new SecretRef("opaque", "v1"), "model-session", "run-1")
+        {
+            MaximumLifetime = TimeSpan.FromSeconds(-1)
+        };
+        var invalidOverTen = new SecretRedemptionRequest(new SecretRef("opaque", "v1"), "model-session", "run-1")
+        {
+            MaximumLifetime = TimeSpan.FromMinutes(10) + TimeSpan.FromTicks(1)
+        };
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            redemption.RedeemAsync(invalidZero, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            redemption.RedeemAsync(invalidNegative, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            redemption.RedeemAsync(invalidOverTen, CancellationToken.None));
+        Assert.Equal(0, handler.AuthenticatedCalls);
+
+        var tenMinuteRequest = new SecretRedemptionRequest(new SecretRef("opaque", "v1"), "model-session", "run-1")
+        {
+            MaximumLifetime = AzureKeyVaultSecretRedemption.MaximumCredentialLifetime
+        };
+        var tenMinuteCredential = await redemption.RedeemAsync(tenMinuteRequest, CancellationToken.None);
+        Assert.Equal(Now.AddMinutes(10), tenMinuteCredential.ExpiresAt);
+        Assert.Equal(1, handler.AuthenticatedCalls);
+        tenMinuteCredential.Invalidate();
+
+        handler.Respond = (_, _) => Task.FromResult(VaultSecret("opaque", "v1", SensitiveValue, Now.AddMinutes(7)));
+        var shorterVaultCredential = await redemption.RedeemAsync(tenMinuteRequest, CancellationToken.None);
+        Assert.Equal(Now.AddMinutes(7), shorterVaultCredential.ExpiresAt);
+        shorterVaultCredential.Invalidate();
+
+        handler.Respond = (_, _) => Task.FromResult(VaultSecret("opaque", "v1", SensitiveValue, Now));
+        var equalExpiryFailure = await Assert.ThrowsAsync<AzureKeyVaultSecretException>(() =>
+            redemption.RedeemAsync(tenMinuteRequest, CancellationToken.None));
+        Assert.Equal(AzureKeyVaultSecretFailure.InvalidValue, equalExpiryFailure.Failure);
+    }
+
+    [Fact]
+    public async Task MapsShortLifetimeExpiryBetweenAdapterAndCredentialClockReadsToInvalidValue()
+    {
+        var handler = new VaultHandler((_, _) => Task.FromResult(
+            VaultSecret("opaque", "v1", SensitiveValue, Now.AddMinutes(20))));
+        using var redemption = Create(handler);
+        _clock.OnGetUtcNow = () =>
+        {
+            _clock.OnGetUtcNow = null;
+            _clock.UtcNow = Now.AddSeconds(1);
+        };
+        var shortRequest = new SecretRedemptionRequest(new SecretRef("opaque", "v1"), "model-session", "run-1")
+        {
+            MaximumLifetime = TimeSpan.FromMilliseconds(100)
+        };
+
+        var failure = await Assert.ThrowsAsync<AzureKeyVaultSecretException>(() =>
+            redemption.RedeemAsync(shortRequest, CancellationToken.None));
+        Assert.Equal(AzureKeyVaultSecretFailure.InvalidValue, failure.Failure);
+        Assert.DoesNotContain(SensitiveValue, failure.ToString());
+    }
+
     [Theory]
     [InlineData(HttpStatusCode.NotFound, "SecretNotFound", AzureKeyVaultSecretFailure.NotFound)]
     [InlineData(HttpStatusCode.Forbidden, "SecretDisabled", AzureKeyVaultSecretFailure.Disabled)]
@@ -414,7 +483,13 @@ public sealed class AzureKeyVaultSecretRedemptionTests
     private sealed class TestClock(DateTimeOffset utcNow) : TimeProvider
     {
         public DateTimeOffset UtcNow { get; set; } = utcNow;
-        public override DateTimeOffset GetUtcNow() => UtcNow;
+        public Action? OnGetUtcNow { get; set; }
+        public override DateTimeOffset GetUtcNow()
+        {
+            var current = UtcNow;
+            OnGetUtcNow?.Invoke();
+            return current;
+        }
     }
 
     private sealed class TestCredential : TokenCredential

@@ -774,6 +774,157 @@ public sealed class RuntimeGrantPersistenceTests(PostgresContainerFixture postgr
         Assert.Equal("runtime_credential_unavailable", regCapped.Code);
     }
 
+    [Fact]
+    public async Task ByokModelCredentialUsesUpToTenMinutesOnBothVaultPathsAndPreservesStaleAndRevokedChecks()
+    {
+        const string existingVault = "https://agentweaver-kv.vault.azure.net/";
+        const string byokVault = "https://agentweaver-byok.vault.azure.net/";
+        const string providerId = "accepted-model-reference";
+        const string projectId = "project";
+
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        var options = CreateOptions(dataSource);
+        await IdentityBrokerMigrator.MigrateAsync(dataSource, options);
+
+        var clock = new StorageClock();
+        var start = clock.GetUtcNow();
+        var reference = new SecretRef("byok-project-" + providerId, new string('a', 32));
+        var resolver = new RuntimeModelBindingsResolver("model-bindings-v1",
+            new Dictionary<string, RuntimeModelBinding>
+            {
+                [providerId] = new("controlled-model", ModelSourceMode.Byok,
+                    new RuntimeByokProvider("openai", new Uri("https://byok.test/v1"), "responses"))
+            });
+        var modelPin = resolver.Pin(providerId, ModelSourceMode.Byok);
+
+        await using var db = new IdentityBrokerDbContext(options);
+        var actor = new RuntimeActorAuthorization(
+            new SecretCredential("storage-test-actor", start.AddMinutes(15), clock), "tenant");
+
+        // 1. Default/Existing BYOK path requests up to 10m when grant has 12m remaining.
+        var existingOwner = new StorageOwner();
+        existingOwner.Registration = existingOwner.Registration with
+        {
+            ExpiresAt = start.AddMinutes(12),
+            Binding = existingOwner.Registration.Binding with
+            {
+                ModelSelectionReference = providerId,
+                ModelSourceMode = ModelSourceMode.Byok,
+                ModelBindingPin = modelPin,
+                ModelCredentialReference = reference
+            }
+        };
+        var existingBackend = new TrackingSecretRedemption(start.AddMinutes(12), reference, clock);
+        var existingAuthority = new RuntimeGrantAuthority(
+            db, existingOwner, new StorageDelivery { Clock = clock }, CreatePolicy(), actor, clock);
+        var existingReceipt = await existingAuthority.IssueModelCredentialGrantAsync(
+            existingOwner.Registration.RuntimeInstanceId, Guid.NewGuid());
+        var existingRedeemed = await existingAuthority.RedeemModelCredentialAsync(
+            existingReceipt, existingBackend, CancellationToken.None);
+        Assert.Equal(TimeSpan.FromMinutes(10), existingBackend.LastRequest?.MaximumLifetime);
+        existingRedeemed.Credential.Invalidate();
+
+        // 2. Shorter remaining grant lifetime narrows MaximumLifetime to remaining.
+        clock.Advance(TimeSpan.FromMinutes(9));
+        var shorterRedeemed = await existingAuthority.RedeemModelCredentialAsync(
+            existingReceipt, existingBackend, CancellationToken.None);
+        Assert.Equal(existingReceipt.ExpiresAt - clock.GetUtcNow(), existingBackend.LastRequest?.MaximumLifetime);
+        Assert.Equal(TimeSpan.FromMinutes(3), existingBackend.LastRequest?.MaximumLifetime);
+        shorterRedeemed.Credential.Invalidate();
+
+        // 3. Dedicated BYOK vault path also requests up to 10m and routes to the BYOK backend.
+        var byokStart = clock.GetUtcNow();
+        var identity = new ModelCredentialIdentity(
+            Guid.NewGuid(), ModelProviderBindingScope.Project, projectId, providerId);
+        var vaults = ModelProviderCredentialVaults.Create(existingVault, byokVault);
+        var store = new ModelProviderCredentialStore(db, vaults, clock);
+        await store.RecordReferenceAsync(new(
+            Guid.NewGuid(), 0, identity.CredentialSlotId, ModelProviderCredentialScope.Project,
+            projectId, providerId, ModelProviderCredentialVaultSource.Byok, reference, "broker:actor"));
+        var card = new CostRateCard(
+            "manual-provider-card", "v1", SdkMeterSources.ByokTokens, "USD", 1_000_000m,
+            System.Collections.Immutable.ImmutableDictionary<string, decimal>.Empty);
+        var provenance = new ManualRuntimeRateCardReadProvenance(
+            "https://pricing.example/rate-card", new DateOnly(2026, 1, 1));
+        var rateCardPin = RuntimeRateCardReadContract.CreatePin(
+            new(RuntimeRateCardReadContract.CurrentSchemaVersion, card, provenance));
+        var providerBinding = new ModelProviderBindingRevision(
+            ModelProviderBindingRevision.CurrentContractVersion, providerId,
+            ModelProviderBindingScope.Project, projectId, "Customer provider",
+            "openai", "https://byok.test/v1", "controlled-model", "responses",
+            "2025-04-01-preview", ["high"], null, 3, reference.Version,
+            rateCardPin.RateCardId, rateCardPin.RateCardVersion, new string('d', 64))
+        {
+            CredentialIdentity = identity,
+            CredentialReference = reference,
+            RateCardPin = rateCardPin
+        };
+        var slotPin = RuntimeModelBindingsResolver.Pin(providerBinding, "high");
+        var costBinding = new CostBinding(
+            SdkMeterSources.ByokTokens, "events.runtime-rate-card", "1.0.0", 1,
+            providerBinding.ConfigurationHash, rateCardPin.RateCardId, providerBinding.ProviderRevision,
+            System.Collections.Immutable.ImmutableHashSet.Create(StringComparer.Ordinal, "cost.usage.price"), card)
+        {
+            RuntimeRateCardPin = rateCardPin,
+            RuntimeByokIdentity = RuntimeByokCostBindingIdentity.From(slotPin, providerBinding)
+        };
+        var byokOwner = new StorageOwner();
+        byokOwner.Registration = byokOwner.Registration with
+        {
+            ExpiresAt = byokStart.AddMinutes(12),
+            Binding = byokOwner.Registration.Binding with
+            {
+                ModelSelectionReference = providerId,
+                ModelSourceMode = ModelSourceMode.Byok,
+                ModelBindingPin = slotPin,
+                ModelCredentialReference = reference,
+                ModelCredentialIdentity = identity,
+                ProviderBindingRevision = providerBinding,
+                RuntimeRateCardAdmission = new RuntimeRateCardAdmission(slotPin, providerBinding, costBinding)
+            }
+        };
+        var byokActor = new RuntimeActorAuthorization(
+            new SecretCredential("storage-test-actor", byokStart.AddMinutes(15), clock), "tenant");
+        var byokBackend = new TrackingSecretRedemption(byokStart.AddMinutes(12), reference, clock);
+        var unusedExistingBackend = new TrackingSecretRedemption(byokStart.AddMinutes(12), reference, clock);
+        var byokAuthority = new RuntimeGrantAuthority(
+            db, byokOwner, new StorageDelivery { Clock = clock }, CreatePolicy(), byokActor, clock,
+            connections: null, modelCredentials: store, credentialBackends: new(byokBackend));
+        var byokReceipt = await byokAuthority.IssueModelCredentialGrantAsync(
+            byokOwner.Registration.RuntimeInstanceId, Guid.NewGuid());
+        var byokRedeemed = await byokAuthority.RedeemModelCredentialAsync(
+            byokReceipt, unusedExistingBackend, CancellationToken.None);
+        Assert.Equal(0, unusedExistingBackend.Calls);
+        Assert.Equal(1, byokBackend.Calls);
+        Assert.Equal(TimeSpan.FromMinutes(10), byokBackend.LastRequest?.MaximumLifetime);
+        byokRedeemed.Credential.Invalidate();
+
+        // 4. Revoked post-check denies and invalidates the acquired credential.
+        var identityAuthority = new IdentityGrantAuthority(db, clock);
+        byokBackend.BeforeReturn = () => identityAuthority.RevokeAsync(
+            byokReceipt.GrantId, byokReceipt.Revision, Guid.NewGuid().ToString("N"));
+        var revoked = await Assert.ThrowsAsync<SecretAuthorizationDeniedException>(() =>
+            byokAuthority.RedeemModelCredentialAsync(byokReceipt, unusedExistingBackend, CancellationToken.None));
+        Assert.Equal(SecretAuthorizationDenialReason.Revoked, revoked.Reason);
+        Assert.NotNull(byokBackend.LastIssued);
+        Assert.False(byokBackend.LastIssued.IsUsable());
+        byokBackend.BeforeReturn = null;
+
+        // 5. If remaining reaches zero after verification, Broker preserves runtime_model_grant_stale without calling backend.
+        var callsBeforeStale = existingBackend.Calls;
+        var staleOwner = new StaleClockStorageOwner(
+            existingOwner.Registration with { ExpiresAt = existingReceipt.ExpiresAt.AddMinutes(1) },
+            clock,
+            existingReceipt.ExpiresAt);
+        var staleAuthority = new RuntimeGrantAuthority(
+            db, staleOwner, new StorageDelivery { Clock = clock }, CreatePolicy(), actor, clock);
+        var staleError = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            staleAuthority.RedeemModelCredentialAsync(existingReceipt, existingBackend, CancellationToken.None));
+        Assert.Equal("runtime_model_grant_stale", staleError.Code);
+        Assert.Equal(callsBeforeStale, existingBackend.Calls);
+    }
+
     private static DbContextOptions<IdentityBrokerDbContext> CreateOptions(NpgsqlDataSource source) =>
         new DbContextOptionsBuilder<IdentityBrokerDbContext>().UseNpgsql(
             source, npgsql => npgsql.MigrationsHistoryTable(
@@ -834,6 +985,30 @@ public sealed class RuntimeGrantPersistenceTests(PostgresContainerFixture postgr
             LastCheckpointRecoveryOperationId = operationId;
             return ReadCurrentAsync(runtimeInstanceId, actor, cancellationToken);
         }
+    }
+
+    private sealed class StaleClockStorageOwner(
+        RuntimeRegistration registration,
+        StorageClock clock,
+        DateTimeOffset targetTime) : IRuntimeRegistrationOwner
+    {
+        private int _reads;
+
+        public Task<RuntimeRegistration> ReadCurrentAsync(
+            Guid runtimeInstanceId, RuntimeActorAuthorization actor, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _ = actor.Bearer.GetValue();
+            _reads++;
+            if (_reads == 3 && clock.GetUtcNow() < targetTime)
+                clock.Advance(targetTime - clock.GetUtcNow());
+            return Task.FromResult(registration);
+        }
+
+        public Task<RuntimeRegistration> ReadCurrentForCheckpointRecoveryAsync(
+            Guid runtimeInstanceId, Guid operationId, RuntimeActorAuthorization actor,
+            CancellationToken cancellationToken) =>
+            ReadCurrentAsync(runtimeInstanceId, actor, cancellationToken);
     }
 
     private sealed class MultipleStorageOwner(params RuntimeRegistration[] registrations)
@@ -915,11 +1090,13 @@ public sealed class RuntimeGrantPersistenceTests(PostgresContainerFixture postgr
 
     private sealed class TrackingSecretRedemption(
         DateTimeOffset expiresAt,
-        SecretRef? expectedReference = null) : ISecretRedemption
+        SecretRef? expectedReference = null,
+        TimeProvider? clock = null) : ISecretRedemption
     {
         public int Calls { get; private set; }
         public SecretCredential? LastIssued { get; private set; }
         public SecretRef? LastIssuedReference { get; private set; }
+        public SecretRedemptionRequest? LastRequest { get; private set; }
         public Func<Task>? BeforeReturn { get; set; }
 
         public async Task<SecretCredential> RedeemAsync(
@@ -932,8 +1109,9 @@ public sealed class RuntimeGrantPersistenceTests(PostgresContainerFixture postgr
             Assert.Equal(RuntimeSecretPurposes.ModelSession, request.Purpose);
             Assert.Equal("run", request.RunId);
             Calls++;
+            LastRequest = request;
             LastIssuedReference = request.Secret;
-            LastIssued = new SecretCredential("controlled-model-secret", expiresAt);
+            LastIssued = new SecretCredential("controlled-model-secret", expiresAt, clock);
             if (BeforeReturn is { } beforeReturn)
                 await beforeReturn();
             return LastIssued;
@@ -942,9 +1120,10 @@ public sealed class RuntimeGrantPersistenceTests(PostgresContainerFixture postgr
 
     private sealed class StorageClock : TimeProvider
     {
-        private long _ticks = DateTimeOffset.UtcNow.UtcTicks;
+        private long _ticks = AlignMicroseconds(DateTimeOffset.UtcNow.UtcTicks);
         public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
         public void Advance(TimeSpan duration) => Interlocked.Add(ref _ticks, duration.Ticks);
+        private static long AlignMicroseconds(long ticks) => ticks - ticks % 10;
     }
 
     private sealed class GrantLockSignal : DbCommandInterceptor

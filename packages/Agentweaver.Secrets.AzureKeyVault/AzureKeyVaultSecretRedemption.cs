@@ -105,6 +105,8 @@ public sealed class AzureKeyVaultWorkloadIdentityException : Exception
 public sealed class AzureKeyVaultSecretRedemption : ISecretRedemption, IDisposable
 {
     private static readonly TimeSpan CredentialLifetime = TimeSpan.FromMinutes(5);
+    /// <summary>Maximum credential lifetime that an explicit redemption request may ask for.</summary>
+    public static readonly TimeSpan MaximumCredentialLifetime = TimeSpan.FromMinutes(10);
     private readonly SecretClient _client;
     private readonly bool _usesWorkloadIdentity;
     private readonly TimeProvider _timeProvider;
@@ -190,12 +192,13 @@ public sealed class AzureKeyVaultSecretRedemption : ISecretRedemption, IDisposab
 
     /// <summary>
     /// Fetches the exact referenced secret version, checks its name, version, validity window,
-    /// and enabled state, then issues a credential lasting at most five minutes and no longer
-    /// than the vault secret's expiry.
+    /// and enabled state, then issues a credential lasting at most five minutes by default (or
+    /// up to ten minutes when explicitly requested) and no longer than the vault secret's expiry.
     /// </summary>
     /// <param name="request">The exact secret reference to redeem.</param>
     /// <param name="cancellationToken">Cancels the Key Vault request.</param>
     /// <returns>A tracked, expiring credential whose value is invalidated when this adapter is disposed.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The requested maximum lifetime is outside (0, 10m].</exception>
     /// <exception cref="AzureKeyVaultSecretException">The secret is absent, disabled, inaccessible, invalid, or the service fails.</exception>
     /// <exception cref="AzureKeyVaultWorkloadIdentityException">The projected token is unavailable or its exchange is rejected.</exception>
     public async Task<SecretCredential> RedeemAsync(
@@ -211,6 +214,13 @@ public sealed class AzureKeyVaultSecretRedemption : ISecretRedemption, IDisposab
         if (request.Secret.Id.Length > 127 ||
             request.Secret.Id.Any(character => !char.IsAsciiLetterOrDigit(character) && character != '-'))
             throw new ArgumentException("The secret identifier is not an Azure Key Vault secret name.", nameof(request));
+
+        var requestedLifetime = request.MaximumLifetime ?? CredentialLifetime;
+        if (requestedLifetime <= TimeSpan.Zero || requestedLifetime > MaximumCredentialLifetime)
+            throw new ArgumentOutOfRangeException(
+                nameof(request),
+                request.MaximumLifetime,
+                "Requested credential lifetime must be greater than zero and at most ten minutes.");
 
         KeyVaultSecret secret;
         try
@@ -263,7 +273,7 @@ public sealed class AzureKeyVaultSecretRedemption : ISecretRedemption, IDisposab
                     ? AzureKeyVaultSecretFailure.Disabled
                     : AzureKeyVaultSecretFailure.InvalidValue);
 
-        var expiresAt = now.Add(CredentialLifetime);
+        var expiresAt = now.Add(requestedLifetime);
         if (secret.Properties.ExpiresOn is { } vaultExpiry && vaultExpiry < expiresAt)
             expiresAt = vaultExpiry;
 
@@ -272,7 +282,15 @@ public sealed class AzureKeyVaultSecretRedemption : ISecretRedemption, IDisposab
             ObjectDisposedException.ThrowIf(_disposed, this);
             cancellationToken.ThrowIfCancellationRequested();
             _issued.RemoveWhere(credential => credential.ExpiresAt <= now);
-            var issued = new SecretCredential(secret.Value, expiresAt, _timeProvider);
+            SecretCredential issued;
+            try
+            {
+                issued = new SecretCredential(secret.Value, expiresAt, _timeProvider);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                throw new AzureKeyVaultSecretException(AzureKeyVaultSecretFailure.InvalidValue);
+            }
             _issued.Add(issued);
             return issued;
         }

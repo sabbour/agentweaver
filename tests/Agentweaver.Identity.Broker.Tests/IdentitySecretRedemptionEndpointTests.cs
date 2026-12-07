@@ -76,7 +76,32 @@ public sealed class IdentitySecretRedemptionEndpointTests(PostgresContainerFixtu
         Assert.Equal(_backend.Value, body.Value);
         var request = Assert.Single(_backend.Requests);
         Assert.Equal("version-a", request.Secret.Version);
+        Assert.Null(request.MaximumLifetime);
         Assert.DoesNotContain(_backend.Value, string.Join('\n', _factory.LogMessages));
+    }
+
+    [Fact]
+    public async Task Redeem_RejectsMaximumLifetimeOverrideInPublicRequest()
+    {
+        await AddGrantAsync(Grant("grant:override", "secret-a", "version-a"));
+
+        using var message = new HttpRequestMessage(HttpMethod.Post, "/secrets/redeem")
+        {
+            Content = JsonContent.Create(new
+            {
+                secretId = "secret-a",
+                secretVersion = "version-a",
+                purpose = "source-control.checkout",
+                runId = "run-a",
+                maximumLifetime = "00:10:00"
+            })
+        };
+        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", CreateToken());
+
+        using var response = await _broker.SendAsync(message);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Empty(_backend.Requests);
     }
 
     [Fact]
