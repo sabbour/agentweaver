@@ -36,6 +36,7 @@ public sealed partial class GatewayOwnerClient(
 {
     private const long MaximumProxyResponseBytes = 8 * 1024 * 1024;
     private static readonly TimeSpan DispatchRequestTimeout = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan StatusRequestTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan RetailRateCardRequestTimeout = TimeSpan.FromSeconds(40);
     private static readonly TimeSpan RateCardProjectsCheckTimeout = TimeSpan.FromSeconds(5);
 
@@ -117,12 +118,7 @@ public sealed partial class GatewayOwnerClient(
             var bearer = await RequireValidatedBearerAsync(context).ConfigureAwait(false);
             using var timeout = CreateOwnerTimeout(
                 cancellationToken,
-                route.OperationId switch
-                {
-                    "dispatchCoordinatorExecution" => DispatchRequestTimeout,
-                    "savePlatformAzureRetailRuntimeRateCard" => RetailRateCardRequestTimeout,
-                    _ => null,
-                });
+                RouteRequestTimeout(route.OperationId, options.OwnerRequestTimeout));
             if (IsRateCardWriteRoute(route))
             {
                 if (!IsValidRateCardWriteRequest(context, route))
@@ -2980,6 +2976,17 @@ public sealed partial class GatewayOwnerClient(
 
     private HttpClient OwnerHttpClient(GatewayOwner owner) =>
         clients.CreateClient(owner.ToString());
+
+    internal static TimeSpan RouteRequestTimeout(string operationId, TimeSpan defaultTimeout) =>
+        operationId switch
+        {
+            "dispatchCoordinatorExecution" => DispatchRequestTimeout,
+            "savePlatformAzureRetailRuntimeRateCard" => RetailRateCardRequestTimeout,
+            "readRunStatus" or "readSessionStatus" => defaultTimeout >= StatusRequestTimeout
+                ? defaultTimeout
+                : StatusRequestTimeout,
+            _ => defaultTimeout,
+        };
 
     private CancellationTokenSource CreateOwnerTimeout(
         CancellationToken cancellationToken,

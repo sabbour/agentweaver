@@ -547,6 +547,11 @@ Invocation accepts only parameters described by that operation:
 agentweaver api invoke <operationId> [--path name=value] [--query name=value] [--scope <scope>] [--body <JSON|@file>] [--header name=value] [--output <new-file>]
 ```
 
+Discovered `readRunStatus` and `readSessionStatus` operations use a 70-second
+CLI deadline. Ordinary discovered operations keep the normal 30-second deadline;
+`dispatchCoordinatorExecution` uses its existing ten-minute deadline.
+`agentweaver rest` keeps its existing raw-request behavior.
+
 `--output` is for an advertised binary response and must name a new file.
 Server-sent events stream as they arrive and stop on cancellation. The CLI
 preflights the current authorization context and applies same-origin,

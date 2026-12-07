@@ -524,6 +524,11 @@ separate.
 | `Gateway__OwnerRequestTimeoutSeconds` | Optional Gateway setting. Integer from `1` through `120`; default is `15`. |
 | `Gateway__BaseAddress` | Required HTTPS Gateway service root for the retained MCP compatibility host. |
 
+`readRunStatus` and `readSessionStatus` use the greater of
+`Gateway__OwnerRequestTimeoutSeconds` and 60 seconds. The setting remains the
+ordinary/default timeout. Dispatch and retail routes keep their existing
+explicit overrides.
+
 Gateway and the retained MCP compatibility host reject owner/root addresses
 with credentials, queries, or fragments. Owner addresses identify fixed
 services; callers cannot override them.

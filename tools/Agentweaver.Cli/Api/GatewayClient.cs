@@ -25,6 +25,7 @@ public sealed partial class GatewayClient : IGatewayClient
     private const int DefaultResponseBytes = 8 * 1024 * 1024;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DispatchRequestTimeout = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan StatusRequestTimeout = TimeSpan.FromSeconds(70);
     private static readonly HashSet<string> TokenCountNames =
         new(StringComparer.OrdinalIgnoreCase)
         {
@@ -975,6 +976,14 @@ public sealed partial class GatewayClient : IGatewayClient
         };
     }
 
+    internal static TimeSpan OperationRequestTimeout(string? operationId, TimeSpan ordinaryTimeout) =>
+        operationId switch
+        {
+            "dispatchCoordinatorExecution" => DispatchRequestTimeout,
+            "readRunStatus" or "readSessionStatus" => StatusRequestTimeout,
+            _ => ordinaryTimeout,
+        };
+
     private async Task<GatewayResponse> SendAsync(
         CliIdentity identity,
         string method,
@@ -1084,9 +1093,7 @@ public sealed partial class GatewayClient : IGatewayClient
             }
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(operationId == "dispatchCoordinatorExecution"
-                ? DispatchRequestTimeout
-                : _requestTimeout);
+            timeout.CancelAfter(OperationRequestTimeout(operationId, _requestTimeout));
             timeout.Token.ThrowIfCancellationRequested();
             onDispatch?.Invoke();
             using var response = await _httpClient.SendAsync(
