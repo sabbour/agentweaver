@@ -7834,7 +7834,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             builder.ConfigureTestServices(services =>
             {
                 services.RemoveAll<NpgsqlDataSource>();
-                services.AddSingleton<NpgsqlDataSource>(_ => NpgsqlDataSource.Create(connectionString));
+                services.AddSingleton<NpgsqlDataSource>(
+                    _ => PostgresContainerFixture.CreatePooledDataSource(connectionString));
                 services.RemoveAll<ProviderCatalog>();
                 services.AddSingleton(providerCatalog ?? CreateSandboxProviderCatalog());
                 AddJwtBearer(services, signingKey);
@@ -8219,7 +8220,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             builder.ConfigureTestServices(services =>
             {
                 services.RemoveAll<NpgsqlDataSource>();
-                services.AddSingleton<NpgsqlDataSource>(_ => NpgsqlDataSource.Create(connectionString));
+                services.AddSingleton<NpgsqlDataSource>(
+                    _ => PostgresContainerFixture.CreatePooledDataSource(connectionString));
                 AddJwtBearer(services, signingKey);
                 ConfigureTestHttpClient(services,
                     typeof(EventsHost::Agentweaver.EventsAndSessions.IProjectsAuthorizationContextClient).Name,

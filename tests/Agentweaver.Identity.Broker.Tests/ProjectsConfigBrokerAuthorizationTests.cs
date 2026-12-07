@@ -83,8 +83,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests(
     {
         _browserPort = BrowserIntegrationReverseProxy.GetAvailablePort();
         _connectionString = await postgres.CreateMigratedDatabaseAsync();
-        _nativeDataSource = NpgsqlDataSource.Create(
-            new NpgsqlConnectionStringBuilder(_connectionString) { Pooling = true }.ConnectionString);
+        _nativeDataSource = PostgresContainerFixture.CreatePooledDataSource(_connectionString);
         _fakeIdp = await FakeIdentityProvider.StartAsync();
         _signingCertificate = TestSigningCertificate.Create();
         _runBindingTlsAuthority = BrokerRunBindingTlsIdentityTests.TestCertificateAuthority.Create();
@@ -2384,8 +2383,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests(
             var adminConnectionString = new NpgsqlConnectionStringBuilder(connectionString);
             var databaseName = adminConnectionString.Database
                 ?? throw new InvalidOperationException("The PostgreSQL test connection has no database name.");
-            var adminDataSource = NpgsqlDataSource.Create(
-                new NpgsqlConnectionStringBuilder(connectionString) { Pooling = true }.ConnectionString);
+            var adminDataSource = PostgresContainerFixture.CreatePooledDataSource(connectionString);
             var options = new NativePostgresMemoryOptions(
                 "knowledge-auth-test",
                 databaseName,
@@ -2417,8 +2415,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests(
 
                 adminConnectionString.Username = runtimeRole;
                 adminConnectionString.Password = runtimePassword;
-                adminConnectionString.Pooling = true;
-                dataSource = NpgsqlDataSource.Create(adminConnectionString.ConnectionString);
+                dataSource = PostgresContainerFixture.CreatePooledDataSource(
+                    adminConnectionString.ConnectionString);
                 var database = new KnowledgeTestDatabase(
                     options, adminDataSource, dataSource, runtimeRole,
                     new NativePostgresMemoryProvider(dataSource, options));
