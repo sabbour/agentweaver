@@ -2316,7 +2316,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             bool provisionFirstStartOnDemand = false,
             bool refuseFirstHealth = false)
         {
-            var dataSource = NpgsqlDataSource.Create(connectionString);
+            var dataSource = PostgresContainerFixture.CreatePooledDataSource(connectionString);
             // By default, the lease clock runs five minutes ahead so this long test does not expire its Sandbox lease.
             var leaseTimeProvider = new RuntimeLeaseTestTimeProvider(leaseClockStart);
             if (leaseClockStart is not null)

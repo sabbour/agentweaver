@@ -76,10 +76,7 @@ public sealed class IdentityBrokerWebApplicationFactory : WebApplicationFactory<
         string? externalProviderClientSecret = "fake-idp-client-secret",
         bool registerCliClient = false)
     {
-        _connectionString = new NpgsqlConnectionStringBuilder(connectionString)
-        {
-            Pooling = true,
-        }.ConnectionString;
+        _connectionString = connectionString;
         _fakeIdp = fakeIdp;
         _signingCertificate = signingCertificate ?? TestSigningCertificate.Create();
         _ownsSigningCertificate = signingCertificate is null;
@@ -150,7 +147,8 @@ public sealed class IdentityBrokerWebApplicationFactory : WebApplicationFactory<
         builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<NpgsqlDataSource>();
-            services.AddSingleton<NpgsqlDataSource>(_ => NpgsqlDataSource.Create(_connectionString));
+            services.AddSingleton<NpgsqlDataSource>(
+                _ => PostgresContainerFixture.CreatePooledDataSource(_connectionString));
 
             // Must be a `Configure` call, not `PostConfigure`: the framework's own internal
             // `PostConfigureOpenIdConnectOptions` only builds `options.ConfigurationManager`

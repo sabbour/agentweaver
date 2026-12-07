@@ -9,6 +9,39 @@ namespace Agentweaver.Identity.Broker.Tests;
 public sealed class IdentityBrokerPostgresDataSourceTests(PostgresContainerFixture postgres)
 {
     [Fact]
+    public async Task FactoryExportsUnpooledConnectionStringForRawCheckouts()
+    {
+        var connectionString = await postgres.CreateMigratedDatabaseAsync();
+        await using var fakeIdp = await FakeIdentityProvider.StartAsync();
+        await using var factory = new IdentityBrokerWebApplicationFactory(connectionString, fakeIdp);
+
+        await using (var connection = new NpgsqlConnection(factory.ConnectionStringForRestartTest))
+            await connection.OpenAsync();
+
+        Assert.Equal(0, await PostgresContainerFixture.WaitForNoConnectionsAsync(connectionString));
+    }
+
+    [Fact]
+    public async Task PooledFixtureDataSourceReusesBackendAndDisposeReleasesPool()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        var backendIds = new HashSet<int>();
+
+        await using (var dataSource = PostgresContainerFixture.CreatePooledDataSource(connectionString))
+        {
+            for (var index = 0; index < 16; index++)
+            {
+                await using var connection = await dataSource.OpenConnectionAsync();
+                await using var command = new NpgsqlCommand("SELECT pg_backend_pid()", connection);
+                backendIds.Add((int)(await command.ExecuteScalarAsync())!);
+            }
+            Assert.Single(backendIds);
+        }
+
+        Assert.Equal(0, await PostgresContainerFixture.WaitForNoConnectionsAsync(connectionString));
+    }
+
+    [Fact]
     public async Task PerTestDatabaseConnectionDisconnectsWhileDataSourceIsAlive()
     {
         var connectionString = await postgres.CreateDatabaseAsync();

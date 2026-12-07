@@ -88,6 +88,15 @@ public sealed class PostgresContainerFixture : IAsyncLifetime
         return (long)(await count.ExecuteScalarAsync())!;
     }
 
+    public static NpgsqlDataSource CreatePooledDataSource(string connectionString)
+    {
+        var builder = new NpgsqlConnectionStringBuilder(connectionString)
+        {
+            Pooling = true,
+        };
+        return NpgsqlDataSource.Create(builder.ConnectionString);
+    }
+
     public static async Task<long> WaitForNoConnectionsAsync(string connectionString)
     {
         var builder = new NpgsqlConnectionStringBuilder(connectionString) { Pooling = false };
