@@ -620,8 +620,15 @@ public static class RuntimeOwnerHttpTransport
             {
                 if (document.RootElement.TryGetProperty(property, out var value) &&
                     value.ValueKind == JsonValueKind.String &&
-                    allowedFailureCodes.Contains(value.GetString()!))
-                    return value.GetString();
+                    value.GetString() is { } code && allowedFailureCodes.Contains(code))
+                {
+                    if (code == RuntimeWorkflowPolicyReadNoSend.ReadDenied &&
+                            response.StatusCode != System.Net.HttpStatusCode.Forbidden ||
+                        code == RuntimeWorkflowPolicyReadNoSend.ReadUnavailable &&
+                            response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable)
+                        return null;
+                    return code;
+                }
             }
             return null;
         }

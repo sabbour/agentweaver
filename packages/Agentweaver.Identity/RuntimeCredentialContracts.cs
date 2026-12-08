@@ -257,6 +257,8 @@ public sealed class RuntimeAuthorizationException : Exception
 
     public string Code { get; }
     public RuntimeFixedCreditGuardReadResult? FixedCreditGuard { get; }
+    public bool PolicySnapshotReadFailed { get; init; }
+    public RuntimeWorkflowPolicyReadNoSend? PolicyReadNoSend { get; init; }
 }
 
 /// <summary>Result of exchanging a grant, including whether it was an idempotent replay.</summary>

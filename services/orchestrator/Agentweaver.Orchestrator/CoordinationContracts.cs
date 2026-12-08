@@ -979,6 +979,8 @@ public sealed record ParentNotification(
 public sealed class CoordinationException(string code, int statusCode, Exception? innerException = null)
     : Exception(code, innerException)
 {
+    internal Agentweaver.Identity.RuntimeWorkflowPolicyReadNoSend? PolicyReadNoSend { get; init; }
+
     /// <summary>
     /// Gets the stable machine-readable error code.
     /// </summary>

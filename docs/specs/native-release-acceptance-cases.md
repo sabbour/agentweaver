@@ -67,6 +67,11 @@ state change, claim, or dispatch.
   authenticated runtime owner before it returns success. Never send a
   replacement model turn or create a replacement task to conceal a missing
   result.
+- For a workflow generation policy snapshot read failure, terminal cleanup
+  accepts proof that the assigned AgentHost stopped before the model call.
+  This proof does not count as a completed generation. Without a saved proof,
+  keep cleanup pending. If cleanup stopped and the proof is saved, replay the
+  original authorized cancellation with the same key and request body.
 - Exercise the full path and match every saved revision and owner receipt.
   A wrong cast, plan, claim, child, or digest fails. Inject a
   prohibited plan step and observe zero dispatches.

@@ -97,7 +97,8 @@ public static class RuntimeAgentHostEndpoints
         endpoints.MapPost("/runtime/v1/a2a/message:send",
             (HttpContext context, RuntimeA2ASendRequest request, CancellationToken token) =>
                 ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
-                    actor => host.SendAsync(request, actor, token))).RequireAuthorization();
+                    actor => host.SendAsync(BindWorkflowGenerationJob(request, context), actor, token)))
+            .RequireAuthorization();
         endpoints.MapPost("/runtime/v1/suspend",
             (HttpContext context, RuntimeHostSuspendRequest request, CancellationToken token) =>
                 ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
@@ -138,6 +139,16 @@ public static class RuntimeAgentHostEndpoints
             }
         });
         return endpoints;
+    }
+
+    private static RuntimeA2ASendRequest BindWorkflowGenerationJob(RuntimeA2ASendRequest request, HttpContext context)
+    {
+        if (!context.Request.Headers.TryGetValue(RuntimeA2AMetadata.WorkflowGenerationJobHeader, out var values))
+            return request;
+        if (values.Count != 1 || !Guid.TryParseExact(values[0], "D", out var jobId) ||
+            jobId == Guid.Empty || request.Message?.Metadata is null)
+            throw new RuntimeAuthorizationException("runtime_a2a_message_invalid");
+        return new(request.Message with { Metadata = request.Message.Metadata with { WorkflowGenerationJobId = jobId } });
     }
 
     private static readonly HashSet<string> SafeActivationDenialCodes = new(StringComparer.Ordinal)
@@ -292,6 +303,8 @@ public static class RuntimeAgentHostEndpoints
                         SafeActivationDenialCode(failure.Code),
                         context.TraceIdentifier);
             }
+            if (failure.PolicyReadNoSend is { } policyReadNoSend)
+                return Results.Json(new { code = failure.Code, policyReadNoSend }, statusCode: statusCode);
             return failure.FixedCreditGuard is { } fixedCreditGuard
                 ? Results.Json(new { code = failure.Code, fixedCreditGuard }, statusCode: statusCode)
                 : Results.Json(new { code = failure.Code }, statusCode: statusCode);

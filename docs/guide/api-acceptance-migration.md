@@ -256,6 +256,13 @@ of resubmitting generation. A failed or blocked case is not a pass.
 This route-specific case checks workflow generation. It does not replace full
 P1 API acceptance.
 
+If the job reports `workflow_generation_policy_read_failed`, AgentHost did not
+call the model, and Orchestrator saved the proof. If cleanup stopped, use
+`cancelProjectRun` with current cancellation authority, the original
+request body, and the same `Idempotency-Key`. Use `readRunStatus` to confirm
+that cleanup is complete. If the job reports an indeterminate outcome, do
+not replay generation to unblock cleanup.
+
 ## Verify zero-credit workflow generation and cleanup
 
 The `workflow-generation-credit-zero` case checks a zero-credit

@@ -815,6 +815,50 @@ public sealed record RuntimeA2AMetadata(
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public RuntimeA2AChildDispatchBinding? ChildDispatch { get; init; }
+
+    public const string WorkflowGenerationJobHeader = "X-Agentweaver-Workflow-Generation-Job";
+
+    [JsonIgnore]
+    public Guid? WorkflowGenerationJobId { get; init; }
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record RuntimeWorkflowPolicyReadNoSend(
+    int ContractVersion,
+    Guid JobId,
+    Guid RequestId,
+    string PromptHash,
+    string RegistrationHash,
+    long ExecutionFence,
+    RuntimeHostNativeCallSequenceEvidence NativeCalls,
+    RuntimeHostNativeEmptyIntervalEvidence NativeInterval)
+{
+    public const string ReadDenied = "runtime_native_policy_snapshot_read_denied";
+    public const string ReadUnavailable = "runtime_native_policy_snapshot_read_unavailable";
+
+    public bool Matches(
+        Guid jobId, Guid requestId, string promptHash, Guid runtimeInstanceId,
+        long registrationRevision, long executionFence)
+    {
+        if (ContractVersion != 1 || jobId == Guid.Empty || requestId == Guid.Empty ||
+            JobId != jobId || RequestId != requestId || PromptHash != promptHash ||
+            ExecutionFence != executionFence || NativeCalls is null ||
+            NativeInterval is not { IsComplete: true, EventCount: 0 } ||
+            NativeInterval.StartCursorSha256 != NativeInterval.EndCursorSha256)
+            return false;
+        try
+        {
+            RuntimeContractValidation.ValidateHash(PromptHash);
+            RuntimeContractValidation.ValidateHash(RegistrationHash);
+            RuntimeContractValidation.ValidateHash(NativeInterval.StartCursorSha256);
+            _ = NativeCalls.ValidateFor(runtimeInstanceId, registrationRevision);
+            return true;
+        }
+        catch (RuntimeAuthorizationException)
+        {
+            return false;
+        }
+    }
 }
 
 /// <summary>Owner-selected work-plan binding for a child runtime dispatch.</summary>

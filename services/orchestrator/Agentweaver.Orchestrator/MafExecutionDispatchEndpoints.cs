@@ -32,6 +32,10 @@ public static partial class CoordinationEndpoints
         MaxDepth = 16,
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
     };
+    private static readonly JsonSerializerOptions RuntimeHostErrorJsonOptions = new(RuntimeHostJsonOptions)
+    {
+        RespectRequiredConstructorParameters = true
+    };
 
     internal static MafCheckpointBinding CreateExecutionCheckpointBinding(
         SessionIdentity identity,
@@ -3948,6 +3952,8 @@ public static partial class CoordinationEndpoints
         request.Headers.CacheControl = new() { NoStore = true, NoCache = true };
         if (actor.TenantSelector is not null)
             request.Headers.Add("X-Agentweaver-Tenant", actor.TenantSelector);
+        if (body is RuntimeA2ASendRequest { Message.Metadata.WorkflowGenerationJobId: { } jobId })
+            request.Headers.Add(RuntimeA2AMetadata.WorkflowGenerationJobHeader, jobId.ToString("D"));
         if (body is not null)
             request.Content = JsonContent.Create(body, body.GetType(), options: RuntimeHostJsonOptions);
 
@@ -3999,7 +4005,7 @@ public static partial class CoordinationEndpoints
             try
             {
                 error = await response.Content.ReadFromJsonAsync<RuntimeHostError>(
-                    RuntimeHostJsonOptions, cancellationToken).ConfigureAwait(false);
+                    RuntimeHostErrorJsonOptions, cancellationToken).ConfigureAwait(false);
             }
             catch (JsonException)
             {
@@ -4027,9 +4033,15 @@ public static partial class CoordinationEndpoints
                 {
                     await response.Content.LoadIntoBufferAsync(4096, cancellationToken).ConfigureAwait(false);
                     var hostError = await response.Content.ReadFromJsonAsync<RuntimeHostError>(
-                        RuntimeHostJsonOptions, cancellationToken).ConfigureAwait(false);
+                        RuntimeHostErrorJsonOptions, cancellationToken).ConfigureAwait(false);
                     if (hostError?.Code is { } code && IsAllowedHostPolicyDiagnostic(response.StatusCode, code))
-                        throw new CoordinationException(code, (int)response.StatusCode);
+                        throw new CoordinationException(code, (int)response.StatusCode)
+                        {
+                            PolicyReadNoSend = body is RuntimeA2ASendRequest
+                                { Message.Metadata.WorkflowGenerationJobId: not null } &&
+                                code is RuntimeNativePolicyGate.ReadDeniedCode or RuntimeNativePolicyGate.UnavailableCode
+                                ? hostError.PolicyReadNoSend : null
+                        };
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -4135,5 +4147,5 @@ public static partial class CoordinationEndpoints
     /// <summary>
     /// Error response contract used to recognize the runtime host's explicit not-ready result.
     /// </summary>
-    private sealed record RuntimeHostError(string Code);
+    private sealed record RuntimeHostError(string Code, RuntimeWorkflowPolicyReadNoSend? PolicyReadNoSend = null);
 }

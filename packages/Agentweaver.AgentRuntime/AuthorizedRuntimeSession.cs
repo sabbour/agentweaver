@@ -126,7 +126,8 @@ public sealed class AuthorizedRuntimeSession : IAsyncDisposable
     public async Task<string> SendTurnAsync(
         string prompt, RuntimeSessionMaterialHttpClient material, CancellationToken cancellationToken,
         Guid? userEventId = null, bool readOnlyToolsOnly = false,
-        RuntimeUsageSourceHttpClient? usageSource = null, bool denyAllTools = false)
+        RuntimeUsageSourceHttpClient? usageSource = null, bool denyAllTools = false,
+        Guid? workflowGenerationJobId = null)
     {
         if (Registration.Binding.WorkflowStepId is not null)
             throw new RuntimeAuthorizationException("runtime_native_turn_admission_required");
@@ -179,6 +180,12 @@ public sealed class AuthorizedRuntimeSession : IAsyncDisposable
                     DispatchId = turnId
                 };
             }
+            var observePolicyRead = coordinatorRoot && userEventId is not null &&
+                workflowGenerationJobId is not null;
+            var nativeCalls = observePolicyRead ? _session.CaptureNativeCallSequence() : default;
+            if (observePolicyRead && nativeCursor is null)
+                nativeCursor = await _session.CaptureNativeEventCursorAsync(cancellationToken).ConfigureAwait(false);
+
             // Bind a coordinator turn to its persisted generation message for owner admission.
             try
             {
@@ -195,6 +202,24 @@ public sealed class AuthorizedRuntimeSession : IAsyncDisposable
                     usageSource!, rootModelAction!, turnId, numericLimitSource, nativeCursor!, cancellationToken)
                     .ConfigureAwait(false);
                 throw;
+            }
+            catch (RuntimeAuthorizationException failure) when (observePolicyRead && failure.PolicySnapshotReadFailed)
+            {
+                await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+                var range = await _session.RequireNoNativeEventsSinceAsync(nativeCursor!, cancellationToken)
+                    .ConfigureAwait(false);
+                await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+                var registration = Registration;
+                var witness = new RuntimeWorkflowPolicyReadNoSend(
+                    1, workflowGenerationJobId!.Value, turnId,
+                    RuntimeContractValidation.Hash(System.Text.Encoding.UTF8.GetBytes(prompt)),
+                    RuntimeContractValidation.RegistrationHash(registration), registration.Binding.ExecutionFence,
+                    _session.CaptureNativeCallSequence(registration, nativeCalls),
+                    new(range.BeforeCursorHash, range.AfterCursorHash, range.ObservedEventCount, range.IsComplete));
+                if (!witness.Matches(workflowGenerationJobId.Value, turnId, witness.PromptHash,
+                        registration.RuntimeInstanceId, registration.Revision, registration.Binding.ExecutionFence))
+                    throw;
+                throw new RuntimeAuthorizationException(failure.Code) { PolicyReadNoSend = witness };
             }
             // Preserve the A2A caller's read-only restriction through the authorized runtime wrapper.
             RuntimeCopilotNativeTurnResult? nativeTurn = null;

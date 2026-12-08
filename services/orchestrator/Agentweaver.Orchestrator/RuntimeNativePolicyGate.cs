@@ -74,10 +74,18 @@ internal sealed class RuntimeNativePolicySource(
     {
         if (httpContext.HttpContext is not { } context)
             throw new RuntimeAuthorizationException(RuntimeNativePolicyGate.UnavailableCode);
-        var current = await projects.ReadCurrentNativePolicyAsync(
-            context, registration.Binding.ProjectId, registration.Binding.RunId, cancellationToken)
-            .ConfigureAwait(false);
-        return new RuntimeNativePolicySourceSnapshot(current, current);
+        try
+        {
+            var current = await projects.ReadCurrentNativePolicyAsync(
+                context, registration.Binding.ProjectId, registration.Binding.RunId, cancellationToken)
+                .ConfigureAwait(false);
+            return new RuntimeNativePolicySourceSnapshot(current, current);
+        }
+        catch (RuntimeAuthorizationException failure) when (failure.Code is
+            RuntimeNativePolicyGate.ReadDeniedCode or RuntimeNativePolicyGate.UnavailableCode)
+        {
+            throw new RuntimeAuthorizationException(failure.Code) { PolicySnapshotReadFailed = true };
+        }
     }
 }
 

@@ -286,6 +286,58 @@ public sealed class RuntimeAgentHostTests
     }
 
     [Theory]
+    [InlineData(RuntimeWorkflowPolicyReadNoSend.ReadDenied, false, true)]
+    [InlineData(RuntimeWorkflowPolicyReadNoSend.ReadUnavailable, false, true)]
+    [InlineData("runtime_native_policy_unavailable", false, false)]
+    [InlineData(RuntimeWorkflowPolicyReadNoSend.ReadUnavailable, true, false)]
+    public async Task WorkflowPolicyReadFailureReturnsProofOnlyForMarkedEmptyNativeRange(
+        string ownerCode, bool incompleteRange, bool expectProof)
+    {
+        await using var fixture = new HostFixture(coordinatorRoot: true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var readiness = await fixture.ConfigureAsync(timeout.Token);
+        var request = fixture.Message(fixture.Proof(readiness));
+        var jobId = Guid.NewGuid();
+        request = new(request.Message with
+        {
+            Metadata = request.Message.Metadata with
+            {
+                RequireRootCompletionLedger = true, ReadOnlyToolsOnly = true
+            }
+        });
+        fixture.ActionGrantHttpErrorJson = JsonSerializer.Serialize(new { error = ownerCode });
+        fixture.ActionGrantHttpErrorStatus = ownerCode == RuntimeWorkflowPolicyReadNoSend.ReadDenied
+            ? HttpStatusCode.Forbidden : HttpStatusCode.ServiceUnavailable;
+        fixture.Sdk.IncompleteNativeEventRange = incompleteRange;
+
+        using var server = await fixture.StartHttpAsync();
+        using var client = server.GetTestClient();
+        client.BaseAddress = fixture.Registration.Binding.ConfigureEndpoint;
+        client.DefaultRequestHeaders.Authorization = new("Bearer", fixture.Token);
+        client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+        client.DefaultRequestHeaders.Add(RuntimeA2AMetadata.WorkflowGenerationJobHeader, jobId.ToString("D"));
+        using var response = await client.PostAsJsonAsync(
+            "/runtime/v1/a2a/message:send", request, HostFixture.Json, timeout.Token);
+        Assert.False(response.IsSuccessStatusCode);
+        using var failure = await response.Content.ReadFromJsonAsync<JsonDocument>(HostFixture.Json, timeout.Token);
+        Assert.NotNull(failure);
+        Assert.DoesNotContain(fixture.Sdk.Requests, native => native.Method == "session.send");
+        var hasProof = failure.RootElement.TryGetProperty("policyReadNoSend", out var proofJson);
+        Assert.Equal(expectProof, hasProof);
+        if (!expectProof)
+            return;
+        Assert.Equal(fixture.ActionGrantHttpErrorStatus, response.StatusCode);
+        var proof = Assert.IsType<RuntimeWorkflowPolicyReadNoSend>(
+            proofJson.Deserialize<RuntimeWorkflowPolicyReadNoSend>(HostFixture.Json));
+        var registration = fixture.Registration;
+        Assert.True(proof.Matches(jobId, request.Message.MessageId,
+            RuntimeContractValidation.Hash(Encoding.UTF8.GetBytes(request.Message.Parts[0].Text)),
+            registration.RuntimeInstanceId, registration.Revision, registration.Binding.ExecutionFence));
+        Assert.Equal(RuntimeContractValidation.RegistrationHash(registration), proof.RegistrationHash);
+        Assert.Equal(0, proof.NativeCalls.SendSequenceAfter);
+    }
+
+    [Theory]
     [InlineData("""{"error":"runtime_owner_denied"}""")]
     [InlineData("""{"error":"runtime_model_turn_limit_exhausted","detail":"untrusted"}""")]
     [InlineData("[]")]
@@ -4190,6 +4242,7 @@ public sealed class RuntimeAgentHostTests
         public ConcurrentQueue<RuntimeActionRequest> ModelTurnActions { get; } = new();
         public Func<RuntimeActionRequest, CancellationToken, Task>? ActionGrantOwner { get; set; }
         public string? ActionGrantHttpErrorJson { get; set; }
+        public HttpStatusCode ActionGrantHttpErrorStatus { get; set; } = HttpStatusCode.Forbidden;
         public ConcurrentQueue<string> NativePathEvents { get; } = new();
         public ImmutableArray<SessionEventEnvelope> SessionEvents { get; private set; } = [];
         public int PositionIncrement { get; set; } = 1;
@@ -4788,7 +4841,7 @@ public sealed class RuntimeAgentHostTests
                         if (ActionGrantOwner is { } actionGrantOwner)
                             await actionGrantOwner(action, token);
                         if (ActionGrantHttpErrorJson is { } errorJson)
-                            return JsonResponse(request, errorJson, HttpStatusCode.Forbidden);
+                            return JsonResponse(request, errorJson, ActionGrantHttpErrorStatus);
                         ModelTurnActions.Enqueue(action);
                         NativePathEvents.Enqueue("action-authorize");
                     }

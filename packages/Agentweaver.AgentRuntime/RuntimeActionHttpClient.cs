@@ -148,6 +148,8 @@ public sealed class RuntimeActionHttpClient(HttpClient client, Uri orchestratorA
         "runtime_native_policy_unavailable",
         "runtime_native_policy_denied",
         "runtime_native_policy_stale",
+        RuntimeWorkflowPolicyReadNoSend.ReadDenied,
+        RuntimeWorkflowPolicyReadNoSend.ReadUnavailable,
     };
 
     /// <summary>Retries one transport failure only after confirming the caller's authority remains current.</summary>
@@ -157,16 +159,29 @@ public sealed class RuntimeActionHttpClient(HttpClient client, Uri orchestratorA
     {
         try
         {
-            return await RuntimeOwnerHttpTransport.SendAsync<RuntimeActionAdmission>(
-                client, _address, path, actor, request, cancellationToken,
-                AllowedAdmissionFailureCodes).ConfigureAwait(false);
+            return await SendAsync().ConfigureAwait(false);
         }
         catch (HttpRequestException)
         {
             await requireCurrentAuthority(cancellationToken).ConfigureAwait(false);
-            return await RuntimeOwnerHttpTransport.SendAsync<RuntimeActionAdmission>(
-                client, _address, path, actor, request, cancellationToken,
-                AllowedAdmissionFailureCodes).ConfigureAwait(false);
+            return await SendAsync().ConfigureAwait(false);
+        }
+
+        async Task<RuntimeActionAdmission> SendAsync()
+        {
+            try
+            {
+                return await RuntimeOwnerHttpTransport.SendAsync<RuntimeActionAdmission>(
+                    client, _address, path, actor, request, cancellationToken,
+                    AllowedAdmissionFailureCodes).ConfigureAwait(false);
+            }
+            catch (RuntimeAuthorizationException failure) when (failure.Code is
+                RuntimeWorkflowPolicyReadNoSend.ReadDenied or RuntimeWorkflowPolicyReadNoSend.ReadUnavailable)
+            {
+                throw new RuntimeAuthorizationException(failure.Code == RuntimeWorkflowPolicyReadNoSend.ReadDenied
+                    ? "runtime_native_policy_read_denied" : "runtime_native_policy_unavailable")
+                    { PolicySnapshotReadFailed = true };
+            }
         }
     }
 }
