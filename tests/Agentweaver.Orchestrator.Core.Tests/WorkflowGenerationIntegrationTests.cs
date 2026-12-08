@@ -157,7 +157,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         var registrationOwner = new RuntimeRegistrationOwner(
             options, projects, sessions, decisions, contexts, checkpoints, registrations,
             new RuntimeEnvironmentContextClient(
-                Client(new FixedHandler(request => Response(request, _placement))),
+                Client(new FixedHandler(request => PlacementResponse(request, _placement))),
                 new RuntimeRegistrationOwnerOptions(new Uri("https://environment.test/"))),
             TimeProvider.System);
         _registrationOwner = registrationOwner;
@@ -1347,6 +1347,224 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         }
     }
 
+    [Fact]
+    public async Task PinnedPodRouteUsesPinnedClientForReadinessAndSendAndRejectsDriftBeforeAdmission()
+    {
+        var configureUrl = new Uri("https://agenthost-runtime.agentweaver.svc.cluster.local:8443/runtime/v1/configure");
+        var registrationStore = new RuntimeRegistrationStore(fixture.DataSource, _schema, TimeProvider.System);
+        var pinnedRegistration = await registrationStore.ReplaceAsync(
+            _registration,
+            Guid.NewGuid(),
+            _registration.Binding with { ConfigureEndpoint = configureUrl },
+            _registration.ExpiresAt,
+            CancellationToken.None);
+        _placement = _placement with { ConfigureEndpoint = configureUrl };
+        var pinnedPlacement = _placement;
+        var podEndpointA = new SandboxRuntimeHttpsEndpoint(
+            new Uri("https://sandbox-a.agentweaver.svc.cluster.local:8443/"),
+            "10.2.3.4", "pod-uid-a", "svc-uid-a")
+        {
+            ReceiverConfigureEndpoint = configureUrl
+        };
+        var podEndpointB = new SandboxRuntimeHttpsEndpoint(
+            new Uri("https://sandbox-b.agentweaver.svc.cluster.local:8443/"),
+            "10.2.3.5", "pod-uid-b", "svc-uid-b")
+        {
+            ReceiverConfigureEndpoint = configureUrl
+        };
+
+        var currentPodEndpoint = podEndpointA;
+        var readinessCalls = 0;
+        var clientNames = new List<string>();
+        var seenEndpoints = new List<(string Path, SandboxRuntimeHttpsEndpoint? Endpoint)>();
+        var envHandler = new FixedHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness", StringComparison.Ordinal))
+            {
+                Assert.Contains("includeHostRoute=true", request.RequestUri.Query, StringComparison.Ordinal);
+                readinessCalls++;
+                var readiness = new EnvironmentRuntimeReadinessContext(
+                    1,
+                    pinnedPlacement,
+                    DateTimeOffset.UtcNow.AddMinutes(-1),
+                    new SandboxObservation(
+                        pinnedPlacement.Resource,
+                        SandboxObservedState.Ready,
+                        pinnedPlacement.ProviderFencingGeneration,
+                        true,
+                        true,
+                        1,
+                        [
+                            new(SandboxStartupPhase.Scheduled, 1, DateTimeOffset.UtcNow.AddSeconds(-5)),
+                            new(SandboxStartupPhase.ImageReady, 1, DateTimeOffset.UtcNow.AddSeconds(-4),
+                                pinnedPlacement.Image!.Digest, pinnedPlacement.Image.CompressedPullBytes),
+                            new(SandboxStartupPhase.Started, 1, DateTimeOffset.UtcNow.AddSeconds(-3)),
+                            new(SandboxStartupPhase.Configured, 1, DateTimeOffset.UtcNow.AddSeconds(-2)),
+                            new(SandboxStartupPhase.Ready, 1, DateTimeOffset.UtcNow.AddSeconds(-1))
+                        ])
+                    {
+                        RuntimeEndpoint = currentPodEndpoint
+                    },
+                    new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+                    "/workspace")
+                {
+                    HostRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.PinnedPod)
+                    {
+                        Endpoint = currentPodEndpoint
+                    }
+                };
+                return Response(request, readiness);
+            }
+            return Response(request, pinnedPlacement);
+        });
+
+        var catalog = ProviderCatalog.Create([], [], []).Value!;
+        var contexts = new CoordinatorRunSelectionContextStore(
+            fixture.DataSource, _schema, catalog, new ProviderResolver(catalog), []);
+        var checkpoints = new PostgresMafCheckpointStore(fixture.DataSource, _schema, null);
+        var pinnedRegistrationOwner = new RuntimeRegistrationOwner(
+            _options, _projects, _sessions, _decisions, contexts, checkpoints, registrationStore,
+            new RuntimeEnvironmentContextClient(
+                Client(envHandler),
+                new RuntimeRegistrationOwnerOptions(new Uri("https://environment.test/"))),
+            TimeProvider.System);
+        var hostHandler = new HostHandler(pinnedRegistration, _materials);
+        var hostInspector = new InspectingHandler(request =>
+        {
+            request.Options.TryGetValue(
+                new HttpRequestOptionsKey<SandboxRuntimeHttpsEndpoint>("Agentweaver.SandboxRuntimeEndpoint"),
+                out var ep);
+            seenEndpoints.Add((request.RequestUri!.AbsolutePath, ep));
+        })
+        {
+            InnerHandler = hostHandler
+        };
+        var recordingFactory = new RecordingHostClientFactory(
+            name =>
+            {
+                clientNames.Add(name);
+                return hostInspector;
+            });
+        var actionGrants = new ExecutableActionGrantOwnerStore(
+            fixture.DataSource, _options, TimeProvider.System, _projects, new HttpContextAccessor());
+        var events = new EventsAddressedMessageClient(
+            Client(_materials), _options, new HttpContextAccessor());
+        var logs = new List<string>();
+        var pinnedExecutor = new WorkflowGenerationExecutor(
+            _jobs, _projects, _sessions, _decisions, pinnedRegistrationOwner, actionGrants, events,
+            recordingFactory, TimeProvider.System, _app!.Services,
+            new CapturingLogger<WorkflowGenerationExecutor>(logs));
+
+        // 1. PinnedPod route uses -pinned client and attaches EndpointOption on both readiness and send.
+        using var submit = await SubmitAsync("pinned-pod-1");
+        Assert.Equal(HttpStatusCode.Accepted, submit.StatusCode);
+        var jobId = (await submit.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions))!.JobId;
+        hostHandler.Job = await _jobs.ReadAsync(Project, jobId, CancellationToken.None);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var reader = _queue.ReadAllAsync(deadline.Token).GetAsyncEnumerator();
+        Assert.True(await reader.MoveNextAsync());
+        await pinnedExecutor.ExecuteAsync(reader.Current, CancellationToken.None);
+
+        var completed = await _jobs.ReadAsync(Project, jobId, CancellationToken.None);
+        Assert.NotNull(completed);
+        Assert.True(completed!.Status == "completed",
+            $"Expected completed, got {completed.Status} ({completed.FailureCode}); logs=[{string.Join(" | ", logs)}]; clientNames=[{string.Join(",", clientNames)}]; readinessCalls={readinessCalls}; seen={seenEndpoints.Count}");
+        Assert.Equal(["casting-generation-host-pinned", "casting-generation-host-pinned"], clientNames);
+        Assert.Equal(2, seenEndpoints.Count);
+        Assert.All(seenEndpoints, item => Assert.Equal(podEndpointA, item.Endpoint));
+
+        // 2. Route drift between readiness and pre-send stops before MarkSendAdmittedAsync with no send.
+        clientNames.Clear();
+        seenEndpoints.Clear();
+        readinessCalls = 0;
+        var driftEnvHandler = new FixedHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/readiness", StringComparison.Ordinal))
+            {
+                readinessCalls++;
+                var ep = readinessCalls == 1 ? podEndpointA : podEndpointB;
+                var readiness = new EnvironmentRuntimeReadinessContext(
+                    1,
+                    pinnedPlacement,
+                    DateTimeOffset.UtcNow.AddMinutes(-1),
+                    new SandboxObservation(
+                        pinnedPlacement.Resource,
+                        SandboxObservedState.Ready,
+                        pinnedPlacement.ProviderFencingGeneration,
+                        true,
+                        true,
+                        1,
+                        [
+                            new(SandboxStartupPhase.Scheduled, 1, DateTimeOffset.UtcNow.AddSeconds(-5)),
+                            new(SandboxStartupPhase.ImageReady, 1, DateTimeOffset.UtcNow.AddSeconds(-4),
+                                pinnedPlacement.Image!.Digest, pinnedPlacement.Image.CompressedPullBytes),
+                            new(SandboxStartupPhase.Started, 1, DateTimeOffset.UtcNow.AddSeconds(-3)),
+                            new(SandboxStartupPhase.Configured, 1, DateTimeOffset.UtcNow.AddSeconds(-2)),
+                            new(SandboxStartupPhase.Ready, 1, DateTimeOffset.UtcNow.AddSeconds(-1))
+                        ])
+                    {
+                        RuntimeEndpoint = ep
+                    },
+                    new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+                    "/workspace")
+                {
+                    HostRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.PinnedPod)
+                    {
+                        Endpoint = ep
+                    }
+                };
+                return Response(request, readiness);
+            }
+            return Response(request, pinnedPlacement);
+        });
+        var driftOwner = new RuntimeRegistrationOwner(
+            _options, _projects, _sessions, _decisions, contexts, checkpoints, registrationStore,
+            new RuntimeEnvironmentContextClient(
+                Client(driftEnvHandler),
+                new RuntimeRegistrationOwnerOptions(new Uri("https://environment.test/"))),
+            TimeProvider.System);
+        var driftExecutor = new WorkflowGenerationExecutor(
+            _jobs, _projects, _sessions, _decisions, driftOwner, actionGrants, events,
+            recordingFactory, TimeProvider.System, _app!.Services,
+            NullLogger<WorkflowGenerationExecutor>.Instance);
+
+        using var submitDrift = await SubmitAsync("pinned-pod-drift-1");
+        Assert.Equal(HttpStatusCode.Accepted, submitDrift.StatusCode);
+        var driftJobId = (await submitDrift.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions))!.JobId;
+        Assert.True(await reader.MoveNextAsync());
+        await driftExecutor.ExecuteAsync(reader.Current, CancellationToken.None);
+
+        var failedDrift = await _jobs.ReadAsync(Project, driftJobId, CancellationToken.None);
+        Assert.NotNull(failedDrift);
+        Assert.Equal("failed", failedDrift!.Status);
+        Assert.NotEqual("send-admitted", failedDrift.ExecutionPhase);
+        Assert.DoesNotContain(seenEndpoints, item => item.Path.EndsWith("/a2a/message:send", StringComparison.Ordinal));
+    }
+
+    private sealed class CapturingLogger<T>(List<string> logs) : ILogger<T>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            logs.Add($"{formatter(state, exception)} :: {exception}");
+    }
+
+    private sealed class InspectingHandler(Action<HttpRequestMessage> onRequest) : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            onRequest(request);
+            return base.SendAsync(request, token);
+        }
+    }
+
+    private sealed class RecordingHostClientFactory(Func<string, HttpMessageHandler> resolveHandler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(resolveHandler(name), disposeHandler: false);
+    }
+
     private async Task<(
         RuntimeRegistration Registration,
         RuntimeUsageSourceOwner Owner,
@@ -1663,6 +1881,40 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
             throw new NotSupportedException();
         public Task SignOutAsync(HttpContext context, string? scheme, AuthenticationProperties? properties) =>
             throw new NotSupportedException();
+    }
+
+    private static HttpResponseMessage PlacementResponse(
+        HttpRequestMessage request, EnvironmentRuntimeBootstrapContext placement)
+    {
+        if (request.RequestUri!.AbsolutePath.EndsWith("/readiness", StringComparison.Ordinal))
+        {
+            var readiness = new EnvironmentRuntimeReadinessContext(
+                1,
+                placement,
+                DateTimeOffset.UtcNow.AddMinutes(-1),
+                new SandboxObservation(
+                    placement.Resource,
+                    SandboxObservedState.Ready,
+                    placement.ProviderFencingGeneration,
+                    true,
+                    true,
+                    1,
+                    [
+                        new(SandboxStartupPhase.Scheduled, 1, DateTimeOffset.UtcNow.AddSeconds(-5)),
+                        new(SandboxStartupPhase.ImageReady, 1, DateTimeOffset.UtcNow.AddSeconds(-4),
+                            placement.Image!.Digest, placement.Image.CompressedPullBytes),
+                        new(SandboxStartupPhase.Started, 1, DateTimeOffset.UtcNow.AddSeconds(-3)),
+                        new(SandboxStartupPhase.Configured, 1, DateTimeOffset.UtcNow.AddSeconds(-2)),
+                        new(SandboxStartupPhase.Ready, 1, DateTimeOffset.UtcNow.AddSeconds(-1))
+                    ]),
+                new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+                "/workspace")
+            {
+                HostRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.Direct)
+            };
+            return Response(request, readiness);
+        }
+        return Response(request, placement);
     }
 
     private static HttpResponseMessage Response(HttpRequestMessage request, object value) => new(HttpStatusCode.OK)

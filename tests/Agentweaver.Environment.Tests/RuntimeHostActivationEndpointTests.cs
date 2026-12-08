@@ -520,7 +520,8 @@ public sealed partial class RuntimeResumeBootstrapTests
             HttpClient http,
             EnvironmentRuntimeBootstrapDeliveryOptions deliveryOptions,
             Func<int, SandboxRuntimeHttpsEndpoint?> endpointForDescribeCall,
-            TimeProvider? timeProvider = null)
+            TimeProvider? timeProvider = null,
+            AgentSandboxOptions? optionsOverride = null)
     {
         var placement = workspace.Placement;
         var fence = workspace.Workspace.EnvironmentFence;
@@ -545,7 +546,7 @@ public sealed partial class RuntimeResumeBootstrapTests
         var caller = new CurrentCallerRequest("actor-token", "tenant");
         egress.ApplyAndVerifyAsync(caller, new(fence, 1, 0, "network-1"), CancellationToken.None)
             .GetAwaiter().GetResult();
-        var options = new AgentSandboxOptions(
+        var options = optionsOverride ?? new AgentSandboxOptions(
             AgentSandboxOptions.CurrentOptionsSchemaVersion,
             "sandbox-options",
             "agentweaver",
@@ -852,6 +853,75 @@ public sealed partial class RuntimeResumeBootstrapTests
                 return ValueTask.CompletedTask;
             }
         }
+    }
+
+    [Fact]
+    public async Task GetReadinessContextWithHostRoute_RequiresPinnedPodOrAffirmsDirectFromLeaseOptions()
+    {
+        var source = Create();
+        var workspace = source.Resume.RestoredWorkspace!;
+        var binding = source.Registration.Binding with
+        {
+            ResumeOperationId = null,
+            ResumeAttemptId = null
+        };
+        var registration = source.Registration with { Binding = binding };
+        var pinnedEndpoint = workspace.Placement.RuntimeEndpoint!;
+        using var http = new HttpClient(new ReadinessRelayHandler(registration, workspace));
+        var deliveryOptions = new EnvironmentRuntimeBootstrapDeliveryOptions(
+            new("https://core.test/"), new("https://broker.test/"));
+        var actor = new RuntimeActorAuthorization(
+            new SecretCredential("actor-token", DateTimeOffset.UtcNow.AddMinutes(5)),
+            binding.TenantId);
+
+        var (placementsDirect, profilesDirect, _, describeRequestsDirect) = CreateReadinessRelayFixture(
+            workspace, registration, http, deliveryOptions, _ => null);
+        var agentHostOptions = new AgentSandboxOptions(
+            AgentSandboxOptions.CurrentOptionsSchemaVersion, "sandbox-options", "agentweaver",
+            "azure-files-csi", "ghcr.io/agentweaver/agenthost@" + binding.Image!.Digest,
+            binding.Image.Platform, binding.Image.CompressedPullBytes,
+            "kata-vm", "kata-qemu", "500m", "512Mi", 1, 1, new(30, 90, 30, 30, 30, 180))
+        {
+            AgentHost = new("agenthost-config", "agenthost-tls")
+        };
+        var (placementsWithAgentHost, profilesWithAgentHost, _, describeWithAgentHost) = CreateReadinessRelayFixture(
+            workspace, registration, http, deliveryOptions, _ => pinnedEndpoint, optionsOverride: agentHostOptions);
+        var pinnedLeaseResult = await placementsWithAgentHost.GetReadinessContextWithHostRouteAsync(
+            actor, binding.ProjectId, binding.RunId, binding.SessionId, binding.EnvironmentId,
+            binding.ProfileId, profilesWithAgentHost, CancellationToken.None);
+        Assert.NotNull(pinnedLeaseResult?.HostRoute);
+        Assert.Equal(RuntimeHostRouteMode.PinnedPod, pinnedLeaseResult!.HostRoute!.Mode);
+        Assert.Equal(pinnedEndpoint, pinnedLeaseResult.HostRoute.Endpoint);
+        Assert.All(describeWithAgentHost, req => Assert.True(req.RequireRuntimeEndpoint));
+
+        // 2. Pinned AgentHost lease options + missing RuntimeEndpoint => fails closed, never Direct.
+        var (placementsMissing, profilesMissing, _, _) = CreateReadinessRelayFixture(
+            workspace, registration, http, deliveryOptions, _ => null, optionsOverride: agentHostOptions);
+        var missingEndpointFailure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            placementsMissing.GetReadinessContextWithHostRouteAsync(
+                actor, binding.ProjectId, binding.RunId, binding.SessionId, binding.EnvironmentId,
+                binding.ProfileId, profilesMissing, CancellationToken.None));
+        Assert.Equal("runtime_host_route_unavailable", missingEndpointFailure.Code);
+
+        // 3. Direct lease options (AgentHost == null) + null RuntimeEndpoint => Direct.
+        var directResult = await placementsDirect.GetReadinessContextWithHostRouteAsync(
+            actor, binding.ProjectId, binding.RunId, binding.SessionId, binding.EnvironmentId,
+            binding.ProfileId, profilesDirect, CancellationToken.None);
+        Assert.NotNull(directResult?.HostRoute);
+        Assert.Equal(RuntimeHostRouteMode.Direct, directResult!.HostRoute!.Mode);
+        Assert.Null(directResult.HostRoute.Endpoint);
+        Assert.All(describeRequestsDirect, req => Assert.False(req.RequireRuntimeEndpoint));
+
+        // 4. Direct lease options (AgentHost == null) + unexpected RuntimeEndpoint => fails closed, never Direct.
+        var directOptions = agentHostOptions with { AgentHost = null };
+        var (placementsInconsistent, profilesInconsistent, _, _) = CreateReadinessRelayFixture(
+            workspace, registration, http, deliveryOptions, _ => pinnedEndpoint,
+            optionsOverride: directOptions);
+        var inconsistentFailure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            placementsInconsistent.GetReadinessContextWithHostRouteAsync(
+                actor, binding.ProjectId, binding.RunId, binding.SessionId, binding.EnvironmentId,
+                binding.ProfileId, profilesInconsistent, CancellationToken.None));
+        Assert.Equal("runtime_host_route_invalid", inconsistentFailure.Code);
     }
 
     private static void AssertRegisteredClientTimeouts()

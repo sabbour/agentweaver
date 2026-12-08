@@ -446,14 +446,14 @@ public static partial class CoordinationEndpoints
                 CoordinatorWorkflowCatalog.IsWallTimeLimitReached(
                     runStartedAt, maxWallTimeSeconds, timeProvider.GetUtcNow());
 
-            var environment = context.RequestServices.GetService<RuntimeEnvironmentContextClient>();
+            var environment = context.RequestServices.GetService<RuntimeEnvironmentContextClient>()
+                ?? registrationOwner?.EnvironmentClient;
             var egress = context.RequestServices.GetService<RuntimeEgressVerificationHttpClient>();
             var childSpawnAuthorization = context.RequestServices
                 .GetRequiredService<MafChildSpawnAuthorizationOwner>();
             var runtimeSourceOwner = context.RequestServices.GetService<RuntimeUsageSourceOwner>();
             var dataSource = context.RequestServices.GetRequiredService<NpgsqlDataSource>();
-            var hostClient = context.RequestServices.GetRequiredService<IHttpClientFactory>()
-                .CreateClient("maf-execution-host");
+            var clients = context.RequestServices.GetRequiredService<IHttpClientFactory>();
             var dispatched = ImmutableArray.CreateBuilder<string>();
             var unavailable = ImmutableHashSet.CreateBuilder<string>(StringComparer.Ordinal);
             (string OwnerIntentId, string ApprovalRequestId)? pendingMergeApproval = null;
@@ -749,13 +749,18 @@ public static partial class CoordinationEndpoints
                 _ = await VerifyEgressForRegistrationAsync(
                     registration, intent.ChildSessionId, token).ConfigureAwait(false);
                 RuntimeHostReadinessReceipt? readiness;
+                RuntimeHostRoute readinessRoute;
                 // Ask the runtime host whether it is ready. The short-lived actor token is
                 // invalidated right after the call.
                 var readinessActor = await CreateRuntimeActorAsync(token).ConfigureAwait(false);
                 try
                 {
+                    readinessRoute = await ResolveRuntimeHostRouteAsync(
+                        environment, registration, readinessActor, timeProvider, token).ConfigureAwait(false);
                     readiness = await SendRuntimeHostAsync<RuntimeHostReadinessReceipt>(
-                        hostClient, readinessEndpoint, readinessActor, null, allowNotReady: true, token)
+                        CreateRuntimeHostClient(clients, "maf-execution-host", readinessRoute),
+                        readinessEndpoint, readinessActor, null, allowNotReady: true, token,
+                        readinessRoute)
                         .ConfigureAwait(false);
                 }
                 finally
@@ -848,6 +853,10 @@ public static partial class CoordinationEndpoints
                     // applies to the next dispatch without restarting the run.
                     var projectSpendBudgets = await projects.ReadCurrentProjectSpendBudgetsAsync(
                         context, projectId, runId, token).ConfigureAwait(false);
+                    // Recheck host route before admitting the native turn so drift stops before send admission.
+                    var preSendRoute = await ResolveRuntimeHostRouteAsync(
+                        environment, registration, sendActor, timeProvider, token).ConfigureAwait(false);
+                    RequireSameHostRoute(readinessRoute, preSendRoute, registration);
                     // Prepare the native turn in one transaction: owner authority, fence, native
                     // limits, credit snapshot, and spend budget admission, then the dispatch row. The
                     // owner check delegate runs before and after that work. Any denial or failure
@@ -873,13 +882,14 @@ public static partial class CoordinationEndpoints
                     _ = await VerifyEgressForRegistrationAsync(
                         registration, intent.ChildSessionId, token).ConfigureAwait(false);
                     response = await SendRuntimeHostMessageAsync(
-                        hostClient,
+                        CreateRuntimeHostClient(clients, "maf-execution-host", preSendRoute),
                         registration,
                         readiness,
                         sendActor,
                         message,
                         timeProvider,
-                        token).ConfigureAwait(false);
+                        token,
+                        preSendRoute).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -2088,22 +2098,24 @@ public static partial class CoordinationEndpoints
                 await RequireCurrentRubberduckAsync(intent, token).ConfigureAwait(false);
                 var registration = await ReadCurrentRubberduckOwnerAsync(intent, token).ConfigureAwait(false);
                 var promptHash = RuntimeContractValidation.Hash(Encoding.UTF8.GetBytes(prompt));
-                await actionGrants.AdmitCoordinatorRootModelTurnAsync(
-                    context, registration, intent.OperationId, promptHash,
-                    intent.DecisionStateVersion, token).ConfigureAwait(false);
 
                 var time = context.RequestServices.GetRequiredService<TimeProvider>();
                 var readinessActor = await CreateRuntimeActorAsync(token).ConfigureAwait(false);
                 RuntimeHostReadinessReceipt? readiness;
+                RuntimeHostRoute readinessRoute;
                 try
                 {
+                    readinessRoute = await ResolveRuntimeHostRouteAsync(
+                        environment, registration, readinessActor, time, token,
+                        unavailableCode: "maf_execution_rubberduck_owner_unavailable").ConfigureAwait(false);
                     readiness = await SendRuntimeHostAsync<RuntimeHostReadinessReceipt>(
-                        hostClient,
+                        CreateRuntimeHostClient(clients, "maf-execution-host", readinessRoute),
                         RuntimeHostEndpoint(registration.Binding.ConfigureEndpoint, "/runtime/v1/readiness"),
                         readinessActor,
                         null,
                         allowNotReady: true,
-                        token).ConfigureAwait(false);
+                        token,
+                        readinessRoute).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -2136,8 +2148,16 @@ public static partial class CoordinationEndpoints
                 RuntimeA2AResponse response;
                 try
                 {
+                    var preSendRoute = await ResolveRuntimeHostRouteAsync(
+                        environment, registration, sendActor, time, token,
+                        unavailableCode: "maf_execution_rubberduck_owner_unavailable").ConfigureAwait(false);
+                    RequireSameHostRoute(readinessRoute, preSendRoute, registration);
+                    await actionGrants.AdmitCoordinatorRootModelTurnAsync(
+                        context, registration, intent.OperationId, promptHash,
+                        intent.DecisionStateVersion, token).ConfigureAwait(false);
                     response = await SendRuntimeHostMessageAsync(
-                        hostClient, registration, readiness, sendActor, new(message), time, token)
+                        CreateRuntimeHostClient(clients, "maf-execution-host", preSendRoute),
+                        registration, readiness, sendActor, new(message), time, token, preSendRoute)
                         .ConfigureAwait(false);
                 }
                 finally
@@ -3745,6 +3765,146 @@ public static partial class CoordinationEndpoints
     }
 
     /// <summary>
+    /// Resolves and validates the explicit Environment host route for a registered runtime.
+    /// Missing or inconsistent transport evidence fails closed and never falls back to direct DNS.
+    /// </summary>
+    internal static async Task<RuntimeHostRoute> ResolveRuntimeHostRouteAsync(
+        RuntimeEnvironmentContextClient? environment,
+        RuntimeRegistration registration,
+        RuntimeActorAuthorization actor,
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken,
+        string unavailableCode = "maf_execution_host_unavailable")
+    {
+        if (environment is null)
+            throw new CoordinationException(unavailableCode, StatusCodes.Status503ServiceUnavailable);
+        EnvironmentRuntimeReadinessContext readiness;
+        try
+        {
+            var binding = registration.Binding;
+            readiness = await environment.ReadReadinessAsync(
+                actor,
+                binding.ProjectId,
+                binding.RunId,
+                binding.SessionId,
+                binding.EnvironmentId,
+                binding.ProfileId,
+                cancellationToken,
+                includeHostRoute: true).ConfigureAwait(false);
+        }
+        catch (RuntimeAuthorizationException failure)
+        {
+            throw MafExecutionEgressGuard.MapVerificationFailure(failure);
+        }
+
+        var now = timeProvider.GetUtcNow();
+        var expected = registration.Binding;
+        var placement = readiness.Placement;
+        var observation = readiness.Observation;
+        if (readiness.ContractVersion != 1 ||
+            placement is null ||
+            placement.ContractVersion != 1 ||
+            placement.TenantId != expected.TenantId ||
+            placement.ProjectId != expected.ProjectId ||
+            placement.RunId != expected.RunId ||
+            placement.EnvironmentId != expected.EnvironmentId ||
+            placement.ProfileId != expected.ProfileId ||
+            placement.LifecycleGeneration != expected.EnvironmentLifecycleGeneration ||
+            placement.CurrentFencingGeneration != expected.EnvironmentCurrentFencingGeneration ||
+            placement.ProviderFencingGeneration != expected.EnvironmentProviderFencingGeneration ||
+            placement.LeaseRevision != expected.EnvironmentLeaseRevision ||
+            placement.LeaseExpiresAt <= now ||
+            placement.Resource.ResourceId != expected.PlacementUid ||
+            placement.Resource.Generation != expected.PlacementGeneration ||
+            expected.PlacementProviderId is not null &&
+                placement.Resource.ProviderId != expected.PlacementProviderId ||
+            placement.ConfigureEndpoint != expected.ConfigureEndpoint ||
+            placement.RuntimeOwnerContext is not { } owner ||
+            owner.TenantId != expected.TenantId ||
+            owner.ProjectId != expected.ProjectId ||
+            owner.RunId != expected.RunId ||
+            owner.SessionId != expected.SessionId ||
+            owner.ActorIssuer != expected.ActorIssuer ||
+            owner.ActorId != expected.ActorId ||
+            owner.ExecutionFence != expected.ExecutionFence ||
+            !string.Equals(
+                owner.AcceptedSelectionHash, expected.AcceptedSelectionHash, StringComparison.OrdinalIgnoreCase) ||
+            observation is null ||
+            observation.Resource != placement.Resource ||
+            observation.FencingGeneration != placement.ProviderFencingGeneration ||
+            observation.State is not (SandboxObservedState.Pending or SandboxObservedState.Ready))
+            throw new CoordinationException(
+                "runtime_host_route_stale", StatusCodes.Status409Conflict);
+
+        RuntimeHostRoute route;
+        try
+        {
+            route = (readiness.HostRoute
+                ?? throw new RuntimeAuthorizationException("runtime_host_route_unavailable"))
+                .Validate();
+        }
+        catch (RuntimeAuthorizationException failure)
+        {
+            throw new CoordinationException(failure.Code, StatusCodes.Status409Conflict, failure);
+        }
+
+        if (route.Mode == RuntimeHostRouteMode.PinnedPod)
+        {
+            var endpoint = route.Endpoint!;
+            if (endpoint.ReceiverConfigureEndpoint != expected.ConfigureEndpoint ||
+                observation.RuntimeEndpoint != endpoint ||
+                observation.PodObservation is { } pod && pod.PodUid != endpoint.PodUid)
+                throw new CoordinationException(
+                    "runtime_host_route_invalid", StatusCodes.Status409Conflict);
+        }
+        else if (observation.RuntimeEndpoint is not null)
+        {
+            throw new CoordinationException(
+                "runtime_host_route_invalid", StatusCodes.Status409Conflict);
+        }
+
+        return route;
+    }
+
+    /// <summary>Rejects route drift between readiness and the pre-send projection before send admission.</summary>
+    internal static void RequireSameHostRoute(
+        RuntimeHostRoute readinessRoute,
+        RuntimeHostRoute preSendRoute,
+        RuntimeRegistration registration)
+    {
+        ArgumentNullException.ThrowIfNull(readinessRoute);
+        ArgumentNullException.ThrowIfNull(preSendRoute);
+        ArgumentNullException.ThrowIfNull(registration);
+        if (readinessRoute.Mode != preSendRoute.Mode)
+            throw new CoordinationException("runtime_host_route_drifted", StatusCodes.Status409Conflict);
+        if (readinessRoute.Mode == RuntimeHostRouteMode.PinnedPod)
+        {
+            var left = readinessRoute.Endpoint!;
+            var right = preSendRoute.Endpoint!;
+            if (left.PodUid != right.PodUid ||
+                !string.Equals(left.PodAddress, right.PodAddress, StringComparison.Ordinal) ||
+                left.ReceiverConfigureEndpoint != right.ReceiverConfigureEndpoint ||
+                left.ReceiverConfigureEndpoint!.Authority != registration.Binding.ConfigureEndpoint.Authority ||
+                right.ReceiverConfigureEndpoint!.Authority != registration.Binding.ConfigureEndpoint.Authority ||
+                left.Address != right.Address ||
+                left.ServiceUid != right.ServiceUid)
+                throw new CoordinationException("runtime_host_route_drifted", StatusCodes.Status409Conflict);
+        }
+    }
+
+    /// <summary>Selects the pinned-only or legacy direct HTTP client matching the affirmed host route.</summary>
+    internal static HttpClient CreateRuntimeHostClient(
+        IHttpClientFactory clients,
+        string baseClientName,
+        RuntimeHostRoute route)
+    {
+        ArgumentNullException.ThrowIfNull(clients);
+        ArgumentNullException.ThrowIfNull(route);
+        return clients.CreateClient(
+            route.Mode == RuntimeHostRouteMode.PinnedPod ? $"{baseClientName}-pinned" : baseClientName);
+    }
+
+    /// <summary>
     /// Sends a bounded, no-store request to a runtime host and validates its status, route, and JSON contract.
     /// </summary>
     /// <typeparam name="TResponse">The expected response contract.</typeparam>
@@ -3754,6 +3914,7 @@ public static partial class CoordinationEndpoints
     /// <param name="body">The optional JSON request body; a non-null body uses POST.</param>
     /// <param name="allowNotReady">Whether the known not-ready response should return <see langword="null"/>.</param>
     /// <param name="cancellationToken">Cancels the remote request.</param>
+    /// <param name="route">Optional Environment-affirmed host route; pinned routes attach the Pod target on the request.</param>
     /// <returns>The response body, or <see langword="null"/> for an explicitly allowed not-ready result.</returns>
     /// <exception cref="CoordinationException">Thrown on redirects, cache violations, rejected statuses, malformed JSON, or uncertain transport outcomes.</exception>
     /// <remarks>Redirects are rejected and the original bearer is never forwarded to a different URI.</remarks>
@@ -3763,10 +3924,26 @@ public static partial class CoordinationEndpoints
         RuntimeActorAuthorization actor,
         object? body,
         bool allowNotReady,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RuntimeHostRoute? route = null)
         where TResponse : class
     {
         using var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, endpoint);
+        if (route is not null)
+        {
+            route.Validate();
+            if (route.Mode == RuntimeHostRouteMode.PinnedPod)
+            {
+                var pinnedEndpoint = route.Endpoint!;
+                var configureEndpoint = pinnedEndpoint.ReceiverConfigureEndpoint!;
+                if (endpoint.Scheme != configureEndpoint.Scheme ||
+                    endpoint.Host != configureEndpoint.Host ||
+                    endpoint.Port != configureEndpoint.Port)
+                    throw new CoordinationException(
+                        "runtime_host_route_invalid", StatusCodes.Status409Conflict);
+                RuntimeSandboxHttpTransport.SetPinnedEndpoint(request, pinnedEndpoint);
+            }
+        }
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", actor.Bearer.GetValue());
         request.Headers.CacheControl = new() { NoStore = true, NoCache = true };
         if (actor.TenantSelector is not null)
@@ -3778,6 +3955,20 @@ public static partial class CoordinationEndpoints
         try
         {
             sentResponse = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RuntimeAuthorizationException failure)
+        {
+            throw new CoordinationException(
+                failure.Code,
+                StatusCodes.Status503ServiceUnavailable,
+                failure);
+        }
+        catch (HttpRequestException failure) when (failure.InnerException is RuntimeAuthorizationException authFailure)
+        {
+            throw new CoordinationException(
+                authFailure.Code,
+                StatusCodes.Status503ServiceUnavailable,
+                authFailure);
         }
         catch (HttpRequestException failure)
         {
@@ -3855,7 +4046,8 @@ public static partial class CoordinationEndpoints
         RuntimeActorAuthorization actor,
         RuntimeA2ASendRequest message,
         TimeProvider timeProvider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RuntimeHostRoute? route = null)
     {
         ValidateHostReadiness(readiness, registration, timeProvider);
         return await SendRuntimeHostAsync<RuntimeA2AResponse>(
@@ -3865,7 +4057,8 @@ public static partial class CoordinationEndpoints
                 actor,
                 message,
                 allowNotReady: false,
-                cancellationToken)
+                cancellationToken,
+                route)
             .ConfigureAwait(false)
             ?? throw new CoordinationException(
                 "maf_execution_host_unavailable", StatusCodes.Status503ServiceUnavailable);

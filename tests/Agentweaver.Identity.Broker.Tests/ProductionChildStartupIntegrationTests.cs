@@ -51,7 +51,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         string ownerSchema,
         RuntimeRunStartOwnerProbe starts,
         bool cleanDelayedStartup = false,
-        RuntimeStartupTestTimeProvider? startupClock = null)
+        RuntimeStartupTestTimeProvider? startupClock = null,
+        bool simulatePinnedRouteDrift = false)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var cancellationToken = timeout.Token;
@@ -387,6 +388,57 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
             Assert.NotEqual("ready", Assert.Single(notReadyResult.ChildRuntimeStartup).Value.State);
             Assert.False(sdk.TurnReceived.Task.IsCompleted);
 
+            if (simulatePinnedRouteDrift)
+            {
+                var childHostRouteReads = 0;
+                var nativePrepareCalls = 0;
+                var originalEnvFactory = routes["environment.test"];
+                routes["environment.test"] = () => new InterceptingRouter(
+                    originalEnvFactory(),
+                    async (request, response, token) =>
+                    {
+                        if (!response.IsSuccessStatusCode ||
+                            request.RequestUri is not { AbsolutePath: var path, Query: var query } ||
+                            !path.Contains($"/sessions/{owner.SessionId}/", StringComparison.Ordinal) ||
+                            !path.EndsWith("/readiness", StringComparison.Ordinal) ||
+                            !query.Contains("includeHostRoute=true", StringComparison.Ordinal))
+                            return;
+                        if (Interlocked.Increment(ref childHostRouteReads) < 2)
+                            return;
+                        var node = JsonNode.Parse(await response.Content.ReadAsStringAsync(token))!;
+                        if (node["hostRoute"]?["endpoint"] is JsonObject ep)
+                        {
+                            ep["podUid"] = "pod-uid-drifted";
+                            ep["podAddress"] = "10.2.3.99";
+                            if (node["observation"]?["runtimeEndpoint"] is JsonObject obsEp)
+                            {
+                                obsEp["podUid"] = "pod-uid-drifted";
+                                obsEp["podAddress"] = "10.2.3.99";
+                            }
+                            if (node["observation"]?["podObservation"] is JsonObject podObs)
+                                podObs["podUid"] = "pod-uid-drifted";
+                            response.Content = new StringContent(
+                                node.ToJsonString(), Encoding.UTF8, "application/json");
+                        }
+                    });
+                var originalBrokerFactory = routes["broker.test"];
+                routes["broker.test"] = () => new InterceptingRouter(
+                    originalBrokerFactory(),
+                    (request, _, _) =>
+                    {
+                        if (request.RequestUri?.AbsolutePath.Contains("prepare", StringComparison.OrdinalIgnoreCase) == true)
+                            Interlocked.Increment(ref nativePrepareCalls);
+                        return Task.CompletedTask;
+                    });
+                using var driftedDispatch = await DispatchAsync(cancellationToken);
+                Assert.Equal(HttpStatusCode.Conflict, driftedDispatch.StatusCode);
+                Assert.Contains("runtime_host_route_drifted",
+                    await driftedDispatch.Content.ReadAsStringAsync(cancellationToken), StringComparison.Ordinal);
+                Assert.Equal(0, nativePrepareCalls);
+                Assert.False(sdk.TurnReceived.Task.IsCompleted);
+                return;
+            }
+
             using var sendCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             lostHostReply.DropNextReply();
             var send = DispatchAsync(sendCancellation.Token);
@@ -634,6 +686,20 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 }
                 return response;
             }
+        }
+    }
+
+    private sealed class InterceptingRouter(
+        HttpMessageHandler inner,
+        Func<HttpRequestMessage, HttpResponseMessage, CancellationToken, Task> onResponse)
+        : DelegatingHandler(inner)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = await base.SendAsync(request, cancellationToken);
+            await onResponse(request, response, cancellationToken);
+            return response;
         }
     }
 

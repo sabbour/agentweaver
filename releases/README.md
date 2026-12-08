@@ -331,6 +331,14 @@ The workspace option is required only when the selected manifest includes
 manifest that omits Environment preserves its live audit settings and does not
 need the option.
 
+During deployment and guarded core-owner handoffs, `deploy:kustomize` and
+`db-maintenance.mjs` apply or restore `deployment/environment` and wait for its
+rollout readiness before applying or restoring `deployment/orchestrator`, so new
+Orchestrator pods do not request `includeHostRoute=true` from an older
+Environment pod. When rolling back an upgrade (without database-schema
+rollback blockers), roll back `deployment/orchestrator` and wait for its
+rollout readiness before rolling back `deployment/environment`.
+
 For a first install, run certificate-only routing and the
 [Broker ConfigMap-only stage](../scripts/azure/README.md#bootstrap-the-first-install-broker-configmap)
 before this Kustomize deployment. After the workloads and Services are ready,

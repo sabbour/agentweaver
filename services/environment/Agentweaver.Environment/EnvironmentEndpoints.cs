@@ -375,7 +375,18 @@ public static class EnvironmentEndpoints
                             (!bool.TryParse(includeEndpointQuery[0], out includeEndpoint) ||
                              includeEndpoint && checkpointRecoveryOperationId is not null))
                             return Results.BadRequest(new { code = "runtime_start_readiness_stale" });
-                        var observed = await (includeEndpoint
+                        var includeHostRouteQuery = context.Request.Query["includeHostRoute"];
+                        var includeHostRoute = false;
+                        if (includeHostRouteQuery.Count > 1 ||
+                            includeHostRouteQuery.Count == 1 &&
+                            (!bool.TryParse(includeHostRouteQuery[0], out includeHostRoute) ||
+                             includeHostRoute && checkpointRecoveryOperationId is not null))
+                            return Results.BadRequest(new { code = "runtime_start_readiness_stale" });
+                        var observed = await (includeHostRoute
+                            ? reader.GetReadinessContextWithHostRouteAsync(
+                                actor, projectId, runId, sessionId, environmentId, profileId, profiles,
+                                cancellationToken, profileReplacements, includeRuntimeEndpoint: includeEndpoint)
+                            : includeEndpoint
                             ? reader.GetReadinessContextWithEndpointAsync(
                                 actor, projectId, runId, sessionId, environmentId, profileId, profiles,
                                 cancellationToken, profileReplacements)

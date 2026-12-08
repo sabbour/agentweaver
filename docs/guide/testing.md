@@ -1576,6 +1576,16 @@ and run the focused Orchestrator, Gateway, and CLI suites
 `WorkflowGenerationIntegrationTests`, `RuntimeNumericLimitsPostgresTests`,
 `GatewayWorkflowGenerationTests`, and `GatewayOpenApiParityTests`).
 
+## Test pinned Pod host routing and drift rejection
+
+Run the focused Identity, Environment, and Orchestrator regressions with:
+
+```powershell
+dotnet test tests\Agentweaver.Identity.Tests\Agentweaver.Identity.Tests.csproj --configuration Release --filter "FullyQualifiedName~RuntimeSandboxHttpTransportTests"
+dotnet test tests\Agentweaver.Environment.Tests\Agentweaver.Environment.Tests.csproj --configuration Release --filter "FullyQualifiedName~GetReadinessContextWithHostRoute"
+dotnet test tests\Agentweaver.Orchestrator.Core.Tests\Agentweaver.Orchestrator.Core.Tests.csproj --configuration Release --filter "FullyQualifiedName~PinnedPodRouteUsesPinnedClientForReadinessAndSendAndRejectsDriftBeforeAdmission|FullyQualifiedName~ResolveAndCompareHostRouteRejectsMissingRouteAndPreSendDrift"
+```
+
 ## Test terminal cleanup retry
 
 Run the focused Orchestrator and Environment regressions with:

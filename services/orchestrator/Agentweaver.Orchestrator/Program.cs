@@ -264,6 +264,8 @@ builder.Services.AddHttpClient("casting-generation-host", client => client.Timeo
         }
         return handler;
     });
+builder.Services.AddHttpClient("casting-generation-host-pinned", client => client.Timeout = TimeSpan.FromSeconds(120))
+    .ConfigurePrimaryHttpMessageHandler(() => RuntimeSandboxHttpTransport.CreatePinnedHandler(agentHostClientCert));
 builder.Services.AddHttpClient("maf-execution-host", client => client.Timeout = TimeSpan.FromSeconds(120))
     .ConfigurePrimaryHttpMessageHandler(() =>
     {
@@ -275,6 +277,8 @@ builder.Services.AddHttpClient("maf-execution-host", client => client.Timeout = 
         }
         return handler;
     });
+builder.Services.AddHttpClient("maf-execution-host-pinned", client => client.Timeout = TimeSpan.FromSeconds(120))
+    .ConfigurePrimaryHttpMessageHandler(() => RuntimeSandboxHttpTransport.CreatePinnedHandler(agentHostClientCert));
 builder.Services.AddSingleton(secretRedemptionOptions);
 builder.Services.AddHttpClient<SourceControlSecretRedemptionClient>()
     .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);

@@ -7884,11 +7884,15 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 {
                     ConfigureTestHttpClient(services, "runtime-suspend-host", runtimeHostHandler);
                     ConfigureTestHttpClient(services, "maf-execution-host", runtimeHostHandler);
+                    ConfigureTestHttpClient(services, "maf-execution-host-pinned", runtimeHostHandler);
                     ConfigureTestHttpClient(services, "casting-generation-host", runtimeHostHandler);
+                    ConfigureTestHttpClient(services, "casting-generation-host-pinned", runtimeHostHandler);
                 }
                 else
                 {
                     ConfigureTestHttpClient(services, "maf-execution-host",
+                        () => new HttpClientHandler { AllowAutoRedirect = false });
+                    ConfigureTestHttpClient(services, "maf-execution-host-pinned",
                         () => new HttpClientHandler { AllowAutoRedirect = false });
                 }
                 if (objectStore is not null)

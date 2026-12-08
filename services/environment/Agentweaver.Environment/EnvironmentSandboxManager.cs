@@ -123,7 +123,11 @@ public sealed record EnvironmentRuntimeReadinessEvidence(
     DateTimeOffset LeaseCreatedAt,
     SandboxObservation Observation,
     SandboxStartupTimeBudgets StartupBudgets,
-    string WorkspaceMountPath);
+    string WorkspaceMountPath)
+{
+    [JsonIgnore]
+    internal bool RequiresPinnedHostRoute { get; init; }
+}
 
 /// <summary>Persisted workspace attachment negotiation and its volume transition revision.</summary>
 public sealed record EnvironmentRuntimeWorkspaceEvidence(
@@ -828,10 +832,11 @@ public sealed class EnvironmentSandboxManager(
         RuntimeOwnerContext? firstStartOwner = null,
         bool isChildFirstStart = false,
         Func<SandboxDescribeRequest, CancellationToken, Task<SandboxObservation>>? observe = null,
-        bool allowPodStatusReread = false)
+        bool allowPodStatusReread = false,
+        bool includeHostRoute = false)
     {
         if ((includeRuntimeReadiness || includeRuntimeWorkspace || includeRuntimeEndpoint ||
-                requireEndpointWhen is not null) && !runBoundRead)
+                includeHostRoute || requireEndpointWhen is not null) && !runBoundRead)
             throw new ArgumentException("Runtime evidence requires run-bound placement-read authority.");
         if (firstStartOwner is not null && !runBoundRead)
             throw new ArgumentException("First-start owner verification requires run-bound placement-read authority.");
@@ -897,9 +902,16 @@ public sealed class EnvironmentSandboxManager(
             var requireRuntimeEndpoint = projection is not null &&
                 (includeRuntimeEndpoint || projection.RuntimeResume is not null ||
                  requireEndpointWhen?.Invoke(projection) == true);
-            if (projection is not null && (includeRuntimeReadiness || requireRuntimeEndpoint))
+            if (projection is not null && (includeRuntimeReadiness || requireRuntimeEndpoint || includeHostRoute))
             {
                 var pinnedLease = currentLease!;
+                var pinnedOptions = pinnedLease.ProvisionIntent.OptionsSnapshot
+                    .Deserialize<AgentSandboxOptions>(JsonOptions)
+                    ?? throw new EnvironmentLifecycleException(
+                        "sandbox_provider_binding_invalid", "The retained Sandbox options are missing.");
+                pinnedOptions.Validate();
+                var requiresPinnedHostRoute = pinnedOptions.AgentHost is not null;
+                var describeEndpoint = requireRuntimeEndpoint || (includeHostRoute && requiresPinnedHostRoute);
                 var selection = pinnedLease.ProvisionIntent.SelectionSnapshot
                     .Deserialize<EffectiveNetworkPolicySelection>(JsonOptions)
                     ?? throw new EnvironmentLifecycleException(
@@ -917,9 +929,9 @@ public sealed class EnvironmentSandboxManager(
                     .ConfigureAwait(false);
                 var describe = CreateDescribeRequest(pinnedLease) with
                 {
-                    RequireRuntimeEndpoint = requireRuntimeEndpoint,
+                    RequireRuntimeEndpoint = describeEndpoint,
                     AllowPodStatusReread = allowPodStatusReread &&
-                        requireRuntimeEndpoint &&
+                        describeEndpoint &&
                         projection.RuntimeResume is null
                 };
                 var observation = ((observe is null
@@ -934,15 +946,13 @@ public sealed class EnvironmentSandboxManager(
                     .ConfigureAwait(false);
                 if (observation.State is not (SandboxObservedState.Finished or SandboxObservedState.Absent))
                     observation = observation with { VerifiedNetworkGeneration = provision.NetworkPolicyGeneration };
-                var pinnedOptions = pinnedLease.ProvisionIntent.OptionsSnapshot
-                    .Deserialize<AgentSandboxOptions>(JsonOptions)
-                    ?? throw new EnvironmentLifecycleException(
-                        "sandbox_provider_binding_invalid", "The retained Sandbox options are missing.");
-                pinnedOptions.Validate();
                 projection = projection with
                 {
                     RuntimeReadiness = new(describe.LeaseCreatedAt, observation.ValidateFor(describe),
                         pinnedOptions.StartupBudgets.ToContract(), provision.MountPath)
+                    {
+                        RequiresPinnedHostRoute = requiresPinnedHostRoute
+                    }
                 };
             }
             var result = await project(projection, callbackCancellationToken).ConfigureAwait(false);

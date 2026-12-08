@@ -86,13 +86,18 @@ the public Projects bearer audience.
 Internal owner HTTPS clients validate server certificates against the
 read-only `service-backend-ca` mount at
 `/var/run/service-backend-ca/ca.crt`. `RuntimeOwnerHttpTransport` supplies the
-bounded owner-request handler; Environment's `RuntimeSandboxHttpTransport`
-retains direct-to-Pod-IP routing for bootstrap and sandbox calls while
-validating the TLS hostname and the same backend CA. `RuntimeServiceTlsIdentity`
-adds custom-root chain validation to pinned mTLS owner clients while retaining
-hostname checks, the configured peer leaf pin, server-authentication purpose,
-the client certificate, and online revocation checks. Public issuer discovery
-and external HTTPS providers continue to use normal system trust.
+bounded owner-request handler; `RuntimeSandboxHttpTransport` supplies both
+Environment's bootstrap/sandbox handler and Orchestrator's pinned-only handler
+(`CreatePinnedHandler`), which connects directly to the verified Pod IP while
+preserving the registered TLS hostname, backend CA check, server-authentication
+purpose, client certificate, and redirect rejection. Pinned clients require a
+request-local target on every request, disable connection pooling across
+sandbox assignments, and reject missing targets without falling back to DNS.
+`RuntimeServiceTlsIdentity` adds custom-root chain validation to pinned mTLS
+owner clients while retaining hostname checks, the configured peer leaf pin,
+server-authentication purpose, the client certificate, and online revocation
+checks. Public issuer discovery and external HTTPS providers continue to use
+normal system trust.
 
 For the Broker's internal Service, Kestrel selects the certificate from
 `identity-broker-internal-tls` for the exact SNI name

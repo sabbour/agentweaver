@@ -819,6 +819,14 @@ Missing, future, out-of-order, or differently bound observations fail.
 The readiness owner read retains the exact lease during fresh egress and Sandbox observations.
 Competing retirement waits for that lease lock.
 The read uses the retained selection snapshot, not a recursive accepted-selection lookup.
+When Orchestrator requests `includeHostRoute=true` on the placement readiness route,
+Environment inspects the pinned lease options to return `PinnedPod` (with the verified Pod
+endpoint when `AgentHost` is configured) or affirm `Direct` (when `AgentHost` is absent and
+no runtime endpoint is present). Missing or inconsistent transport evidence fails closed and
+never affirms `Direct`. Workflow generation, work-plan generation, casting generation, child
+execution dispatch, and Rubber Duck review resolve the route before Host readiness and recheck
+route mode, Pod UID, Pod IP, and configure authority before send admission, stopping with no
+send if the route drifts.
 
 The Dockerfile pins the build and runtime base digests and verifies the native archive SHA-512.
 The final image runs as UID/GID `1654:1654` on `linux/amd64`.

@@ -4407,7 +4407,19 @@ export async function runDbMaintenance(options, overrides = {}) {
         updateState({ 'ownerUpgrade.phase': 'migrations-settled' },
           'Could not record settled core owner migrations');
       }
+      const ownerEnvReplicas = Number(ownerOperationState['ownerUpgrade.deployment.environment.replicas']);
       for (const job of P1_JOBS) {
+        if (job.key === 'orchestrator' && ownerEnvReplicas !== 0) {
+          const envRollout = kubectl([
+            'rollout', 'status', 'deployment/environment', `--timeout=${options.readinessTimeoutSeconds}s`,
+          ]);
+          if (envRollout.status !== 0) {
+            throw new Error(
+              `Deployment environment did not become ready within ${options.readinessTimeoutSeconds} seconds: ` +
+              `${redact((envRollout.stderr || envRollout.stdout || '').trim())}. ` +
+              'The schema is already migrated. Do not roll back; rerun the same command to roll forward to the same digests.');
+          }
+        }
         const replicas = Number(ownerOperationState[`ownerUpgrade.deployment.${job.key}.replicas`]);
         const desired = structuredClone(options.ownerUpgrade.deployments[job.key]);
         desired.spec.replicas = replicas;
@@ -4430,7 +4442,6 @@ export async function runDbMaintenance(options, overrides = {}) {
         if (live.spec.replicas !== replicas)
           throw new Error(`Deployment ${job.key} did not restore to ${replicas} replicas.`);
       }
-      const ownerEnvReplicas = Number(ownerOperationState['ownerUpgrade.deployment.environment.replicas']);
       waitReady({ afterMigration: true, ...(isSuccessorResume ? { envPriorReplicas: ownerEnvReplicas } : {}) });
       updateState({
         'ownerUpgrade.phase': 'owners-ready',

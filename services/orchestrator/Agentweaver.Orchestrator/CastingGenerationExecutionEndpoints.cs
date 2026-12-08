@@ -166,27 +166,24 @@ public static partial class CoordinationEndpoints
                     cancellationToken).ConfigureAwait(false);
             var decision = await decisions.ReadCurrentAsync(
                 actor, identity, selection, cancellationToken).ConfigureAwait(false);
-            // Persist the exact request against this root decision before AgentHost can ask for model authority.
-            if (storedCompletion is null)
-                await actionGrants.AdmitCoordinatorRootModelTurnAsync(
-                    context,
-                    registration,
-                    request.RequestId,
-                    promptHash,
-                    decision.StateVersion,
-                    cancellationToken).ConfigureAwait(false);
             var actorForReadiness = await CreateRuntimeActorAsync(context, actor, timeProvider)
                 .ConfigureAwait(false);
             RuntimeHostReadinessReceipt? readiness;
+            RuntimeHostRoute readinessRoute;
             try
             {
+                readinessRoute = await ResolveRuntimeHostRouteAsync(
+                    registrations.EnvironmentClient, registration, actorForReadiness, timeProvider,
+                    cancellationToken, unavailableCode: "casting_generation_host_not_ready")
+                    .ConfigureAwait(false);
                 readiness = await SendRuntimeHostAsync<RuntimeHostReadinessReceipt>(
-                    clients.CreateClient("casting-generation-host"),
+                    CreateRuntimeHostClient(clients, "casting-generation-host", readinessRoute),
                     RuntimeHostEndpoint(registration.Binding.ConfigureEndpoint, "/runtime/v1/readiness"),
                     actorForReadiness,
                     null,
                     allowNotReady: true,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    readinessRoute).ConfigureAwait(false);
             }
             finally
             {
@@ -215,14 +212,29 @@ public static partial class CoordinationEndpoints
             RuntimeA2AResponse hostResponse;
             try
             {
+                var preSendRoute = await ResolveRuntimeHostRouteAsync(
+                    registrations.EnvironmentClient, currentRegistration, actorForSend, timeProvider,
+                    cancellationToken, unavailableCode: "casting_generation_host_not_ready")
+                    .ConfigureAwait(false);
+                RequireSameHostRoute(readinessRoute, preSendRoute, currentRegistration);
+                // Persist the exact request against this root decision only after readiness and route checks pass.
+                if (storedCompletion is null)
+                    await actionGrants.AdmitCoordinatorRootModelTurnAsync(
+                        context,
+                        currentRegistration,
+                        request.RequestId,
+                        promptHash,
+                        decision.StateVersion,
+                        cancellationToken).ConfigureAwait(false);
                 hostResponse = await SendRuntimeHostMessageAsync(
-                    clients.CreateClient("casting-generation-host"),
+                    CreateRuntimeHostClient(clients, "casting-generation-host", preSendRoute),
                     registration,
                     readiness,
                     actorForSend,
                     hostRequest,
                     timeProvider,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    preSendRoute).ConfigureAwait(false);
             }
             finally
             {
