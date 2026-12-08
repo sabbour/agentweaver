@@ -141,6 +141,13 @@ builder.Services.AddSingleton(services => new IssueSyncStore(
     services.GetRequiredService<NpgsqlDataSource>(), options.Schema));
 var issueSyncEnabled = IssueSyncServiceTransport.AddChannel(builder, IssueSyncAuthorityClient.Channel,
     "Orchestrator:IssueSync:IdentityTls", "Orchestrator", "IdentityBroker", false);
+_ = IssueSyncServiceTransport.AddChannel(
+    builder,
+    ProjectsRunSelectionClient.RuntimePolicyReadChannelKey,
+    ProjectsRunSelectionClient.RuntimePolicyReadSectionName,
+    "Orchestrator",
+    "Projects",
+    listener: false);
 builder.Services.AddHttpClient(string.Empty)
     .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
 var knowledgeOwnerAddressValue = builder.Configuration["Orchestrator:KnowledgeOwner:OwnerBaseAddress"];

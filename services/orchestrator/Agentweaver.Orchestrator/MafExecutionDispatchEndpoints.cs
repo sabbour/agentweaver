@@ -4014,6 +4014,26 @@ public static partial class CoordinationEndpoints
             if (response.IsSuccessStatusCode)
                 throw new CoordinationException(
                     "maf_execution_host_response_invalid", StatusCodes.Status503ServiceUnavailable);
+            if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.ServiceUnavailable &&
+                response.Content.Headers.ContentType?.MediaType == "application/json" &&
+                response.Content.Headers.ContentLength is null or <= 4096)
+            {
+                try
+                {
+                    await response.Content.LoadIntoBufferAsync(4096, cancellationToken).ConfigureAwait(false);
+                    var hostError = await response.Content.ReadFromJsonAsync<RuntimeHostError>(
+                        RuntimeHostJsonOptions, cancellationToken).ConfigureAwait(false);
+                    if (hostError?.Code is { } code && IsAllowedHostPolicyDiagnostic(response.StatusCode, code))
+                        throw new CoordinationException(code, (int)response.StatusCode);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception failure) when (failure is JsonException or HttpRequestException)
+                {
+                }
+            }
             throw new CoordinationException(
                 "maf_execution_host_request_rejected",
                 response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
@@ -4100,6 +4120,12 @@ public static partial class CoordinationEndpoints
             throw new CoordinationException(
                 "maf_execution_host_readiness_invalid", StatusCodes.Status503ServiceUnavailable);
     }
+
+    private static bool IsAllowedHostPolicyDiagnostic(HttpStatusCode statusCode, string code) =>
+        statusCode == HttpStatusCode.Forbidden &&
+            code is RuntimeNativePolicyGate.ReadDeniedCode or RuntimeNativePolicyGate.DeniedCode or RuntimeNativePolicyGate.StaleCode ||
+        statusCode == HttpStatusCode.ServiceUnavailable &&
+            code == RuntimeNativePolicyGate.UnavailableCode;
 
     /// <summary>
     /// Error response contract used to recognize the runtime host's explicit not-ready result.

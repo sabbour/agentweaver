@@ -818,19 +818,22 @@ test('new Events and Projects Cilium policies admit only source-backed callers a
     assert.match(policy, new RegExp(`agentweaver.io/workload: ${contract.name}`));
     const ingress = policy.split('  ingress:\n')[1].split('  egress:\n')[0];
     const egress = policy.split('  egress:\n')[1];
-    const callers = [...ingress.matchAll(/agentweaver\.io\/workload:\s*([a-z0-9-]+)/g)]
-      .map(match => match[1]);
+    const callers = [...new Set([...ingress.matchAll(/agentweaver\.io\/workload:\s*([a-z0-9-]+)/g)]
+      .map(match => match[1]))];
     assert.deepEqual(callers.sort(), [...contract.callers].sort(), `${contract.name} ingress callers`);
-    assert.equal((ingress.match(/k8s:io\.kubernetes\.pod\.namespace: agentweaver/g) ?? []).length,
-      contract.callers.length);
+    assert.equal(new Set([...ingress.matchAll(/k8s:io\.kubernetes\.pod\.namespace: agentweaver/g)].map(m => m[0])).size,
+      contract.callers.length > 0 ? 1 : 0);
     const owners = [...egress.matchAll(/agentweaver\.io\/workload:\s*([a-z0-9-]+)/g)]
       .map(match => match[1]);
     assert.deepEqual(owners.sort(), [...contract.owners].sort(), `${contract.name} egress owners`);
     const fqdns = [...new Set([...policy.matchAll(/matchName:\s*([A-Za-z0-9.-]+)/g)]
       .map(match => match[1]))].sort();
     assert.deepEqual(fqdns, [...contract.fqdns].sort(), `${contract.name} permitted DNS names`);
+    const expectedPorts = contract.name === 'projects-config'
+      ? ['443', '53', '5432', '8443', '8447']
+      : ['443', '53', '5432', '8443'];
     assert.deepEqual([...new Set([...policy.matchAll(/port:\s*"(\d+)"/g)]
-      .map(match => match[1]))].sort(), ['443', '53', '5432', '8443']);
+      .map(match => match[1]))].sort(), expectedPorts);
     const fqdnRules = egress.split(/\n    - /).filter(rule => rule.startsWith('toFQDNs:\n'))
       .map(rule => ({
         hosts: [...rule.matchAll(/matchName:\s*([A-Za-z0-9.-]+)/g)].map(match => match[1]),

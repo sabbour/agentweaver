@@ -94,6 +94,11 @@
                 "name": "https",
                 "containerPort": 8443,
                 "protocol": "TCP"
+              },
+              {
+                "name": "runtime-policy",
+                "containerPort": 8447,
+                "protocol": "TCP"
               }
             ],
             "env": [

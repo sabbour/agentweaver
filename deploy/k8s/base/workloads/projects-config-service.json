@@ -20,6 +20,12 @@
         "port": 8443,
         "targetPort": "https",
         "protocol": "TCP"
+      },
+      {
+        "name": "runtime-policy",
+        "port": 8447,
+        "targetPort": "runtime-policy",
+        "protocol": "TCP"
       }
     ]
   }

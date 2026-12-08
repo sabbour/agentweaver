@@ -60,7 +60,11 @@ internal static class PlatformPolicySourceTls
             .Concat(builder.Configuration
                 .GetSection($"{HttpPlatformPolicyProofClient.SectionName}:PeerCertificateSha256Pins")
                 .GetChildren().Select(pin => pin.Value))
+            .Concat(builder.Configuration
+                .GetSection($"{RuntimePolicyReadEndpoints.SectionName}:PeerCertificateSha256Pins")
+                .GetChildren().Select(pin => pin.Value))
             .Append(builder.Configuration[$"{HttpPlatformPolicyProofClient.SectionName}:LocalCertificateSha256"])
+            .Append(builder.Configuration[$"{RuntimePolicyReadEndpoints.SectionName}:LocalCertificateSha256"])
             .Append(builder.Configuration[$"{HostedModelCatalogPublicationTls.SectionName}:AgentHostCertificateSha256"])
             .Where(pin => pin is not null).ToArray();
         if (options.EnvironmentPins.Any(pin => otherPins.Contains(pin.Sha256, StringComparer.OrdinalIgnoreCase)) ||
@@ -149,7 +153,8 @@ internal static class PlatformPolicySourceTls
         var endpoints = builder.Configuration.GetSection("Kestrel:Endpoints").GetChildren().ToArray();
         var candidates = endpoints.Where(endpoint =>
                 !string.Equals(endpoint.Key, "IssueSyncIdentity", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(endpoint.Key, HttpEnvironmentHostRequestClient.ChannelKey, StringComparison.OrdinalIgnoreCase))
+                !string.Equals(endpoint.Key, HttpEnvironmentHostRequestClient.ChannelKey, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(endpoint.Key, RuntimePolicyReadEndpoints.ChannelKey, StringComparison.OrdinalIgnoreCase))
             .ToArray();
         if (candidates.Length > 1)
             throw InvalidConfiguration();

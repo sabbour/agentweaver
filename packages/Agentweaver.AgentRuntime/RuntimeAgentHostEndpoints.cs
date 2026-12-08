@@ -277,7 +277,8 @@ public static class RuntimeAgentHostEndpoints
                 "runtime_fixed_credit_guard_unavailable" or "runtime_fixed_credit_no_send_unavailable" or
                 "runtime_usage_source_unavailable" or "runtime_owner_unavailable" or
                 "runtime_owner_timeout" or "runtime_owner_contract_invalid" or
-                "runtime_owner_response_contract_invalid"
+                "runtime_owner_response_contract_invalid" or
+                "runtime_native_policy_unavailable"
                 ? StatusCodes.Status503ServiceUnavailable
                 : failure.Code == "runtime_numeric_limit_denial_not_found"
                     ? StatusCodes.Status404NotFound

@@ -845,14 +845,56 @@ internal sealed partial class NativeAcsPolicyStore(
             sourceEpoch);
     }
 
-    private static async Task<NativeAcsPolicyReadResult?> ReadBoundedPlatformPolicyHeadInTransactionAsync(
+    internal async Task<RuntimeNativePolicySnapshotResult> ReadRuntimePolicySnapshotAsync(
+        string projectId,
+        CancellationToken cancellationToken)
+    {
+        await using var db = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await db.Database
+            .BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken)
+            .ConfigureAwait(false);
+        await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY", cancellationToken)
+            .ConfigureAwait(false);
+
+        var platform = await ReadBoundedPolicyHeadInTransactionAsync(
+                db,
+                NativeAcsPolicyScopeType.Platform,
+                ProjectAuthorizationOwner.PlatformResourceId,
+                cancellationToken)
+            .ConfigureAwait(false)
+            ?? throw new ProjectConfigException(
+                "native_acs_policy_not_found",
+                "The current Platform Policy source was not found.",
+                StatusCodes.Status404NotFound);
+        var project = await ReadBoundedPolicyHeadInTransactionAsync(
+                db,
+                NativeAcsPolicyScopeType.Project,
+                projectId,
+                cancellationToken)
+            .ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return new RuntimeNativePolicySnapshotResult(platform, project);
+    }
+
+    private static Task<NativeAcsPolicyReadResult?> ReadBoundedPlatformPolicyHeadInTransactionAsync(
         ProjectsConfigDbContext db,
+        CancellationToken cancellationToken) =>
+        ReadBoundedPolicyHeadInTransactionAsync(
+            db,
+            NativeAcsPolicyScopeType.Platform,
+            ProjectAuthorizationOwner.PlatformResourceId,
+            cancellationToken);
+
+    private static async Task<NativeAcsPolicyReadResult?> ReadBoundedPolicyHeadInTransactionAsync(
+        ProjectsConfigDbContext db,
+        NativeAcsPolicyScopeType scopeType,
+        string scopeId,
         CancellationToken cancellationToken)
     {
         var head = await db.NativeAcsPolicyHeads.AsNoTracking()
             .SingleOrDefaultAsync(item =>
-                item.ScopeType == NativeAcsPolicyScopeType.Platform &&
-                item.ScopeId == ProjectAuthorizationOwner.PlatformResourceId,
+                item.ScopeType == scopeType &&
+                item.ScopeId == scopeId,
                 cancellationToken)
             .ConfigureAwait(false);
         if (head is null)
@@ -948,6 +990,10 @@ internal sealed partial class NativeAcsPolicyStore(
             artifact,
             head.UpdatedAt);
     }
+
+    internal sealed record RuntimeNativePolicySnapshotResult(
+        NativeAcsPolicyReadResult Platform,
+        NativeAcsPolicyReadResult? Project);
 
     internal async Task<NativeAcsPlatformPolicyInstallPreflightResponse> VerifyPlatformInstallPreflightAsync(
         NativeAcsPlatformPolicyInstallPreflightRequest request,

@@ -184,7 +184,7 @@ internal sealed partial class WorkflowGenerationExecutor
             var quiesced = !sendAdmitted || completionVerified &&
                 code == "work_plan_generation_artifact_invalid";
             await jobs.FailAsync(
-                job.ProjectId, job.JobId, code, PlanFailureMessage(code), quiesced,
+                job.ProjectId, job.JobId, code, PlanFailureMessage(code, exception), quiesced,
                 cancellationToken).ConfigureAwait(false);
             if (quiesced)
                 await jobs.MarkQuiescedAsync(
@@ -377,13 +377,21 @@ internal sealed partial class WorkflowGenerationExecutor
         return "work_plan_generation_failed";
     }
 
-    private static string PlanFailureMessage(string code) => code switch
+    private static string PlanFailureMessage(string code, Exception? exception = null)
     {
-        "work_plan_generation_artifact_invalid" => "The model output is not an allowed text-only work plan.",
-        "work_plan_generation_binding_stale" => "The run or task binding changed before plan generation.",
-        "work_plan_generation_decision_unavailable" => "The saved outcome and workflow are not ready for planning.",
-        "work_plan_generation_outcome_indeterminate" =>
-            "The native plan outcome is not known. Reconcile the original request.",
-        _ => "Work plan generation could not be completed."
-    };
+        if (code == "work_plan_generation_outcome_indeterminate" &&
+            exception is CoordinationException coordination &&
+            WorkflowGenerationExecution.HostPolicyDiagnosticCause(coordination.Code) is { } cause)
+            return $"The native plan outcome is not known. Reconcile the original request. Reported policy check: {cause}";
+
+        return code switch
+        {
+            "work_plan_generation_artifact_invalid" => "The model output is not an allowed text-only work plan.",
+            "work_plan_generation_binding_stale" => "The run or task binding changed before plan generation.",
+            "work_plan_generation_decision_unavailable" => "The saved outcome and workflow are not ready for planning.",
+            "work_plan_generation_outcome_indeterminate" =>
+                "The native plan outcome is not known. Reconcile the original request.",
+            _ => "Work plan generation could not be completed."
+        };
+    }
 }

@@ -1437,6 +1437,61 @@ public sealed partial class ProjectsConfigService
     /// to the next dispatch of every run that is already accepted.
     /// </summary>
     /// <exception cref="ProjectConfigException">The caller, project, run selection, or current configuration is not valid.</exception>
+    internal async Task<NativeAcsPolicyStore.RuntimeNativePolicySnapshotResult> ReadRuntimeNativePolicySnapshotAsync(
+        ProjectAuthorizationContext caller,
+        string projectId,
+        string runId,
+        NativeAcsPolicyStore policyStore,
+        CancellationToken cancellationToken)
+    {
+        await RequireRuntimeNativePolicyAuthorityAsync(db, caller, projectId, runId, cancellationToken)
+            .ConfigureAwait(false);
+        var snapshot = await policyStore.ReadRuntimePolicySnapshotAsync(projectId, cancellationToken)
+            .ConfigureAwait(false);
+        if (dbContextFactory is not null)
+        {
+            await using var freshDb = await dbContextFactory.CreateDbContextAsync(cancellationToken)
+                .ConfigureAwait(false);
+            await RequireRuntimeNativePolicyAuthorityAsync(freshDb, caller, projectId, runId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            await RequireRuntimeNativePolicyAuthorityAsync(db, caller, projectId, runId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        return snapshot;
+    }
+
+    private static async Task RequireRuntimeNativePolicyAuthorityAsync(
+        ProjectsConfigDbContext context,
+        ProjectAuthorizationContext caller,
+        string projectId,
+        string runId,
+        CancellationToken cancellationToken)
+    {
+        caller.RequireScope(ProjectAuthorizationOwner.ApiReadScope);
+        caller.RequireScope(ProjectAuthorizationOwner.OrchestratorScope);
+        caller.RequireExactRunBinding(projectId, runId);
+        ValidateIdentifier(runId, "run_id");
+        if (!await HasCurrentRoleAsync(
+            context,
+            caller,
+            ProjectAuthorityResourceType.Project,
+            projectId,
+            ProjectAuthorityRole.Orchestrator,
+            cancellationToken).ConfigureAwait(false))
+            throw ProjectConfigException.Forbidden();
+        var project = await FindTenantProjectAsync(context, caller, projectId, runId, cancellationToken)
+            .ConfigureAwait(false);
+        if (project.State != ProjectLifecycleState.Active)
+            throw ProjectConfigException.NotFound();
+        if (!await context.RunSelections.AsNoTracking()
+            .AnyAsync(item => item.ProjectId == project.ProjectId && item.RunId == runId, cancellationToken)
+            .ConfigureAwait(false))
+            throw ProjectConfigException.NotFound();
+    }
+
     public async Task<CurrentProjectSpendBudgets> GetCurrentProjectSpendBudgetsAsync(
         ProjectAuthorizationContext caller,
         string projectId,
