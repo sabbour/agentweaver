@@ -76,7 +76,8 @@ internal sealed class ProjectsConfigResourceServer : IAsyncDisposable
         bool useKestrel = false,
         ILoggerProvider? loggerProvider = null,
         bool enableProviderReferences = false,
-        Action<IServiceCollection>? configureServices = null)
+        Action<IServiceCollection>? configureServices = null,
+        bool skipDefaultPlatformPolicySeed = false)
     {
         if ((brokerRunBindingAudience is null) != (brokerRunBindingServerCertificate is null))
             throw new ArgumentException(
@@ -102,7 +103,8 @@ internal sealed class ProjectsConfigResourceServer : IAsyncDisposable
             .UseNpgsql(migrationDataSource, npgsql => npgsql.MigrationsHistoryTable(
                 "__ef_migrations_history", ProjectsConfigDbContext.Schema))
             .Options;
-        await ProjectsConfigMigrator.MigrateAsync(migrationDataSource, migrationDbOptions);
+        await ProjectsConfigMigrator.MigrateAsync(
+            migrationDataSource, migrationDbOptions, skipDefaultPlatformPolicySeed);
 
         var runtimeRole = $"projects_config_runtime_{Guid.NewGuid():N}";
         var runtimePassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
