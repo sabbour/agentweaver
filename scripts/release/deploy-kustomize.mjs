@@ -73,6 +73,14 @@ import {
   parseAgentHostMtlsOverlay,
   requireLiveAgentHostMtlsPreserved,
 } from './agenthost-mtls-overlay.mjs';
+import {
+  applyRuntimePolicyReadOverlay,
+  inspectTlsSecretCertificate,
+  parseRuntimePolicyReadOverlay,
+  requireLiveRuntimePolicyReadPreserved,
+} from './runtime-policy-read-overlay.mjs';
+
+export const DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION = true;
 
 const NAMESPACE = 'agentweaver';
 const BROKER_RUNTIME_CONFIG = 'identity-broker-runtime-config-v4';
@@ -411,6 +419,7 @@ Model options:
   --provider-rate-card <file.json>     Enable the private Projects-to-Events rate-card channel.
   --provider-removal <file.json>       Enable provider removal acceptance and the private legacy-claim check channel.
   --agenthost-mtls <file.json>         Enable pinned AgentHost inbound mTLS client certificates and pins.
+  --runtime-policy-read <file.json>    Enable the private RuntimePolicyRead channel between Projects and Orchestrator.
   --egress-mode <mode>                 legacy (default) or canonical (plan-only without --execute; guarded fresh install with --execute and --canonical-preflight).
   --canonical-preflight <file.json>    Approved canonical input file. Required for canonical --execute; also runs read-only preflight in plan-only mode.
 
@@ -460,6 +469,7 @@ export function parseDeployKustomizeArgs(argv) {
   let providerRateCard;
   let providerRemoval;
   let agentHostMtls;
+  let runtimePolicyRead;
   let resourceGroup;
   let agentHostEgressAudit = 'allowed';
   let hasAgentHostEgressAudit = false;
@@ -529,6 +539,12 @@ export function parseDeployKustomizeArgs(argv) {
       if (!agentHostMtls || agentHostMtls.startsWith('--')) {
         fail('--agenthost-mtls requires a file path.');
       }
+    } else if (arg === '--runtime-policy-read') {
+      if (runtimePolicyRead !== undefined) fail('--runtime-policy-read may be specified only once.');
+      runtimePolicyRead = argv[++index];
+      if (!runtimePolicyRead || runtimePolicyRead.startsWith('--')) {
+        fail('--runtime-policy-read requires a file path.');
+      }
     } else if (arg === '--remove-model-binding') {
       const reference = argv[++index];
       if (!reference || reference.startsWith('--')) fail('--remove-model-binding requires a model reference.');
@@ -585,6 +601,7 @@ export function parseDeployKustomizeArgs(argv) {
     ...(providerRateCard === undefined ? {} : { providerRateCard }),
     ...(providerRemoval === undefined ? {} : { providerRemoval }),
     ...(agentHostMtls === undefined ? {} : { agentHostMtls }),
+    ...(runtimePolicyRead === undefined ? {} : { runtimePolicyRead }),
     ...(removeModelBindings.length ? { removeModelBindings } : {}),
     ...(resourceGroup === undefined || resourceGroup === 'agentweaver' ? {} : { resourceGroup }),
     ...(hasAgentHostEgressAudit ? { agentHostEgressAudit } : {}),
@@ -4327,6 +4344,36 @@ export async function verifyImageCapability({
     }
     return;
   }
+  if (capability === 'orchestrator-runtime-policy-read') {
+    const program = exec('git', [
+      'show', `${sourceSha}:services/orchestrator/Agentweaver.Orchestrator/Program.cs`,
+    ], { check: false, cwd: root });
+    if (program.status !== 0 || !program.stdout.includes('RuntimePolicyReadChannelKey')) {
+      fail(`Orchestrator image ${image} (${sourceSha}) does not support RuntimePolicyRead; ` +
+        'co-deploy a capable agentweaver.orchestrator image or omit --runtime-policy-read.');
+    }
+    return;
+  }
+  if (capability === 'orchestrator-runtime-policy-read-required') {
+    const program = exec('git', [
+      'show', `${sourceSha}:services/orchestrator/Agentweaver.Orchestrator/Program.cs`,
+    ], { check: false, cwd: root });
+    if (program.status === 0 && program.stdout.includes('RuntimePolicyReadChannelKey')) {
+      fail(`Orchestrator image ${image} (${sourceSha}) requires --runtime-policy-read <file> with ` +
+        'projectsCertificateSha256 and orchestratorCertificateSha256.');
+    }
+    return;
+  }
+  if (capability === 'projects-config-runtime-policy-read') {
+    const hasEndpoints = exec('git', [
+      'cat-file', '-e', `${sourceSha}:services/projects-config/Agentweaver.Projects.Config/RuntimePolicyReadEndpoints.cs`,
+    ], { check: false, cwd: root });
+    if (hasEndpoints.status !== 0) {
+      fail(`Projects & Config image ${image} (${sourceSha}) does not support RuntimePolicyRead; ` +
+        'co-deploy a capable agentweaver.projects.config image.');
+    }
+    return;
+  }
   if (capability === 'environment-agenthost-mtls') {
     const program = exec('git', [
       'show', `${sourceSha}:services/environment/Agentweaver.Environment/Program.cs`,
@@ -5298,6 +5345,8 @@ export async function deployKustomize(options, overrides = {}) {
     : parseProviderRemovalOverlay(readFileSync(path.resolve(root, options.providerRemoval), 'utf8'));
   const agentHostMtls = options.agentHostMtls === undefined ? undefined
     : parseAgentHostMtlsOverlay(readFileSync(path.resolve(root, options.agentHostMtls), 'utf8'));
+  const runtimePolicyRead = options.runtimePolicyRead === undefined ? undefined
+    : parseRuntimePolicyReadOverlay(readFileSync(path.resolve(root, options.runtimePolicyRead), 'utf8'));
   const requestedImages = options.imageManifest === undefined
     ? new Map(IMAGE_REPOSITORIES.map(repository => [repository, options.imageTag]))
     : parseImageManifest(readFileSync(path.resolve(root, options.imageManifest), 'utf8'));
@@ -5326,6 +5375,10 @@ export async function deployKustomize(options, overrides = {}) {
     if (agentHostMtls) {
       applyAgentHostMtlsOverlay(resources, agentHostMtls);
       log('Enabled pinned AgentHost service mTLS client certificates.');
+    }
+    if (runtimePolicyRead) {
+      applyRuntimePolicyReadOverlay(resources, runtimePolicyRead);
+      log('Enabled private RuntimePolicyRead channel between Projects and Orchestrator.');
     }
     stampEventsRuntimeConfigDigest(resources);
     const canonical = applyCanonicalEgressPlan(resources, approvedPreflight);
@@ -5462,6 +5515,10 @@ export async function deployKustomize(options, overrides = {}) {
       applyAgentHostMtlsOverlay(resources, agentHostMtls);
       log('Enabled pinned AgentHost service mTLS client certificates.');
     }
+    if (runtimePolicyRead) {
+      applyRuntimePolicyReadOverlay(resources, runtimePolicyRead);
+      log('Enabled private RuntimePolicyRead channel between Projects and Orchestrator.');
+    }
     const probeUrls = egressMode === 'canonical' ? [] : byokEndpointProbeUrls(resources);
     const prerequisites = verifyClusterPrerequisites(exec, context, root, resources, auditMode, log);
     const isFreshCoreOwnerUpgrade = Boolean(
@@ -5588,6 +5645,49 @@ export async function deployKustomize(options, overrides = {}) {
         readExistingNamedRuntimeConfigMap(exec, context, root, 'gateway-runtime-config'),
       ],
       agentHostMtls);
+    requireLiveRuntimePolicyReadPreserved(
+      liveProjectsConfig,
+      readExistingNamedRuntimeConfigMap(exec, context, root, ORCHESTRATOR_RUNTIME_CONFIG),
+      runtimeConfig,
+      desiredRuntimeMaps.find(resource => resource.metadata.name === ORCHESTRATOR_RUNTIME_CONFIG));
+    if (runtimePolicyRead) {
+      const readPublicCertPin = (secretName) => {
+        const res = kubectl(exec, context, [
+          'get', 'secret', secretName, '--output=jsonpath={.data.tls\\.crt}',
+        ], root, `Could not read public certificate from Secret/${secretName}`);
+        const pem = Buffer.from(res.stdout.trim(), 'base64').toString('utf8');
+        return inspectTlsSecretCertificate(pem, secretName, now());
+      };
+      const liveProjectsPin = readPublicCertPin('projects-config-tls');
+      const liveOrchestratorPin = readPublicCertPin('orchestrator-tls');
+      if (liveProjectsPin !== runtimePolicyRead.projectsCertificateSha256) {
+        fail(`Secret/projects-config-tls does not match --runtime-policy-read projectsCertificateSha256.`);
+      }
+      if (liveOrchestratorPin !== runtimePolicyRead.orchestratorCertificateSha256) {
+        fail(`Secret/orchestrator-tls does not match --runtime-policy-read orchestratorCertificateSha256.`);
+      }
+      for (const [depName, capability] of [
+        ['projects-config', 'projects-config-runtime-policy-read'],
+        ['orchestrator', 'orchestrator-runtime-policy-read'],
+      ]) {
+        const dep = resources.find(r => r.kind === 'Deployment' && r.metadata?.name === depName);
+        const image = dep?.spec?.template?.spec?.containers?.[0]?.image;
+        if (typeof image === 'string' && image.length > 0) {
+          await verifyCapability({ image, capability, root, exec });
+        }
+      }
+    } else {
+      const orchDep = resources.find(r => r.kind === 'Deployment' && r.metadata?.name === 'orchestrator');
+      const orchImage = orchDep?.spec?.template?.spec?.containers?.[0]?.image;
+      if (typeof orchImage === 'string' && orchImage.length > 0) {
+        await verifyCapability({
+          image: orchImage,
+          capability: 'orchestrator-runtime-policy-read-required',
+          root,
+          exec,
+        });
+      }
+    }
     if (agentHostMtls !== undefined) {
       await verifyCapability({
         image: agentHostTuple.image,
@@ -6137,6 +6237,7 @@ export async function deployKustomize(options, overrides = {}) {
           }
           stampAgentHostRuntime(origResources, originalAgentHostTuple, { usePlatformAudience: agentHostMtls !== undefined });
           if (agentHostMtls) applyAgentHostMtlsOverlay(origResources, agentHostMtls);
+          if (runtimePolicyRead) applyRuntimePolicyReadOverlay(origResources, runtimePolicyRead);
           stampAgentHostModelEgress(origResources);
           const origBrokerRuntimeConfig = findBrokerRuntimeConfig(origResources);
           const origBrokerDeployment = origResources.find(resource =>
@@ -6981,11 +7082,12 @@ export async function deployKustomize(options, overrides = {}) {
               ...(isSameOriginalFinalHandoff ? [ORCHESTRATOR_RUNTIME_CONFIG, PROJECTS_CONFIG_RUNTIME_CONFIG] : []),
             ])
           : undefined;
-        const stageOrchestratorAfterEnvironment =
+        const stageOrchestratorAfterDependencies =
           !(failedSuccessorReceipt || isSameOriginalFinalHandoff) &&
-          deployments.includes('environment') &&
-          deployments.includes('orchestrator');
-        const orchestratorDesired = stageOrchestratorAfterEnvironment
+          deployments.includes('orchestrator') &&
+          (deployments.includes('environment') ||
+            (runtimePolicyRead !== undefined && deployments.includes('projects-config')));
+        const orchestratorDesired = stageOrchestratorAfterDependencies
           ? workloads.items.find(resource =>
               resource.kind === 'Deployment' && resource.metadata?.name === 'orchestrator')
           : undefined;
@@ -7071,22 +7173,29 @@ export async function deployKustomize(options, overrides = {}) {
         log(`Applied Kustomize workloads to ${context}/${NAMESPACE}.`);
 
         if (orchestratorDesired) {
-          if (options.coreOwnerUpgrade && leaseState)
-            leaseState.resourceVersion =
-              renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
-          kubectl(exec, context, ['rollout', 'status', 'deployment/environment', '--timeout=5m'], root,
-            'Deployment environment did not become ready');
-          if (options.coreOwnerUpgrade && leaseState)
-            leaseState.resourceVersion =
-              renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
-          log('Deployment environment is ready.');
+          const stagedDeps = [
+            ...(deployments.includes('environment') ? ['environment'] : []),
+            ...(runtimePolicyRead !== undefined && deployments.includes('projects-config') ? ['projects-config'] : []),
+          ];
+          for (const depName of stagedDeps) {
+            if (options.coreOwnerUpgrade && leaseState)
+              leaseState.resourceVersion =
+                renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+            kubectl(exec, context, ['rollout', 'status', `deployment/${depName}`, '--timeout=5m'], root,
+              `Deployment ${depName} did not become ready`);
+            if (options.coreOwnerUpgrade && leaseState)
+              leaseState.resourceVersion =
+                renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+            log(`Deployment ${depName} is ready.`);
+          }
           kubectl(exec, context, ['apply', '--filename', '-'], root, 'Orchestrator workload apply failed',
             { input: stringify({ apiVersion: 'v1', kind: 'List', items: [orchestratorDesired] }) });
-          log('Applied deployment/orchestrator after deployment/environment readiness.');
+          log('Applied deployment/orchestrator after dependency readiness.');
         }
 
         for (const name of deployments) {
-          if (orchestratorDesired && name === 'environment')
+          if (orchestratorDesired &&
+              (name === 'environment' || (runtimePolicyRead !== undefined && name === 'projects-config')))
             continue;
           if (options.coreOwnerUpgrade && leaseState)
             leaseState.resourceVersion =

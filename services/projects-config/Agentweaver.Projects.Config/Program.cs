@@ -361,6 +361,9 @@ var issueSyncIdentity = Agentweaver.Identity.IssueSyncServiceTransport.AddChanne
 var providerHostRequestEnabled = Agentweaver.Identity.IssueSyncServiceTransport.AddChannel(builder,
     HttpEnvironmentHostRequestClient.ChannelKey, HttpEnvironmentHostRequestClient.SectionName, "Projects", "Environment", true,
     backendCaFile: null, allowWildcardBind: true);
+var runtimePolicyReadEnabled = Agentweaver.Identity.IssueSyncServiceTransport.AddChannel(builder,
+    RuntimePolicyReadEndpoints.ChannelKey, RuntimePolicyReadEndpoints.SectionName, "Projects", "Orchestrator", true,
+    backendCaFile: null, allowWildcardBind: true);
 if (providerHostRequestEnabled)
 {
     builder.Services.AddScoped<IEnvironmentHostRequestClient>(services => new HttpEnvironmentHostRequestClient(
@@ -464,9 +467,15 @@ builder.Services.ConfigureHttpJsonOptions(options =>
         new System.Text.Json.Serialization.JsonStringEnumConverter(System.Text.Json.JsonNamingPolicy.CamelCase));
 });
 
+var knownProviderListeners = new List<string>();
+if (providerHostRequestEnabled)
+    knownProviderListeners.Add(HttpEnvironmentHostRequestClient.ChannelKey);
+if (runtimePolicyReadEnabled)
+    knownProviderListeners.Add(RuntimePolicyReadEndpoints.ChannelKey);
+
 Agentweaver.Identity.KestrelEndpointComposition.AddHostingUrlFallback(
     builder,
-    providerHostRequestEnabled ? [HttpEnvironmentHostRequestClient.ChannelKey] : [],
+    knownProviderListeners,
     hasLoopbackListener: loopbackCrl is not null);
 
 var app = builder.Build();
@@ -494,6 +503,7 @@ if (platformPolicySourceEnabled)
     app.MapPlatformPolicySource();
 app.MapP1ProjectSetupEndpoint();
 app.MapIssueSyncAuthority(issueSyncIdentity);
+app.MapRuntimePolicyRead(runtimePolicyReadEnabled);
 app.MapProviderHostRequestProof(providerHostRequestEnabled);
 Agentweaver.Identity.LoopbackCrlEndpoint.MapLoopbackCrl(app, loopbackCrl);
 app.MapSkillMarketplaceEndpoints();

@@ -192,7 +192,7 @@ at `/var/run/service-backend-crl` (without `subPath`) and sets
 (`/var/run/service-backend-crl/ca.crl`) on both services so Kestrel serves the
 signed DER CRL on loopback HTTP only.
 
-When `ProviderHostRequest` or `ServiceBackendCrl` is registered on Environment
+When `ProviderHostRequest`, `RuntimePolicyRead`, or `ServiceBackendCrl` is registered on Environment
 or Projects & Config and would hide `ASPNETCORE_URLS`, the host promotes a
 single valid HTTPS hosting URL (such as `https://+:8443`, with no path base,
 query, fragment, or user information) into `Kestrel:Endpoints:MainHttps:Url`
@@ -200,9 +200,45 @@ so the main HTTPS port remains bound with the default server certificate and
 without client certificates. Unrelated or explicit `Kestrel:Endpoints` entries
 (such as `IssueSyncIdentity` or Remote MCP endpoints),
 `preferHostingUrls=true`, and multi-URL or non-HTTPS hosting URLs are left
-unchanged; same-port conflicts with `ProviderHostRequest` or
+unchanged; same-port conflicts with `ProviderHostRequest`, `RuntimePolicyRead`, or
 `ServiceBackendCrl:LoopbackPort` fail startup. Once enabled on a cluster,
 omitting `--provider-host-request` on a later deploy stops before writes.
+
+## Private runtime policy read channel
+
+Orchestrator reads current Platform and Project native ACS policy heads for an
+accepted run over a dedicated mutual-TLS channel to Projects & Config on TCP
+port `8447`:
+
+- **Projects & Config listener (`ProjectsConfig:RuntimePolicyRead:Tls`):** Uses
+  `RuntimeServiceTlsOptions` (`LocalServiceName=Projects`,
+  `PeerServiceName=Orchestrator`) and binds
+  `Kestrel:Endpoints:RuntimePolicyRead:Url` to TCP port `8447`
+  (`https://+:8447`). It serves
+  `GET /internal/runtime-policy/projects/{projectId}/runs/{runId}` with
+  `Cache-Control: no-store` only on port `8447` to Orchestrator's pinned
+  client certificate, and requires an exact run-bound caller token
+  (`api.read`, `projects.orchestrator`, no `purpose`), an accepted run
+  selection, and active `Orchestrator` role membership before and after the
+  read-only database snapshot.
+- **Orchestrator client (`Orchestrator:RuntimePolicyRead:Tls`):** Uses
+  `RuntimeServiceTlsOptions` (`LocalServiceName=Orchestrator`,
+  `PeerServiceName=Projects`, `PeerOwnerAddress=https://projects-config.agentweaver.svc.cluster.local:8447/`).
+  If the channel is not configured, runtime policy reads fail closed with
+  `runtime_native_policy_unavailable` instead of calling the public
+  administrator policy route.
+- **Network policy:** `projects-config-network` allows ingress on TCP `8447`
+  only from `orchestrator`, and `orchestrator-owner-network` allows egress on
+  TCP `8447` only to `projects-config`. `AgentHost` has no access to port
+  `8447`.
+- **Deployment and rollback order:** Pass `--runtime-policy-read <file.json>`
+  to `deploy:kustomize` to populate both immutable ConfigMaps from the existing
+  mounted `projects-config-tls` and `orchestrator-tls` certificates and verify
+  both certificates carry `serverAuth` and `clientAuth` extended key usages.
+  `deploy:kustomize` waits for `deployment/projects-config` readiness before
+  applying `deployment/orchestrator`. Update AgentHost to forward the
+  allowlisted policy diagnostic codes. Roll back Orchestrator before removing
+  the `RuntimePolicyRead` listener from Projects & Config.
 
 ## Native ACS policy
 

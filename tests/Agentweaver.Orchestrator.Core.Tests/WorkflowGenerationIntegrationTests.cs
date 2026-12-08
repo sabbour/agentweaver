@@ -801,6 +801,65 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         }
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, "runtime_native_policy_read_denied", true)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, "runtime_native_policy_unavailable", true)]
+    [InlineData(HttpStatusCode.Forbidden, "untrusted_raw_host_error", false)]
+    public async Task SendAdmittedHostPolicyFailurePreservesIndeterminatePhaseAndPersistsDiagnosticMessage(
+        HttpStatusCode hostStatus,
+        string hostCode,
+        bool expectReportedCheck)
+    {
+        var key = $"policy-diag-{hostCode}-{(int)hostStatus}";
+        using var submit = await SubmitAsync(key);
+        Assert.Equal(HttpStatusCode.Accepted, submit.StatusCode);
+        var jobId = (await submit.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions))!.JobId;
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var reader = _queue.ReadAllAsync(deadline.Token).GetAsyncEnumerator();
+        Assert.True(await reader.MoveNextAsync());
+        var work = reader.Current;
+
+        _host.OnSendAsync = (_, _, _) => Task.FromResult<HttpResponseMessage?>(new HttpResponseMessage(hostStatus)
+        {
+            Headers = { CacheControl = new() { NoStore = true } },
+            Content = new StringContent(
+                JsonSerializer.Serialize(new { code = hostCode }),
+                Encoding.UTF8,
+                "application/json")
+        });
+
+        await ExecuteAsync(work);
+
+        var persisted = await _jobs.ReadAsync(Project, jobId, deadline.Token);
+        Assert.NotNull(persisted);
+        Assert.Equal("failed", persisted!.Status);
+        Assert.Equal("send-admitted", persisted.ExecutionPhase);
+        Assert.Equal("workflow_generation_outcome_indeterminate", persisted.FailureCode);
+        Assert.StartsWith(
+            "The native turn outcome is not known. Submit the same request to reconcile this job.",
+            persisted.FailureMessage,
+            StringComparison.Ordinal);
+        if (expectReportedCheck)
+        {
+            Assert.Contains("Reported policy check:", persisted.FailureMessage, StringComparison.Ordinal);
+            Assert.Contains($"({hostCode})", persisted.FailureMessage, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.DoesNotContain(hostCode, persisted.FailureMessage, StringComparison.Ordinal);
+            Assert.Equal(
+                "The native turn outcome is not known. Submit the same request to reconcile this job.",
+                persisted.FailureMessage);
+        }
+
+        using var statusResponse = await GetStatusAsync(jobId);
+        Assert.Equal(HttpStatusCode.OK, statusResponse.StatusCode);
+        var envelope = await statusResponse.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions);
+        Assert.Equal("workflow_generation_outcome_indeterminate", envelope!.Failure!.Code);
+        Assert.Equal(persisted.FailureMessage, envelope.Failure.Message);
+    }
+
     [Fact]
     public async Task ZeroCreditHostCallbackRacesCancellationWithoutDeadlockAndReconcilesCleanup()
     {
@@ -2051,7 +2110,10 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
             Requests.Add(requestId);
             if (OnSendAsync is not null &&
                 await OnSendAsync(send, grant, token).ConfigureAwait(false) is { } customResponse)
+            {
+                customResponse.RequestMessage ??= request;
                 return customResponse;
+            }
             if (!_responses.TryGetValue(requestId, out var result))
             {
                 Assert.NotNull(Job);

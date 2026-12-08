@@ -142,6 +142,14 @@ public sealed class RuntimeActionHttpClient(HttpClient client, Uri orchestratorA
             request,
             cancellationToken);
 
+    private static readonly HashSet<string> AllowedAdmissionFailureCodes = new(StringComparer.Ordinal)
+    {
+        "runtime_native_policy_read_denied",
+        "runtime_native_policy_unavailable",
+        "runtime_native_policy_denied",
+        "runtime_native_policy_stale",
+    };
+
     /// <summary>Retries one transport failure only after confirming the caller's authority remains current.</summary>
     private async Task<RuntimeActionAdmission> SendAdmissionAsync(
         string path, object request, Func<CancellationToken, Task> requireCurrentAuthority,
@@ -150,13 +158,15 @@ public sealed class RuntimeActionHttpClient(HttpClient client, Uri orchestratorA
         try
         {
             return await RuntimeOwnerHttpTransport.SendAsync<RuntimeActionAdmission>(
-                client, _address, path, actor, request, cancellationToken).ConfigureAwait(false);
+                client, _address, path, actor, request, cancellationToken,
+                AllowedAdmissionFailureCodes).ConfigureAwait(false);
         }
         catch (HttpRequestException)
         {
             await requireCurrentAuthority(cancellationToken).ConfigureAwait(false);
             return await RuntimeOwnerHttpTransport.SendAsync<RuntimeActionAdmission>(
-                client, _address, path, actor, request, cancellationToken).ConfigureAwait(false);
+                client, _address, path, actor, request, cancellationToken,
+                AllowedAdmissionFailureCodes).ConfigureAwait(false);
         }
     }
 }

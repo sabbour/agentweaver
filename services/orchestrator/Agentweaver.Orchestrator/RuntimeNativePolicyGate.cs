@@ -75,7 +75,8 @@ internal sealed class RuntimeNativePolicySource(
         if (httpContext.HttpContext is not { } context)
             throw new RuntimeAuthorizationException(RuntimeNativePolicyGate.UnavailableCode);
         var current = await projects.ReadCurrentNativePolicyAsync(
-            context, registration.Binding.ProjectId, cancellationToken).ConfigureAwait(false);
+            context, registration.Binding.ProjectId, registration.Binding.RunId, cancellationToken)
+            .ConfigureAwait(false);
         return new RuntimeNativePolicySourceSnapshot(current, current);
     }
 }
@@ -139,6 +140,7 @@ public sealed class RuntimeNativePolicyGate(
     IReviewedRemoteToolSnapshotResolver? snapshots = null)
 {
     public const string UnavailableCode = "runtime_native_policy_unavailable";
+    public const string ReadDeniedCode = "runtime_native_policy_read_denied";
     public const string DeniedCode = "runtime_native_policy_denied";
     public const string StaleCode = "runtime_native_policy_stale";
     public bool IsAvailable => evaluator is not null;

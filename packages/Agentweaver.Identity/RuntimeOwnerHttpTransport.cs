@@ -600,19 +600,20 @@ public static class RuntimeOwnerHttpTransport
         if (response.Content.Headers.ContentType?.MediaType != "application/json" ||
             response.Content.Headers.ContentLength is > maximumBytes)
             return null;
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var bytes = new MemoryStream();
-        var buffer = new byte[512];
-        int count;
-        while ((count = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
-        {
-            if (bytes.Length + count > maximumBytes)
-                return null;
-            bytes.Write(buffer, 0, count);
-        }
         try
         {
-            using var document = JsonDocument.Parse(bytes.GetBuffer().AsMemory(0, (int)bytes.Length));
+            await response.Content.LoadIntoBufferAsync(maximumBytes, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException)
+        {
+            return null;
+        }
+        var payload = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        if (payload.Length > maximumBytes)
+            return null;
+        try
+        {
+            using var document = JsonDocument.Parse(payload);
             if (document.RootElement.ValueKind != JsonValueKind.Object)
                 return null;
             foreach (var property in new[] { "error", "code" })
@@ -645,20 +646,21 @@ public static class RuntimeOwnerHttpTransport
             response.Content.Headers.ContentLength is > maximumBytes)
             return false;
 
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var bytes = new MemoryStream();
-        var buffer = new byte[512];
-        int count;
-        while ((count = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+        try
         {
-            if (bytes.Length + count > maximumBytes)
-                return false;
-            bytes.Write(buffer, 0, count);
+            await response.Content.LoadIntoBufferAsync(maximumBytes, cancellationToken).ConfigureAwait(false);
         }
+        catch (HttpRequestException)
+        {
+            return false;
+        }
+        var payload = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        if (payload.Length > maximumBytes)
+            return false;
 
         try
         {
-            using var document = JsonDocument.Parse(bytes.GetBuffer().AsMemory(0, (int)bytes.Length),
+            using var document = JsonDocument.Parse(payload,
                 new JsonDocumentOptions { MaxDepth = 4 });
             if (document.RootElement.ValueKind != JsonValueKind.Object)
                 return false;

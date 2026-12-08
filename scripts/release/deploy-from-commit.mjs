@@ -17,6 +17,7 @@ import { targetValuePairs } from './target-values.mjs';
 import { hasHostRequestKeys } from './provider-host-request-overlay.mjs';
 import { hasBrokerRemovalEnv, hasProjectsRemovalKeys } from './provider-removal-overlay.mjs';
 import { hasAgentHostMtlsConfig } from './agenthost-mtls-overlay.mjs';
+import { hasRuntimePolicyReadKeys } from './runtime-policy-read-overlay.mjs';
 import {
   EVENTS_RATE_CARD_KEYS,
   hasRateCardKeys,
@@ -34,7 +35,7 @@ export const DEPLOY_FROM_COMMIT_USAGE =
   'Usage: npm run azure:deploy-from-commit -- <full-lowercase-40-character-commit-sha> ' +
   '[--registry <registry>] [--resource-group <name>] [--projects-config-only] [--model-bindings <file.json>] ' +
   '[--remove-model-binding <reference>]... [--provider-host-request <file.json>] ' +
-  '[--provider-rate-card <file.json>] [--provider-removal <file.json>] [--agenthost-mtls <file.json>] [--egress-mode <legacy|canonical>] ' +
+  '[--provider-rate-card <file.json>] [--provider-removal <file.json>] [--agenthost-mtls <file.json>] [--runtime-policy-read <file.json>] [--egress-mode <legacy|canonical>] ' +
   '[--canonical-preflight <file.json>] [--agenthost-egress-audit <mode>] ' +
   '[--log-analytics-workspace-id <customer-id>] [--core-owner-upgrade] ' +
   '[--resume-core-owner-upgrade | --resume-core-owner-upgrade-from <original-full-sha>] ' +
@@ -62,6 +63,7 @@ export function parseDeployFromCommitArgs(argv) {
   let providerRateCard;
   let providerRemoval;
   let agentHostMtls;
+  let runtimePolicyRead;
   let resourceGroup;
   let agentHostEgressAudit;
   let logAnalyticsWorkspaceId;
@@ -134,6 +136,10 @@ export function parseDeployFromCommitArgs(argv) {
       if (agentHostMtls !== undefined || argv[index + 1] === undefined ||
           argv[index + 1].startsWith('--')) fail(DEPLOY_FROM_COMMIT_USAGE);
       agentHostMtls = path.resolve(argv[++index]);
+    } else if (argv[index] === '--runtime-policy-read') {
+      if (runtimePolicyRead !== undefined || argv[index + 1] === undefined ||
+          argv[index + 1].startsWith('--')) fail(DEPLOY_FROM_COMMIT_USAGE);
+      runtimePolicyRead = path.resolve(argv[++index]);
     } else if (argv[index] === '--remove-model-binding') {
       const reference = argv[index + 1];
       if (reference === undefined || reference.startsWith('--') ||
@@ -213,6 +219,7 @@ export function parseDeployFromCommitArgs(argv) {
     ...(providerRateCard === undefined ? {} : { providerRateCard }),
     ...(providerRemoval === undefined ? {} : { providerRemoval }),
     ...(agentHostMtls === undefined ? {} : { agentHostMtls }),
+    ...(runtimePolicyRead === undefined ? {} : { runtimePolicyRead }),
     ...(removeModelBindings.length ? { removeModelBindings } : {}),
     ...(agentHostEgressAudit === undefined ? {} : { agentHostEgressAudit }),
     ...(logAnalyticsWorkspaceId === undefined ? {} : { logAnalyticsWorkspaceId }),
@@ -537,9 +544,37 @@ function requireLiveAgentHostMtlsDisabledForOlderDeployer(exec, context, worktre
   }
 }
 
+function requireLiveRuntimePolicyReadDisabledForOlderDeployer(exec, context, worktreePath, resourceGroup, sourceSha) {
+  assertTargetContext(exec, context, worktreePath, resourceGroup ?? 'agentweaver');
+  for (const [name, prefix] of [
+    ['projects-config-runtime-config', 'ProjectsConfig__RuntimePolicyRead__'],
+    ['orchestrator-runtime-config', 'Orchestrator__RuntimePolicyRead__'],
+  ]) {
+    const read = command(
+      exec,
+      'kubectl',
+      [
+        'get', 'configmap', name, '--ignore-not-found=true', '--output=json',
+        '--context', context, '--namespace', 'agentweaver',
+      ],
+      worktreePath,
+      `Could not read ConfigMap/${name}`);
+    if (!read.stdout.trim()) continue;
+    let configMap;
+    try {
+      configMap = JSON.parse(read.stdout);
+    } catch {
+      fail(`Kubernetes returned invalid JSON for ConfigMap/${name}.`);
+    }
+    if (hasRuntimePolicyReadKeys(configMap, prefix)) {
+      fail(`source ${sourceSha} predates the Kustomize RuntimePolicyRead option while live ConfigMap/${name} enables RuntimePolicyRead; select a newer source commit.`);
+    }
+  }
+}
+
 export async function deployFromCommit({
   sourceSha, registry = DEFAULT_REGISTRY, modelBindings, removeModelBindings, providerHostRequest,
-  providerRateCard, providerRemoval, agentHostMtls, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
+  providerRateCard, providerRemoval, agentHostMtls, runtimePolicyRead, resourceGroup, agentHostEgressAudit, projectsConfigOnly = false,
   logAnalyticsWorkspaceId, egressMode = 'legacy', canonicalPreflight,
   coreOwnerUpgrade = false, resumeCoreOwnerUpgrade = false, resumeCoreOwnerUpgradeFrom, replaceFailedSuccessor,
   dryRun = false,
@@ -615,8 +650,14 @@ export async function deployFromCommit({
   const agentHostMtlsOptions = {
     ...(agentHostMtls === undefined ? {} : { agentHostMtls: path.resolve(agentHostMtls) }),
   };
+  const runtimePolicyReadOptions = {
+    ...(runtimePolicyRead === undefined ? {} : { runtimePolicyRead: path.resolve(runtimePolicyRead) }),
+  };
   if (modelOptions.modelBindings !== undefined && !existsSync(modelOptions.modelBindings)) {
     fail(`model bindings file does not exist: ${modelOptions.modelBindings}`);
+  }
+  if (runtimePolicyReadOptions.runtimePolicyRead !== undefined && !existsSync(runtimePolicyReadOptions.runtimePolicyRead)) {
+    fail(`RuntimePolicyRead file does not exist: ${runtimePolicyReadOptions.runtimePolicyRead}`);
   }
   if (hostRequestOptions.providerHostRequest !== undefined && !existsSync(hostRequestOptions.providerHostRequest)) {
     fail(`provider host-request file does not exist: ${hostRequestOptions.providerHostRequest}`);
@@ -884,6 +925,13 @@ export async function deployFromCommit({
     if (deployModule?.DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION !== true) {
       requireLiveAgentHostMtlsDisabledForOlderDeployer(exec, context, worktreePath, resourceGroup, sourceSha);
     }
+    if (runtimePolicyReadOptions.runtimePolicyRead !== undefined &&
+        deployModule?.DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION !== true) {
+      fail(`source ${sourceSha} predates the Kustomize RuntimePolicyRead option; select a newer source commit.`);
+    }
+    if (deployModule?.DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION !== true) {
+      requireLiveRuntimePolicyReadDisabledForOlderDeployer(exec, context, worktreePath, resourceGroup, sourceSha);
+    }
     const deployKustomize = overrides.deployKustomize ?? deployModule.deployKustomize;
     const supportsContextOverride = deployModule?.DEPLOY_KUSTOMIZE_CONTEXT_OPTION === true;
     usedHistoricalDeployer = !supportsContextOverride;
@@ -914,6 +962,7 @@ export async function deployFromCommit({
       result = await deployKustomize(
         { imageManifest, registry, ...modelOptions, ...hostRequestOptions, ...rateCardOptions, ...removalOptions,
           ...agentHostMtlsOptions,
+          ...runtimePolicyReadOptions,
           agentHostEgressAudit: auditMode,
           ...(auditMode === 'off' ? {} : { logAnalyticsWorkspaceId }),
           ...(egressMode === 'canonical' ? { egressMode: 'canonical', canonicalPreflight: path.resolve(canonicalPreflight), execute: true } : {}),

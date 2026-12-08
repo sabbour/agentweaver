@@ -754,7 +754,7 @@ internal sealed partial class WorkflowGenerationExecutor(
             var quiesced = !sendAdmitted || completionVerified &&
                 failureCode is ("workflow_generation_artifact_invalid" or "workflow_generation_role_unresolved");
             await jobs.FailAsync(
-                job.ProjectId, job.JobId, failureCode, FailureMessage(failureCode),
+                job.ProjectId, job.JobId, failureCode, FailureMessage(failureCode, exception),
                 quiesced, cancellationToken).ConfigureAwait(false);
             if (quiesced)
                 await jobs.MarkQuiescedAsync(job.ProjectId, job.JobId, cancellationToken).ConfigureAwait(false);
@@ -1008,22 +1008,30 @@ internal sealed partial class WorkflowGenerationExecutor(
             : "workflow_generation_failed";
     }
 
-    private static string FailureMessage(string failureCode) => failureCode switch
+    private static string FailureMessage(string failureCode, Exception? exception = null)
     {
-        "workflow_generation_artifact_invalid" =>
-            "The model output was not a valid workflow definition.",
-        "workflow_generation_role_unresolved" =>
-            "The workflow uses a role that is not available in this run.",
-        "workflow_generation_binding_stale" =>
-            "The run selection or runtime binding changed before generation.",
-        "workflow_generation_decision_stale" =>
-            "The coordinator decision changed before generation.",
-        "workflow_generation_not_available_after_plan" =>
-            "Workflow generation must finish before workflow or plan selection.",
-        "workflow_generation_outcome_indeterminate" =>
-            "The native turn outcome is not known. Submit the same request to reconcile this job.",
-        _ => "Workflow generation could not be completed."
-    };
+        if (failureCode == "workflow_generation_outcome_indeterminate" &&
+            exception is CoordinationException coordination &&
+            WorkflowGenerationExecution.HostPolicyDiagnosticMessage(coordination.Code) is { } diagnosticMessage)
+            return diagnosticMessage;
+
+        return failureCode switch
+        {
+            "workflow_generation_artifact_invalid" =>
+                "The model output was not a valid workflow definition.",
+            "workflow_generation_role_unresolved" =>
+                "The workflow uses a role that is not available in this run.",
+            "workflow_generation_binding_stale" =>
+                "The run selection or runtime binding changed before generation.",
+            "workflow_generation_decision_stale" =>
+                "The coordinator decision changed before generation.",
+            "workflow_generation_not_available_after_plan" =>
+                "Workflow generation must finish before workflow or plan selection.",
+            "workflow_generation_outcome_indeterminate" =>
+                "The native turn outcome is not known. Submit the same request to reconcile this job.",
+            _ => "Workflow generation could not be completed."
+        };
+    }
 
     private sealed record WorkflowGenerationCurrent(
         AuthorizedRunSelection Selection,
@@ -1034,6 +1042,24 @@ internal sealed partial class WorkflowGenerationExecutor(
 
 internal static class WorkflowGenerationExecution
 {
+    internal static string? HostPolicyDiagnosticCause(string? code) => code switch
+    {
+        RuntimeNativePolicyGate.ReadDeniedCode =>
+            $"runtime policy read access was denied ({RuntimeNativePolicyGate.ReadDeniedCode}).",
+        RuntimeNativePolicyGate.UnavailableCode =>
+            $"the runtime policy source was unavailable ({RuntimeNativePolicyGate.UnavailableCode}).",
+        RuntimeNativePolicyGate.DeniedCode =>
+            $"runtime policy denied the action ({RuntimeNativePolicyGate.DeniedCode}).",
+        RuntimeNativePolicyGate.StaleCode =>
+            $"the runtime policy binding changed ({RuntimeNativePolicyGate.StaleCode}).",
+        _ => null
+    };
+
+    internal static string? HostPolicyDiagnosticMessage(string? code) =>
+        HostPolicyDiagnosticCause(code) is { } cause
+            ? $"The native turn outcome is not known. Submit the same request to reconcile this job. Reported policy check: {cause}"
+            : null;
+
     private const string PromptPrefix =
         "Create a workflow definition for the user's request. Return only one JSON object that matches the typed " +
         "Agentweaver WorkflowDefinition contract. Set origin to generated. Use only roles in the accepted run team. " +

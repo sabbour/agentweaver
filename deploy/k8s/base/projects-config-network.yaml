@@ -44,6 +44,14 @@ spec:
         - ports:
             - port: "8443"
               protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agentweaver
+            agentweaver.io/workload: orchestrator
+      toPorts:
+        - ports:
+            - port: "8447"
+              protocol: TCP
   egress:
     - toEndpoints:
         - matchLabels:

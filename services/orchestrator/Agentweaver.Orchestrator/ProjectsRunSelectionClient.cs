@@ -17,8 +17,11 @@ namespace Agentweaver.Orchestrator;
 internal sealed class ProjectsRunSelectionClient(
     HttpClient httpClient,
     OrchestratorOptions options,
-    IReviewedRemoteToolSnapshotResolver snapshotStore)
+    IReviewedRemoteToolSnapshotResolver snapshotStore,
+    IServiceProvider? services = null)
 {
+    internal const string RuntimePolicyReadChannelKey = "RuntimePolicyRead";
+    internal const string RuntimePolicyReadSectionName = "Orchestrator:RuntimePolicyRead:Tls";
     private const int MaxP1SetupReceiptBytes = 16 * 1024;
     private static readonly string[] P1SetupReceiptPropertyNames =
     [
@@ -534,16 +537,143 @@ internal sealed class ProjectsRunSelectionClient(
     internal async Task<ImmutableArray<RuntimeNativePolicyRevision>> ReadCurrentNativePolicyAsync(
         HttpContext context,
         string projectId,
+        string runId,
         CancellationToken cancellationToken)
     {
         CoordinationIdentity.ValidateIdentity(projectId, "project_id");
-        var platform = await ReadNativePolicyRevisionAsync(
-            context, "/api/policies/platform", "Platform", "default",
-            required: true, cancellationToken).ConfigureAwait(false);
-        var project = await ReadNativePolicyRevisionAsync(
-            context, "/api/policies/projects/" + Uri.EscapeDataString(projectId),
-            "Project", projectId, required: false, cancellationToken).ConfigureAwait(false);
-        return project is null ? [platform!] : [platform!, project];
+        CoordinationIdentity.ValidateIdentity(runId, "run_id");
+        IHttpClientFactory? clientFactory = null;
+        var tls = services?.GetService(typeof(IHttpClientFactory)) is IHttpClientFactory factory
+            ? ((clientFactory = factory) is not null
+                ? Microsoft.Extensions.DependencyInjection.ServiceProviderKeyedServiceExtensions
+                    .GetKeyedService<RuntimeServiceTlsIdentity>(services, RuntimePolicyReadChannelKey)
+                : null)
+            : null;
+        if (tls is null || clientFactory is null)
+            throw new RuntimeAuthorizationException(RuntimeNativePolicyGate.UnavailableCode);
+
+        var path = $"/internal/runtime-policy/projects/{Uri.EscapeDataString(projectId)}/runs/{Uri.EscapeDataString(runId)}";
+        var endpoint = new Uri(tls.PeerOwnerAddress, path);
+        using var request = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        try
+        {
+            request.Headers.Authorization = CoordinationIdentity.RequireBearer(context);
+        }
+        catch (CoordinationException)
+        {
+            throw new RuntimeAuthorizationException(RuntimeNativePolicyGate.ReadDeniedCode);
+        }
+        var tenant = CoordinationIdentity.ReadTenantSelector(context);
+        if (tenant is not null)
+            request.Headers.TryAddWithoutValidation("X-Agentweaver-Tenant", tenant);
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await clientFactory.CreateClient(RuntimePolicyReadChannelKey)
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            throw new RuntimeAuthorizationException(RuntimeNativePolicyGate.UnavailableCode);
+        }
+
+        using (response)
+        {
+            if ((int)response.StatusCode is >= 300 and <= 399 ||
+                response.RequestMessage?.RequestUri != endpoint)
+                throw new RuntimeAuthorizationException(RuntimeNativePolicyGate.UnavailableCode);
+            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                throw new RuntimeAuthorizationException(RuntimeNativePolicyGate.ReadDeniedCode);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                var errorCode = await TryReadErrorCodeAsync(response, cancellationToken).ConfigureAwait(false);
+                throw new RuntimeAuthorizationException(
+                    errorCode is "not_found" or "project_not_found" or "run_selection_not_found"
+                        ? RuntimeNativePolicyGate.ReadDeniedCode
+                        : RuntimeNativePolicyGate.UnavailableCode);
+            }
+            if (response.StatusCode != HttpStatusCode.OK ||
+                response.Headers.CacheControl?.NoStore != true ||
+                response.Content.Headers.ContentType?.MediaType != "application/json" ||
+                response.Content.Headers.ContentLength is > 11L * 1024 * 1024)
+                throw new RuntimeAuthorizationException(RuntimeNativePolicyGate.UnavailableCode);
+
+            try
+            {
+                await response.Content.LoadIntoBufferAsync(11L * 1024 * 1024, cancellationToken)
+                    .ConfigureAwait(false);
+                var snapshot = await response.Content.ReadFromJsonAsync<RuntimeNativePolicySnapshotResponse>(
+                    JsonOptions, cancellationToken).ConfigureAwait(false);
+                if (snapshot?.Platform is null)
+                    throw new JsonException("Missing required platform policy head.");
+                var platform = ValidatePolicyRevision(snapshot.Platform, "Platform", "default");
+                if (snapshot.Project is null)
+                    return [platform];
+                var project = ValidatePolicyRevision(snapshot.Project, "Project", projectId);
+                return [platform, project];
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is JsonException or HttpRequestException)
+            {
+                throw new RuntimeAuthorizationException(RuntimeNativePolicyGate.UnavailableCode);
+            }
+        }
+    }
+
+    private static async Task<string?> TryReadErrorCodeAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        if (response.Content.Headers.ContentType?.MediaType != "application/json" ||
+            response.Content.Headers.ContentLength is > 4 * 1024)
+            return null;
+        try
+        {
+            await response.Content.LoadIntoBufferAsync(4 * 1024, cancellationToken).ConfigureAwait(false);
+            var error = await response.Content.ReadFromJsonAsync<RuntimePolicyReadError>(
+                JsonOptions, cancellationToken).ConfigureAwait(false);
+            return error?.Code ?? error?.Error;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static RuntimeNativePolicyRevision ValidatePolicyRevision(
+        RuntimeNativePolicyReadResult result,
+        string expectedScopeType,
+        string expectedScopeId)
+    {
+        if (!string.Equals(result.ScopeType, expectedScopeType, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(result.ScopeId, expectedScopeId, StringComparison.Ordinal) ||
+            result.Revision <= 0 ||
+            string.IsNullOrWhiteSpace(result.PolicyId) ||
+            result.ContentSha256.Length != 64 ||
+            !result.ContentSha256.All(character =>
+                character is >= '0' and <= '9' or >= 'a' and <= 'f') ||
+            result.Artifact is null)
+            throw new JsonException("The native policy response is invalid.");
+        return new(
+            expectedScopeType,
+            expectedScopeId,
+            result.PolicyId,
+            result.Revision,
+            result.ContentSha256,
+            result.Artifact);
     }
 
     /// <summary>
@@ -1425,58 +1555,6 @@ internal sealed class ProjectsRunSelectionClient(
         }
     }
 
-    private async Task<RuntimeNativePolicyRevision?> ReadNativePolicyRevisionAsync(
-        HttpContext context,
-        string path,
-        string scopeType,
-        string scopeId,
-        bool required,
-        CancellationToken cancellationToken)
-    {
-        using var request = new HttpRequestMessage(
-            HttpMethod.Get, new Uri(RequireOwnerUri(options.ProjectsOwnerBaseAddress), path));
-        request.Headers.Authorization = CoordinationIdentity.RequireBearer(context);
-        var tenant = CoordinationIdentity.ReadTenantSelector(context);
-        if (tenant is not null)
-            request.Headers.TryAddWithoutValidation("X-Agentweaver-Tenant", tenant);
-        using var response = await SendAsync(request, cancellationToken).ConfigureAwait(false);
-        if (!required && response.StatusCode == HttpStatusCode.NotFound)
-            return null;
-        if (response.StatusCode != HttpStatusCode.OK ||
-            response.Headers.CacheControl?.NoStore != true)
-            throw new CoordinationException(
-                "runtime_native_policy_unavailable",
-                StatusCodes.Status503ServiceUnavailable);
-        try
-        {
-            await response.Content.LoadIntoBufferAsync(
-                5L * 1024 * 1024, cancellationToken).ConfigureAwait(false);
-            var result = await response.Content.ReadFromJsonAsync<RuntimeNativePolicyReadResult>(
-                JsonOptions, cancellationToken).ConfigureAwait(false);
-            if (result is null ||
-                result.Revision <= 0 ||
-                result.ContentSha256.Length != 64 ||
-                !result.ContentSha256.All(character =>
-                    character is >= '0' and <= '9' or >= 'a' and <= 'f') ||
-                result.Artifact is null)
-                throw new JsonException("The native policy response is invalid.");
-            return new(
-                scopeType,
-                scopeId,
-                result.PolicyId,
-                result.Revision,
-                result.ContentSha256,
-                result.Artifact);
-        }
-        catch (JsonException exception)
-        {
-            throw new CoordinationException(
-                "runtime_native_policy_unavailable",
-                StatusCodes.Status503ServiceUnavailable,
-                exception);
-        }
-    }
-
     /// <summary>
     /// Resolves the configured Projects owner only when it is an absolute HTTPS origin without credentials or extra URI parts.
     /// </summary>
@@ -1499,8 +1577,19 @@ internal sealed class ProjectsRunSelectionClient(
         principal.FindAll("aud").Any(claim => claim.Value == expected);
 }
 
+internal sealed record RuntimePolicyReadError(
+    string? Code = null,
+    string? Error = null);
+
+internal sealed record RuntimeNativePolicySnapshotResponse(
+    RuntimeNativePolicyReadResult Platform,
+    RuntimeNativePolicyReadResult? Project);
+
 internal sealed record RuntimeNativePolicyReadResult(
+    string ScopeType,
+    string ScopeId,
     string PolicyId,
     long Revision,
     string ContentSha256,
-    NativeAcsArtifact Artifact);
+    NativeAcsArtifact Artifact,
+    DateTimeOffset UpdatedAt);

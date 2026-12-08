@@ -235,6 +235,8 @@ function runDeploy(fixture, registry = 'ghcr.io/sabbour', registryAwareHelper = 
       DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: providerRateCardAwareHelper,
       DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: providerRemovalAwareHelper,
       DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
+      DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
       DEPLOY_KUSTOMIZE_TARGET_OPTION: targetAwareHelper,
       DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
       DEPLOY_KUSTOMIZE_AUDIT_OPTION: auditAwareHelper,
@@ -964,6 +966,7 @@ test('settled successor resume CLI parses, enforces mutual exclusion, verifies o
     DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
     DEPLOY_KUSTOMIZE_TARGET_OPTION: true,
     DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
     DEPLOY_KUSTOMIZE_AUDIT_OPTION: true,
@@ -1616,6 +1619,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         },
       }),
@@ -1675,6 +1679,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
         DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
         DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
       },
     });
@@ -1967,6 +1972,7 @@ test('v9: acquires Lease first, rejects historical commit pre-worktree when cons
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         },
       }),
@@ -2064,6 +2070,7 @@ test('deployFromCommit parses and forwards --egress-mode canonical and --canonic
         DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
         DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         DEPLOY_KUSTOMIZE_CANONICAL_EGRESS_EXECUTE_OPTION: true,
       },
@@ -2096,6 +2103,7 @@ test('deployFromCommit parses and forwards --egress-mode canonical and --canonic
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
           DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
         },
       }),
@@ -2157,6 +2165,7 @@ test('core owner upgrade dry-run opts in to unmerged operator commit only after 
     DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
     DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
   };
 
@@ -2361,6 +2370,7 @@ test('protects an already enabled AgentHost mTLS deployment before invoking an o
           DEPLOY_KUSTOMIZE_PROVIDER_RATE_CARD_OPTION: true,
           DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
           DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: false,
           DEPLOY_KUSTOMIZE_TARGET_OPTION: true,
           DEPLOY_KUSTOMIZE_CONTEXT_OPTION: true,
@@ -2487,6 +2497,7 @@ test('--replace-failed-successor parses, checks origin/v1 and descendant ancestr
     DEPLOY_KUSTOMIZE_PROVIDER_REMOVAL_OPTION: true,
     DEPLOY_KUSTOMIZE_PROJECTS_CONFIG_CONSUME_GUARD: true,
     DEPLOY_KUSTOMIZE_AGENTHOST_MTLS_OPTION: true,
+          DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION: true,
   };
 
   try {
