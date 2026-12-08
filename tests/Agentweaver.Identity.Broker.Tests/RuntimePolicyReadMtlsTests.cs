@@ -257,6 +257,13 @@ public sealed class RuntimePolicyReadMtlsTests
             var corruptErr = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
                 client.ReadCurrentNativePolicyAsync(httpCtx, "p1", "r1", CancellationToken.None));
             Assert.Equal(RuntimeNativePolicyGate.UnavailableCode, corruptErr.Code);
+            var registration = RuntimeCopilotSessionTests.Registration();
+            registration = registration with { Binding = registration.Binding with { ProjectId = "p1", RunId = "r1" } };
+            var source = new RuntimeNativePolicySource(client, new HttpContextAccessor { HttpContext = httpCtx });
+            var readFailure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                source.ReadAsync(registration, null!, CancellationToken.None));
+            Assert.Equal(RuntimeNativePolicyGate.UnavailableCode, readFailure.Code);
+            Assert.True(readFailure.PolicySnapshotReadFailed);
 
             currentMode = "no-cache";
             var noCacheErr = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>

@@ -5,6 +5,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.IdentityModel.Tokens.Jwt;
 using Agentweaver.Abstractions;
@@ -127,7 +128,9 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
             owner.ActorIssuer, owner.ActorId, owner.TenantId, owner.ProjectId, owner.RunId, owner.SessionId,
             owner.AgentId, owner.TurnId, owner.ProjectRevision, owner.ProjectConfigurationRevision,
             owner.PlatformRuntimeRevision, owner.ContextRevision, owner.AcceptedSelectionHash,
-            accepted.ExecutionFence, "environment", "placement", 1, "profile",
+            accepted.ExecutionFence,
+            RuntimeRunStartKeys.EnvironmentId(Tenant, Project, Run, Root, owner.AcceptedSelectionHash),
+            "placement", 1, "profile",
             new("https://runtime.test/runtime/v1/configure"), new("https://runtime.test/runtime/v1/observe"))
         {
             ModelSelectionReference = owner.ModelSelectionReference,
@@ -858,6 +861,252 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         var envelope = await statusResponse.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions);
         Assert.Equal("workflow_generation_outcome_indeterminate", envelope!.Failure!.Code);
         Assert.Equal(persisted.FailureMessage, envelope.Failure.Message);
+    }
+
+    [Theory]
+    [InlineData("proof", true)]
+    [InlineData("same-key-replay", true)]
+    [InlineData("mismatch", false)]
+    [InlineData("registration-mismatch", false)]
+    [InlineData("malformed", false)]
+    [InlineData("missing", false)]
+    [InlineData("missing-send-count", false)]
+    [InlineData("missing-event-count", false)]
+    [InlineData("lost", false)]
+    [InlineData("authority-lost", false)]
+    [InlineData("cancel-first", false)]
+    [InlineData("stored-stale", false)]
+    [InlineData("stored-missing-tool-count", false)]
+    [InlineData("stored-missing-event-count", false)]
+    [InlineData("decision-race", false)]
+    [InlineData("fence-race", false)]
+    public async Task WorkflowPolicyReadWitnessGatesTerminalReconciliation(string reply, bool clearsCleanup)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        var storesProof = clearsCleanup || reply.StartsWith("stored-", StringComparison.Ordinal);
+        var key = $"policy-read-witness-{reply}";
+        using var submit = await SubmitAsync(key);
+        Assert.Equal(HttpStatusCode.Accepted, submit.StatusCode);
+        var jobId = (await submit.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions))!.JobId;
+        var initial = (await _jobs.ReadAsync(Project, jobId, token))!;
+        var intentId = Guid.NewGuid();
+        var bootstrapId = Guid.NewGuid();
+        var sandboxId = Guid.NewGuid();
+        var sandboxKey = RuntimeRunStartKeys.SandboxIdempotencyKey(
+            Tenant, Project, Run, Root, initial.AcceptedSelectionHash, bootstrapId);
+        var environmentId = RuntimeRunStartKeys.EnvironmentId(
+            Tenant, Project, Run, Root, initial.AcceptedSelectionHash);
+        var resource = _placement.Resource;
+        var placement = new RuntimeRunStartPlacementReceipt(
+            1, environmentId, "profile", "volume-1", sandboxKey, 1, 1, 1, sandboxId, resource, 1, 1, 1, 1,
+            _registration.ExpiresAt);
+        await using var connection = await fixture.DataSource.OpenConnectionAsync(token);
+        await using (var insert = new NpgsqlCommand($"""
+            INSERT INTO "{_schema}".runtime_run_start_intents
+                (tenant_id, project_id, run_id, root_session_id, accepted_selection_hash,
+                 execution_fence, intent_id, bootstrap_operation_id, consume_operation_id,
+                 exchange_operation_id, state, current_step, environment_id, runtime_instance_id, receipt_links)
+            VALUES (@tenant, @project, @run, @root, @selection, @fence, @intent,
+                    @bootstrap, @consume, @exchange, 'ready', 'ready', @environment, @runtime, @links::jsonb)
+            """, connection))
+        {
+            insert.Parameters.AddWithValue("tenant", Tenant);
+            insert.Parameters.AddWithValue("project", Project);
+            insert.Parameters.AddWithValue("run", Run);
+            insert.Parameters.AddWithValue("root", Root);
+            insert.Parameters.AddWithValue("selection", initial.AcceptedSelectionHash);
+            insert.Parameters.AddWithValue("fence", initial.ExecutionFence);
+            insert.Parameters.AddWithValue("intent", intentId);
+            insert.Parameters.AddWithValue("bootstrap", bootstrapId);
+            insert.Parameters.AddWithValue("consume", Guid.NewGuid());
+            insert.Parameters.AddWithValue("exchange", Guid.NewGuid());
+            insert.Parameters.AddWithValue("environment", environmentId);
+            insert.Parameters.AddWithValue("runtime", _registration.RuntimeInstanceId);
+            insert.Parameters.AddWithValue("links",
+                JsonSerializer.Serialize(new { placement }, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            await insert.ExecuteNonQueryAsync(token);
+        }
+        async Task CancelAsync() => await _sessions.CancelProjectRunAsync(
+            _actor, CancellationSelection(), $"cancel-witness-{reply}", new CancelProjectRunRequest(),
+            _ => Task.CompletedTask, token);
+        await using var reader = _queue.ReadAllAsync(token).GetAsyncEnumerator();
+        Assert.True(await reader.MoveNextAsync());
+        var work = reader.Current;
+        RuntimeWorkflowPolicyReadNoSend? returnedProof = null;
+        var ownerRace = reply is "decision-race" or "fence-race";
+        var holdReply = reply == "same-key-replay" || ownerRace;
+        var hostReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _host.OnSendAsync = async (send, _, _) =>
+        {
+            Assert.Equal(jobId, send.Message.Metadata.WorkflowGenerationJobId);
+            Assert.Equal(initial.NativeRequestId, send.Message.MessageId);
+            if (reply == "lost")
+                throw new HttpRequestException();
+            if (reply == "cancel-first")
+                await CancelAsync();
+            if (reply == "authority-lost")
+                work.ProjectWriterBearer.Invalidate();
+            if (holdReply)
+            {
+                hostReached.SetResult();
+                await releaseReply.Task.WaitAsync(token);
+            }
+            var registration = send.Message.Metadata.Runtime.Registration;
+            var hash = new string('a', 64);
+            returnedProof = new(1, jobId, send.Message.MessageId, initial.PromptSha256,
+                reply == "registration-mismatch" ? hash : RuntimeContractValidation.RegistrationHash(registration),
+                registration.Binding.ExecutionFence + (reply == "mismatch" ? 1 : 0),
+                new(123, Guid.NewGuid(), registration.RuntimeInstanceId, registration.Revision, 0, 0, 0, 0),
+                new(hash, hash, 0, true));
+            var payload = (JsonObject)JsonSerializer.SerializeToNode(new
+            {
+                code = "runtime_native_policy_unavailable", policyReadNoSend = returnedProof
+            }, JsonOptions)!;
+            if (reply == "missing-send-count")
+                Assert.True(payload["policyReadNoSend"]!["nativeCalls"]!.AsObject().Remove("sendSequenceBefore"));
+            if (reply == "missing-event-count")
+                Assert.True(payload["policyReadNoSend"]!["nativeInterval"]!.AsObject().Remove("eventCount"));
+            var json = reply switch
+            {
+                "malformed" => """{"code":"runtime_native_policy_unavailable","policyReadNoSend":42}""",
+                "missing" => """{"code":"runtime_native_policy_unavailable"}""",
+                _ => payload.ToJsonString()
+            };
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Headers = { CacheControl = new() { NoStore = true } },
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+        };
+
+        var execution = _executor.ExecuteAsync(work, token);
+        if (holdReply)
+            await hostReached.Task.WaitAsync(token);
+        if (reply == "same-key-replay")
+        {
+            using var replay = await SubmitAsync(key);
+            Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
+            Assert.Equal(jobId,
+                (await replay.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions, token))!.JobId);
+            Assert.True(await reader.MoveNextAsync());
+            await _executor.ExecuteAsync(reader.Current, token);
+            Assert.Equal("workflow_generation_outcome_indeterminate",
+                (await _jobs.ReadAsync(Project, jobId, token))!.FailureCode);
+            releaseReply.SetResult();
+        }
+        if (ownerRace)
+        {
+            await using var change = await fixture.DataSource.OpenConnectionAsync(token);
+            await using var tx = await change.BeginTransactionAsync(token);
+            await using var update = new NpgsqlCommand(reply == "decision-race" ? $"""
+                WITH owner AS (SELECT project_id, run_id FROM "{_schema}".accepted_runs FOR UPDATE)
+                INSERT INTO "{_schema}".coordinator_decisions
+                    (project_id, run_id, session_id, request_id, decision_id, actor_issuer, actor_subject,
+                     execution_fence, state_version, action_kind, idempotency_key, command_hash, decision_state, decision)
+                SELECT project_id, run_id, session_id, 'race', gen_random_uuid(), actor_issuer, actor_subject,
+                       execution_fence, state_version + 1, action_kind, 'race', command_hash, 'rejected', decision
+                FROM "{_schema}".coordinator_decisions JOIN owner USING (project_id, run_id)
+                """ : $"""
+                UPDATE "{_schema}".accepted_runs SET execution_fence = execution_fence + 1
+                """, change, tx);
+            Assert.Equal(1, await update.ExecuteNonQueryAsync(token));
+            releaseReply.SetResult();
+            await using var waiting = new NpgsqlCommand("""
+                SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                    WHERE @blocker = ANY(pg_blocking_pids(pid))
+                      AND query LIKE '%accepted_runs%' AND query LIKE '%FOR SHARE%')
+                """, connection);
+            waiting.Parameters.AddWithValue("blocker", change.ProcessID);
+            while (!execution.IsCompleted && !(bool)(await waiting.ExecuteScalarAsync(token))!)
+                await Task.Delay(20, token);
+            Assert.False(execution.IsCompleted, "The proof transaction must wait for the owner lock.");
+            await tx.CommitAsync(token);
+        }
+        await execution.WaitAsync(token);
+        Assert.Equal(initial.NativeRequestId, Assert.Single(_host.Requests));
+        Assert.Equal(0, _host.NativeTurns);
+        var failed = (await _jobs.ReadAsync(Project, jobId, token))!;
+        Assert.Equal("send-admitted", failed.ExecutionPhase);
+        if (reply != "cancel-first")
+        {
+            Assert.Equal(storesProof ? "workflow_generation_policy_read_failed" :
+                "workflow_generation_outcome_indeterminate", failed.FailureCode);
+            if (!ownerRace)
+                await CancelAsync();
+        }
+
+        await using var command = new NpgsqlCommand($"""
+            SELECT payload::text FROM "{_schema}".outbox_events
+            WHERE event_type = 'orchestrator.workflow_generation.policy_read_no_send'
+            """, connection);
+        var evidence = (string?)await command.ExecuteScalarAsync(token);
+        if (storesProof)
+            Assert.Equal(returnedProof, JsonSerializer.Deserialize<RuntimeWorkflowPolicyReadNoSend>(evidence!, JsonOptions));
+        else
+            Assert.Null(evidence);
+        if (ownerRace)
+        {
+            Assert.True(await _jobs.HasUnresolvedNativeWorkAsync(Project, Run, token));
+            return;
+        }
+        if (reply == "stored-stale")
+        {
+            await using var corrupt = new NpgsqlCommand($"""
+                UPDATE "{_schema}".outbox_events
+                SET payload = jsonb_set(payload, ARRAY['executionFence'], to_jsonb(@fence))
+                WHERE event_type = 'orchestrator.workflow_generation.policy_read_no_send'
+                """, connection);
+            corrupt.Parameters.AddWithValue("fence", initial.ExecutionFence + 1);
+            Assert.Equal(1, await corrupt.ExecuteNonQueryAsync(token));
+        }
+        if (reply is "stored-missing-tool-count" or "stored-missing-event-count")
+        {
+            await using var corrupt = new NpgsqlCommand($"""
+                UPDATE "{_schema}".outbox_events
+                SET payload = payload #- @path
+                WHERE event_type = 'orchestrator.workflow_generation.policy_read_no_send'
+                """, connection);
+            corrupt.Parameters.AddWithValue("path", reply == "stored-missing-tool-count"
+                ? new[] { "nativeCalls", "toolEffectSequenceAfter" }
+                : new[] { "nativeInterval", "eventCount" });
+            Assert.Equal(1, await corrupt.ExecuteNonQueryAsync(token));
+        }
+        var environmentCalls = 0;
+        var cancelProjects = new ProjectsRunSelectionClient(
+            Client(new ProjectsHandler(CancellationSelection())), _options,
+            new ReviewedRemoteToolSnapshotStore(fixture.DataSource, _schema));
+        var startStore = new CoordinationRuntimeRunStartStore(fixture.DataSource, _schema);
+        var cleanup = new RuntimeRunStartCleanupContinuation(
+            startStore, cancelProjects, _registrationOwner, _jobs,
+            new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/")),
+            new HostClientFactory(new FixedHandler(request =>
+            {
+                environmentCalls++;
+                return Response(request, new RuntimeRunStartCleanupReceipt(
+                    2, intentId, sandboxId, 1, 1, sandboxKey, "released", "cleanup_complete")
+                {
+                    SandboxResource = resource
+                });
+            })));
+        var credential = new SecretCredential("cancel-token", DateTimeOffset.UtcNow.AddMinutes(5));
+        try
+        {
+            await cleanup.ContinueAsync(new RuntimeRunStartCleanupWork(
+                Project, Run, Tenant, _actor, new RuntimeActorAuthorization(credential, Tenant)), token);
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+        Assert.Equal(clearsCleanup ? 1 : 0, environmentCalls);
+        Assert.Equal(clearsCleanup ? "cleanup_complete" : "cleanup_pending",
+            (await startStore.FindCleanupIntentAsync(Tenant, Project, Run, token))!.State);
+        Assert.Equal(0, _host.NativeTurns);
+        Assert.Equal(!clearsCleanup, await _jobs.HasUnresolvedNativeWorkAsync(Project, Run, token));
+        Assert.Equal(clearsCleanup ? "quiesced" : "send-admitted",
+            (await _jobs.ReadAsync(Project, jobId, token))!.ExecutionPhase);
     }
 
     [Fact]
@@ -2106,6 +2355,9 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
             }
 
             var send = (await request.Content!.ReadFromJsonAsync<RuntimeA2ASendRequest>(JsonOptions, token))!;
+            if (request.Headers.TryGetValues(RuntimeA2AMetadata.WorkflowGenerationJobHeader, out var jobHeader))
+                send = new(send.Message with { Metadata = send.Message.Metadata with
+                    { WorkflowGenerationJobId = Guid.ParseExact(Assert.Single(jobHeader), "D") } });
             var requestId = send.Message.MessageId;
             Requests.Add(requestId);
             if (OnSendAsync is not null &&

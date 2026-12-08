@@ -900,6 +900,12 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
         var session = await RequireSessionAsync(message.Metadata.Runtime, actor, token).ConfigureAwait(false);
         if (message.ContextId != session.Facts.SdkSessionId)
             throw new RuntimeAuthorizationException("runtime_a2a_context_invalid");
+        if (message.Metadata.WorkflowGenerationJobId is { } workflowJobId &&
+            (workflowJobId == Guid.Empty || !message.Metadata.RequireRootCompletionLedger ||
+             !message.Metadata.ReadOnlyToolsOnly || message.Metadata.ChildDispatch is not null ||
+             session.Registration.Binding.AgentId != RuntimeActionContract.CoordinatorRootStepId ||
+             session.Registration.Binding.WorkflowStepId is not null))
+            throw new RuntimeAuthorizationException("runtime_a2a_message_invalid");
         var fingerprint = RuntimeFixedCreditGuardContract.HashHostRequest(request);
         if (session.Registration.Binding.ModelSourceMode == ModelSourceMode.HostedCopilot &&
             session.Registration.Binding.CopilotHardCreditLimit is 0)
@@ -916,7 +922,8 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
             RequireAvailable();
             if (_turns.TryGetValue(message.MessageId, out var replay))
             {
-                if (replay.Fingerprint != fingerprint)
+                if (replay.Fingerprint != fingerprint ||
+                    replay.Request.Message.Metadata.WorkflowGenerationJobId != message.Metadata.WorkflowGenerationJobId)
                     throw new RuntimeAuthorizationException("runtime_a2a_message_conflict");
                 // An exact retry joins the original result instead of admitting a second native turn.
                 pending = replay;
@@ -1710,7 +1717,8 @@ public sealed class RuntimeAgentHost : IAsyncDisposable
                             pending.MessageId,
                             pending.Request.Message.Metadata.ReadOnlyToolsOnly,
                             _usageSource,
-                            pending.Request.Message.Metadata.DenyAllTools)
+                            pending.Request.Message.Metadata.DenyAllTools,
+                            pending.Request.Message.Metadata.WorkflowGenerationJobId)
                             .ConfigureAwait(false);
                     await session.FlushUsageAsync(turn.Token).ConfigureAwait(false);
                     RequireAvailable();

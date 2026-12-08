@@ -590,6 +590,7 @@ internal sealed partial class WorkflowGenerationExecutor(
     {
         var completionVerified = false;
         var sendAdmitted = job.ExecutionPhase == "send-admitted";
+        HttpContext? context = null;
         try
         {
             if (!work.Actor.Bearer.IsUsable())
@@ -597,7 +598,7 @@ internal sealed partial class WorkflowGenerationExecutor(
             if (!work.ProjectWriterBearer.IsUsable())
                 throw new CoordinationException(
                     "workflow_generation_project_writer_expired", StatusCodes.Status403Forbidden);
-            var context = CreateContext(work, services);
+            context = CreateContext(work, services);
             var current = await ReadCurrentAsync(context, work, job, cancellationToken).ConfigureAwait(false);
             if (job.ExecutionPhase != "send-admitted")
                 CoordinationEndpoints.RequirePrePlanState(current.Decision, job.ExpectedDecisionStateVersion);
@@ -753,6 +754,11 @@ internal sealed partial class WorkflowGenerationExecutor(
             // Before send admission no native work can remain; afterward, require verified completion and a terminal validation failure.
             var quiesced = !sendAdmitted || completionVerified &&
                 failureCode is ("workflow_generation_artifact_invalid" or "workflow_generation_role_unresolved");
+            if (sendAdmitted && context is not null &&
+                exception is CoordinationException { PolicyReadNoSend: { } witness } &&
+                await TryRecordPolicyReadFailureAsync(context, work, job, witness, cancellationToken)
+                    .ConfigureAwait(false))
+                return;
             await jobs.FailAsync(
                 job.ProjectId, job.JobId, failureCode, FailureMessage(failureCode, exception),
                 quiesced, cancellationToken).ConfigureAwait(false);
@@ -765,6 +771,42 @@ internal sealed partial class WorkflowGenerationExecutor(
         {
             InvalidateWorkCredentials(work);
         }
+    }
+
+    private async Task<bool> TryRecordPolicyReadFailureAsync(
+        HttpContext context,
+        WorkflowGenerationWork work,
+        WorkflowGenerationJob job,
+        RuntimeWorkflowPolicyReadNoSend witness,
+        CancellationToken cancellationToken)
+    {
+        if (!WorkflowGenerationJobStore.MatchesPolicyReadProof(job, witness))
+            return false;
+
+        var saved = false;
+        await jobs.WithExecutionLockAsync(job.ProjectId, job.JobId, async token =>
+        {
+            var latest = await jobs.ReadAsync(job.ProjectId, job.JobId, token).ConfigureAwait(false);
+            if (latest is null || !WorkflowGenerationJobStore.CanRecordPolicyReadFailure(latest) ||
+                !WorkflowGenerationJobStore.MatchesPolicyReadProof(latest, witness))
+                return;
+            try
+            {
+                var current = await ReadCurrentAsync(context, work, latest, token)
+                    .ConfigureAwait(false);
+                CoordinationEndpoints.RequirePrePlanState(current.Decision, latest.ExpectedDecisionStateVersion);
+                saved = await jobs.RecordPolicyReadFailureAsync(
+                    latest, witness, current.Registration, actionGrants,
+                    () => work.Actor.Bearer.IsUsable() && work.ProjectWriterBearer.IsUsable() &&
+                          current.Registration.ExpiresAt > timeProvider.GetUtcNow(), token).ConfigureAwait(false);
+            }
+            catch (Exception failure) when (failure is CoordinationException or RuntimeAuthorizationException or HttpRequestException ||
+                                            failure is OperationCanceledException && !token.IsCancellationRequested)
+            {
+                return;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+        return saved;
     }
 
     private async Task<WorkflowGenerationCurrent> ReadCurrentAsync(
@@ -933,7 +975,7 @@ internal sealed partial class WorkflowGenerationExecutor(
                 AddressedMessageDeliveryMode.Immediate,
                 ContinueAfterCallerDisconnect: true,
                 ReadOnlyToolsOnly: true,
-                RequireRootCompletionLedger: true)));
+                RequireRootCompletionLedger: true) { WorkflowGenerationJobId = job.JobId }));
     }
 
     private static WorkflowDefinition ParseAndValidateDefinition(

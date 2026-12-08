@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Agentweaver.Orchestrator.Core;
 using Agentweaver.Identity;
+using Agentweaver.Persistence.Postgres;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -17,11 +18,16 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         MaxDepth = 32
     };
+    private static readonly JsonSerializerOptions PolicyReadProofJsonOptions = new(JsonOptions)
+    {
+        RespectRequiredConstructorParameters = true
+    };
 
     private readonly string _schema = $"\"{schema}\"";
     private readonly string _table = $"\"{schema}\".workflow_generation_jobs";
     private readonly string _evidenceTable = $"\"{schema}\".maf_runtime_evidence_receipts";
     private readonly string _outboxEvents = $"\"{schema}\".outbox_events";
+    private const string PolicyReadNoSendEventType = "orchestrator.workflow_generation.policy_read_no_send";
 
     internal async Task<bool> IsAvailableAsync(CancellationToken cancellationToken)
     {
@@ -527,6 +533,77 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    internal static bool MatchesPolicyReadProof(WorkflowGenerationJob job, RuntimeWorkflowPolicyReadNoSend proof) =>
+        proof.Matches(job.JobId, job.NativeRequestId, job.PromptSha256, job.RuntimeInstanceId,
+            job.RegistrationRevision, job.ExecutionFence) && Hash(job.Prompt) == job.PromptSha256;
+
+    internal static bool CanRecordPolicyReadFailure(WorkflowGenerationJob job) =>
+        job.ExecutionPhase == "send-admitted" &&
+        (job.Status == "running" ||
+         job is { Status: "failed", FailureCode: "workflow_generation_outcome_indeterminate" });
+
+    private static Guid PolicyReadProofId(Guid jobId, Guid requestId) =>
+        new(Convert.FromHexString(Hash($"workflow-generation-policy-read:{jobId:D}:{requestId:D}"))[..16]);
+
+    internal async Task<bool> RecordPolicyReadFailureAsync(
+        WorkflowGenerationJob job, RuntimeWorkflowPolicyReadNoSend proof, RuntimeRegistration registration,
+        ExecutableActionGrantOwnerStore actionGrants, Func<bool> authorityIsUsable,
+        CancellationToken cancellationToken)
+    {
+        if (!CanRecordPolicyReadFailure(job) || !MatchesPolicyReadProof(job, proof) ||
+            RuntimeContractValidation.RegistrationHash(registration) != proof.RegistrationHash)
+            return false;
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var owner = await actionGrants.ReadCoordinatorRootDecisionAsync(
+            connection, transaction, registration.Binding, cancellationToken, acceptedOnly: false).ConfigureAwait(false);
+        if (owner.StateVersion != job.ExpectedDecisionStateVersion || !authorityIsUsable())
+            return false;
+        await using var update = new NpgsqlCommand($"""
+            UPDATE {_table} j
+            SET status = 'failed', failure_code = 'workflow_generation_policy_read_failed',
+                failure_message = 'AgentHost could not read the policy snapshot. No model request was sent.',
+                updated_at = clock_timestamp()
+            FROM {_schema}.maf_root_model_turn_admissions a
+            WHERE j.project_id = @project AND j.job_id = @job AND j.run_id = @run
+              AND j.execution_phase = 'send-admitted'
+              AND (j.status = 'running' OR
+                   (j.status = 'failed' AND j.failure_code = 'workflow_generation_outcome_indeterminate'))
+              AND j.native_request_id = @request AND j.prompt_sha256 = @prompt
+              AND j.runtime_instance_id = @runtime AND j.registration_revision = @revision
+              AND j.execution_fence = @fence
+              AND a.project_id = j.project_id AND a.run_id = j.run_id AND a.request_id = j.native_request_id
+              AND a.root_session_id = j.session_id AND a.tenant_id = j.tenant_id
+              AND a.actor_issuer = j.actor_issuer AND a.actor_id = j.actor_id
+              AND a.accepted_selection_hash = j.accepted_selection_hash AND a.prompt_hash = j.prompt_sha256
+              AND a.execution_fence = j.execution_fence AND a.decision_state_version = j.expected_decision_state_version
+              AND a.decision_id = @decision AND a.decision_state_version = @decisionVersion
+            """, connection, transaction);
+        update.Parameters.AddWithValue("project", job.ProjectId);
+        update.Parameters.AddWithValue("job", job.JobId);
+        update.Parameters.AddWithValue("run", job.RunId);
+        update.Parameters.AddWithValue("request", proof.RequestId);
+        update.Parameters.AddWithValue("prompt", proof.PromptHash);
+        update.Parameters.AddWithValue("runtime", proof.NativeCalls.RuntimeInstanceId);
+        update.Parameters.AddWithValue("revision", proof.NativeCalls.RegistrationRevision);
+        update.Parameters.AddWithValue("fence", proof.ExecutionFence);
+        update.Parameters.AddWithValue("decision", owner.DecisionId);
+        update.Parameters.AddWithValue("decisionVersion", owner.StateVersion);
+        if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+            return false;
+
+        var eventId = PolicyReadProofId(job.JobId, proof.RequestId);
+        await new PostgresOutbox(dataSource, schema).EnqueueAsync(connection, transaction, new OutboxEvent(
+            eventId, WorkflowGenerationZeroCreditNoSendProof.StreamId(job.ProjectId, job.RunId),
+            $"workflow-generation-policy-read-no-send/{eventId:D}", PolicyReadNoSendEventType, 1,
+            JsonSerializer.SerializeToElement(proof, JsonOptions), DateTimeOffset.UtcNow), cancellationToken)
+            .ConfigureAwait(false);
+        if (!authorityIsUsable())
+            return false;
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
     internal async Task<bool> HasUnresolvedNativeWorkAsync(
         string projectId,
         string runId,
@@ -601,12 +678,20 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var command = new NpgsqlCommand($"""
-            SELECT e.receipt_kind, e.receipt_json::text
-            FROM {_evidenceTable} e
-            JOIN {_schema}.maf_root_model_turn_admissions a
-              ON a.project_id = e.project_id AND a.run_id = e.run_id AND a.request_id = e.attempt_id
-            WHERE e.project_id = @project AND e.run_id = @run AND e.attempt_id = @request
-              AND e.receipt_kind IN ('native-root-turn-completion', 'numeric-limit-native-no-send')
+            SELECT proof.kind, proof.payload
+            FROM {_schema}.maf_root_model_turn_admissions a
+            CROSS JOIN LATERAL (
+                SELECT e.receipt_kind AS kind, e.receipt_json::text AS payload
+                FROM {_evidenceTable} e
+                WHERE e.project_id = a.project_id AND e.run_id = a.run_id AND e.attempt_id = a.request_id
+                  AND e.receipt_kind IN ('native-root-turn-completion', 'numeric-limit-native-no-send')
+                UNION ALL
+                SELECT o.event_type, o.payload::text
+                FROM {_outboxEvents} o
+                WHERE o.id = @proofId AND o.stream_id = @proofStream
+                  AND o.event_type = '{PolicyReadNoSendEventType}' AND o.event_version = 1
+            ) proof
+            WHERE a.project_id = @project AND a.run_id = @run AND a.request_id = @request
               AND a.root_session_id = @session AND a.tenant_id = @tenant
               AND a.actor_issuer = @issuer AND a.actor_id = @actor
               AND a.accepted_selection_hash = @selection AND a.prompt_hash = @prompt
@@ -623,6 +708,9 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         command.Parameters.AddWithValue("prompt", job.PromptSha256);
         command.Parameters.AddWithValue("fence", job.ExecutionFence);
         command.Parameters.AddWithValue("decision", job.ExpectedDecisionStateVersion);
+        command.Parameters.AddWithValue("proofId", PolicyReadProofId(job.JobId, job.NativeRequestId));
+        command.Parameters.AddWithValue("proofStream",
+            WorkflowGenerationZeroCreditNoSendProof.StreamId(job.ProjectId, job.RunId));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         // The admission row binds evidence to this job; validate the receipt payload before trusting it.
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -630,7 +718,14 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
             try
             {
                 var json = reader.GetString(1);
-                if (reader.GetString(0) == "native-root-turn-completion")
+                var kind = reader.GetString(0);
+                if (kind == PolicyReadNoSendEventType)
+                {
+                    if (JsonSerializer.Deserialize<RuntimeWorkflowPolicyReadNoSend>(json, PolicyReadProofJsonOptions) is { } proof &&
+                        MatchesPolicyReadProof(job, proof))
+                        return true;
+                }
+                else if (kind == "native-root-turn-completion")
                 {
                     var stored = JsonSerializer.Deserialize<RuntimeRootTurnCompletionLedgerReceipt>(json, JsonOptions);
                     if (stored is null)

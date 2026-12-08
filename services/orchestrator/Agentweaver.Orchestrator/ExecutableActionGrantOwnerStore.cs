@@ -1545,11 +1545,12 @@ internal sealed class ExecutableActionGrantOwnerStore(
         command.Parameters.AddWithValue("selectionHash", NpgsqlDbType.Char, binding.AcceptedSelectionHash.ToUpperInvariant());
     }
 
-    private async Task<(Guid DecisionId, long StateVersion, string DecisionJson)> ReadCoordinatorRootDecisionAsync(
+    internal async Task<(Guid DecisionId, long StateVersion, string DecisionJson)> ReadCoordinatorRootDecisionAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         RuntimeBinding binding,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool acceptedOnly = true)
     {
         if (await CheckpointRecoveryHold.IsHeldAsync(
                 connection, transaction, _schema, binding.ProjectId, binding.RunId, cancellationToken)
@@ -1598,11 +1599,12 @@ internal sealed class ExecutableActionGrantOwnerStore(
                 throw new RuntimeAuthorizationException("runtime_action_owner_unavailable");
         }
 
+        var acceptedClause = acceptedOnly ? "AND decision_state = 'accepted'" : string.Empty;
         await using var decision = new NpgsqlCommand($"""
             SELECT decision_id, state_version, decision::text
             FROM {_schema}.coordinator_decisions
             WHERE project_id = @project AND run_id = @run AND session_id = @session
-              AND decision_state = 'accepted'
+              {acceptedClause}
             ORDER BY state_version DESC LIMIT 1
             FOR SHARE
             """, connection, transaction);

@@ -715,7 +715,12 @@ public static class RuntimeActionEndpoints
                 RuntimeGuardrailsGate.IsTransient(failure.Code)
                 ? StatusCodes.Status503ServiceUnavailable
                 : StatusCodes.Status403Forbidden;
-            return Results.Json(new { error = failure.Code }, statusCode: status);
+            var code = failure.PolicySnapshotReadFailed
+                ? failure.Code == RuntimeNativePolicyGate.ReadDeniedCode
+                    ? RuntimeWorkflowPolicyReadNoSend.ReadDenied
+                    : RuntimeWorkflowPolicyReadNoSend.ReadUnavailable
+                : failure.Code;
+            return Results.Json(new { error = code }, statusCode: status);
         }
         catch (ArgumentException)
         {

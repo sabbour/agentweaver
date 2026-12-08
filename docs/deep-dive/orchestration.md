@@ -505,6 +505,19 @@ and marks the job `quiesced` before continuing owned Environment cleanup. Older
 receipts without a job-scoped proof and missing or mismatched proofs leave the
 job unresolved. Cleanup does not start another turn.
 
+If AgentHost stops at the policy snapshot read, it checks that the native
+call counters are unchanged and that the native event interval is complete
+and empty. It returns proof for the exact generation job. Orchestrator verifies
+the Host registration and original admission. It locks the current run, root
+session, and decision while saving the failure and proof in one transaction.
+A same-key generation replay does not resend the request. If that replay
+marks the job indeterminate, Orchestrator still accepts the original Host
+proof when admission and authority still match and cancellation has not won.
+The terminal reconciler checks that proof under the job lock before releasing
+resources. If cleanup already stopped, replay the
+original cancellation with the same idempotency key and current authority.
+A lost reply or invalid proof leaves cleanup pending.
+
 For an active run, an identical POST can attempt to reconcile the saved native
 request after a lost reply or a temporary storage failure. The result can remain
 indeterminate if completion evidence is unavailable. The owner does not create
@@ -544,11 +557,16 @@ sequenceDiagram
         Core->>Projects: Recheck both authorities, root, selection, fence and decision
         Core->>DB: Persist send-admitted phase
         Core->>Host: Send the same read-only native request
-        Host->>Events: Append user, assistant and cache material
-        Events-->>Host: Return material acknowledgments
-        Host-->>Core: Return native completion evidence
-        Core->>Events: Read and verify acknowledged material
-        Core->>DB: Store validated typed draft and completion evidence
+        alt Policy snapshot read fails and Host proves no native call
+            Host-->>Core: Return evidence for the exact job and request
+            Core->>DB: Lock current owner state, verify admission, and save failure and evidence
+        else Native turn completes
+            Host->>Events: Append user, assistant and cache material
+            Events-->>Host: Return material acknowledgments
+            Host-->>Core: Return native completion evidence
+            Core->>Events: Read and verify acknowledged material
+            Core->>DB: Store validated typed draft and completion evidence
+        end
         CLI->>Gateway: GET status or result with run-bound bearer
         Gateway->>Core: Forward the read request
         Core->>Projects: Recheck run authority, selection and job ownership
