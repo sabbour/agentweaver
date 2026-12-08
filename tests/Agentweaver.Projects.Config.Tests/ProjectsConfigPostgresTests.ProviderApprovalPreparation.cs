@@ -495,7 +495,7 @@ public sealed partial class ProjectsConfigPostgresTests
     [Fact]
     public async Task RequestBoundProviderApprovalRequiresExistingBaselineAndRejectsWithoutMutation()
     {
-        var isolated = new ProjectsConfigPostgresFixture();
+        var isolated = new ProjectsConfigPostgresFixture { SkipDefaultPlatformPolicySeed = true };
         await isolated.InitializeAsync();
         try
         {
@@ -554,7 +554,7 @@ public sealed partial class ProjectsConfigPostgresTests
     [Fact]
     public async Task ProviderApprovalStatusDistinguishesSameHostRequestsIsolatesProjectsAndRecoversExactReplays()
     {
-        var isolated = new ProjectsConfigPostgresFixture();
+        var isolated = new ProjectsConfigPostgresFixture { SkipDefaultPlatformPolicySeed = true };
         await isolated.InitializeAsync();
         try
         {

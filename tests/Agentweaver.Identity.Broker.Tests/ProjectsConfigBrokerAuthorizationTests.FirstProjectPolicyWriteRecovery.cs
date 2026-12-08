@@ -215,11 +215,12 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
 
         var policyStore = new NativeAcsPolicyStore(
             new SimpleDbContextFactory(privDbOptions), TimeProvider.System, new EphemeralDataProtectionProvider());
+        var existingPlatformHead = await policyStore.ReadPlatformHeadAsync(CancellationToken.None);
         await policyStore.WriteAsync(
             adminAuth,
             new NativeAcsPolicyWriteRequest(
                 NativeAcsPolicyScopeType.Platform, ProjectAuthorizationOwner.PlatformResourceId, "canonical",
-                null, platformArtifact, "fw-rec-plat-" + suffix, "Seed platform", "corr-plat-" + suffix),
+                existingPlatformHead?.Revision, platformArtifact, "fw-rec-plat-" + suffix, "Seed platform", "corr-plat-" + suffix),
             CancellationToken.None);
 
         var fence = await privDb.SkillAdmissionFences.SingleAsync(f => f.Id == 1);

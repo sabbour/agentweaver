@@ -55,7 +55,8 @@ public sealed partial class GatewayModelProviderDraftPostgresTests
                         [NativeAcsPolicyEndpoints.HeadWritesEnabledSetting] = "true",
                     })
                     .Build());
-            });
+            },
+            skipDefaultPlatformPolicySeed: true);
         await using var gateway = await GatewayResourceServer.StartAsync(
             key, projects.CreateHandler, (_, _, _) => throw new InvalidOperationException());
 
