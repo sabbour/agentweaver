@@ -734,6 +734,121 @@ public sealed class MafExecutionDispatchTests
     }
 
     [Fact]
+    public async Task ResolveAndCompareHostRouteRejectsMissingRouteAndPreSendDrift()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var baseRegistration = CreateRuntimeRegistration(now);
+        var configureUrl = new Uri("https://agenthost-runtime.agentweaver.svc.cluster.local:8443/runtime/v1/configure");
+        var registration = baseRegistration with
+        {
+            Binding = baseRegistration.Binding with { ConfigureEndpoint = configureUrl }
+        };
+        var endpointA = new SandboxRuntimeHttpsEndpoint(
+            new Uri("https://sandbox-a.agentweaver.svc.cluster.local:8443/"),
+            "10.2.3.4", "pod-uid-a", "svc-uid-a")
+        {
+            ReceiverConfigureEndpoint = configureUrl
+        };
+        var endpointB = new SandboxRuntimeHttpsEndpoint(
+            new Uri("https://sandbox-b.agentweaver.svc.cluster.local:8443/"),
+            "10.2.3.5", "pod-uid-b", "svc-uid-b")
+        {
+            ReceiverConfigureEndpoint = configureUrl
+        };
+        var binding = registration.Binding;
+        var placement = new EnvironmentRuntimeBootstrapContext(
+            1, binding.TenantId, binding.ProjectId, binding.RunId, binding.EnvironmentId,
+            binding.EnvironmentLifecycleGeneration, binding.EnvironmentCurrentFencingGeneration,
+            binding.EnvironmentProviderFencingGeneration, binding.EnvironmentLeaseRevision,
+            registration.ExpiresAt,
+            new(ProviderSeam.Sandbox, binding.PlacementProviderId ?? "agent-sandbox",
+                binding.PlacementUid, binding.PlacementGeneration),
+            new(Guid.NewGuid()), new(binding.PlacementUid), binding.ProfileId,
+            binding.ConfigureEndpoint, binding.ObservationEndpoint)
+        {
+            Image = binding.Image,
+            RuntimeOwnerContext = new(
+                1, binding.ActorIssuer, binding.ActorId, binding.TenantId, binding.ProjectId,
+                binding.RunId, binding.SessionId, binding.AgentId,
+                binding.ModelSelectionReference ?? "model:selected",
+                binding.TurnId, binding.ProjectRevision, binding.ProjectConfigurationRevision,
+                binding.PlatformRuntimeRevision, binding.ContextRevision,
+                binding.AcceptedSelectionHash, binding.ExecutionFence, 1, 1, 1)
+        };
+
+        var token = new SecretCredential("actor-token", now.AddMinutes(5));
+        var actor = new RuntimeActorAuthorization(token, binding.TenantId);
+        RuntimeHostRoute? returnedRoute = null;
+        SandboxRuntimeHttpsEndpoint? returnedEndpoint = null;
+        using var envHttp = new HttpClient(new TestHandler((request, _) =>
+        {
+            Assert.Contains("includeHostRoute=true", request.RequestUri!.Query, StringComparison.Ordinal);
+            var readiness = new EnvironmentRuntimeReadinessContext(
+                1, placement, now.AddMinutes(-1),
+                new SandboxObservation(
+                    placement.Resource, SandboxObservedState.Ready,
+                    placement.ProviderFencingGeneration, true, true, 1,
+                    [
+                        new(SandboxStartupPhase.Scheduled, 1, now.AddSeconds(-5)),
+                        new(SandboxStartupPhase.ImageReady, 1, now.AddSeconds(-4),
+                            binding.Image!.Digest, binding.Image.CompressedPullBytes),
+                        new(SandboxStartupPhase.Started, 1, now.AddSeconds(-3)),
+                        new(SandboxStartupPhase.Configured, 1, now.AddSeconds(-2)),
+                        new(SandboxStartupPhase.Ready, 1, now.AddSeconds(-1))
+                    ])
+                {
+                    RuntimeEndpoint = returnedEndpoint
+                },
+                new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+                "/workspace")
+            {
+                HostRoute = returnedRoute
+            };
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = JsonContent.Create(readiness)
+            };
+            response.Headers.CacheControl = new() { NoStore = true };
+            return Task.FromResult(response);
+        }));
+        var envClient = new RuntimeEnvironmentContextClient(
+            envHttp, new RuntimeRegistrationOwnerOptions(new Uri("https://environment.test/")));
+        var clock = new ManualTimeProvider(now);
+
+        try
+        {
+            // Missing HostRoute fails closed.
+            var missing = await Assert.ThrowsAsync<CoordinationException>(() =>
+                CoordinationEndpoints.ResolveRuntimeHostRouteAsync(
+                    envClient, registration, actor, clock, CancellationToken.None));
+            Assert.Equal("runtime_host_route_unavailable", missing.Code);
+
+            // Valid PinnedPod route resolves.
+            returnedEndpoint = endpointA;
+            returnedRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.PinnedPod) { Endpoint = endpointA };
+            var routeA = await CoordinationEndpoints.ResolveRuntimeHostRouteAsync(
+                envClient, registration, actor, clock, CancellationToken.None);
+            Assert.Equal(RuntimeHostRouteMode.PinnedPod, routeA.Mode);
+
+            // Drift on Pod UID or IP rejects before send admission.
+            var routeB = new RuntimeHostRoute(1, RuntimeHostRouteMode.PinnedPod) { Endpoint = endpointB };
+            var driftedPod = Assert.Throws<CoordinationException>(() =>
+                CoordinationEndpoints.RequireSameHostRoute(routeA, routeB, registration));
+            Assert.Equal("runtime_host_route_drifted", driftedPod.Code);
+
+            var directRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.Direct);
+            var driftedMode = Assert.Throws<CoordinationException>(() =>
+                CoordinationEndpoints.RequireSameHostRoute(routeA, directRoute, registration));
+            Assert.Equal("runtime_host_route_drifted", driftedMode.Code);
+        }
+        finally
+        {
+            token.Invalidate();
+        }
+    }
+
+    [Fact]
     public async Task RuntimeHostReadinessUsesActorHeadersAndOnlyTreatsExplicitNotReadyAsUnavailable()
     {
         var token = new SecretCredential("actor-token", DateTimeOffset.UtcNow.AddMinutes(2));

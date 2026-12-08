@@ -3159,14 +3159,61 @@ test('deployment creates existing migration Jobs directly before one namespaced 
     const applied = parse(calls[apply].options.input);
     assert.equal(applied.kind, 'List');
     assert.equal(applied.items.some(resource => resource.kind === 'Namespace'), false);
-    assert.equal(applied.items.filter(resource => resource.kind === 'Deployment').length, 8);
+    assert.equal(applied.items.filter(resource => resource.kind === 'Deployment').length, 7);
+    assert.equal(applied.items.some(resource =>
+      resource.kind === 'Deployment' && resource.metadata.name === 'orchestrator'), false);
     assert.equal(applied.items.some(resource =>
       resource.kind === 'Deployment' && resource.metadata.name === 'identity-broker'), false);
     assert.equal(applied.items.some(resource =>
       ['Role', 'RoleBinding', 'ClusterRole', 'ClusterRoleBinding'].includes(resource.kind)), false);
+    const orchestratorApplied = parse(calls.filter(call =>
+      call.command === 'kubectl' && call.args[0] === 'apply' && call.args[1] === '--filename')[1].options.input);
+    assert.deepEqual(
+      orchestratorApplied.items.map(resource => `${resource.kind}/${resource.metadata.name}`),
+      ['Deployment/orchestrator'],
+    );
     assert.equal(rollouts.length, 9);
     assert.equal(logs.some(message => /receipt|evidence/i.test(message)), false);
     assert.equal(readFileSync(kustomizationPath, 'utf8'), original);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('deployKustomize waits for deployment/environment readiness before applying deployment/orchestrator and aborts orchestrator writes on environment failure', async () => {
+  const directory = scratch();
+  try {
+    const okCalls = [];
+    const okExec = fakeExec(okCalls);
+    await deployKustomize({ imageTag: `sha-${'b'.repeat(40)}` }, { root: directory, exec: okExec, log() {} });
+    const isOrchestratorDeploymentApply = call =>
+      call.command === 'kubectl' && call.args[0] === 'apply' && call.args[1] === '--filename' &&
+      !call.args.includes('--dry-run=server') &&
+      Boolean(call.options?.input) &&
+      (parse(call.options.input).items ?? []).some(
+        item => item.kind === 'Deployment' && item.metadata?.name === 'orchestrator');
+    const envRolloutIdx = okCalls.findIndex(call =>
+      call.command === 'kubectl' && call.args[0] === 'rollout' && call.args[1] === 'status' &&
+      call.args[2] === 'deployment/environment');
+    const orchApplyIdx = okCalls.findIndex(isOrchestratorDeploymentApply);
+    assert.ok(envRolloutIdx >= 0, 'Expected rollout status check for deployment/environment');
+    assert.ok(orchApplyIdx > envRolloutIdx, 'Expected deployment/orchestrator apply after deployment/environment readiness');
+
+    const failCalls = [];
+    const baseFailExec = fakeExec(failCalls);
+    const failEnvExec = (cmd, args, opts) => {
+      if (cmd === 'kubectl' && args[0] === 'rollout' && args[1] === 'status' && args[2] === 'deployment/environment') {
+        return { status: 1, stdout: '', stderr: 'environment rollout timed out' };
+      }
+      return baseFailExec(cmd, args, opts);
+    };
+    await assert.rejects(
+      deployKustomize({ imageTag: `sha-${'b'.repeat(40)}` }, {
+        root: directory, exec: failEnvExec, fetchImpl: baseFailExec.fetchImpl, log() {},
+      }),
+      /Deployment environment did not become ready/,
+    );
+    assert.equal(failCalls.some(isOrchestratorDeploymentApply), false);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -4109,7 +4156,7 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       resourceVersion: '41',
     });
     assert.deepEqual(agentHostCreates, ['agenthost-runtime-v1']);
-    assert.equal(applyCount, 1);
+    assert.equal(applyCount, 2);
     assert.deepEqual(appliedRuntimeMapNames, []);
 
     state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
@@ -11431,8 +11478,23 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
           return { status: 0, stdout: '', stderr: '' };
         }
         if (cmd === 'kubectl' && args[0] === 'apply' && args.includes('--filename') && !args.includes('--dry-run=server')) {
-          appliedWorkloadsYaml = opts?.input;
           const parsedList = parse(opts?.input ?? '{}');
+          const previousItems = appliedWorkloadsYaml ? (parse(appliedWorkloadsYaml)?.items ?? []) : [];
+          const combinedItems = [...previousItems, ...(parsedList.items ?? [])];
+          const itemKey = item => `${item.kind}/${item.metadata?.name}`;
+          const byKey = new Map(combinedItems.map(item => [itemKey(item), item]));
+          const orderedItems = baselineWithoutQuotaKeys
+            .filter(key => byKey.has(key))
+            .map(key => byKey.get(key));
+          for (const item of combinedItems) {
+            if (!baselineWithoutQuotaKeys.includes(itemKey(item)))
+              orderedItems.push(item);
+          }
+          appliedWorkloadsYaml = stringify({
+            apiVersion: 'v1',
+            kind: 'List',
+            items: orderedItems,
+          });
           for (const item of parsedList.items ?? []) {
             if (item.kind === 'Deployment') {
               const cur = seedDep(item.metadata.name);

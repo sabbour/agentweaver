@@ -87,14 +87,15 @@ internal sealed partial class WorkflowGenerationExecutor
                 if (!work.Actor.Bearer.IsUsable() || !work.ProjectWriterBearer.IsUsable())
                     throw new CoordinationException(
                         "work_plan_generation_actor_expired", StatusCodes.Status403Forbidden);
-                await actionGrants.AdmitCoordinatorRootModelTurnAsync(
-                    context, inputs.Registration, job.NativeRequestId, job.PromptSha256,
-                    job.ExpectedDecisionStateVersion, cancellationToken).ConfigureAwait(false);
+                var readinessRoute = await CoordinationEndpoints.ResolveRuntimeHostRouteAsync(
+                    registrations.EnvironmentClient, inputs.Registration, work.Actor, timeProvider,
+                    cancellationToken, unavailableCode: "work_plan_generation_host_not_ready")
+                    .ConfigureAwait(false);
                 var readiness = await CoordinationEndpoints.SendRuntimeHostAsync<RuntimeHostReadinessReceipt>(
-                    clients.CreateClient("casting-generation-host"),
+                    CoordinationEndpoints.CreateRuntimeHostClient(clients, "casting-generation-host", readinessRoute),
                     CoordinationEndpoints.RuntimeHostEndpoint(
                         inputs.Registration.Binding.ConfigureEndpoint, "/runtime/v1/readiness"),
-                    work.Actor, null, allowNotReady: true, cancellationToken).ConfigureAwait(false)
+                    work.Actor, null, allowNotReady: true, cancellationToken, readinessRoute).ConfigureAwait(false)
                     ?? throw new CoordinationException(
                         "work_plan_generation_host_not_ready", StatusCodes.Status503ServiceUnavailable);
                 CoordinationEndpoints.ValidateHostReadiness(
@@ -120,15 +121,23 @@ internal sealed partial class WorkflowGenerationExecutor
                 if (!work.Actor.Bearer.IsUsable() || !work.ProjectWriterBearer.IsUsable())
                     throw new CoordinationException(
                         "work_plan_generation_actor_expired", StatusCodes.Status403Forbidden);
+                var preSendRoute = await CoordinationEndpoints.ResolveRuntimeHostRouteAsync(
+                    registrations.EnvironmentClient, inputs.Registration, work.Actor, timeProvider,
+                    cancellationToken, unavailableCode: "work_plan_generation_host_not_ready")
+                    .ConfigureAwait(false);
+                CoordinationEndpoints.RequireSameHostRoute(readinessRoute, preSendRoute, inputs.Registration);
+                await actionGrants.AdmitCoordinatorRootModelTurnAsync(
+                    context, inputs.Registration, job.NativeRequestId, job.PromptSha256,
+                    job.ExpectedDecisionStateVersion, cancellationToken).ConfigureAwait(false);
                 if (!await jobs.MarkSendAdmittedAsync(
                         job.ProjectId, job.JobId, cancellationToken).ConfigureAwait(false))
                     return;
                 sendAdmitted = true;
                 var response = await CoordinationEndpoints.SendRuntimeHostMessageAsync(
-                    clients.CreateClient("casting-generation-host"),
+                    CoordinationEndpoints.CreateRuntimeHostClient(clients, "casting-generation-host", preSendRoute),
                     inputs.Registration, readiness, work.Actor,
                     CreatePlanHostRequest(job, inputs.Registration, readiness),
-                    timeProvider, cancellationToken).ConfigureAwait(false);
+                    timeProvider, cancellationToken, preSendRoute).ConfigureAwait(false);
                 output = CastingGenerationExecutionContract.ReadOutput(
                     response, RuntimeContractValidation.NativeSessionId(inputs.Registration.Binding));
                 var completion = response.RootCompletion ?? throw new CoordinationException(

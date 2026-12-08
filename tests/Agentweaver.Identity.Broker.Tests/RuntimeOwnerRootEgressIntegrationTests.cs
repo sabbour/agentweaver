@@ -177,9 +177,15 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
     public async Task PublicNativeTaskCompletionRequiresClaimAndNoOutputWitness()
         => await RunPublicConfirmedPlanRevalidatesPrePlanRootRegistrationBeforeEgressAsync("completion");
 
+    [Fact]
+    public async Task PinnedChildDispatchDriftRejectsBeforeNativeTurnAdmissionAndSend()
+        => await RunPublicConfirmedPlanRevalidatesPrePlanRootRegistrationBeforeEgressAsync(
+            "completion", simulatePinnedRouteDrift: true);
+
     private async Task RunPublicConfirmedPlanRevalidatesPrePlanRootRegistrationBeforeEgressAsync(
         string scenario,
-        bool cleanDelayedStartup = false)
+        bool cleanDelayedStartup = false,
+        bool simulatePinnedRouteDrift = false)
     {
         using var certificate = X509CertificateLoader.LoadPkcs12FromFile(
             _signingCertificate.PfxPath, _signingCertificate.Password, X509KeyStorageFlags.EphemeralKeySet);
@@ -457,6 +463,10 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                                 secondHostNotReadyObserved.TrySetResult();
                             }
                         }));
+                ConfigureTestHttpClient(services, "maf-execution-host-pinned",
+                    () => new RuntimeServiceRouter(routes, failures));
+                ConfigureTestHttpClient(services, "casting-generation-host-pinned",
+                    () => new RuntimeServiceRouter(routes, failures));
             });
         });
         using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
@@ -721,7 +731,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                 scenario == "production", project.ProjectId, runToken, version, plan, snapshot,
                 selectionDocument.RootElement.Clone(),
                 signingKey, projects, connection, routes, failures, environments, runtimeEnvironments,
-                factory, client, dataSource, ownerSchema, childStarts, cleanDelayedStartup, startupClock);
+                factory, client, dataSource, ownerSchema, childStarts, cleanDelayedStartup, startupClock,
+                simulatePinnedRouteDrift: simulatePinnedRouteDrift);
             return;
         }
         using var dispatch = await SendJsonAsync(client, HttpMethod.Post, rootPath + "/actions/dispatch", runToken,

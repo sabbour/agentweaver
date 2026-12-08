@@ -6981,12 +6981,23 @@ export async function deployKustomize(options, overrides = {}) {
               ...(isSameOriginalFinalHandoff ? [ORCHESTRATOR_RUNTIME_CONFIG, PROJECTS_CONFIG_RUNTIME_CONFIG] : []),
             ])
           : undefined;
+        const stageOrchestratorAfterEnvironment =
+          !(failedSuccessorReceipt || isSameOriginalFinalHandoff) &&
+          deployments.includes('environment') &&
+          deployments.includes('orchestrator');
+        const orchestratorDesired = stageOrchestratorAfterEnvironment
+          ? workloads.items.find(resource =>
+              resource.kind === 'Deployment' && resource.metadata?.name === 'orchestrator')
+          : undefined;
         const applyWorkloads = {
           ...workloads,
           items: workloads.items.filter(resource =>
             !((failedSuccessorReceipt || isSameOriginalFinalHandoff) &&
               resource.kind === 'Deployment' &&
               ownerDeploymentNames.has(resource.metadata?.name)) &&
+            !(orchestratorDesired &&
+              resource.kind === 'Deployment' &&
+              resource.metadata?.name === 'orchestrator') &&
             !(isSameOriginalFinalHandoff &&
               resource.kind === 'Deployment' &&
               resource.metadata?.name === 'projects-config') &&
@@ -7059,7 +7070,24 @@ export async function deployKustomize(options, overrides = {}) {
         }
         log(`Applied Kustomize workloads to ${context}/${NAMESPACE}.`);
 
+        if (orchestratorDesired) {
+          if (options.coreOwnerUpgrade && leaseState)
+            leaseState.resourceVersion =
+              renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+          kubectl(exec, context, ['rollout', 'status', 'deployment/environment', '--timeout=5m'], root,
+            'Deployment environment did not become ready');
+          if (options.coreOwnerUpgrade && leaseState)
+            leaseState.resourceVersion =
+              renewHeldMaintenanceLease(exec, context, root, leaseState.runId);
+          log('Deployment environment is ready.');
+          kubectl(exec, context, ['apply', '--filename', '-'], root, 'Orchestrator workload apply failed',
+            { input: stringify({ apiVersion: 'v1', kind: 'List', items: [orchestratorDesired] }) });
+          log('Applied deployment/orchestrator after deployment/environment readiness.');
+        }
+
         for (const name of deployments) {
+          if (orchestratorDesired && name === 'environment')
+            continue;
           if (options.coreOwnerUpgrade && leaseState)
             leaseState.resourceVersion =
               renewHeldMaintenanceLease(exec, context, root, leaseState.runId);

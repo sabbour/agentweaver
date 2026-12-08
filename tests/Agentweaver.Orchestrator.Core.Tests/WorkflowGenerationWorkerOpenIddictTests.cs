@@ -156,7 +156,7 @@ public sealed class WorkflowGenerationWorkerOpenIddictTests(CoordinationPostgres
         _registrationOwner = new RuntimeRegistrationOwner(
             _options, _projects, _sessions, _decisions, contexts, checkpoints, registrationStore,
             new RuntimeEnvironmentContextClient(
-                Client(new FixedHandler(request => Response(request, _placement))),
+                Client(new FixedHandler(request => PlacementResponse(request, _placement))),
                 new RuntimeRegistrationOwnerOptions(new Uri("https://environment.test/"))),
             TimeProvider.System);
         _jobs = new WorkflowGenerationJobStore(fixture.DataSource, _schema);
@@ -294,7 +294,7 @@ public sealed class WorkflowGenerationWorkerOpenIddictTests(CoordinationPostgres
         Assert.Equal("failed", failed!.Status);
         Assert.Equal("quiesced", failed.ExecutionPhase);
         Assert.Equal("workflow_generation_failed", failed.FailureCode);
-        Assert.Equal(1, await CountAdmissionsAsync(failed.NativeRequestId));
+        Assert.Equal(0, await CountAdmissionsAsync(failed.NativeRequestId));
         Assert.Empty(_host.Requests);
         Assert.Equal(0, _host.NativeTurns);
         Assert.False(work.Actor.Bearer.IsUsable());
@@ -436,7 +436,7 @@ public sealed class WorkflowGenerationWorkerOpenIddictTests(CoordinationPostgres
         Assert.Equal("failed", failed!.Status);
         Assert.Equal("quiesced", failed.ExecutionPhase);
         Assert.Equal("work_plan_generation_failed", failed.FailureCode);
-        Assert.Equal(1, await CountAdmissionsAsync(failed.NativeRequestId));
+        Assert.Equal(0, await CountAdmissionsAsync(failed.NativeRequestId));
         Assert.Empty(_host.Requests);
         Assert.Equal(0, _host.NativeTurns);
         Assert.False(work.Actor.Bearer.IsUsable());
@@ -599,7 +599,7 @@ public sealed class WorkflowGenerationWorkerOpenIddictTests(CoordinationPostgres
                 Client(new FixedHandler(request =>
                 {
                     onEnvironmentRead?.Invoke();
-                    return Response(request, _placement);
+                    return PlacementResponse(request, _placement);
                 })),
                 new RuntimeRegistrationOwnerOptions(new Uri("https://environment.test/"))),
             timeProvider);
@@ -734,6 +734,40 @@ public sealed class WorkflowGenerationWorkerOpenIddictTests(CoordinationPostgres
             claims: [new Claim("sub", Subject), new Claim("jti", Guid.NewGuid().ToString("N"))],
             notBefore: expiresAt.AddMinutes(-10).UtcDateTime,
             expires: expiresAt.UtcDateTime));
+
+    private static HttpResponseMessage PlacementResponse(
+        HttpRequestMessage request, EnvironmentRuntimeBootstrapContext placement)
+    {
+        if (request.RequestUri!.AbsolutePath.EndsWith("/readiness", StringComparison.Ordinal))
+        {
+            var readiness = new EnvironmentRuntimeReadinessContext(
+                1,
+                placement,
+                DateTimeOffset.UtcNow.AddMinutes(-1),
+                new SandboxObservation(
+                    placement.Resource,
+                    SandboxObservedState.Ready,
+                    placement.ProviderFencingGeneration,
+                    true,
+                    true,
+                    1,
+                    [
+                        new(SandboxStartupPhase.Scheduled, 1, DateTimeOffset.UtcNow.AddSeconds(-5)),
+                        new(SandboxStartupPhase.ImageReady, 1, DateTimeOffset.UtcNow.AddSeconds(-4),
+                            placement.Image!.Digest, placement.Image.CompressedPullBytes),
+                        new(SandboxStartupPhase.Started, 1, DateTimeOffset.UtcNow.AddSeconds(-3)),
+                        new(SandboxStartupPhase.Configured, 1, DateTimeOffset.UtcNow.AddSeconds(-2)),
+                        new(SandboxStartupPhase.Ready, 1, DateTimeOffset.UtcNow.AddSeconds(-1))
+                    ]),
+                new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+                "/workspace")
+            {
+                HostRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.Direct)
+            };
+            return Response(request, readiness);
+        }
+        return Response(request, placement);
+    }
 
     private static HttpResponseMessage Response<T>(HttpRequestMessage request, T body) =>
         new(HttpStatusCode.OK)

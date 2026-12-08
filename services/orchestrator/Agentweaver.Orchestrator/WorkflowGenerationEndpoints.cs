@@ -638,23 +638,20 @@ internal sealed partial class WorkflowGenerationExecutor(
                     throw new CoordinationException(
                         "workflow_generation_project_writer_expired", StatusCodes.Status403Forbidden);
 
-                await actionGrants.AdmitCoordinatorRootModelTurnAsync(
-                    context,
-                    current.Registration,
-                    job.NativeRequestId,
-                    job.PromptSha256,
-                    job.ExpectedDecisionStateVersion,
-                    cancellationToken).ConfigureAwait(false);
-
                 var readinessActor = work.Actor;
+                var readinessRoute = await CoordinationEndpoints.ResolveRuntimeHostRouteAsync(
+                    registrations.EnvironmentClient, current.Registration, readinessActor, timeProvider,
+                    cancellationToken, unavailableCode: "workflow_generation_host_not_ready")
+                    .ConfigureAwait(false);
                 var readiness = await CoordinationEndpoints.SendRuntimeHostAsync<RuntimeHostReadinessReceipt>(
-                    clients.CreateClient("casting-generation-host"),
+                    CoordinationEndpoints.CreateRuntimeHostClient(clients, "casting-generation-host", readinessRoute),
                     CoordinationEndpoints.RuntimeHostEndpoint(
                         current.Registration.Binding.ConfigureEndpoint, "/runtime/v1/readiness"),
                     readinessActor,
                     null,
                     allowNotReady: true,
-                    cancellationToken).ConfigureAwait(false)
+                    cancellationToken,
+                    readinessRoute).ConfigureAwait(false)
                     ?? throw new CoordinationException(
                         "workflow_generation_host_not_ready", StatusCodes.Status503ServiceUnavailable);
                 CoordinationEndpoints.ValidateHostReadiness(readiness, current.Registration, timeProvider);
@@ -671,6 +668,18 @@ internal sealed partial class WorkflowGenerationExecutor(
                 if (!work.ProjectWriterBearer.IsUsable())
                     throw new CoordinationException(
                         "workflow_generation_project_writer_expired", StatusCodes.Status403Forbidden);
+                var preSendRoute = await CoordinationEndpoints.ResolveRuntimeHostRouteAsync(
+                    registrations.EnvironmentClient, current.Registration, work.Actor, timeProvider,
+                    cancellationToken, unavailableCode: "workflow_generation_host_not_ready")
+                    .ConfigureAwait(false);
+                CoordinationEndpoints.RequireSameHostRoute(readinessRoute, preSendRoute, current.Registration);
+                await actionGrants.AdmitCoordinatorRootModelTurnAsync(
+                    context,
+                    current.Registration,
+                    job.NativeRequestId,
+                    job.PromptSha256,
+                    job.ExpectedDecisionStateVersion,
+                    cancellationToken).ConfigureAwait(false);
                 // Persist the possible-send boundary before making the remote call.
                 if (!await jobs.MarkSendAdmittedAsync(
                         job.ProjectId, job.JobId, cancellationToken).ConfigureAwait(false))
@@ -679,13 +688,14 @@ internal sealed partial class WorkflowGenerationExecutor(
 
                 var hostRequest = CreateHostRequest(job, current.Registration, readiness);
                 var hostResponse = await CoordinationEndpoints.SendRuntimeHostMessageAsync(
-                    clients.CreateClient("casting-generation-host"),
+                    CoordinationEndpoints.CreateRuntimeHostClient(clients, "casting-generation-host", preSendRoute),
                     current.Registration,
                     readiness,
                     work.Actor,
                     hostRequest,
                     timeProvider,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    preSendRoute).ConfigureAwait(false);
                 output = CastingGenerationExecutionContract.ReadOutput(
                     hostResponse, RuntimeContractValidation.NativeSessionId(current.Registration.Binding));
                 var completion = hostResponse.RootCompletion

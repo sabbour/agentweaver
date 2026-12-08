@@ -72,18 +72,25 @@ internal sealed class RuntimeEnvironmentContextClient(
         RuntimeActorAuthorization actor, string projectId, string runId, string sessionId,
         string environmentId, string profileId, CancellationToken cancellationToken,
         Guid? checkpointRecoveryOperationId = null,
-        bool includeRuntimeEndpoint = false) =>
-        RuntimeOwnerHttpTransport.SendRuntimeRunStartAsync<EnvironmentRuntimeReadinessContext>(
+        bool includeRuntimeEndpoint = false,
+        bool includeHostRoute = false)
+    {
+        var query = new List<string>(3);
+        if (checkpointRecoveryOperationId is { } operationId)
+            query.Add($"checkpointRecoveryOperationId={operationId:D}");
+        if (includeRuntimeEndpoint)
+            query.Add("includeRuntimeEndpoint=true");
+        if (includeHostRoute)
+            query.Add("includeHostRoute=true");
+        var suffix = query.Count == 0 ? string.Empty : "?" + string.Join("&", query);
+        return RuntimeOwnerHttpTransport.SendRuntimeRunStartAsync<EnvironmentRuntimeReadinessContext>(
             client, options.EnvironmentOwnerAddress,
             $"/internal/projects/{Uri.EscapeDataString(projectId)}/runs/{Uri.EscapeDataString(runId)}" +
             $"/environments/{Uri.EscapeDataString(environmentId)}/coordination/sessions/{Uri.EscapeDataString(sessionId)}" +
             $"/runtime-bootstrap/profiles/{Uri.EscapeDataString(profileId)}/readiness" +
-            (checkpointRecoveryOperationId is { } operationId
-                ? $"?checkpointRecoveryOperationId={operationId:D}"
-                : includeRuntimeEndpoint
-                    ? "?includeRuntimeEndpoint=true"
-                    : string.Empty),
+            suffix,
             actor, null, cancellationToken);
+    }
 
     private static readonly JsonSerializerOptions ReadinessJsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -225,6 +232,7 @@ internal sealed class RuntimeRegistrationOwner(
     RuntimeEnvironmentContextClient environment,
     TimeProvider timeProvider)
 {
+    internal RuntimeEnvironmentContextClient EnvironmentClient => environment;
     private const int MaximumRegistrationCandidatesPerSession = 64;
 
     /// <summary>

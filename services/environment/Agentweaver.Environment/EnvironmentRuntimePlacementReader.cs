@@ -129,6 +129,19 @@ public sealed class EnvironmentRuntimePlacementReader(
             checkpointRecoveryOperationId: null,
             includeRuntimeEndpoint: true);
 
+    internal Task<EnvironmentRuntimeReadinessContext?> GetReadinessContextWithHostRouteAsync(
+        RuntimeActorAuthorization actor, string projectId, string runId, string sessionId, string environmentId,
+        string profileId, EnvironmentRuntimeBootstrapProfileRegistry profiles,
+        CancellationToken cancellationToken,
+        IEnvironmentRuntimeBootstrapProfileReplacementStore? profileReplacements = null,
+        bool includeRuntimeEndpoint = false) =>
+        GetReadinessContextCoreAsync(
+            actor, projectId, runId, sessionId, environmentId, profileId, profiles,
+            (context, _) => Task.FromResult(context), cancellationToken, profileReplacements,
+            checkpointRecoveryOperationId: null,
+            includeRuntimeEndpoint: includeRuntimeEndpoint,
+            includeHostRoute: true);
+
     private Task<TResult> GetReadinessContextCoreAsync<TResult>(
         RuntimeActorAuthorization actor, string projectId, string runId, string sessionId, string environmentId,
         string profileId, EnvironmentRuntimeBootstrapProfileRegistry profiles,
@@ -136,7 +149,8 @@ public sealed class EnvironmentRuntimePlacementReader(
         CancellationToken cancellationToken,
         IEnvironmentRuntimeBootstrapProfileReplacementStore? profileReplacements,
         Guid? checkpointRecoveryOperationId = null,
-        bool includeRuntimeEndpoint = false)
+        bool includeRuntimeEndpoint = false,
+        bool includeHostRoute = false)
     {
         RuntimeContractValidation.ValidateIdentifier(sessionId);
         return placements.GetCurrentPlacementCoreAsync(
@@ -151,12 +165,38 @@ public sealed class EnvironmentRuntimePlacementReader(
                     actor, placement, sessionId, profileId, profiles, profileReplacements, token,
                     checkpointRecoveryOperationId).ConfigureAwait(false)
                     ?? throw new RuntimeAuthorizationException("runtime_placement_unavailable");
+                RuntimeHostRoute? hostRoute = null;
+                if (includeHostRoute)
+                {
+                    if (evidence.RequiresPinnedHostRoute)
+                    {
+                        var endpoint = evidence.Observation.RuntimeEndpoint?.Validate()
+                            ?? throw new RuntimeAuthorizationException("runtime_host_route_unavailable");
+                        if (endpoint.ReceiverConfigureEndpoint != bootstrap.ConfigureEndpoint ||
+                            evidence.Observation.PodObservation is { } pod && pod.PodUid != endpoint.PodUid)
+                            throw new RuntimeAuthorizationException("runtime_host_route_unavailable");
+                        hostRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.PinnedPod)
+                        {
+                            Endpoint = endpoint
+                        }.Validate();
+                    }
+                    else
+                    {
+                        if (evidence.Observation.RuntimeEndpoint is not null)
+                            throw new RuntimeAuthorizationException("runtime_host_route_invalid");
+                        hostRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.Direct).Validate();
+                    }
+                }
                 var context = new EnvironmentRuntimeReadinessContext(
                     1, bootstrap, evidence.LeaseCreatedAt, evidence.Observation,
-                    evidence.StartupBudgets, evidence.WorkspaceMountPath);
+                    evidence.StartupBudgets, evidence.WorkspaceMountPath)
+                {
+                    HostRoute = hostRoute
+                };
                 return await project(context, token).ConfigureAwait(false);
             }, cancellationToken, includeRuntimeReadiness: true,
             includeRuntimeEndpoint: includeRuntimeEndpoint,
+            includeHostRoute: includeHostRoute,
             requireEndpointWhen: projection => RequiresReplacementEndpoint(projection, profileId, profiles));
     }
 

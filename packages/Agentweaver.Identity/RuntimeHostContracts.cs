@@ -7,6 +7,57 @@ using Agentweaver.AgentRuntime;
 
 namespace Agentweaver.Identity;
 
+/// <summary>Explicit host-route mode affirmed by Environment from the pinned sandbox lease options.</summary>
+public enum RuntimeHostRouteMode
+{
+    Unknown = 0,
+    Direct = 1,
+    PinnedPod = 2
+}
+
+/// <summary>Environment-affirmed transport route for reaching an active runtime host.</summary>
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record RuntimeHostRoute(
+    [property: JsonRequired]
+    int ContractVersion,
+    [property: JsonRequired]
+    [property: JsonConverter(typeof(JsonStringEnumConverter<RuntimeHostRouteMode>))]
+    RuntimeHostRouteMode Mode)
+{
+    /// <summary>Verified Pod endpoint required when <see cref="Mode"/> is <see cref="RuntimeHostRouteMode.PinnedPod"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SandboxRuntimeHttpsEndpoint? Endpoint { get; init; }
+
+    /// <summary>Validates that the route mode and optional Pod endpoint form a consistent transport contract.</summary>
+    /// <exception cref="RuntimeAuthorizationException">The route contract is missing or inconsistent.</exception>
+    public RuntimeHostRoute Validate()
+    {
+        if (ContractVersion != 1 ||
+            Mode is not (RuntimeHostRouteMode.Direct or RuntimeHostRouteMode.PinnedPod))
+            throw new RuntimeAuthorizationException("runtime_host_route_invalid");
+        if (Mode == RuntimeHostRouteMode.PinnedPod)
+        {
+            if (Endpoint is null)
+                throw new RuntimeAuthorizationException("runtime_host_route_invalid");
+            try
+            {
+                var configureEndpoint = Endpoint.ReceiverConfigureEndpoint
+                    ?? throw new RuntimeAuthorizationException("runtime_host_route_invalid");
+                _ = Endpoint.ValidateForConfigureEndpoint(configureEndpoint);
+            }
+            catch (ArgumentException exception)
+            {
+                throw new RuntimeAuthorizationException("runtime_host_route_invalid", null, exception);
+            }
+        }
+        else if (Endpoint is not null)
+        {
+            throw new RuntimeAuthorizationException("runtime_host_route_invalid");
+        }
+        return this;
+    }
+}
+
 /// <summary>Environment-owner evidence that the registered placement is ready for runtime execution.</summary>
 public sealed record EnvironmentRuntimeReadinessContext(
     int ContractVersion,
@@ -14,7 +65,12 @@ public sealed record EnvironmentRuntimeReadinessContext(
     DateTimeOffset LeaseCreatedAt,
     SandboxObservation Observation,
     SandboxStartupTimeBudgets StartupBudgets,
-    string WorkspaceMountPath);
+    string WorkspaceMountPath)
+{
+    /// <summary>Explicit host transport route affirmed from the lease's pinned provider options when requested.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RuntimeHostRoute? HostRoute { get; init; }
+}
 
 /// <summary>Environment-owner workspace attachment and transition context for a runtime.</summary>
 public sealed record EnvironmentRuntimeWorkspaceContext(

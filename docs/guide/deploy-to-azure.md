@@ -860,6 +860,12 @@ $commitSha = (git rev-parse HEAD).Trim()
 npm run deploy:kustomize -- --image-tag "sha-$commitSha" --resource-group awwus2np01 --egress-mode canonical --canonical-preflight "$approvedInputPath"
 ```
 
+During rollout, `deploy:kustomize` and `db-maintenance.mjs` apply or restore
+`deployment/environment` and wait for its rollout readiness before applying or
+restoring `deployment/orchestrator`. When rolling back these services (when
+schema compatibility allows rollback), roll back `deployment/orchestrator` and
+wait for its rollout readiness before rolling back `deployment/environment`.
+
 ### Apply Environment RBAC before an upgrade
 
 The deployment preflight checks the Environment ServiceAccount's effective
