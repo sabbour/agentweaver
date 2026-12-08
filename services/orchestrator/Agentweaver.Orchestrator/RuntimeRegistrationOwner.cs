@@ -587,11 +587,58 @@ internal sealed class RuntimeRegistrationOwner(
     /// Finds the single current registration for a session from bounded candidate pages.
     /// </summary>
     /// <exception cref="CoordinationException">Thrown when no unique current registration can be identified or owner state changes.</exception>
-    public async Task<RuntimeRegistration> ReadCurrentForSessionAsync(
+    public Task<RuntimeRegistration> ReadCurrentForSessionAsync(
         HttpContext context,
         string projectId,
         string runId,
         string sessionId,
+        CancellationToken cancellationToken) =>
+        ReadCurrentForSessionCoreAsync(
+            context,
+            projectId,
+            runId,
+            sessionId,
+            (_, runtimeInstanceId, token) => ExecuteCurrentAsync(
+                context, runtimeInstanceId, (current, _) => Task.FromResult(current), token),
+            cancellationToken);
+
+    internal Task<RuntimeRegistration> ReadCurrentForSessionAsync(
+        HttpContext context,
+        RuntimeActorAuthorization runtimeActor,
+        string projectId,
+        string runId,
+        string sessionId,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(runtimeActor);
+        if (!runtimeActor.Bearer.IsUsable())
+            throw new RuntimeAuthorizationException("runtime_actor_expired");
+        return ReadCurrentForSessionCoreAsync(
+            context,
+            projectId,
+            runId,
+            sessionId,
+            (authorizedOwner, runtimeInstanceId, token) =>
+            {
+                if (runtimeActor.TenantSelector is not null &&
+                    !string.Equals(runtimeActor.TenantSelector, authorizedOwner.TenantId, StringComparison.Ordinal))
+                    throw new RuntimeAuthorizationException("runtime_owner_context_stale");
+                return ExecuteCurrentAsync(
+                    runtimeActor,
+                    authorizedOwner,
+                    runtimeInstanceId,
+                    (current, _) => Task.FromResult(current),
+                    token);
+            },
+            cancellationToken);
+    }
+
+    private async Task<RuntimeRegistration> ReadCurrentForSessionCoreAsync(
+        HttpContext context,
+        string projectId,
+        string runId,
+        string sessionId,
+        Func<RuntimeOwnerContext, Guid, CancellationToken, Task<RuntimeRegistration>> readCandidateAsync,
         CancellationToken cancellationToken)
     {
         var authorizedOwner = await ReadOwnerAsync(
@@ -621,9 +668,8 @@ internal sealed class RuntimeRegistrationOwner(
         {
             try
             {
-                currentMatches.Add(await ExecuteCurrentAsync(
-                    context, runtimeInstanceId, (current, _) => Task.FromResult(current), cancellationToken)
-                    .ConfigureAwait(false));
+                currentMatches.Add(await readCandidateAsync(
+                    authorizedOwner, runtimeInstanceId, cancellationToken).ConfigureAwait(false));
             }
             catch (RuntimeAuthorizationException exception) when (IsStaleCandidate(exception))
             {
@@ -646,10 +692,9 @@ internal sealed class RuntimeRegistrationOwner(
         try
         {
             // Revalidate the sole match after scanning; another registration may have replaced it.
-            var selected = await ExecuteCurrentAsync(
-                context,
+            var selected = await readCandidateAsync(
+                authorizedOwner,
                 currentMatches[0].RuntimeInstanceId,
-                (current, _) => Task.FromResult(current),
                 cancellationToken).ConfigureAwait(false);
             if (!RuntimeContractValidation.SameOwnerContext(
                     await ReadOwnerAsync(context, projectId, runId, sessionId, cancellationToken)
@@ -663,6 +708,31 @@ internal sealed class RuntimeRegistrationOwner(
             throw new CoordinationException(
                 "runtime_registration_unavailable", StatusCodes.Status409Conflict);
         }
+    }
+
+    internal async Task<T> ExecuteCurrentAsync<T>(
+        RuntimeActorAuthorization actor,
+        RuntimeOwnerContext expectedOwner,
+        Guid runtimeInstanceId,
+        Func<RuntimeRegistration, CancellationToken, Task<T>> action,
+        CancellationToken cancellationToken)
+    {
+        T result = default!;
+        var registration = await registrations.ReadAsync(
+            runtimeInstanceId, cancellationToken, async (current, token) =>
+            {
+                RequireActive(current);
+                var binding = current.Binding;
+                var request = new RegisterRuntimeRequest(binding.EnvironmentId, binding.ProfileId);
+                var derived = await DeriveCurrentBindingAsync(
+                    actor, expectedOwner, request, token,
+                    requireMatchingOwnerSnapshot: false).ConfigureAwait(false);
+                RequireRegistrationMatches(current, derived);
+                result = await action(current, token).ConfigureAwait(false);
+            }).ConfigureAwait(false)
+            ?? throw new RuntimeAuthorizationException("runtime_registration_unknown");
+        RequireActive(registration);
+        return result;
     }
 
     /// <summary>
@@ -747,7 +817,8 @@ internal sealed class RuntimeRegistrationOwner(
         RuntimeOwnerContext expectedOwner,
         RegisterRuntimeRequest request,
         CancellationToken cancellationToken,
-        CheckpointRecoveryRegistrationAuthorization? checkpointRecoveryRegistration = null)
+        CheckpointRecoveryRegistrationAuthorization? checkpointRecoveryRegistration = null,
+        bool requireMatchingOwnerSnapshot = true)
     {
         if (!actor.Bearer.IsUsable())
             throw new RuntimeAuthorizationException("runtime_actor_expired");
@@ -756,8 +827,17 @@ internal sealed class RuntimeRegistrationOwner(
             request.EnvironmentId, request.ProfileId, cancellationToken).ConfigureAwait(false);
         var owner = placement.RuntimeOwnerContext
             ?? throw new RuntimeAuthorizationException("runtime_owner_context_unavailable");
-        if (!RuntimeContractValidation.SameOwnerContext(owner, expectedOwner) ||
-            !actor.Bearer.IsUsable())
+        var ownerMatches = requireMatchingOwnerSnapshot
+            ? RuntimeContractValidation.SameOwnerContext(owner, expectedOwner)
+            : owner.ActorIssuer == expectedOwner.ActorIssuer &&
+              owner.ActorId == expectedOwner.ActorId &&
+              owner.TenantId == expectedOwner.TenantId &&
+              owner.ProjectId == expectedOwner.ProjectId &&
+              owner.RunId == expectedOwner.RunId &&
+              owner.SessionId == expectedOwner.SessionId &&
+              owner.ExecutionFence == expectedOwner.ExecutionFence &&
+              owner.AcceptedSelectionHash == expectedOwner.AcceptedSelectionHash;
+        if (!ownerMatches || !actor.Bearer.IsUsable())
             throw new RuntimeAuthorizationException("runtime_owner_context_stale");
         ValidatePlacement(owner, request, placement);
         return CreateDerivedBinding(owner, placement);

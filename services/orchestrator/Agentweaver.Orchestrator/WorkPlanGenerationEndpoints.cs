@@ -309,7 +309,8 @@ public static partial class CoordinationEndpoints
         WorkflowGenerationJobStore jobs,
         TimeProvider timeProvider,
         CancellationToken cancellationToken,
-        bool allowExistingPlan = false)
+        bool allowExistingPlan = false,
+        RuntimeActorAuthorization? runtimeActor = null)
     {
         var identity = new SessionIdentity(
             selection.Selection.ProjectId, request.RunId, request.SessionId);
@@ -353,9 +354,13 @@ public static partial class CoordinationEndpoints
             task.Lifecycle != BacklogTaskLifecycle.Open)
             throw new CoordinationException(
                 "work_plan_generation_task_unavailable", StatusCodes.Status409Conflict);
-        var registration = await registrations.ReadCurrentForSessionAsync(
-            context, identity.ProjectId, identity.RunId, identity.SessionId, cancellationToken)
-            .ConfigureAwait(false);
+        var registration = runtimeActor is null
+            ? await registrations.ReadCurrentForSessionAsync(
+                context, identity.ProjectId, identity.RunId, identity.SessionId, cancellationToken)
+                .ConfigureAwait(false)
+            : await registrations.ReadCurrentForSessionAsync(
+                context, runtimeActor, identity.ProjectId, identity.RunId, identity.SessionId, cancellationToken)
+                .ConfigureAwait(false);
         var selectionHash = CoordinationOwnerStore.HashSelection(selection.Selection).ToLowerInvariant();
         RequireRegistrationBinding(
             registration, identity.ProjectId, identity.RunId, identity.SessionId,

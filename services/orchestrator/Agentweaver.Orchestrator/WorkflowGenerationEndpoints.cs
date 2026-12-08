@@ -631,6 +631,12 @@ internal sealed partial class WorkflowGenerationExecutor(
                     throw new CoordinationException(
                         "workflow_generation_outcome_indeterminate",
                         StatusCodes.Status503ServiceUnavailable);
+                if (!work.Actor.Bearer.IsUsable())
+                    throw new CoordinationException(
+                        "workflow_generation_actor_expired", StatusCodes.Status403Forbidden);
+                if (!work.ProjectWriterBearer.IsUsable())
+                    throw new CoordinationException(
+                        "workflow_generation_project_writer_expired", StatusCodes.Status403Forbidden);
 
                 await actionGrants.AdmitCoordinatorRootModelTurnAsync(
                     context,
@@ -660,6 +666,11 @@ internal sealed partial class WorkflowGenerationExecutor(
                     current.SelectionHash != job.AcceptedSelectionHash)
                     throw new CoordinationException(
                         "workflow_generation_binding_stale", StatusCodes.Status409Conflict);
+                if (!work.Actor.Bearer.IsUsable())
+                    throw new CoordinationException("workflow_generation_actor_expired", StatusCodes.Status403Forbidden);
+                if (!work.ProjectWriterBearer.IsUsable())
+                    throw new CoordinationException(
+                        "workflow_generation_project_writer_expired", StatusCodes.Status403Forbidden);
                 // Persist the possible-send boundary before making the remote call.
                 if (!await jobs.MarkSendAdmittedAsync(
                         job.ProjectId, job.JobId, cancellationToken).ConfigureAwait(false))
@@ -783,7 +794,7 @@ internal sealed partial class WorkflowGenerationExecutor(
         var decision = await decisions.ReadCurrentAsync(
             work.Caller, identity, selection, cancellationToken).ConfigureAwait(false);
         var registration = await registrations.ReadCurrentForSessionAsync(
-            context, work.ProjectId, work.RunId, work.SessionId, cancellationToken).ConfigureAwait(false);
+            context, work.Actor, work.ProjectId, work.RunId, work.SessionId, cancellationToken).ConfigureAwait(false);
         var selectionHash = CoordinationOwnerStore.HashSelection(selection.Selection).ToLowerInvariant();
         CoordinationEndpoints.RequireRegistrationBinding(
             registration, work.ProjectId, work.RunId, work.SessionId, status.ExecutionFence,

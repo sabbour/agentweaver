@@ -459,8 +459,14 @@ The owner derives the tenant, actor, selection, model, fence, and native
 request ID.
 
 The owner rechecks both authorities when it queues work and during each worker
-continuation. It keeps the project-writer credential separate from the
-run-bound credential and invalidates it after the job.
+continuation. When the HTTP request queues a workflow or work-plan job, it
+captures the validated runtime actor authorization and project-writer
+credential. During background execution, the worker rechecks both queued
+credentials before recording send admission and passes the queued runtime actor
+authorization directly to the locked runtime registration lookup instead of
+reauthenticating a stand-in HTTP context outside the request pipeline. The
+worker keeps the project-writer credential separate from the run-bound
+credential and invalidates both queued credentials after the job ends.
 
 The owner saves the job and native request ID before it sends a model turn.
 An identical authenticated POST returns the same job. A changed request with

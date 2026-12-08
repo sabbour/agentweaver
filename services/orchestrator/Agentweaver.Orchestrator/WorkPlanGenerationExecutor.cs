@@ -43,10 +43,11 @@ internal sealed partial class WorkflowGenerationExecutor
                 context, work.Caller, selection, request, sessions, decisions, registrations,
                 services.GetRequiredService<BacklogOwnerStore>(), jobs, timeProvider,
                 cancellationToken,
-                allowExistingPlan: job.ExecutionPhase == "send-admitted").ConfigureAwait(false);
+                allowExistingPlan: job.ExecutionPhase == "send-admitted",
+                runtimeActor: work.Actor).ConfigureAwait(false);
             if (!RuntimeContractValidation.SameRegistration(inputs.Registration, await registrations
                     .ReadCurrentForSessionAsync(
-                        context, job.ProjectId, job.RunId, job.SessionId, cancellationToken)
+                        context, work.Actor, job.ProjectId, job.RunId, job.SessionId, cancellationToken)
                     .ConfigureAwait(false)) ||
                 inputs.Registration.RuntimeInstanceId != job.RuntimeInstanceId ||
                 inputs.Registration.Revision != job.RegistrationRevision ||
@@ -83,6 +84,9 @@ internal sealed partial class WorkflowGenerationExecutor
                     throw new CoordinationException(
                         "work_plan_generation_outcome_indeterminate",
                         StatusCodes.Status503ServiceUnavailable);
+                if (!work.Actor.Bearer.IsUsable() || !work.ProjectWriterBearer.IsUsable())
+                    throw new CoordinationException(
+                        "work_plan_generation_actor_expired", StatusCodes.Status403Forbidden);
                 await actionGrants.AdmitCoordinatorRootModelTurnAsync(
                     context, inputs.Registration, job.NativeRequestId, job.PromptSha256,
                     job.ExpectedDecisionStateVersion, cancellationToken).ConfigureAwait(false);
@@ -100,7 +104,7 @@ internal sealed partial class WorkflowGenerationExecutor
                 inputs = await CoordinationEndpoints.ReadWorkPlanGenerationInputsAsync(
                     context, work.Caller, selection, request, sessions, decisions, registrations,
                     services.GetRequiredService<BacklogOwnerStore>(), jobs, timeProvider,
-                    cancellationToken, allowExistingPlan: false).ConfigureAwait(false);
+                    cancellationToken, allowExistingPlan: false, runtimeActor: work.Actor).ConfigureAwait(false);
                 await RequirePlanProjectAuthorityAsync(
                     context, work, selection, job, cancellationToken).ConfigureAwait(false);
                 if (inputs.ExecutionFence != job.ExecutionFence ||
@@ -113,6 +117,9 @@ internal sealed partial class WorkflowGenerationExecutor
                             inputs.Outcome, inputs.Workflow, inputs.Task))) != job.PromptSha256)
                     throw new CoordinationException(
                         "work_plan_generation_binding_stale", StatusCodes.Status409Conflict);
+                if (!work.Actor.Bearer.IsUsable() || !work.ProjectWriterBearer.IsUsable())
+                    throw new CoordinationException(
+                        "work_plan_generation_actor_expired", StatusCodes.Status403Forbidden);
                 if (!await jobs.MarkSendAdmittedAsync(
                         job.ProjectId, job.JobId, cancellationToken).ConfigureAwait(false))
                     return;
