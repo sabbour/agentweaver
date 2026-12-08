@@ -22,6 +22,63 @@ namespace Agentweaver.Policy.Acs.Tests;
 public sealed class RuntimeNativePolicyGateTests
 {
     [RuntimeNativePolicyFact]
+    public async Task DefaultPlatformModelUseVariantAllowsVerifiedModelAndRejectsCustomLookalikeProjectBaselineAndMismatch()
+    {
+        var evaluator = new NativeAcsPolicyEvaluator(
+            new NativeAcsArtifactValidator(RequirePinnedOpa()), WorkRoot);
+        var defaultArtifact = NativeAcsUnifiedPolicyProfile.DefaultPlatformPolicyArtifact;
+        var source = new FixtureSource(defaultArtifact);
+        var store = new FixtureAdmissionStore();
+        var gate = new RuntimeNativePolicyGate(source, store, evaluator);
+        var (registration, accepted) = RunBinding("byok-model");
+        var request = ModelTurnRequest(registration);
+
+        var preparation = await gate.PrepareAuthorizeAsync(registration, accepted, request, default);
+        await gate.CommitAsync(preparation, null, default);
+        Assert.NotNull(await gate.RequireVerifyAsync(registration, accepted, request, default));
+
+        var files = defaultArtifact.Files.ToDictionary(file => file.RelativePath, StringComparer.Ordinal);
+        var lookalike = NativeAcsUnifiedPolicyProfile.CreateArtifact(
+            Encoding.UTF8.GetString(files["policy/actions/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/data.json"].Bytes.AsSpan()),
+            "{ \"rules\": [] }",
+            Encoding.UTF8.GetString(files["policy/guardrails/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/tool_permissions/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/skills/data.json"].Bytes.AsSpan()));
+        Assert.NotEqual(defaultArtifact.ContentSha256, lookalike.ContentSha256);
+        var lookalikeGate = new RuntimeNativePolicyGate(new FixtureSource(lookalike), new FixtureAdmissionStore(), evaluator);
+        var lookalikeError = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            lookalikeGate.PrepareAuthorizeAsync(registration, accepted, request with { EventId = Guid.NewGuid() }, default));
+        Assert.Equal(RuntimeNativePolicyGate.DeniedCode, lookalikeError.Code);
+
+        var projectBaseline = NativeAcsUnifiedPolicyProfile.CreateProjectArtifact(
+            Encoding.UTF8.GetString(files["policy/actions/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/model_use/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/guardrails/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/tool_permissions/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/skills/data.json"].Bytes.AsSpan()));
+        var dualGate = new RuntimeNativePolicyGate(
+            new DualScopeFixtureSource(defaultArtifact, projectBaseline),
+            new FixtureAdmissionStore(),
+            evaluator);
+        var projectError = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            dualGate.PrepareAuthorizeAsync(registration, accepted, request with { EventId = Guid.NewGuid() }, default));
+        Assert.Equal(RuntimeNativePolicyGate.DeniedCode, projectError.Code);
+
+        var defaultOnlyGate = new RuntimeNativePolicyGate(new FixtureSource(defaultArtifact), new FixtureAdmissionStore(), evaluator);
+        var mismatched = registration with
+        {
+            Binding = registration.Binding with
+            {
+                ModelBindingPin = registration.Binding.ModelBindingPin! with { ModelId = "other-model" }
+            }
+        };
+        var mismatchError = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            defaultOnlyGate.PrepareAuthorizeAsync(mismatched, accepted, request with { EventId = Guid.NewGuid() }, default));
+        Assert.Equal("runtime_native_policy_model_mismatch", mismatchError.Code);
+    }
+
+    [RuntimeNativePolicyFact]
     public async Task ProductionRegistrationCompositionAllowsCurrentNativeToolCallback()
     {
         var evaluator = new NativeAcsPolicyEvaluator(

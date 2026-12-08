@@ -10,6 +10,7 @@ import { run as realRun } from '../../azure/lib/exec.mjs';
 import { OTHER_TEST_CLUSTER_CA_PEM, TEST_CLUSTER_CA_PEM } from '../../azure/p1-native-probes/test-fixtures.mjs';
 import {
   applyCanonicalEgressPlan,
+  buildProjectsConfigMigrationJob,
   deployKustomize,
   extractAgentHostModelHosts,
   parseApprovedCanonicalPreflightInput,
@@ -1846,4 +1847,55 @@ test('canonical --execute performs guarded fresh install, creates durable target
   } finally {
     rmSync(fixtureDir, { recursive: true, force: true });
   }
+});
+
+test('buildProjectsConfigMigrationJob sets canonical egress mode env only for canonical migration jobs', () => {
+  const clientId = '11111111-1111-1111-1111-111111111111';
+  const exec = (command, args) => {
+    if (command === 'kubectl' && args[0] === 'get' && args[1] === 'serviceaccount') {
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          metadata: {
+            name: 'projects-config-migration',
+            annotations: { 'azure.workload.identity/client-id': clientId },
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (command === 'az' && args[0] === 'identity' && args[1] === 'show') {
+      return { status: 0, stdout: `${clientId}\n`, stderr: '' };
+    }
+    throw new Error(`Unexpected command: ${command} ${args.join(' ')}`);
+  };
+  const digests = new Map([['agentweaver.projects.config', `sha256:${'a'.repeat(64)}`]]);
+  const registries = new Map([['agentweaver.projects.config', 'ghcr.io/sabbour']]);
+  const pairs = targetValuePairs('agentweaver');
+
+  const legacyJob = buildProjectsConfigMigrationJob(
+    root, exec, 'ctx', digests, registries, 'agentweaver', pairs, 'projects-config-migration-legacy',
+  );
+  assert.equal(
+    legacyJob.spec.template.spec.containers[0].env.some(e => e.name === 'ProjectsConfig__Migration__EgressMode'),
+    false,
+  );
+
+  const canonicalJob = buildProjectsConfigMigrationJob(
+    root, exec, 'ctx', digests, registries, 'agentweaver', pairs, 'projects-config-migration-canonical',
+    undefined, 'run-1', undefined, 'canonical',
+  );
+  assert.equal(
+    canonicalJob.spec.template.spec.containers[0].env.find(e => e.name === 'ProjectsConfig__Migration__EgressMode')?.value,
+    'canonical',
+  );
+
+  const overrideJob = buildProjectsConfigMigrationJob(
+    root, exec, 'ctx', digests, registries, 'agentweaver', pairs, 'projects-config-settlement-canonical',
+    ['dotnet', 'Agentweaver.Projects.Config.dll', '--settle-credential-operations'], 'run-1', undefined, 'canonical',
+  );
+  assert.equal(
+    overrideJob.spec.template.spec.containers[0].env.some(e => e.name === 'ProjectsConfig__Migration__EgressMode'),
+    false,
+  );
 });

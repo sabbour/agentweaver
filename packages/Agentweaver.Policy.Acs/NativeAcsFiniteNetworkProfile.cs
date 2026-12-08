@@ -21,6 +21,30 @@ public static class NativeAcsFiniteNetworkProfile
     private static readonly byte[] ModuleBytes = ReadAsset(ModuleResource);
     private static readonly NativeAcsNetworkSystemCatalog TrustedCatalog = ReadCatalog();
 
+    /// <summary>Builds the default finite-network-v1 Allowlist data JSON for the pinned system catalog with no approved destinations.</summary>
+    internal static string CreateDefaultAllowlistDataJson() =>
+        JsonSerializer.Serialize(new
+        {
+            agentweaver = new
+            {
+                platform_egress = new
+                {
+                    profile = ProfileId,
+                    mode = nameof(PlatformEgressMode.Allowlist),
+                    approved = Array.Empty<object>(),
+                    system = new
+                    {
+                        catalog = TrustedCatalog.Revision,
+                        destinations = TrustedCatalog.Destinations.Select(destination => new
+                        {
+                            host = destination.Host,
+                            port = destination.Port,
+                        }),
+                    },
+                },
+            },
+        });
+
     /// <summary>Builds a content-pinned artifact with the fixed manifest and module.</summary>
     public static NativeAcsArtifact CreateArtifact(string dataJson)
     {

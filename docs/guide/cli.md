@@ -204,6 +204,12 @@ authorization and paging workflow.
 
 ## Read, validate, and apply Platform Policy
 
+Standard installations and upgrades without Platform Policy history start with
+the shipped default Platform Policy (`canonical`, revision `1`), so
+`agentweaver policy show --scope platform` returns that revision immediately.
+Canonical egress fresh installations skip the default seed until you apply the
+pinned revision `1` artifact.
+
 The policy commands read, validate, export, and apply the canonical Platform
 Policy. Read and validation commands require active membership and current
 PlatformAdmin authority. Apply also requires the `projects.admin` OAuth scope

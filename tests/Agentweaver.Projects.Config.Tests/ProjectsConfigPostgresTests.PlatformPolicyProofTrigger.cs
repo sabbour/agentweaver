@@ -21,7 +21,7 @@ public sealed partial class ProjectsConfigPostgresTests
     [Fact]
     public async Task GuardedPlatformPutTriggersEnvironmentProofCommitsAtomicallyAndReconciles()
     {
-        var isolated = new ProjectsConfigPostgresFixture();
+        var isolated = new ProjectsConfigPostgresFixture { SkipDefaultPlatformPolicySeed = true };
         await isolated.InitializeAsync();
         try
         {
@@ -242,7 +242,7 @@ public sealed partial class ProjectsConfigPostgresTests
     [Fact]
     public async Task GuardedPlatformReplayRedrivesFailedReconcileForCurrentHeadAndSkipsStaleHead()
     {
-        var isolated = new ProjectsConfigPostgresFixture();
+        var isolated = new ProjectsConfigPostgresFixture { SkipDefaultPlatformPolicySeed = true };
         await isolated.InitializeAsync();
         try
         {

@@ -782,15 +782,19 @@ public sealed class RuntimeNativePolicyGate(
     {
         if (request.ActionId == "model.turn")
         {
+            var verifiedModelFacts = modelFacts ??
+                throw new RuntimeAuthorizationException(UnavailableCode);
+            var evaluationArtifact = IsDefaultPlatformModelUseEligible(revision.Source)
+                ? NativeAcsUnifiedPolicyProfile.CreateDefaultPlatformModelUseVariant(verifiedModelFacts)
+                : revision.Source.Artifact;
             RequireAllowed(await EvaluateComposedAsync(
-                revision.Source,
+                revision.Source with { Artifact = evaluationArtifact },
                 NativeAcsDomainId.ModelUse,
                 InterventionPoint.PreModelCall,
                 Snapshot(
                     registration,
                     request,
-                    modelUse: modelFacts ??
-                        throw new RuntimeAuthorizationException(UnavailableCode)),
+                    modelUse: verifiedModelFacts),
                 cancellationToken).ConfigureAwait(false));
             return;
         }
@@ -866,6 +870,14 @@ public sealed class RuntimeNativePolicyGate(
         throw new RuntimeAuthorizationException(
             result.Outcome == PolicyEvaluationOutcome.Deny ? DeniedCode : UnavailableCode);
     }
+
+    private static bool IsDefaultPlatformModelUseEligible(RuntimeNativePolicyRevision source) =>
+        source.ScopeType == "Platform" &&
+        source.ScopeId == "default" &&
+        string.Equals(
+            NativeAcsArtifactHash.Compute(source.Artifact),
+            NativeAcsUnifiedPolicyProfile.DefaultPlatformPolicyContentSha256,
+            StringComparison.Ordinal);
 
     private static bool IsIdentifier(string? value) =>
         !string.IsNullOrWhiteSpace(value) &&

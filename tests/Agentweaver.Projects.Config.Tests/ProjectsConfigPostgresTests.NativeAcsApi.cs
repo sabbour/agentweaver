@@ -288,7 +288,7 @@ public sealed partial class ProjectsConfigPostgresTests
     [Fact]
     public async Task NativeAcsPlatformPolicyReadRechecksAuthorityWhenHeadIsMissing()
     {
-        var emptyFixture = new ProjectsConfigPostgresFixture();
+        var emptyFixture = new ProjectsConfigPostgresFixture { SkipDefaultPlatformPolicySeed = true };
         try
         {
             await emptyFixture.InitializeAsync();
@@ -1548,7 +1548,7 @@ public sealed partial class ProjectsConfigPostgresTests
     [Fact]
     public async Task NativeAcsPolicyHistoryHandlesEmptyAndNonCanonicalLineage()
     {
-        var emptyFixture = new ProjectsConfigPostgresFixture();
+        var emptyFixture = new ProjectsConfigPostgresFixture { SkipDefaultPlatformPolicySeed = true };
         try
         {
             await emptyFixture.InitializeAsync();

@@ -57,13 +57,18 @@ public sealed partial class ProjectsConfigPostgresTests
                 boundCaller, project.ProjectId, runId,
                 new InteractiveRunSelectionRequest(project.ConfigurationRevision), CancellationToken.None);
 
-            // 0. Missing required Platform head fails with native_acs_policy_not_found.
-            var missingPlatform = await Assert.ThrowsAsync<ProjectConfigException>(() =>
-                service.ReadRuntimeNativePolicySnapshotAsync(
-                    boundCaller, project.ProjectId, runId, policyStore, CancellationToken.None));
-            Assert.Equal("native_acs_policy_not_found", missingPlatform.Code);
+            // 0. Fresh owner bootstrap supplies canonical revision 1 Platform head (absent Project head allowed).
+            var initialSnapshot = await service.ReadRuntimeNativePolicySnapshotAsync(
+                boundCaller, project.ProjectId, runId, policyStore, CancellationToken.None);
+            Assert.Equal(NativeAcsPolicyScopeType.Platform, initialSnapshot.Platform.ScopeType);
+            Assert.Equal("canonical", initialSnapshot.Platform.PolicyId);
+            Assert.Equal(1, initialSnapshot.Platform.Revision);
+            Assert.Equal(
+                Agentweaver.Policy.Acs.NativeAcsUnifiedPolicyProfile.DefaultPlatformPolicyContentSha256,
+                initialSnapshot.Platform.ContentSha256);
+            Assert.Null(initialSnapshot.Project);
 
-            // Seed Platform head.
+            // Guarded update from shipped revision 1 succeeds.
             var platformArtifact = CreateValidNativeAcsArtifact("platform-" + suffix);
             await policyStore.WriteAsync(
                 platformAdmin,
@@ -71,7 +76,7 @@ public sealed partial class ProjectsConfigPostgresTests
                     NativeAcsPolicyScopeType.Platform,
                     ProjectAuthorizationOwner.PlatformResourceId,
                     "canonical",
-                    ExpectedRevision: null,
+                    ExpectedRevision: 1,
                     platformArtifact,
                     "platform-" + suffix,
                     "Seed platform policy",
@@ -197,7 +202,25 @@ public sealed partial class ProjectsConfigPostgresTests
                     boundCaller, project.ProjectId, runId, policyStore, CancellationToken.None));
             Assert.Equal("native_acs_policy_corrupt", corrupt.Code);
 
-            // 6. Revoked Orchestrator role fails closed.
+            // 6. Missing required Platform head after bootstrap fails with native_acs_policy_not_found.
+            await db.Database.ExecuteSqlRawAsync("ALTER TABLE projects_config.native_acs_policy_heads DISABLE TRIGGER USER");
+            try
+            {
+                await db.Database.ExecuteSqlRawAsync("""
+                    DELETE FROM projects_config.native_acs_policy_heads
+                    WHERE scope_type = 'Platform' AND scope_id = 'default'
+                    """);
+            }
+            finally
+            {
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE projects_config.native_acs_policy_heads ENABLE TRIGGER USER");
+            }
+            var missingPlatform = await Assert.ThrowsAsync<ProjectConfigException>(() =>
+                service.ReadRuntimeNativePolicySnapshotAsync(
+                    boundCaller, project.ProjectId, runId, policyStore, CancellationToken.None));
+            Assert.Equal("native_acs_policy_not_found", missingPlatform.Code);
+
+            // 7. Revoked Orchestrator role fails closed.
             var assignment = await db.RoleAssignments.SingleAsync(a =>
                 a.ResourceType == ProjectAuthorityResourceType.Project &&
                 a.ResourceId == project.ProjectId &&
