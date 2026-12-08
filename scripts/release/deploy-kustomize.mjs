@@ -4092,7 +4092,9 @@ export function assertTargetContext(exec, context, root, resourceGroup = 'agentw
   return server;
 }
 
-function migrationJobs(root, exec, context, digests, registries, selectedRepositories, resourceGroup, pairs, runId) {
+function migrationJobs(
+  root, exec, context, digests, registries, selectedRepositories, resourceGroup, pairs, runId, egressMode = 'legacy',
+) {
   const selected = new Set(selectedRepositories);
   const jobs = [];
   let brokerMigrationResources;
@@ -4175,6 +4177,8 @@ function migrationJobs(root, exec, context, digests, registries, selectedReposit
       `projects-config-migration-${randomUUID().slice(0, 8)}`,
       undefined,
       runId,
+      undefined,
+      egressMode,
     ));
   }
   return { jobs, brokerMigrationResources };
@@ -4182,6 +4186,7 @@ function migrationJobs(root, exec, context, digests, registries, selectedReposit
 
 export function buildProjectsConfigMigrationJob(
   root, exec, context, digests, registries, resourceGroup, pairs, name, commandOverride, runId, imageOverride,
+  egressMode = 'legacy',
 ) {
   const projectsConfig = parse(applyTargetValues(readFileSync(path.join(root, 'deploy', 'k8s', 'migrations',
     'projects-config', 'job.yaml'), 'utf8'), pairs));
@@ -4207,6 +4212,12 @@ export function buildProjectsConfigMigrationJob(
   }
   const container = job.spec.template.spec.containers[0];
   if (commandOverride) container.command = commandOverride;
+  if (egressMode === 'canonical' && !commandOverride) {
+    container.env = [
+      ...(container.env ?? []).filter(entry => entry.name !== 'ProjectsConfig__Migration__EgressMode'),
+      { name: 'ProjectsConfig__Migration__EgressMode', value: 'canonical' },
+    ];
+  }
   const setting = container.env
     .find(entry => entry.name === 'ProjectsConfig__Migration__WorkloadIdentity__ClientId');
   if (!setting) fail('Projects Config migration Job has no workload identity client ID setting.');
@@ -6103,7 +6114,7 @@ export async function deployKustomize(options, overrides = {}) {
         migrationJobs(
           root, exec, context, digests, registries,
           finalMigrationRepositories(requestedImages.keys(), true),
-          resourceGroup, pairs, 'core-owner-dry-run');
+          resourceGroup, pairs, 'core-owner-dry-run', egressMode);
       }
       await assertBrokerRollbackGuard(exec, context, root, digests, registries, verifyCapability);
       if (needsProjectsConfigMigrationGuard) {
@@ -6673,6 +6684,7 @@ export async function deployKustomize(options, overrides = {}) {
       requestedImages.keys(), options.coreOwnerUpgrade);
     const { jobs, brokerMigrationResources } = migrationJobs(
       root, exec, context, digests, registries, finalRepositories, resourceGroup, pairs, leaseState?.runId,
+      egressMode,
     );
     if (leaseState?.runId) {
       for (const job of jobs) {

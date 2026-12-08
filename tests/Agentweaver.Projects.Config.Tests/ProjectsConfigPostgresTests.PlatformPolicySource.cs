@@ -372,7 +372,7 @@ public sealed partial class ProjectsConfigPostgresTests
     [Fact]
     public async Task PrivatePlatformPolicySourceReturnsNotFoundWhenHeadIsMissing()
     {
-        var emptyFixture = new ProjectsConfigPostgresFixture();
+        var emptyFixture = new ProjectsConfigPostgresFixture { SkipDefaultPlatformPolicySeed = true };
         try
         {
             await emptyFixture.InitializeAsync();
@@ -646,7 +646,7 @@ public sealed partial class ProjectsConfigPostgresTests
         };
 
         // 1. Missing head returns 404 native_acs_policy_not_found.
-        var emptyFixture = new ProjectsConfigPostgresFixture();
+        var emptyFixture = new ProjectsConfigPostgresFixture { SkipDefaultPlatformPolicySeed = true };
         await emptyFixture.InitializeAsync();
         try
         {

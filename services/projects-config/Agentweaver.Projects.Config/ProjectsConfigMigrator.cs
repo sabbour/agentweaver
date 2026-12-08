@@ -1,7 +1,9 @@
+using Agentweaver.Policy.Acs;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace Agentweaver.Projects.Config;
 
@@ -249,25 +251,86 @@ public static class ProjectsConfigMigrator
     }
 
     /// <summary>
-    /// Applies migrations and runtime grants in one transaction under a PostgreSQL advisory lock.
+    /// Applies migrations, reconciles runtime grants, and installs the default Platform Policy when absent, in one transaction under a PostgreSQL advisory lock.
     /// </summary>
-    public static async Task MigrateAsync(
+    public static Task MigrateAsync(
         NpgsqlDataSource dataSource,
         DbContextOptions<ProjectsConfigDbContext> options,
+        CancellationToken cancellationToken = default) =>
+        MigrateAsync(dataSource, options, skipDefaultPlatformPolicySeed: false, cancellationToken);
+
+    /// <summary>
+    /// Applies migrations and runtime grants in one transaction under a PostgreSQL advisory lock, optionally skipping the default Platform Policy seed.
+    /// </summary>
+    public static Task MigrateAsync(
+        NpgsqlDataSource dataSource,
+        DbContextOptions<ProjectsConfigDbContext> options,
+        bool skipDefaultPlatformPolicySeed,
+        CancellationToken cancellationToken = default) =>
+        MigrateWithSeedRetryAsync(
+            dataSource,
+            options,
+            skipDefaultPlatformPolicySeed,
+            beforeSeedInsertForTest: null,
+            cancellationToken);
+
+    internal static async Task MigrateWithSeedRetryAsync(
+        NpgsqlDataSource dataSource,
+        DbContextOptions<ProjectsConfigDbContext> options,
+        bool skipDefaultPlatformPolicySeed,
+        Func<Task>? beforeSeedInsertForTest,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(dataSource);
         ArgumentNullException.ThrowIfNull(options);
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await MigrateAsync(connection, transaction, options, cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await MigrateAsync(
+                    connection,
+                    transaction,
+                    options,
+                    skipDefaultPlatformPolicySeed,
+                    attempt == 0 ? beforeSeedInsertForTest : null,
+                    cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (DefaultPlatformPolicyFirstWriteConflictException conflict) when (attempt == 0)
+            {
+                await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                _ = conflict;
+            }
+            catch (DefaultPlatformPolicyFirstWriteConflictException conflict)
+            {
+                throw conflict.InnerException!;
+            }
+        }
     }
+
+    internal static Task MigrateAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        DbContextOptions<ProjectsConfigDbContext> options,
+        CancellationToken cancellationToken = default) =>
+        MigrateAsync(
+            connection,
+            transaction,
+            options,
+            skipDefaultPlatformPolicySeed: false,
+            beforeSeedInsertForTest: null,
+            cancellationToken);
 
     internal static async Task MigrateAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         DbContextOptions<ProjectsConfigDbContext> options,
+        bool skipDefaultPlatformPolicySeed,
+        Func<Task>? beforeSeedInsertForTest,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(connection);
@@ -294,7 +357,156 @@ public static class ProjectsConfigMigrator
         await context.Database.MigrateAsync(cancellationToken).ConfigureAwait(false);
         await ProjectsConfigRuntimeGrantPlan.ApplyAsync(connection, transaction, cancellationToken)
             .ConfigureAwait(false);
+        if (!skipDefaultPlatformPolicySeed)
+        {
+            await SeedDefaultPlatformPolicyAsync(
+                connection,
+                transaction,
+                beforeSeedInsertForTest,
+                cancellationToken).ConfigureAwait(false);
+        }
     }
+
+    private const string DefaultPlatformPolicyId = "canonical";
+    private const long DefaultPlatformPolicyRevision = 1L;
+    private const string DefaultPlatformPolicyCreatedByIssuer = "urn:agentweaver:product-bootstrap";
+    private const string DefaultPlatformPolicyCreatedByActorId = "default-platform-policy";
+    private const string DefaultPlatformPolicyReason = "Install shipped default Platform Policy";
+    private const string DefaultPlatformPolicyCorrelationId = "product-bootstrap:default-platform-policy";
+
+    private static async Task SeedDefaultPlatformPolicyAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Func<Task>? beforeSeedInsertForTest,
+        CancellationToken cancellationToken)
+    {
+        var (hasHead, hasHistory) = await ReadPlatformPolicyStateAsync(connection, transaction, cancellationToken)
+            .ConfigureAwait(false);
+        if (hasHead)
+            return;
+        if (hasHistory)
+            throw new InvalidOperationException(
+                "Platform Policy history exists without a current head; refusing to seed default Platform Policy.");
+
+        if (beforeSeedInsertForTest is not null)
+            await beforeSeedInsertForTest().ConfigureAwait(false);
+
+        var artifact = NativeAcsUnifiedPolicyProfile.DefaultPlatformPolicyArtifact;
+        var now = DateTimeOffset.UtcNow;
+
+        try
+        {
+            await using (var insertRevision = new NpgsqlCommand(
+                """
+                INSERT INTO projects_config.native_acs_policy_revisions (
+                    scope_type, scope_id, policy_id, revision, content_sha256, manifest_bytes,
+                    created_by_issuer, created_by_actor_id, membership_id, membership_revision,
+                    role_assignment_id, role_assignment_revision, reason, correlation_id, created_at)
+                VALUES (
+                    @scope_type, @scope_id, @policy_id, @revision, @content_sha256, @manifest_bytes,
+                    @created_by_issuer, @created_by_actor_id, @membership_id, @membership_revision,
+                    @role_assignment_id, @role_assignment_revision, @reason, @correlation_id, @created_at)
+                """,
+                connection,
+                transaction))
+            {
+                insertRevision.Parameters.AddWithValue("scope_type", NpgsqlDbType.Text, "Platform");
+                insertRevision.Parameters.AddWithValue("scope_id", NpgsqlDbType.Text, ProjectAuthorizationOwner.PlatformResourceId);
+                insertRevision.Parameters.AddWithValue("policy_id", NpgsqlDbType.Text, DefaultPlatformPolicyId);
+                insertRevision.Parameters.AddWithValue("revision", NpgsqlDbType.Bigint, DefaultPlatformPolicyRevision);
+                insertRevision.Parameters.AddWithValue("content_sha256", NpgsqlDbType.Text, artifact.ContentSha256);
+                insertRevision.Parameters.AddWithValue("manifest_bytes", NpgsqlDbType.Bytea, artifact.ManifestBytes.ToArray());
+                insertRevision.Parameters.AddWithValue("created_by_issuer", NpgsqlDbType.Text, DefaultPlatformPolicyCreatedByIssuer);
+                insertRevision.Parameters.AddWithValue("created_by_actor_id", NpgsqlDbType.Text, DefaultPlatformPolicyCreatedByActorId);
+                insertRevision.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, Guid.Empty);
+                insertRevision.Parameters.AddWithValue("membership_revision", NpgsqlDbType.Bigint, 0L);
+                insertRevision.Parameters.AddWithValue("role_assignment_id", NpgsqlDbType.Uuid, Guid.Empty);
+                insertRevision.Parameters.AddWithValue("role_assignment_revision", NpgsqlDbType.Bigint, 0L);
+                insertRevision.Parameters.AddWithValue("reason", NpgsqlDbType.Text, DefaultPlatformPolicyReason);
+                insertRevision.Parameters.AddWithValue("correlation_id", NpgsqlDbType.Text, DefaultPlatformPolicyCorrelationId);
+                insertRevision.Parameters.AddWithValue("created_at", NpgsqlDbType.TimestampTz, now);
+                await insertRevision.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (var file in artifact.Files.OrderBy(item => item.RelativePath, StringComparer.Ordinal))
+            {
+                await using var insertFile = new NpgsqlCommand(
+                    """
+                    INSERT INTO projects_config.native_acs_policy_artifact_files (
+                        scope_type, scope_id, policy_id, revision, relative_path, bytes)
+                    VALUES (
+                        @scope_type, @scope_id, @policy_id, @revision, @relative_path, @bytes)
+                    """,
+                    connection,
+                    transaction);
+                insertFile.Parameters.AddWithValue("scope_type", NpgsqlDbType.Text, "Platform");
+                insertFile.Parameters.AddWithValue("scope_id", NpgsqlDbType.Text, ProjectAuthorizationOwner.PlatformResourceId);
+                insertFile.Parameters.AddWithValue("policy_id", NpgsqlDbType.Text, DefaultPlatformPolicyId);
+                insertFile.Parameters.AddWithValue("revision", NpgsqlDbType.Bigint, DefaultPlatformPolicyRevision);
+                insertFile.Parameters.AddWithValue("relative_path", NpgsqlDbType.Text, file.RelativePath);
+                insertFile.Parameters.AddWithValue("bytes", NpgsqlDbType.Bytea, file.Bytes.ToArray());
+                await insertFile.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using (var insertHead = new NpgsqlCommand(
+                """
+                INSERT INTO projects_config.native_acs_policy_heads (
+                    scope_type, scope_id, policy_id, current_revision, created_at, updated_at)
+                VALUES (
+                    @scope_type, @scope_id, @policy_id, @current_revision, @created_at, @updated_at)
+                """,
+                connection,
+                transaction))
+            {
+                insertHead.Parameters.AddWithValue("scope_type", NpgsqlDbType.Text, "Platform");
+                insertHead.Parameters.AddWithValue("scope_id", NpgsqlDbType.Text, ProjectAuthorizationOwner.PlatformResourceId);
+                insertHead.Parameters.AddWithValue("policy_id", NpgsqlDbType.Text, DefaultPlatformPolicyId);
+                insertHead.Parameters.AddWithValue("current_revision", NpgsqlDbType.Bigint, DefaultPlatformPolicyRevision);
+                insertHead.Parameters.AddWithValue("created_at", NpgsqlDbType.TimestampTz, now);
+                insertHead.Parameters.AddWithValue("updated_at", NpgsqlDbType.TimestampTz, now);
+                await insertHead.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (PostgresException exception) when (
+            exception.SqlState == PostgresErrorCodes.UniqueViolation &&
+            exception.ConstraintName is
+                "PK_native_acs_policy_revisions" or
+                "ux_native_acs_policy_heads_scope" or
+                "PK_native_acs_policy_heads")
+        {
+            throw new DefaultPlatformPolicyFirstWriteConflictException(exception);
+        }
+    }
+
+    private static async Task<(bool HasHead, bool HasHistory)> ReadPlatformPolicyStateAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT
+                EXISTS(
+                    SELECT 1
+                    FROM projects_config.native_acs_policy_heads
+                    WHERE scope_type = 'Platform' AND scope_id = 'default'
+                ),
+                EXISTS(
+                    SELECT 1
+                    FROM projects_config.native_acs_policy_revisions
+                    WHERE scope_type = 'Platform' AND scope_id = 'default'
+                )
+            """,
+            connection,
+            transaction);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException("Could not read Platform Policy state.");
+        return (reader.GetBoolean(0), reader.GetBoolean(1));
+    }
+
+    private sealed class DefaultPlatformPolicyFirstWriteConflictException(PostgresException inner)
+        : Exception("An administrative Platform Policy write committed before default seed completed.", inner);
 
     /// <summary>
     /// Drains already-dispatched credential operations as the Projects migration table owner.

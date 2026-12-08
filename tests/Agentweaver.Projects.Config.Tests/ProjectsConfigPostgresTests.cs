@@ -4630,6 +4630,7 @@ public sealed class ProjectsConfigPostgresFixture : IAsyncLifetime
     private readonly PostgreSqlContainer _container = new PostgreSqlBuilder("postgres:16-alpine").Build();
 
     public bool StopBeforeInstallationIdentity { get; init; }
+    public bool SkipDefaultPlatformPolicySeed { get; init; }
     public string InstallationId { get; private set; } = null!;
     public NpgsqlDataSource DataSource { get; private set; } = null!;
     public NpgsqlDataSource MigrationDataSource { get; private set; } = null!;
@@ -4686,7 +4687,7 @@ public sealed class ProjectsConfigPostgresFixture : IAsyncLifetime
             .Options;
         if (target is null)
         {
-            await ProjectsConfigMigrator.MigrateAsync(MigrationDataSource, options);
+            await ProjectsConfigMigrator.MigrateAsync(MigrationDataSource, options, SkipDefaultPlatformPolicySeed);
             await using var connection = await DataSource.OpenConnectionAsync();
             await using var read = new NpgsqlCommand(
                 "SELECT installation_id FROM projects_config.installation_identity WHERE singleton", connection);

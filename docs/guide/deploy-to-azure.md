@@ -907,6 +907,12 @@ wins the create race, the helper leaves that object unchanged.
 
 ### Run canonical egress preflight (read-only)
 
+Standard fresh installations and upgrades without Platform Policy history
+automatically install the shipped default Platform Policy (`canonical`, revision
+`1`) during the Projects & Config migration job. When `--egress-mode canonical`
+is selected, the migration job skips that default seed so the operator can
+commit the pinned revision `1` artifact below.
+
 Use `--egress-mode canonical --canonical-preflight <approved-input.json>` without
 `--execute` to verify fresh-install prerequisites after final Kustomize render.
 Add `--execute` with `--canonical-preflight <approved-input.json>` to run the

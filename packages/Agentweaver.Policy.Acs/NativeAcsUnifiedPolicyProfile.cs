@@ -57,6 +57,52 @@ public static class NativeAcsUnifiedPolicyProfile
     private static readonly byte[] SkillsModuleBytes = ReadAsset(SkillsModuleResource);
     private const string DefaultSkillsDataJson =
         "{\"schemaVersion\":1,\"minimumScore\":500,\"requireCompletedEvidence\":true}";
+    private const string DefaultPlatformActionsDataJson =
+        "{\"allowed_action_ids\":[\"tool.read\",\"tool.write\",\"exec.shell\",\"exec.read\",\"exec.write\",\"exec.stop\"]}";
+    private const string DefaultPlatformModelUseDataJson = "{\"rules\":[]}";
+    private const string DefaultPlatformGuardrailsDataJson = "{\"required_checks\":[],\"blocked_findings\":[]}";
+    private static readonly string DefaultPlatformNetworkDataJson =
+        NativeAcsFiniteNetworkProfile.CreateDefaultAllowlistDataJson();
+    private static readonly NativeAcsArtifact DefaultPlatformPolicyArtifactValue = CreateArtifact(
+        DefaultPlatformActionsDataJson,
+        DefaultPlatformNetworkDataJson,
+        DefaultPlatformModelUseDataJson,
+        DefaultPlatformGuardrailsDataJson,
+        DefaultToolPermissionsData,
+        DefaultSkillsDataJson);
+
+    public static NativeAcsArtifact DefaultPlatformPolicyArtifact => DefaultPlatformPolicyArtifactValue;
+
+    public static string DefaultPlatformPolicyContentSha256 => DefaultPlatformPolicyArtifactValue.ContentSha256;
+
+    public static NativeAcsArtifact CreateDefaultPlatformModelUseVariant(NativeAcsModelUseEvaluationFacts modelFacts)
+    {
+        ArgumentNullException.ThrowIfNull(modelFacts);
+        var modelUseDataJson = JsonSerializer.Serialize(new
+        {
+            rules = new[]
+            {
+                new
+                {
+                    effect = "allow",
+                    model_selection_reference = modelFacts.ModelSelectionReference,
+                    model_id = modelFacts.ModelId,
+                    source_mode = modelFacts.SourceMode == ModelSourceMode.HostedCopilot ? "hostedCopilot" : "byok",
+                    provider_type = modelFacts.ProviderType,
+                    provider_id = modelFacts.ProviderId,
+                    configuration_revision = modelFacts.ConfigurationRevision,
+                    configuration_hash = modelFacts.ConfigurationHash,
+                },
+            },
+        });
+        return CreateArtifact(
+            DefaultPlatformActionsDataJson,
+            DefaultPlatformNetworkDataJson,
+            modelUseDataJson,
+            DefaultPlatformGuardrailsDataJson,
+            DefaultToolPermissionsData,
+            DefaultSkillsDataJson);
+    }
 
     public static bool IsCandidate(NativeAcsArtifact artifact)
     {

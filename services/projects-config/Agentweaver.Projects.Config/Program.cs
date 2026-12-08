@@ -166,6 +166,15 @@ if (runFirstPlatformAdminInspection)
 
 if (runMigrations)
 {
+    var egressMode = builder.Configuration["ProjectsConfig:Migration:EgressMode"];
+    var skipDefaultPlatformPolicySeed = egressMode switch
+    {
+        null or "" => false,
+        var mode when string.Equals(mode, "legacy", StringComparison.OrdinalIgnoreCase) => false,
+        var mode when string.Equals(mode, "canonical", StringComparison.OrdinalIgnoreCase) => true,
+        _ => throw new InvalidOperationException(
+            $"Unsupported ProjectsConfig:Migration:EgressMode value '{egressMode}'. Expected 'legacy' or 'canonical'."),
+    };
     await using var migrationDataSource =
         ProjectsConfigPostgresDataSource.CreateMigrationDataSource(builder.Configuration);
     var migrationDbOptions = new DbContextOptionsBuilder<ProjectsConfigDbContext>()
@@ -174,7 +183,10 @@ if (runMigrations)
             npgsql => npgsql.MigrationsHistoryTable(
                 "__ef_migrations_history", ProjectsConfigDbContext.Schema))
         .Options;
-    await ProjectsConfigMigrator.MigrateAsync(migrationDataSource, migrationDbOptions);
+    await ProjectsConfigMigrator.MigrateAsync(
+        migrationDataSource,
+        migrationDbOptions,
+        skipDefaultPlatformPolicySeed);
     return;
 }
 

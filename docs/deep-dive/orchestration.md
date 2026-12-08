@@ -155,10 +155,14 @@ action and Guardrails owners remain active for model turns. The native tool
 gate reads Policy revisions from Projects and denies when the evaluator or
 Policy source is unavailable.
 
-Both authorization paths use the validated runtime model pin. The gate sends
-no prompt text to evaluate model permission. When native Guardrails checks
-apply, the normal hash-only request returns `428`, and the content path runs
-the existing ordered classifiers with the exact UTF-8 input.
+Both authorization paths use the validated runtime model pin. When the Platform
+head matches the shipped default Platform Policy digest, `RuntimeNativePolicyGate`
+evaluates the default model-use variant for `model.turn` after the accepted
+model and provider binding checks pass. Custom artifacts and Project baselines
+keep exact-tuple evaluation. The gate sends no prompt text to evaluate model
+permission. When native Guardrails checks apply, the normal hash-only request
+returns `428`, and the content path runs the existing ordered classifiers with
+the exact UTF-8 input.
 
 The admission binding contains the request hash, registration hash, Policy
 scope, Policy ID, revision, and complete artifact hash. Native tool

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Net;
 using System.Net.Http.Json;
@@ -9,8 +10,10 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.IdentityModel.Tokens.Jwt;
 using Agentweaver.Abstractions;
+using Agentweaver.AgentRuntime;
 using Agentweaver.Identity;
 using Agentweaver.Orchestrator;
+using Agentweaver.Policy.Acs;
 using Agentweaver.Providers;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
@@ -246,6 +249,253 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         Assert.Equal(WorkflowDefinitionOrigin.Generated, result.WorkflowDefinition.Origin);
         Assert.Equal(completed.Artifact!.ArtifactId, result.ArtifactId);
         Assert.Equal(1, _host.NativeTurns);
+    }
+
+    [Fact]
+    public async Task DefaultPlatformPolicyAllowsOneFakeProviderSendDraftAndCompletionAndBlocksCurrentOrAcceptedCustomDeny()
+    {
+        var opaPath = Environment.GetEnvironmentVariable("ACS_OPA_PATH")
+            ?? Environment.GetEnvironmentVariable("AGENTWEAVER_TEST_OPA_PATH");
+        if (!OperatingSystem.IsLinux() || string.IsNullOrWhiteSpace(opaPath) || !File.Exists(opaPath))
+            return;
+
+        var workRoot = Path.Combine(Path.GetTempPath(), "agentweaver-wf-default-policy-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workRoot);
+        try
+        {
+            var evaluator = new NativeAcsPolicyEvaluator(new NativeAcsArtifactValidator(opaPath), workRoot);
+            var defaultArtifact = NativeAcsUnifiedPolicyProfile.DefaultPlatformPolicyArtifact;
+            var defaultFiles = defaultArtifact.Files.ToDictionary(file => file.RelativePath, StringComparer.Ordinal);
+            var projectDenyArtifact = NativeAcsUnifiedPolicyProfile.CreateProjectArtifact(
+                Encoding.UTF8.GetString(defaultFiles["policy/actions/data.json"].Bytes.AsSpan()),
+                JsonSerializer.Serialize(new
+                {
+                    rules = new[]
+                    {
+                        new
+                        {
+                            effect = "deny",
+                            model_selection_reference = "byok-model",
+                            model_id = "gpt-5.4",
+                            source_mode = "byok",
+                            provider_type = "azure",
+                            provider_id = (string?)null,
+                            configuration_revision = "1",
+                            configuration_hash = new string('a', 64),
+                        },
+                    },
+                }),
+                Encoding.UTF8.GetString(defaultFiles["policy/guardrails/data.json"].Bytes.AsSpan()),
+                Encoding.UTF8.GetString(defaultFiles["policy/tool_permissions/data.json"].Bytes.AsSpan()),
+                Encoding.UTF8.GetString(defaultFiles["policy/skills/data.json"].Bytes.AsSpan()));
+
+            var pin = new RuntimeModelBindingPin(
+                RuntimeModelBindingPin.CurrentContractVersion,
+                "byok-model",
+                "gpt-5.4",
+                ModelSourceMode.Byok,
+                "1",
+                new string('a', 64),
+                "high")
+            {
+                ProviderType = "azure",
+            };
+            var gatedSnapshot = JsonDocument.Parse($$"""
+                {
+                  "modelSelection": {
+                    "reference": "byok-model",
+                    "sourceMode": "byok",
+                    "reasoningEffort": "high",
+                    "modelBindingPin": {{JsonSerializer.Serialize(pin, JsonOptions)}}
+                  }
+                }
+                """).RootElement.Clone();
+            var selectionHash = RuntimeContractValidation.Hash(Encoding.UTF8.GetBytes(gatedSnapshot.GetRawText()));
+            var gatedRegistration = _registration with
+            {
+                Binding = _registration.Binding with
+                {
+                    ProjectId = Project,
+                    RunId = Run,
+                    AcceptedSelectionHash = selectionHash,
+                    ModelSelectionReference = "byok-model",
+                    ModelSourceMode = ModelSourceMode.Byok,
+                    ModelConnectionId = null,
+                    ModelConnectionScope = null,
+                    ReasoningEffort = "high",
+                    ModelBindingPin = pin,
+                },
+            };
+            var lastGateError = string.Empty;
+            var gatedAccepted = new AuthorizedRunSelection(
+                new EffectiveRunSelection(
+                    Project,
+                    Run,
+                    gatedRegistration.Binding.ProjectRevision,
+                    gatedRegistration.Binding.ProjectConfigurationRevision,
+                    gatedRegistration.Binding.PlatformRuntimeRevision,
+                    gatedRegistration.Binding.ContextRevision,
+                    gatedSnapshot),
+                new ProjectsAuthorizationContext(
+                    1,
+                    gatedRegistration.Binding.ActorIssuer,
+                    gatedRegistration.Binding.ActorId,
+                    gatedRegistration.Binding.TenantId,
+                    1,
+                    Project,
+                    Run,
+                    []));
+
+            var policySource = new DefaultWorkflowPolicySource(defaultArtifact);
+            var admissionStore = new InMemoryWorkflowAdmissionStore();
+            var gate = new RuntimeNativePolicyGate(policySource, admissionStore, evaluator);
+            var fakeProviderSends = 0;
+
+            _host.OnSendAsync = async (send, grant, token) =>
+            {
+                var modelTurnRequest = new RuntimeActionRequest(
+                    1,
+                    gatedRegistration.RuntimeInstanceId,
+                    gatedRegistration.Revision,
+                    gatedRegistration.Binding.ExecutionFence,
+                    send.Message.MessageId,
+                    "model.turn",
+                    RuntimeContractValidation.Hash(Encoding.UTF8.GetBytes(send.Message.Parts[0].Text ?? "prompt")));
+                try
+                {
+                    var preparation = await gate.PrepareAuthorizeAsync(
+                        gatedRegistration, gatedAccepted, modelTurnRequest, token).ConfigureAwait(false);
+                    await gate.CommitAsync(preparation, null, token).ConfigureAwait(false);
+                    _ = await gate.RequireVerifyAsync(
+                        gatedRegistration, gatedAccepted, modelTurnRequest, token).ConfigureAwait(false);
+                }
+                catch (RuntimeAuthorizationException ex)
+                {
+                    lastGateError = ex.Code;
+                    return new HttpResponseMessage(HttpStatusCode.Forbidden)
+                    {
+                        Content = JsonContent.Create(new { code = ex.Code }, options: JsonOptions),
+                    };
+                }
+
+                fakeProviderSends++;
+                return null;
+            };
+
+            // 1. Shipped default Platform Policy allows one fake provider send, draft, and completion receipt.
+            using var allowSubmit = await SubmitAsync("default-policy-allow");
+            Assert.Equal(HttpStatusCode.Accepted, allowSubmit.StatusCode);
+            var allowEnvelope = await allowSubmit.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await using var reader = _queue.ReadAllAsync(deadline.Token).GetAsyncEnumerator();
+            Assert.True(await reader.MoveNextAsync());
+            await ExecuteAsync(reader.Current);
+
+            using var allowStatus = await GetStatusAsync(allowEnvelope!.JobId);
+            Assert.Equal(HttpStatusCode.OK, allowStatus.StatusCode);
+            var completed = await allowStatus.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions);
+            Assert.True(completed!.Status == "completed",
+                $"Status: {completed.Status}; failure: {completed.Failure?.Code}; gate: {lastGateError}; sends: {fakeProviderSends}");
+            Assert.NotNull(completed.Artifact);
+            using var allowResultResponse = await GetResultAsync(allowEnvelope.JobId);
+            Assert.Equal(HttpStatusCode.OK, allowResultResponse.StatusCode);
+            var allowResult = await allowResultResponse.Content.ReadFromJsonAsync<WorkflowGenerationJobResult>(JsonOptions);
+            Assert.Equal(WorkflowDefinitionOrigin.Generated, allowResult!.WorkflowDefinition.Origin);
+            Assert.Equal(allowEnvelope.JobId, allowResult.JobId);
+            Assert.Equal(1, fakeProviderSends);
+            Assert.Equal(1, _host.NativeTurns);
+
+            // 2. Current custom deny blocks the send (0 additional fake provider sends, no draft/completion).
+            lastGateError = string.Empty;
+            policySource.Set(
+                accepted: [new("Platform", "default", "canonical", 1, defaultArtifact.ContentSha256, defaultArtifact)],
+                current:
+                [
+                    new("Platform", "default", "canonical", 1, defaultArtifact.ContentSha256, defaultArtifact),
+                    new("Project", Project, "canonical", 1, projectDenyArtifact.ContentSha256, projectDenyArtifact),
+                ]);
+            using var currentDenySubmit = await SubmitAsync("default-policy-current-deny");
+            Assert.Equal(HttpStatusCode.Accepted, currentDenySubmit.StatusCode);
+            var currentDenyEnvelope = await currentDenySubmit.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions);
+            Assert.True(await reader.MoveNextAsync());
+            await ExecuteAsync(reader.Current);
+
+            Assert.Equal(RuntimeNativePolicyGate.DeniedCode, lastGateError);
+            using var currentDenyStatus = await GetStatusAsync(currentDenyEnvelope!.JobId);
+            var currentDenyJob = await currentDenyStatus.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions);
+            Assert.Equal("failed", currentDenyJob!.Status);
+            Assert.Null(currentDenyJob.Artifact);
+            using var currentDenyResult = await GetResultAsync(currentDenyEnvelope.JobId);
+            Assert.NotEqual(HttpStatusCode.OK, currentDenyResult.StatusCode);
+            Assert.Equal(1, fakeProviderSends);
+            Assert.Equal(1, _host.NativeTurns);
+
+            // 3. Accepted-at-run custom deny also blocks the send (0 additional fake provider sends, no draft/completion).
+            lastGateError = string.Empty;
+            policySource.Set(
+                accepted:
+                [
+                    new("Platform", "default", "canonical", 1, defaultArtifact.ContentSha256, defaultArtifact),
+                    new("Project", Project, "canonical", 1, projectDenyArtifact.ContentSha256, projectDenyArtifact),
+                ],
+                current: [new("Platform", "default", "canonical", 1, defaultArtifact.ContentSha256, defaultArtifact)]);
+            using var acceptedDenySubmit = await SubmitAsync("default-policy-accepted-deny");
+            Assert.Equal(HttpStatusCode.Accepted, acceptedDenySubmit.StatusCode);
+            var acceptedDenyEnvelope = await acceptedDenySubmit.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions);
+            Assert.True(await reader.MoveNextAsync());
+            await ExecuteAsync(reader.Current);
+
+            Assert.Equal(RuntimeNativePolicyGate.DeniedCode, lastGateError);
+            using var acceptedDenyStatus = await GetStatusAsync(acceptedDenyEnvelope!.JobId);
+            var acceptedDenyJob = await acceptedDenyStatus.Content.ReadFromJsonAsync<WorkflowGenerationJobEnvelope>(JsonOptions);
+            Assert.Equal("failed", acceptedDenyJob!.Status);
+            Assert.Null(acceptedDenyJob.Artifact);
+            using var acceptedDenyResult = await GetResultAsync(acceptedDenyEnvelope.JobId);
+            Assert.NotEqual(HttpStatusCode.OK, acceptedDenyResult.StatusCode);
+            Assert.Equal(1, fakeProviderSends);
+            Assert.Equal(1, _host.NativeTurns);
+        }
+        finally
+        {
+            if (Directory.Exists(workRoot))
+                Directory.Delete(workRoot, recursive: true);
+        }
+    }
+
+    private sealed class DefaultWorkflowPolicySource(NativeAcsArtifact initialPlatform) : IRuntimeNativePolicySource
+    {
+        private ImmutableArray<RuntimeNativePolicyRevision> _accepted =
+            [new("Platform", "default", "canonical", 1, initialPlatform.ContentSha256, initialPlatform)];
+        private ImmutableArray<RuntimeNativePolicyRevision> _current =
+            [new("Platform", "default", "canonical", 1, initialPlatform.ContentSha256, initialPlatform)];
+
+        public void Set(
+            ImmutableArray<RuntimeNativePolicyRevision> accepted,
+            ImmutableArray<RuntimeNativePolicyRevision> current)
+        {
+            _accepted = accepted;
+            _current = current;
+        }
+
+        public Task<RuntimeNativePolicySourceSnapshot> ReadAsync(
+            RuntimeRegistration registration,
+            AuthorizedRunSelection accepted,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new RuntimeNativePolicySourceSnapshot(_accepted, _current));
+    }
+
+    private sealed class InMemoryWorkflowAdmissionStore : IRuntimeNativePolicyAdmissionStore
+    {
+        private readonly ConcurrentDictionary<Guid, RuntimeNativePolicyAdmissionBinding> _items = new();
+
+        public Task StoreAsync(RuntimeNativePolicyAdmissionBinding binding, CancellationToken cancellationToken)
+        {
+            _items[binding.EventId] = binding;
+            return Task.CompletedTask;
+        }
+
+        public Task<RuntimeNativePolicyAdmissionBinding?> ReadAsync(Guid eventId, CancellationToken cancellationToken) =>
+            Task.FromResult(_items.GetValueOrDefault(eventId));
     }
 
     [Fact]
