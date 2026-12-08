@@ -232,13 +232,36 @@ port `8447`:
   TCP `8447` only to `projects-config`. `AgentHost` has no access to port
   `8447`.
 - **Deployment and rollback order:** Pass `--runtime-policy-read <file.json>`
-  to `deploy:kustomize` to populate both immutable ConfigMaps from the existing
-  mounted `projects-config-tls` and `orchestrator-tls` certificates and verify
-  both certificates carry `serverAuth` and `clientAuth` extended key usages.
+  to `deploy:kustomize` or `azure:deploy-from-commit`. The renderer mounts the
+  dedicated `projects-config-runtime-policy-read-tls` and
+  `orchestrator-runtime-policy-read-tls` Secrets at
+  `/var/run/projects-config-runtime-policy-read-tls` and
+  `/var/run/orchestrator-runtime-policy-read-tls` without modifying the public
+  `projects-config-tls` or `orchestrator-tls` Secrets or the Projects Broker pin.
+  It also mounts `ConfigMap/service-backend-crl` at `/var/run/service-backend-crl`
+  and sets `ServiceBackendCrl__LoopbackPort=8445` and
+  `ServiceBackendCrl__FilePath=/var/run/service-backend-crl/ca.crl` on both
+  deployments, allowing identical overlap with provider overlays and preserving
+  the main HTTPS listener on port `8443` (see the
+  [main HTTPS and private listeners specification](https://github.com/sabbour/agentweaver/blob/v1/docs/specs/main-https-private-listeners.md)).
+  Both dedicated certificates must be distinct from the public HTTPS leaves,
+  chain to `ConfigMap/service-backend-ca` (`ca.crt`), carry both `serverAuth`
+  and `clientAuth` extended key usages, include the service DNS SAN
+  (`projects-config.agentweaver.svc.cluster.local` or
+  `orchestrator.agentweaver.svc.cluster.local`), and include
+  `http://127.0.0.1:8445/ca.crl` as their CRL distribution point.   Before any cluster write (including `deploy-from-commit` bootstrap writes),
+  the deployer verifies image loopback-CRL support, `ConfigMap/service-backend-crl`
+  presence, and both staged certificates and pins (CA issuance, EKUs, service
+  DNS names, and distinctness from the public HTTPS leaves). Operators must run
+  the mandatory OpenSSL preflight to verify CRL signature, freshness
+  (`lastUpdate`/`nextUpdate`), `http://127.0.0.1:8445/ca.crl` CDP, and
+  non-revocation against the staged certificates before rollout (see the
+  [Azure deployment guide](../guide/deploy-to-azure.md)); the deploy script
+  does not validate CRL signature or freshness.
   `deploy:kustomize` waits for `deployment/projects-config` readiness before
-  applying `deployment/orchestrator`. Update AgentHost to forward the
-  allowlisted policy diagnostic codes. Roll back Orchestrator before removing
-  the `RuntimePolicyRead` listener from Projects & Config.
+  applying `deployment/orchestrator`. If a rollout fails, restore Orchestrator
+  first, then Projects & Config, and remove the two dedicated Secrets only after
+  neither workload mounts them.
 
 ## Native ACS policy
 

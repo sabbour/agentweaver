@@ -706,7 +706,7 @@ jobs:
             --env DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
             "$sdk_image" \
             dotnet vstest /tests/Agentweaver.Identity.Broker.Tests.dll \
-            --TestCaseFilter:"FullyQualifiedName~ProviderHostRequestMtlsTests.LoopbackCrlEndpoint" \
+            --TestCaseFilter:"FullyQualifiedName~ProviderHostRequestMtlsTests.LoopbackCrlEndpoint|FullyQualifiedName~RuntimePolicyReadMtlsTests.LoopbackCrlEndpoint" \
             --ResultsDirectory:/results \
             --Logger:"trx;LogFileName=LoopbackCrlTests.trx"
           node --input-type=module -e '

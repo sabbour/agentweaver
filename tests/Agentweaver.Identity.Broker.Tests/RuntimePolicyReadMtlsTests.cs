@@ -679,6 +679,302 @@ public sealed class RuntimePolicyReadMtlsTests
         }
     }
 
+    [Fact]
+    public async Task LoopbackCrlEndpointRuntimePolicyReadValidAndMainHttpsRegression()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("aw-rpr-loopback-valid-");
+        try
+        {
+            using var caKey = RSA.Create(2048);
+            using var caCert = CreateCa(caKey, $"Agentweaver RPR Loopback CA {Guid.NewGuid():N}");
+            var caPath = Path.Combine(tempDir.FullName, "ca.crt");
+            File.WriteAllText(caPath, caCert.ExportCertificatePem());
+
+            var projCrlPort = GetFreeTcpPort();
+            var orchCrlPort = GetFreeTcpPort();
+            var crlPath = Path.Combine(tempDir.FullName, "ca.crl");
+            await File.WriteAllBytesAsync(crlPath, BuildCrl(caCert, caKey, [], 1));
+            var crlUri = new Uri($"http://127.0.0.1:{projCrlPort}{LoopbackCrlEndpoint.RoutePath}");
+
+            using var projCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+            using var orchCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+            using var pubProjCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+            using var pubOrchCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+
+            var projCertPath = Path.Combine(tempDir.FullName, "proj.crt");
+            var projKeyPath = Path.Combine(tempDir.FullName, "proj.key");
+            var orchCertPath = Path.Combine(tempDir.FullName, "orch.crt");
+            var orchKeyPath = Path.Combine(tempDir.FullName, "orch.key");
+            var pubProjCertPath = Path.Combine(tempDir.FullName, "pub-proj.crt");
+            var pubProjKeyPath = Path.Combine(tempDir.FullName, "pub-proj.key");
+            var pubOrchCertPath = Path.Combine(tempDir.FullName, "pub-orch.crt");
+            var pubOrchKeyPath = Path.Combine(tempDir.FullName, "pub-orch.key");
+            WritePem(projCert, projCertPath, projKeyPath);
+            WritePem(orchCert, orchCertPath, orchKeyPath);
+            WritePem(pubProjCert, pubProjCertPath, pubProjKeyPath);
+            WritePem(pubOrchCert, pubOrchCertPath, pubOrchKeyPath);
+
+            var projPin = Sha256Hex(projCert);
+            var orchPin = Sha256Hex(orchCert);
+            var pubProjPin = Sha256Hex(pubProjCert);
+            var pubOrchPin = Sha256Hex(pubOrchCert);
+            var projMainPort = GetFreeTcpPort();
+            var orchMainPort = GetFreeTcpPort();
+            var policyPort = GetFreeTcpPort();
+            var projPrincipal = Guid.NewGuid().ToString("D");
+            var orchPrincipal = Guid.NewGuid().ToString("D");
+
+            // Projects host: public HTTPS + RuntimePolicyRead listener + LoopbackCrlEndpoint.
+            var projBuilder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+            projBuilder.Configuration.Sources.Clear();
+            projBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["urls"] = $"https://127.0.0.1:{projMainPort}",
+                ["Kestrel:Certificates:Default:Path"] = pubProjCertPath,
+                ["Kestrel:Certificates:Default:KeyPath"] = pubProjKeyPath,
+                [$"Kestrel:Endpoints:{RuntimePolicyReadEndpoints.ChannelKey}:Url"] = $"https://127.0.0.1:{policyPort}",
+                [$"{RuntimePolicyReadEndpoints.SectionName}:LocalServiceName"] = "Projects",
+                [$"{RuntimePolicyReadEndpoints.SectionName}:LocalServicePrincipalId"] = projPrincipal,
+                [$"{RuntimePolicyReadEndpoints.SectionName}:LocalCertificatePemPath"] = projCertPath,
+                [$"{RuntimePolicyReadEndpoints.SectionName}:LocalPrivateKeyPemPath"] = projKeyPath,
+                [$"{RuntimePolicyReadEndpoints.SectionName}:LocalCertificateSha256"] = projPin,
+                [$"{RuntimePolicyReadEndpoints.SectionName}:ListenerPort"] = policyPort.ToString(),
+                [$"{RuntimePolicyReadEndpoints.SectionName}:PeerServiceName"] = "Orchestrator",
+                [$"{RuntimePolicyReadEndpoints.SectionName}:PeerServicePrincipalId"] = orchPrincipal,
+                [$"{RuntimePolicyReadEndpoints.SectionName}:PeerOwnerAddress"] = $"https://127.0.0.1:{policyPort}/",
+                [$"{RuntimePolicyReadEndpoints.SectionName}:PeerCertificateSha256Pins:0"] = orchPin,
+                [$"{LoopbackCrlEndpoint.SectionName}:LoopbackPort"] = projCrlPort.ToString(),
+                [$"{LoopbackCrlEndpoint.SectionName}:FilePath"] = crlPath,
+            });
+            projBuilder.Services.AddSingleton(TimeProvider.System);
+            Assert.True(IssueSyncServiceTransport.AddChannel(
+                projBuilder, RuntimePolicyReadEndpoints.ChannelKey, RuntimePolicyReadEndpoints.SectionName,
+                "Projects", "Orchestrator", listener: true, backendCaFile: caPath, allowWildcardBind: true));
+            var projLoopback = LoopbackCrlEndpoint.AddLoopbackCrl(projBuilder);
+            Assert.NotNull(projLoopback);
+            Assert.True(KestrelEndpointComposition.AddHostingUrlFallback(
+                projBuilder, [RuntimePolicyReadEndpoints.ChannelKey], hasLoopbackListener: true));
+
+            await using var projApp = projBuilder.Build();
+            projApp.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
+            projApp.MapGet("/internal/runtime-policy/projects/{projectId}/runs/{runId}", (HttpContext ctx) =>
+            {
+                ctx.Response.Headers.CacheControl = "no-store";
+                IssueSyncServiceTransport.RequirePeer(ctx, RuntimePolicyReadEndpoints.ChannelKey);
+                return Results.Ok(new
+                {
+                    platform = ReadResult("platform", "default", 1L, CreateArtifact("platform-v1")),
+                    project = (object?)null
+                });
+            });
+            projApp.MapLoopbackCrl(projLoopback);
+            await projApp.StartAsync();
+
+            // Orchestrator host: public HTTPS + RuntimePolicyRead client + LoopbackCrlEndpoint (shares loopback CRL).
+            var orchBuilder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+            orchBuilder.Configuration.Sources.Clear();
+            orchBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["urls"] = $"https://127.0.0.1:{orchMainPort}",
+                ["Kestrel:Certificates:Default:Path"] = pubOrchCertPath,
+                ["Kestrel:Certificates:Default:KeyPath"] = pubOrchKeyPath,
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:LocalServiceName"] = "Orchestrator",
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:LocalServicePrincipalId"] = orchPrincipal,
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:LocalCertificatePemPath"] = orchCertPath,
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:LocalPrivateKeyPemPath"] = orchKeyPath,
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:LocalCertificateSha256"] = orchPin,
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:ListenerPort"] = policyPort.ToString(),
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:PeerServiceName"] = "Projects",
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:PeerServicePrincipalId"] = projPrincipal,
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:PeerOwnerAddress"] = $"https://127.0.0.1:{policyPort}/",
+                [$"{ProjectsRunSelectionClient.RuntimePolicyReadSectionName}:PeerCertificateSha256Pins:0"] = projPin,
+                [$"{LoopbackCrlEndpoint.SectionName}:LoopbackPort"] = orchCrlPort.ToString(),
+                [$"{LoopbackCrlEndpoint.SectionName}:FilePath"] = crlPath,
+            });
+            orchBuilder.Services.AddSingleton(TimeProvider.System);
+            Assert.True(IssueSyncServiceTransport.AddChannel(
+                orchBuilder, ProjectsRunSelectionClient.RuntimePolicyReadChannelKey,
+                ProjectsRunSelectionClient.RuntimePolicyReadSectionName,
+                "Orchestrator", "Projects", listener: false, backendCaFile: caPath));
+            var orchLoopback = LoopbackCrlEndpoint.AddLoopbackCrl(orchBuilder);
+            Assert.NotNull(orchLoopback);
+            Assert.True(KestrelEndpointComposition.AddHostingUrlFallback(
+                orchBuilder, [], hasLoopbackListener: true));
+
+            await using var orchApp = orchBuilder.Build();
+            orchApp.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
+            orchApp.MapLoopbackCrl(orchLoopback);
+            await orchApp.StartAsync();
+
+            // Verify Orchestrator's own loopback CRL listener serves /ca.crl.
+            using (var loopbackHttp = new HttpClient())
+            {
+                var crlRes = await loopbackHttp.GetAsync($"http://127.0.0.1:{orchCrlPort}{LoopbackCrlEndpoint.RoutePath}");
+                Assert.Equal(HttpStatusCode.OK, crlRes.StatusCode);
+                Assert.Equal("application/pkix-crl", crlRes.Content.Headers.ContentType?.MediaType);
+            }
+
+            // Verify both main HTTPS listeners stay up with their public leaf certs and reject /ca.crl.
+            foreach (var (mainPort, expectedPublicPin) in new[] { (projMainPort, pubProjPin), (orchMainPort, pubOrchPin) })
+            {
+                string? seenPin = null;
+                using var handler = new HttpClientHandler
+                {
+                    ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
+                    {
+                        seenPin = cert is null ? null : Sha256Hex(cert);
+                        return true;
+                    }
+                };
+                using var http = new HttpClient(handler);
+                var health = await http.GetAsync($"https://127.0.0.1:{mainPort}/health/live");
+                Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+                Assert.Equal(expectedPublicPin, seenPin);
+
+                var crlOnMain = await http.GetAsync($"https://127.0.0.1:{mainPort}{LoopbackCrlEndpoint.RoutePath}");
+                Assert.Equal(HttpStatusCode.NotFound, crlOnMain.StatusCode);
+            }
+
+            // Orchestrator reads policy over 8447 using dedicated certs and loopback CRL on crlPort.
+            var orchOptions = new OrchestratorOptions(
+                "https://issuer.test/", "orchestrator",
+                $"https://127.0.0.1:{projMainPort}/", "projects",
+                "https://events.test/", "events");
+            var client = new ProjectsRunSelectionClient(
+                new HttpClient(), orchOptions, new NoSnapshotResolver(), orchApp.Services);
+            var httpCtx = new DefaultHttpContext();
+            httpCtx.Request.Headers.Authorization = "Bearer test-run-token";
+            var docs = await client.ReadCurrentNativePolicyAsync(httpCtx, "p1", "r1", CancellationToken.None);
+            Assert.Single(docs);
+            Assert.Equal("Platform", docs[0].ScopeType);
+        }
+        finally
+        {
+            tempDir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LoopbackCrlEndpointRuntimePolicyReadRejectsRevokedPeersMissingAndExpiredCrl()
+    {
+        foreach (var scenario in new[] { "revoked-orchestrator", "revoked-projects", "missing-crl", "expired-crl" })
+        {
+            var tempDir = Directory.CreateTempSubdirectory($"aw-rpr-crl-{scenario}-");
+            try
+            {
+                using var caKey = RSA.Create(2048);
+                using var caCert = CreateCa(caKey, $"Agentweaver RPR {scenario} CA {Guid.NewGuid():N}");
+                var caPath = Path.Combine(tempDir.FullName, "ca.crt");
+                File.WriteAllText(caPath, caCert.ExportCertificatePem());
+
+                var crlPort = GetFreeTcpPort();
+                var crlPath = Path.Combine(tempDir.FullName, "ca.crl");
+                var crlUri = new Uri($"http://127.0.0.1:{crlPort}{LoopbackCrlEndpoint.RoutePath}");
+
+                using var projCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+                using var orchCert = CreateLeaf(caCert, "127.0.0.1", crlUri);
+                var projCertPath = Path.Combine(tempDir.FullName, "proj.crt");
+                var projKeyPath = Path.Combine(tempDir.FullName, "proj.key");
+                var orchCertPath = Path.Combine(tempDir.FullName, "orch.crt");
+                var orchKeyPath = Path.Combine(tempDir.FullName, "orch.key");
+                WritePem(projCert, projCertPath, projKeyPath);
+                WritePem(orchCert, orchCertPath, orchKeyPath);
+
+                var crlBytes = scenario switch
+                {
+                    "revoked-orchestrator" => BuildCrl(caCert, caKey, [orchCert.SerialNumberBytes.ToArray()], 1),
+                    "revoked-projects" => BuildCrl(caCert, caKey, [projCert.SerialNumberBytes.ToArray()], 1),
+                    "expired-crl" => BuildCrl(caCert, caKey, [], 1, DateTimeOffset.UtcNow.AddMinutes(-1)),
+                    _ => BuildCrl(caCert, caKey, [], 1),
+                };
+                await File.WriteAllBytesAsync(crlPath, crlBytes);
+
+                var projPin = Sha256Hex(projCert);
+                var orchPin = Sha256Hex(orchCert);
+                var policyPort = GetFreeTcpPort();
+                var projPrincipal = Guid.NewGuid().ToString("D");
+                var orchPrincipal = Guid.NewGuid().ToString("D");
+
+                var projBuilder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+                projBuilder.Configuration.Sources.Clear();
+                projBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    [$"Kestrel:Endpoints:{RuntimePolicyReadEndpoints.ChannelKey}:Url"] = $"https://127.0.0.1:{policyPort}",
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:LocalServiceName"] = "Projects",
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:LocalServicePrincipalId"] = projPrincipal,
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:LocalCertificatePemPath"] = projCertPath,
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:LocalPrivateKeyPemPath"] = projKeyPath,
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:LocalCertificateSha256"] = projPin,
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:ListenerPort"] = policyPort.ToString(),
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:PeerServiceName"] = "Orchestrator",
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:PeerServicePrincipalId"] = orchPrincipal,
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:PeerOwnerAddress"] = $"https://127.0.0.1:{policyPort}/",
+                    [$"{RuntimePolicyReadEndpoints.SectionName}:PeerCertificateSha256Pins:0"] = orchPin,
+                    [$"{LoopbackCrlEndpoint.SectionName}:LoopbackPort"] = crlPort.ToString(),
+                    [$"{LoopbackCrlEndpoint.SectionName}:FilePath"] = crlPath,
+                });
+                projBuilder.Services.AddSingleton(TimeProvider.System);
+                Assert.True(IssueSyncServiceTransport.AddChannel(
+                    projBuilder, RuntimePolicyReadEndpoints.ChannelKey, RuntimePolicyReadEndpoints.SectionName,
+                    "Projects", "Orchestrator", listener: true, backendCaFile: caPath, allowWildcardBind: true));
+                var loopback = LoopbackCrlEndpoint.AddLoopbackCrl(projBuilder);
+                Assert.NotNull(loopback);
+
+                await using var projApp = projBuilder.Build();
+                projApp.MapGet("/internal/runtime-policy/projects/{projectId}/runs/{runId}", (HttpContext ctx) =>
+                {
+                    IssueSyncServiceTransport.RequirePeer(ctx, RuntimePolicyReadEndpoints.ChannelKey);
+                    return Results.Ok(new { ok = true });
+                });
+                projApp.MapLoopbackCrl(loopback);
+                await projApp.StartAsync();
+
+                if (scenario == "missing-crl")
+                    File.Delete(crlPath);
+
+                var orchOptions = new RuntimeServiceTlsOptions
+                {
+                    LocalServiceName = "Orchestrator",
+                    LocalServicePrincipalId = orchPrincipal,
+                    LocalCertificatePemPath = orchCertPath,
+                    LocalPrivateKeyPemPath = orchKeyPath,
+                    LocalCertificateSha256 = orchPin,
+                    ListenerPort = policyPort,
+                    PeerServiceName = "Projects",
+                    PeerServicePrincipalId = projPrincipal,
+                    PeerOwnerAddress = $"https://127.0.0.1:{policyPort}/",
+                    PeerCertificateSha256Pins = [projPin],
+                };
+                using var orchIdentity = new RuntimeServiceTlsIdentity(orchOptions, "Orchestrator", "Projects", TimeProvider.System, caPath);
+                if (scenario != "revoked-orchestrator")
+                {
+                    // Orchestrator client verifier rejects revoked server cert, missing CRL, and expired CRL.
+                    using var client = new HttpClient(orchIdentity.CreateHandler());
+                    var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                        client.GetAsync($"https://127.0.0.1:{policyPort}/internal/runtime-policy/projects/p1/runs/r1"));
+                    Assert.IsType<System.Security.Authentication.AuthenticationException>(ex.InnerException);
+                }
+
+                if (scenario != "revoked-projects")
+                {
+                    // Projects server verifier independently rejects revoked client cert, missing CRL, and expired CRL.
+                    using var serverOnlyHandler = new HttpClientHandler
+                    {
+                        ClientCertificates = { orchCert },
+                        ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
+                    };
+                    using var serverOnlyClient = new HttpClient(serverOnlyHandler);
+                    await Assert.ThrowsAsync<HttpRequestException>(() =>
+                        serverOnlyClient.GetAsync($"https://127.0.0.1:{policyPort}/internal/runtime-policy/projects/p1/runs/r1"));
+                }
+            }
+            finally
+            {
+                tempDir.Delete(recursive: true);
+            }
+        }
+    }
+
     private static int GetFreeTcpPort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -711,7 +1007,8 @@ public sealed class RuntimePolicyReadMtlsTests
         return cert.CopyWithPrivateKey(key);
     }
 
-    private static byte[] BuildCrl(X509Certificate2 caCert, RSA caKey, IEnumerable<byte[]> revokedSerials, int number)
+    private static byte[] BuildCrl(
+        X509Certificate2 caCert, RSA caKey, IEnumerable<byte[]> revokedSerials, int number, DateTimeOffset? nextUpdate = null)
     {
         var crlBuilder = new CertificateRevocationListBuilder();
         foreach (var serial in revokedSerials)
@@ -719,7 +1016,7 @@ public sealed class RuntimePolicyReadMtlsTests
         return crlBuilder.Build(
             caCert,
             number,
-            DateTimeOffset.UtcNow.AddDays(1),
+            nextUpdate ?? DateTimeOffset.UtcNow.AddDays(1),
             HashAlgorithmName.SHA256,
             RSASignaturePadding.Pkcs1,
             DateTimeOffset.UtcNow.AddMinutes(-5));

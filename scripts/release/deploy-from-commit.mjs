@@ -12,12 +12,17 @@ import {
   isMaintenanceRunSettled,
   sourceSupportsConsumeGuard,
   sourceSupportsPairAVerifier,
+  verifyRuntimePolicyReadClusterInputs,
 } from './deploy-kustomize.mjs';
 import { targetValuePairs } from './target-values.mjs';
 import { hasHostRequestKeys } from './provider-host-request-overlay.mjs';
 import { hasBrokerRemovalEnv, hasProjectsRemovalKeys } from './provider-removal-overlay.mjs';
 import { hasAgentHostMtlsConfig } from './agenthost-mtls-overlay.mjs';
-import { hasRuntimePolicyReadKeys } from './runtime-policy-read-overlay.mjs';
+import {
+  hasRuntimePolicyReadKeys,
+  parseRuntimePolicyReadOverlay,
+  requireFirstEnablementRuntimePolicyReadImages,
+} from './runtime-policy-read-overlay.mjs';
 import {
   EVENTS_RATE_CARD_KEYS,
   hasRateCardKeys,
@@ -758,6 +763,91 @@ export async function deployFromCommit({
   if (!context) fail('No kubectl context is selected.');
   assertTargetContext(exec, context, root, targetResourceGroup);
 
+  const runtimePolicyReadOverlay = runtimePolicyReadOptions.runtimePolicyRead !== undefined
+    ? parseRuntimePolicyReadOverlay(readFileSync(runtimePolicyReadOptions.runtimePolicyRead, 'utf8'))
+    : undefined;
+  if (!overrides.deployModule && !overrides.deployKustomize) {
+    const deployerSource = exec('git', ['show', `${sourceSha}:scripts/release/deploy-kustomize.mjs`],
+      { cwd: root, check: false });
+    const supportsRuntimePolicyRead = deployerSource.status === 0 &&
+      deployerSource.stdout.includes('DEPLOY_KUSTOMIZE_RUNTIME_POLICY_READ_OPTION');
+    if (runtimePolicyReadOverlay !== undefined) {
+      if (!supportsRuntimePolicyRead) {
+        fail(`source ${sourceSha} predates the Kustomize RuntimePolicyRead option; select a newer source commit.`);
+      }
+      const orchProgram = exec('git', [
+        'show', `${sourceSha}:services/orchestrator/Agentweaver.Orchestrator/Program.cs`,
+      ], { cwd: root, check: false });
+      if (orchProgram.status !== 0 ||
+          !orchProgram.stdout.includes('RuntimePolicyReadChannelKey') ||
+          !orchProgram.stdout.includes('AddLoopbackCrl') ||
+          !orchProgram.stdout.includes('AddHostingUrlFallback')) {
+        fail(`source ${sourceSha} Orchestrator does not support RuntimePolicyRead with loopback CRL; select a newer source commit.`);
+      }
+      const projectsEndpoints = exec('git', [
+        'cat-file', '-e', `${sourceSha}:services/projects-config/Agentweaver.Projects.Config/RuntimePolicyReadEndpoints.cs`,
+      ], { cwd: root, check: false });
+      const projectsProgram = exec('git', [
+        'show', `${sourceSha}:services/projects-config/Agentweaver.Projects.Config/Program.cs`,
+      ], { cwd: root, check: false });
+      if (projectsEndpoints.status !== 0 ||
+          projectsProgram.status !== 0 ||
+          !projectsProgram.stdout.includes('AddLoopbackCrl') ||
+          !projectsProgram.stdout.includes('AddHostingUrlFallback')) {
+        fail(`source ${sourceSha} Projects & Config does not support RuntimePolicyRead with loopback CRL; select a newer source commit.`);
+      }
+      const readLiveConfigMap = (name) => {
+        const res = command(exec, 'kubectl', [
+          'get', 'configmap', name, '--namespace', NAMESPACE, '--context', context,
+          '--ignore-not-found=true', '--output=json',
+        ], root, `Could not read ConfigMap/${name}`);
+        return res.stdout?.trim() ? JSON.parse(res.stdout) : undefined;
+      };
+      requireFirstEnablementRuntimePolicyReadImages(
+        runtimePolicyReadOverlay,
+        readLiveConfigMap('projects-config-runtime-config'),
+        readLiveConfigMap('orchestrator-runtime-config'),
+        new Set(projectsConfigOnly ? ['agentweaver.projects.config'] : IMAGE_REPOSITORIES),
+      );
+      verifyRuntimePolicyReadClusterInputs({
+        exec,
+        context,
+        root,
+        runtimePolicyRead: runtimePolicyReadOverlay,
+        now: overrides.now,
+      });
+    } else if (supportsRuntimePolicyRead) {
+      const orchProgram = exec('git', [
+        'show', `${sourceSha}:services/orchestrator/Agentweaver.Orchestrator/Program.cs`,
+      ], { cwd: root, check: false });
+      if (orchProgram.status === 0 && orchProgram.stdout.includes('RuntimePolicyReadChannelKey')) {
+        fail(`source ${sourceSha} Orchestrator requires --runtime-policy-read <file> with ` +
+          'projectsCertificateSha256 and orchestratorCertificateSha256.');
+      }
+    }
+  }
+
+  const repositories = projectsConfigOnly ? ['agentweaver.projects.config'] : IMAGE_REPOSITORIES;
+  let preResolvedImages;
+  if (runtimePolicyReadOverlay !== undefined && !overrides.deployModule && !overrides.deployKustomize) {
+    preResolvedImages = {};
+    for (const repository of repositories) {
+      const tag = `${registry}/${repository}:sha-${sourceSha}`;
+      const inspected = command(exec, 'docker', [
+        'buildx', 'imagetools', 'inspect', tag, '--format', '{{.Manifest.Digest}}',
+      ], root, `Could not resolve ${tag}`);
+      const digest = inspected.stdout.trim();
+      if (!DIGEST.test(digest)) fail(`Registry returned an invalid digest for ${tag}.`);
+
+      const verified = await verifyImage(
+        `${registry}/${repository}@${digest}`, fetchImpl, undefined, overrides.registryOptions);
+      if (verified.sourceSha !== sourceSha || verified.sourceTree !== sourceTree) {
+        fail(`Image ${repository} does not match source ${sourceSha} and tree ${sourceTree}.`);
+      }
+      preResolvedImages[repository] = digest;
+    }
+  }
+
   const maintenanceRunId = randomUUID().replaceAll('-', '').slice(0, 12);
   let maintenanceLeaseHeld = false;
   let retainOuterLease = false;
@@ -820,22 +910,23 @@ export async function deployFromCommit({
 
     command(exec, 'npm', ['ci'], worktreePath, 'Locked dependency installation failed');
 
-    const repositories = projectsConfigOnly ? ['agentweaver.projects.config'] : IMAGE_REPOSITORIES;
-    const images = {};
-    for (const repository of repositories) {
-      const tag = `${registry}/${repository}:sha-${sourceSha}`;
-      const inspected = command(exec, 'docker', [
-        'buildx', 'imagetools', 'inspect', tag, '--format', '{{.Manifest.Digest}}',
-      ], worktreePath, `Could not resolve ${tag}`);
-      const digest = inspected.stdout.trim();
-      if (!DIGEST.test(digest)) fail(`Registry returned an invalid digest for ${tag}.`);
+    const images = preResolvedImages ?? {};
+    if (!preResolvedImages) {
+      for (const repository of repositories) {
+        const tag = `${registry}/${repository}:sha-${sourceSha}`;
+        const inspected = command(exec, 'docker', [
+          'buildx', 'imagetools', 'inspect', tag, '--format', '{{.Manifest.Digest}}',
+        ], worktreePath, `Could not resolve ${tag}`);
+        const digest = inspected.stdout.trim();
+        if (!DIGEST.test(digest)) fail(`Registry returned an invalid digest for ${tag}.`);
 
-      const verified = await verifyImage(
-        `${registry}/${repository}@${digest}`, fetchImpl, undefined, overrides.registryOptions);
-      if (verified.sourceSha !== sourceSha || verified.sourceTree !== sourceTree) {
-        fail(`Image ${repository} does not match source ${sourceSha} and tree ${sourceTree}.`);
+        const verified = await verifyImage(
+          `${registry}/${repository}@${digest}`, fetchImpl, undefined, overrides.registryOptions);
+        if (verified.sourceSha !== sourceSha || verified.sourceTree !== sourceTree) {
+          fail(`Image ${repository} does not match source ${sourceSha} and tree ${sourceTree}.`);
+        }
+        images[repository] = digest;
       }
-      images[repository] = digest;
     }
 
     const imageManifest = path.join(worktreePath, `.deploy-from-commit-${randomUUID()}.json`);
