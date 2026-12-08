@@ -375,9 +375,9 @@ export function hasPartialSuccessorBindingWithoutId(stateData) {
 
 /**
  * Projects p1-db-maintenance-state to redacted state data plus metadata.resourceVersion,
- * restoring the six ownerUpgrade.deployment.<p1-name>.(uid|replicas) keys only when they
- * match canonical UUID and non-negative integer strings (those dotted keys match the JWT
- * redaction pattern in exec.mjs).
+ * restoring the ownerUpgrade.deployment.<p1-name>.(uid|replicas|originalTemplateSha256)
+ * keys only when they match their exact formats (those dotted keys match the JWT redaction
+ * pattern in exec.mjs).
  */
 export function projectMaintenanceStateConfigMap(configMap) {
   if (!configMap || typeof configMap !== 'object' || Array.isArray(configMap)) {
@@ -399,6 +399,11 @@ export function projectMaintenanceStateConfigMap(configMap) {
     const replicasKey = `ownerUpgrade.deployment.${job.key}.replicas`;
     if (typeof rawData[replicasKey] === 'string' && CANONICAL_REPLICAS.test(rawData[replicasKey])) {
       projected.data[replicasKey] = rawData[replicasKey];
+    }
+    const templateHashKey = `ownerUpgrade.deployment.${job.key}.originalTemplateSha256`;
+    if (typeof rawData[templateHashKey] === 'string' &&
+        /^[0-9a-f]{64}$/.test(rawData[templateHashKey])) {
+      projected.data[templateHashKey] = rawData[templateHashKey];
     }
   }
   return projected;
@@ -938,17 +943,131 @@ function ownerOperationBinding(options, expectedPlanSha256, target, head) {
   if (ownerUpgrade.sameOriginalFinalHandoff && !ownerUpgrade.resumeOwnerUpgrade) {
     throw new Error('Same-original final handoff requires --resume-core-owner-upgrade.');
   }
+  if (ownerUpgrade.sameOriginalRecordedResume &&
+      (!ownerUpgrade.resumeOwnerUpgrade || ownerUpgrade.sameOriginalFinalHandoff)) {
+    throw new Error(
+      'Same-original recorded resume requires --resume-core-owner-upgrade without final-handoff mode.',
+    );
+  }
   return {
     ...binding,
     operationId: coreOwnerOperationId(binding),
     ...(ownerUpgrade.resumeOwnerUpgrade ? { resumeOwnerUpgrade: true } : {}),
     ...(ownerUpgrade.sameOriginalFinalHandoff ? { sameOriginalFinalHandoff: true } : {}),
+    ...(ownerUpgrade.sameOriginalRecordedResume ? { sameOriginalRecordedResume: true } : {}),
     ...(ownerUpgrade.stoppedWorkloadsGuard &&
         typeof ownerUpgrade.stoppedWorkloadsGuard === 'object' &&
         !Array.isArray(ownerUpgrade.stoppedWorkloadsGuard)
       ? { stoppedWorkloadsGuard: ownerUpgrade.stoppedWorkloadsGuard }
       : {}),
   };
+}
+
+export function verifySameOriginalRecordedOwnerUpgradeState(stateData, expected) {
+  const allowedOwnerKeys = new Set([
+    'ownerUpgrade.operationId',
+    'ownerUpgrade.candidateSha',
+    'ownerUpgrade.candidateTree',
+    'ownerUpgrade.target',
+    'ownerUpgrade.planSha256',
+    'ownerUpgrade.finalSpecSha256',
+    'ownerUpgrade.finalImages',
+    'ownerUpgrade.startedAt',
+    'ownerUpgrade.phase',
+    'ownerUpgrade.runId',
+    'ownerUpgrade.holder',
+    'ownerUpgrade.startupCutoverPlannedReadyBudgets',
+    ...P1_JOBS.flatMap(job => [
+      `ownerUpgrade.image.${job.key}`,
+      `ownerUpgrade.deployment.${job.key}.uid`,
+      `ownerUpgrade.deployment.${job.key}.replicas`,
+      `ownerUpgrade.deployment.${job.key}.originalTemplateSha256`,
+    ]),
+  ]);
+  if (!stateData || typeof stateData !== 'object' || Array.isArray(stateData)) {
+    throw new Error('Same-original recorded resume requires recorded maintenance state.');
+  }
+  for (const key of ROLL_FORWARD_KEYS) {
+    if (Object.hasOwn(stateData, key) && stateData[key] !== undefined) {
+      throw new Error(`Same-original recorded resume cannot run with ${key} evidence.`);
+    }
+  }
+  for (const key of Object.keys(stateData).filter(key => key.startsWith('ownerUpgrade.'))) {
+    if (!allowedOwnerKeys.has(key) && stateData[key] !== undefined) {
+      throw new Error(`Same-original recorded resume cannot run with later ${key} evidence.`);
+    }
+  }
+  if (stateData['projectsConfig.consumeGuardPending'] !== 'true' ||
+      stateData['projectsConfig.consumeGuardRequired'] !== 'true') {
+    throw new Error(
+      'Same-original recorded resume requires both Projects & Config consume-guard flags to be exactly true.',
+    );
+  }
+  if (stateData['identityBroker.disableFenceRequired'] !== 'true') {
+    throw new Error(
+      'Same-original recorded resume requires the retained Identity Broker disable fence to equal true.',
+    );
+  }
+  const operationId = coreOwnerOperationId(expected);
+  const fields = {
+    operationId: 'ownerUpgrade.operationId',
+    candidateSha: 'ownerUpgrade.candidateSha',
+    candidateTree: 'ownerUpgrade.candidateTree',
+    target: 'ownerUpgrade.target',
+    planSha256: 'ownerUpgrade.planSha256',
+    finalSpecSha256: 'ownerUpgrade.finalSpecSha256',
+  };
+  for (const [field, key] of Object.entries(fields)) {
+    if (stateData[key] !== (field === 'operationId' ? operationId : expected[field])) {
+      throw new Error(`Recorded core owner upgrade does not match ${field} for same-original resume.`);
+    }
+  }
+  if (stateData['ownerUpgrade.phase'] !== 'recorded') {
+    throw new Error(
+      `Same-original recorded resume requires ownerUpgrade.phase=recorded, found ${stateData['ownerUpgrade.phase'] ?? 'none'}.`,
+    );
+  }
+  if (stateData['ownerUpgrade.finalImages'] !== JSON.stringify(expected.finalImages)) {
+    throw new Error('Recorded core owner upgrade does not match final image digests for same-original resume.');
+  }
+  const plannedReadyBudgets =
+    expected.startupCutoverCheck &&
+    Object.hasOwn(expected.startupCutoverCheck, 'oldReadySeconds')
+      ? `${expected.startupCutoverCheck.oldReadySeconds}->${expected.startupCutoverCheck.newReadySeconds}`
+      : undefined;
+  const recordedReadyBudgets =
+    stateData['ownerUpgrade.startupCutoverPlannedReadyBudgets'];
+  if (expected.startupCutoverCheck !== undefined &&
+        recordedReadyBudgets !== plannedReadyBudgets ||
+      recordedReadyBudgets !== undefined &&
+        (typeof recordedReadyBudgets !== 'string' ||
+         !/^[1-9]\d*->[1-9]\d*$/.test(recordedReadyBudgets))) {
+    throw new Error('Recorded core owner upgrade does not match the planned Ready budget transition.');
+  }
+  if (!Number.isFinite(parseStrictIsoTimestamp(stateData['ownerUpgrade.startedAt']))) {
+    throw new Error('Recorded core owner upgrade has an invalid startedAt timestamp.');
+  }
+  const runId = stateData['ownerUpgrade.runId'];
+  if (typeof runId !== 'string' || !runId ||
+      stateData['ownerUpgrade.holder'] !== `${operationId}-${runId}`) {
+    throw new Error('Recorded core owner upgrade holder does not match its original run ID.');
+  }
+  for (const job of P1_JOBS) {
+    if (stateData[`ownerUpgrade.image.${job.key}`] !== expected.images[job.key]) {
+      throw new Error(`Recorded core owner upgrade does not match ${job.key} image.`);
+    }
+    const uid = stateData[`ownerUpgrade.deployment.${job.key}.uid`];
+    const replicas = stateData[`ownerUpgrade.deployment.${job.key}.replicas`];
+    const originalTemplate = stateData[
+      `ownerUpgrade.deployment.${job.key}.originalTemplateSha256`
+    ];
+    if (typeof uid !== 'string' || !GUID.test(uid) ||
+        typeof replicas !== 'string' || !/^(?:1|[1-9]\d*)$/.test(replicas) ||
+        typeof originalTemplate !== 'string' || !/^[0-9a-f]{64}$/.test(originalTemplate)) {
+      throw new Error(`Recorded deployment/${job.key} identity, replicas, or template hash is invalid.`);
+    }
+  }
+  return { operationId, runId, holder: stateData['ownerUpgrade.holder'] };
 }
 
 function readStrictItems(kubectl, args, description, options) {
@@ -1356,6 +1475,21 @@ function verifyStoppedWorkloadForFinalHandoff(kubectl, name, guard) {
     throw new Error(
       `Stopped deployment/${name} drifted after preflight during same-original final handoff.`,
     );
+  }
+}
+
+function verifyRecordedOwnerDeploymentsMatch(kubectl, stateData) {
+  for (const job of P1_JOBS) {
+    const live = readOwnerDeployment(kubectl, job.key);
+    if (live.metadata.uid !== stateData[`ownerUpgrade.deployment.${job.key}.uid`] ||
+        live.spec.replicas !== Number(stateData[`ownerUpgrade.deployment.${job.key}.replicas`]) ||
+        templateSha256(live) !==
+          stateData[`ownerUpgrade.deployment.${job.key}.originalTemplateSha256`]) {
+      throw new Error(
+        `deployment/${job.key} no longer matches its recorded original UID, replicas, and template.`,
+      );
+    }
+    isDeploymentHealthyAtObservedGeneration(live, job.key);
   }
 }
 
@@ -2240,6 +2374,7 @@ export async function runDbMaintenance(options, overrides = {}) {
   };
   let lockHeld = false;
   let isSameOriginalFinalHandoff = false;
+  let isSameOriginalRecordedResume = false;
   let sameOriginalHolderCommitted = false;
   let adoptedOwnerLock = false;
   let displacedLeaseHolder;
@@ -2405,6 +2540,12 @@ export async function runDbMaintenance(options, overrides = {}) {
       ownerBinding.resumeOwnerUpgrade &&
       ownerBinding.sameOriginalFinalHandoff === true,
     );
+    isSameOriginalRecordedResume = Boolean(
+      ownerBinding &&
+      !isSuccessorResume &&
+      ownerBinding.resumeOwnerUpgrade &&
+      ownerBinding.sameOriginalRecordedResume === true,
+    );
     previousOwnerHolder = stateData['ownerUpgrade.holder'];
     if (ownerBinding && receipt.ownerUpgrade && typeof previousOwnerHolder === 'string') {
       receipt.ownerUpgrade.previousLeaseHolder = previousOwnerHolder;
@@ -2459,6 +2600,33 @@ export async function runDbMaintenance(options, overrides = {}) {
       verifyStoppedWorkloadForFinalHandoff(kubectl, 'projects-config', ownerBinding.stoppedWorkloadsGuard?.['projects-config']);
       receipt.ownerUpgrade.resume = true;
       step('owner-upgrade-final-handoff-verified', { operationId: ownerBinding.operationId });
+    } else if (isSameOriginalRecordedResume) {
+      const recorded = verifySameOriginalRecordedOwnerUpgradeState(stateData, ownerBinding);
+      const held = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+      if (held.status !== 0) {
+        throw new Error(`Same-original recorded resume requires an existing expired ${LOCK_NAME} lease.`);
+      }
+      let existingLease;
+      try { existingLease = JSON.parse(held.stdout || '{}'); } catch { existingLease = {}; }
+      const observedHolder = existingLease.spec?.holderIdentity;
+      const duration = Number(existingLease.spec?.leaseDurationSeconds ?? 3600) * 1000;
+      const renewed = Date.parse(existingLease.spec?.renewTime ?? existingLease.spec?.acquireTime ?? '');
+      const expired = Number.isFinite(renewed) && deps.now().getTime() >= renewed + duration;
+      if (!expired || !existingLease.metadata?.resourceVersion ||
+          observedHolder !== recorded.holder ||
+          observedHolder !== stateData['ownerUpgrade.holder']) {
+        throw new Error(
+          `Cannot take over ${LOCK_NAME} (${observedHolder ?? 'unknown holder'}). ` +
+          'Wait for the original recorded lease to expire.',
+        );
+      }
+      verifyNoActiveManagedMigrations(kubectl);
+      verifyNoActiveOwnerWork(kubectl, [
+        ownerBinding.operationId, recorded.holder, recorded.runId,
+      ]);
+      verifyRecordedOwnerDeploymentsMatch(kubectl, stateData);
+      receipt.ownerUpgrade.resume = true;
+      step('owner-upgrade-recorded-resume-verified', { operationId: ownerBinding.operationId });
     } else if (isSuccessorResume) {
       if (ownerBinding.preflightSuccessorEvidence) {
         for (const key of SUCCESSOR_PREFLIGHT_EVIDENCE_KEYS) {
@@ -2898,9 +3066,42 @@ export async function runDbMaintenance(options, overrides = {}) {
         leaseDurationSeconds: 3600,
       },
     };
-    const lock = (isSuccessorResume || isSameOriginalFinalHandoff)
+    const lock = (isSuccessorResume || isSameOriginalFinalHandoff || isSameOriginalRecordedResume)
       ? { status: 1 }
       : kubectl(['create', '-f', '-'], { input: JSON.stringify(lease) });
+    const confirmTakeover = ({ takeover, originalVersion, originalHolder }) => {
+      let confirmed;
+      if (takeover.status === 0) {
+        try { confirmed = JSON.parse(takeover.stdout || '{}'); } catch { confirmed = undefined; }
+      }
+      if (takeover.status !== 0 ||
+          confirmed?.spec?.holderIdentity !== leaseHolder ||
+          typeof confirmed.metadata?.resourceVersion !== 'string' ||
+          !confirmed.metadata.resourceVersion) {
+        const reread = kubectl(['get', 'lease', LOCK_NAME, '-o', 'json']);
+        if (reread.status === 0) {
+          try { confirmed = JSON.parse(reread.stdout || '{}'); } catch { confirmed = undefined; }
+        }
+      }
+      if (takeover.status !== 0 && confirmed?.spec?.holderIdentity !== leaseHolder) {
+        throw new Error(
+          `Could not take over expired lease ${LOCK_NAME}: ` +
+          `${redact((takeover.stderr || takeover.stdout || `exit ${takeover.status}`).trim())}`,
+        );
+      }
+      if (confirmed?.spec?.holderIdentity !== leaseHolder ||
+          typeof confirmed.metadata?.resourceVersion !== 'string' ||
+          !confirmed.metadata.resourceVersion ||
+          takeover.status === 0 &&
+            confirmed.metadata.resourceVersion === originalVersion) {
+        throw new Error(`Could not confirm takeover of expired lease ${LOCK_NAME}.`);
+      }
+      adoptedOwnerLock = true;
+      displacedLeaseHolder = originalHolder;
+      lockHeld = true;
+      preWriteGuardActive = true;
+      leaseResourceVersion = confirmed.metadata.resourceVersion;
+    };
     if (lock.status === 0 && typeof options.ownerUpgrade?.verifyUnderLock === 'function') {
       lockHeld = true;
       preWriteGuardActive = true;
@@ -2912,6 +3113,9 @@ export async function runDbMaintenance(options, overrides = {}) {
       }
       if (isSuccessorResume && held.status !== 0) {
         throw new Error(`Successor core owner upgrade requires an existing expired ${LOCK_NAME} lease.`);
+      }
+      if (isSameOriginalRecordedResume && held.status !== 0) {
+        throw new Error(`Same-original recorded resume requires an existing expired ${LOCK_NAME} lease.`);
       }
       let existingLease;
       try { existingLease = JSON.parse(held.stdout || '{}'); } catch { existingLease = {}; }
@@ -2950,10 +3154,39 @@ export async function runDbMaintenance(options, overrides = {}) {
           { op: 'replace', path: '/spec/renewTime', value: lease.spec.renewTime },
           { op: 'replace', path: '/spec/acquireTime', value: lease.spec.acquireTime },
           { op: 'replace', path: '/spec/leaseDurationSeconds', value: 3600 },
-        ])]);
-        must(takeover, `Could not take over expired lease ${LOCK_NAME}`);
-        adoptedOwnerLock = true;
-        displacedLeaseHolder = holder;
+        ]), '-o', 'json']);
+        confirmTakeover({
+          takeover,
+          originalVersion: existingLease.metadata.resourceVersion,
+          originalHolder: holder,
+        });
+      } else if (isSameOriginalRecordedResume) {
+        if (!expired || !existingLease.metadata?.resourceVersion ||
+            holder !== stateData['ownerUpgrade.holder']) {
+          throw new Error(
+            `Cannot take over ${LOCK_NAME} (${holder ?? 'unknown holder'}). ` +
+            'Wait for the original recorded lease to expire.',
+          );
+        }
+        verifyNoActiveManagedMigrations(kubectl);
+        verifyNoActiveOwnerWork(kubectl, [
+          ownerBinding.operationId, holder, runIdFromHolder(holder, ownerBinding.operationId),
+          leaseHolder, runId,
+        ]);
+        verifyRecordedOwnerDeploymentsMatch(kubectl, stateData);
+        const takeover = kubectl(['patch', 'lease', LOCK_NAME, '--type=json', '-p', JSON.stringify([
+          { op: 'test', path: '/metadata/resourceVersion', value: existingLease.metadata.resourceVersion },
+          { op: 'test', path: '/spec/holderIdentity', value: holder },
+          { op: 'replace', path: '/spec/holderIdentity', value: leaseHolder },
+          { op: 'replace', path: '/spec/renewTime', value: lease.spec.renewTime },
+          { op: 'replace', path: '/spec/acquireTime', value: lease.spec.acquireTime },
+          { op: 'replace', path: '/spec/leaseDurationSeconds', value: 3600 },
+        ]), '-o', 'json']);
+        confirmTakeover({
+          takeover,
+          originalVersion: existingLease.metadata.resourceVersion,
+          originalHolder: holder,
+        });
       } else if (isSuccessorResume) {
         const expectedPrefix = `${ownerBinding.operationId}-`;
         if (!expired || !existingLease.metadata?.resourceVersion ||
@@ -2986,10 +3219,12 @@ export async function runDbMaintenance(options, overrides = {}) {
           { op: 'replace', path: '/spec/renewTime', value: lease.spec.renewTime },
           { op: 'replace', path: '/spec/acquireTime', value: lease.spec.acquireTime },
           { op: 'replace', path: '/spec/leaseDurationSeconds', value: 3600 },
-        ])]);
-        must(takeover, `Could not take over expired lease ${LOCK_NAME}`);
-        adoptedOwnerLock = true;
-        displacedLeaseHolder = holder;
+        ]), '-o', 'json']);
+        confirmTakeover({
+          takeover,
+          originalVersion: existingLease.metadata.resourceVersion,
+          originalHolder: holder,
+        });
       } else {
         const sameOperation = ownerBinding && stateData['ownerUpgrade.operationId'] === ownerBinding.operationId &&
           String(holder).startsWith(`${ownerBinding.operationId}-`);
@@ -3015,13 +3250,18 @@ export async function runDbMaintenance(options, overrides = {}) {
           { op: 'replace', path: '/spec/holderIdentity', value: leaseHolder },
           { op: 'replace', path: '/spec/renewTime', value: lease.spec.renewTime },
           { op: 'replace', path: '/spec/acquireTime', value: lease.spec.acquireTime },
-        ])]);
-        must(takeover, `Could not take over expired lease ${LOCK_NAME}`);
-        adoptedOwnerLock = true;
+        ]), '-o', 'json']);
+        confirmTakeover({
+          takeover,
+          originalVersion: existingLease.metadata.resourceVersion,
+          originalHolder: holder,
+        });
       }
     }
-    const leaseRead = kubectl(['get', 'lease', LOCK_NAME, '-o', 'jsonpath={.metadata.resourceVersion}']);
-    leaseResourceVersion = must(leaseRead, `Could not read lease ${LOCK_NAME} resourceVersion`).stdout.trim();
+    if (!leaseResourceVersion) {
+      const leaseRead = kubectl(['get', 'lease', LOCK_NAME, '-o', 'jsonpath={.metadata.resourceVersion}']);
+      leaseResourceVersion = must(leaseRead, `Could not read lease ${LOCK_NAME} resourceVersion`).stdout.trim();
+    }
     lockHeld = true;
     if (receipt.ownerUpgrade) receipt.ownerUpgrade.leaseHolder = leaseHolder;
     step(adoptedOwnerLock ? 'lock-resumed' : 'lock-acquired', { lease: LOCK_NAME, holder: leaseHolder });
@@ -3039,16 +3279,21 @@ export async function runDbMaintenance(options, overrides = {}) {
 
     // Re-read state and named Environment container under the maintenance lock before any mutation.
     const hasVerifyUnderLock = typeof options.ownerUpgrade?.verifyUnderLock === 'function';
+    const useRawMaintenanceStateUnderLock =
+      isSameOriginalRecordedResume ||
+      options.ownerUpgrade?.useRawMaintenanceStateReadOptions === true;
     const liveStateRes = kubectl(
       ['get', 'configmap', STATE_NAME, '-o', 'json'],
-      hasVerifyUnderLock ? FRESH_QUOTA_STATE_READ_OPTIONS : MAINTENANCE_STATE_READ_OPTIONS,
+      hasVerifyUnderLock && !useRawMaintenanceStateUnderLock
+        ? FRESH_QUOTA_STATE_READ_OPTIONS
+        : MAINTENANCE_STATE_READ_OPTIONS,
     );
     let liveStateData = {};
     let liveStateResourceVersion;
     let liveConsumeGuardFingerprints = {};
     if (liveStateRes.status === 0) {
       const parsedLiveState = JSON.parse(liveStateRes.stdout);
-      const liveStateObj = hasVerifyUnderLock
+      const liveStateObj = hasVerifyUnderLock && !useRawMaintenanceStateUnderLock
         ? projectFreshQuotaMaintenanceStateConfigMap(parsedLiveState)
         : parsedLiveState;
       liveStateData = liveStateObj.data ?? {};
@@ -3118,7 +3363,35 @@ export async function runDbMaintenance(options, overrides = {}) {
         if (live.metadata.uid !== ownerPreflightDeployments[job.key].metadata.uid)
           throw new Error(`Deployment ${job.key} was replaced after preflight; rerun the core owner upgrade.`);
       }
-      if (isSameOriginalFinalHandoff) {
+      if (isSameOriginalRecordedResume) {
+        if (!liveStateResourceVersion) {
+          throw new Error(`ConfigMap ${STATE_NAME} is missing metadata.resourceVersion under lock.`);
+        }
+        verifySameOriginalRecordedOwnerUpgradeState(liveStateData, ownerBinding);
+        verifyNoActiveManagedMigrations(kubectl);
+        verifyNoActiveOwnerWork(kubectl, [
+          ownerBinding.operationId, displacedLeaseHolder,
+          runIdFromHolder(displacedLeaseHolder, ownerBinding.operationId),
+          leaseHolder, runId,
+        ]);
+        verifyRecordedOwnerDeploymentsMatch(kubectl, liveStateData);
+        const holderPatch = [
+          { op: 'test', path: '/metadata/resourceVersion', value: liveStateResourceVersion },
+          { op: 'test', path: jsonPatchPointer('ownerUpgrade.holder'), value: displacedLeaseHolder },
+          { op: 'test', path: jsonPatchPointer('ownerUpgrade.runId'), value: stateData['ownerUpgrade.runId'] },
+          { op: 'replace', path: jsonPatchPointer('ownerUpgrade.holder'), value: leaseHolder },
+          { op: 'replace', path: jsonPatchPointer('ownerUpgrade.runId'), value: runId },
+        ];
+        must(kubectl(['patch', 'configmap', STATE_NAME, '--type=json', '-p', JSON.stringify(holderPatch)]),
+          'Could not record the active same-original recorded resume holder');
+        sameOriginalHolderCommitted = true;
+        ownerOperationState = {
+          ...Object.fromEntries(Object.entries(liveStateData).filter(([key]) => key.startsWith('ownerUpgrade.'))),
+          'ownerUpgrade.holder': leaseHolder,
+          'ownerUpgrade.runId': runId,
+        };
+        step('owner-upgrade-resumed', { operationId: ownerBinding.operationId });
+      } else if (isSameOriginalFinalHandoff) {
         if (!liveStateResourceVersion) {
           throw new Error(`ConfigMap ${STATE_NAME} is missing metadata.resourceVersion under lock.`);
         }
@@ -4287,7 +4560,9 @@ export async function runDbMaintenance(options, overrides = {}) {
       } else if (ownerBinding) {
         let rolledBack = false;
         let yielded = false;
-        if (primaryError && isSameOriginalFinalHandoff && adoptedOwnerLock && !sameOriginalHolderCommitted && displacedLeaseHolder) {
+        if (primaryError &&
+            (isSameOriginalFinalHandoff || isSameOriginalRecordedResume) &&
+            adoptedOwnerLock && !sameOriginalHolderCommitted && displacedLeaseHolder) {
           try {
             const expiredRollback = new Date(deps.now().getTime() - 3_601_000)
               .toISOString().replace(/\.\d+Z$/, '.000000Z');

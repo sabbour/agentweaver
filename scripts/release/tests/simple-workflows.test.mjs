@@ -10181,6 +10181,8 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
       driftProjectsConfigMap = false,
       mutateQuotaAtCall,
     } = {}) => {
+      const isRecordedResume =
+        maintenanceState?.['ownerUpgrade.phase'] === 'recorded';
       const calls = [];
       let currentQuota = structuredClone(liveQuota);
       let quotaReads = 0;
@@ -10189,8 +10191,28 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
         liveProviderSetup: plan,
         selectedContextServer: awwus2Server,
       });
+      const recordedOwnerImages = Object.fromEntries(
+        ['environment', 'orchestrator', 'events-and-sessions'].map(name => {
+          const dep = seededDeps.get(name);
+          return [
+            name,
+            dep?.spec?.template?.spec?.containers?.find(container => container.name === name)?.image,
+          ];
+        }),
+      );
+      const recordedOperationId = coreOwnerOperationId({
+        candidateSha,
+        candidateTree,
+        target: ownerOperationTarget(dbMaintenanceTarget('awwus2np01')),
+        planSha256: REVIEWED_PLAN_SHA256,
+        images: recordedOwnerImages,
+      });
+      const recordedRunId = 'run123456789';
+      const recordedHolder = `${recordedOperationId}-${recordedRunId}`;
       const state = {
-        'ownerUpgrade.operationId': originalOpId,
+        'ownerUpgrade.operationId': isRecordedResume
+          ? recordedOperationId
+          : originalOpId,
         'ownerUpgrade.candidateSha': candidateSha,
         'ownerUpgrade.candidateTree': candidateTree,
         'ownerUpgrade.target': ownerOperationTarget(dbMaintenanceTarget('awwus2np01')),
@@ -10198,11 +10220,37 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
         'ownerUpgrade.finalImages': JSON.stringify(expectedFinalImages),
         'ownerUpgrade.phase': 'owners-ready',
         'ownerUpgrade.completedAt': '2026-12-04T06:00:00.000Z',
-        'ownerUpgrade.holder': leaseRunId,
+        'ownerUpgrade.holder': isRecordedResume ? recordedHolder : leaseRunId,
         'identityBroker.disableFenceRequired': 'true',
+        ...(isRecordedResume ? {
+          'ownerUpgrade.planSha256': REVIEWED_PLAN_SHA256,
+          'ownerUpgrade.startedAt': '2026-12-04T05:00:00.000Z',
+          'ownerUpgrade.runId': recordedRunId,
+          'projectsConfig.consumeGuardPending': 'true',
+          'projectsConfig.consumeGuardRequired': 'true',
+          ...Object.fromEntries(['environment', 'orchestrator', 'events-and-sessions'].flatMap(
+            (name, index) => {
+              const dep = seededDeps.get(name);
+              return [
+                [`ownerUpgrade.image.${name}`, recordedOwnerImages[name]],
+                [
+                  `ownerUpgrade.deployment.${name}.uid`,
+                  `00000000-0000-4000-8000-${String(index + 10).padStart(12, '0')}`,
+                ],
+                [`ownerUpgrade.deployment.${name}.replicas`, '1'],
+                [
+                  `ownerUpgrade.deployment.${name}.originalTemplateSha256`,
+                  createHash('sha256').update(JSON.stringify(dep.spec.template)).digest('hex'),
+                ],
+              ];
+            },
+          )),
+          'ownerUpgrade.completedAt': undefined,
+        } : {}),
         ...maintenanceState,
       };
       let leaseRv = 10;
+      let recordedLeaseExpired = isRecordedResume;
       const liveDeps = new Map();
       const seedDep = name => {
         if (liveDeps.has(name)) return liveDeps.get(name);
@@ -10227,9 +10275,26 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
         );
         cloned.metadata = {
           ...(cloned.metadata ?? {}),
-          uid: `uid-${name}`,
+          uid: isRecordedResume &&
+              ['environment', 'orchestrator', 'events-and-sessions'].includes(name)
+            ? `00000000-0000-4000-8000-${String(
+              ['environment', 'orchestrator', 'events-and-sessions'].indexOf(name) + 10,
+            ).padStart(12, '0')}`
+            : `uid-${name}`,
           resourceVersion: name === 'identity-broker' ? '42' : name === 'projects-config' ? '43' : '1',
         };
+        if (isRecordedResume &&
+            ['environment', 'orchestrator', 'events-and-sessions'].includes(name)) {
+          cloned.metadata.generation = 1;
+          cloned.status = {
+            observedGeneration: 1,
+            replicas: 1,
+            updatedReplicas: 1,
+            readyReplicas: 1,
+            availableReplicas: 1,
+            conditions: [{ type: 'Available', status: 'True' }],
+          };
+        }
         if (name === 'identity-broker') {
           cloned.spec.replicas = brokerReplicas;
           if (brokerRestore !== undefined) {
@@ -10293,9 +10358,11 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
               kind: 'Lease',
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
               spec: {
-                holderIdentity: leaseRunId,
+                holderIdentity: isRecordedResume ? recordedHolder : leaseRunId,
                 leaseDurationSeconds: 3600,
-                renewTime: new Date().toISOString(),
+                renewTime: recordedLeaseExpired
+                  ? '2026-12-04T05:00:00.000Z'
+                  : new Date().toISOString(),
               },
             }),
             stderr: '',
@@ -10324,7 +10391,7 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
               kind: 'Lease',
               metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid-1', resourceVersion: String(leaseRv) },
               spec: {
-                holderIdentity: leaseRunId,
+                holderIdentity: isRecordedResume ? recordedHolder : leaseRunId,
                 leaseDurationSeconds: 3600,
                 renewTime: patch.at(-1).value,
               },
@@ -10408,6 +10475,18 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
           }
           return baseExec(cmd, args, opts);
         }
+        if (isRecordedResume && cmd === 'kubectl' && args[0] === 'get' &&
+            ['jobs', 'pods'].includes(args[1]) && !args.includes('-l') &&
+            !args.includes('--selector')) {
+          const inventory = args[1] === 'jobs'
+            ? { apiVersion: 'batch/v1', kind: 'JobList', items: [] }
+            : { apiVersion: 'v1', kind: 'PodList', items: [] };
+          return {
+            status: 0,
+            stdout: JSON.stringify(opts?.projectJson ? opts.projectJson(inventory) : inventory),
+            stderr: '',
+          };
+        }
         if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'job' && args[2]) {
           return {
             status: 0,
@@ -10440,6 +10519,10 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
         state,
         seedDep,
         setQuota: next => { currentQuota = structuredClone(next); },
+        recordedOperationId,
+        recordedHolder,
+        recordedRunId,
+        markRecordedLeaseRenewed: () => { recordedLeaseExpired = false; },
         getQuotaReads: () => quotaReads,
         getDryRunWorkloadsYaml: () => dryRunWorkloadsYaml,
         getAppliedWorkloadsYaml: () => appliedWorkloadsYaml,
@@ -10493,9 +10576,9 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
     });
     assert.equal(posRes.coreOwnerUpgrade, true);
     assert.equal(posMaintOpts.ownerUpgrade.finalSpecSha256, expectedFinalSpecSha256);
-    assert.equal(pos.getQuotaReads(), 3); // initial admission + before quiesce + immediately before real apply
+    assert.equal(pos.getQuotaReads(), 4); // admission + maintenance return + pre-quiesce + real apply
     settlementCapTime = posEvents.lastIndexOf('cap:projects-config-settlement');
-    preQuiesceQuotaReadTime = posEvents.indexOf('quota:2');
+    preQuiesceQuotaReadTime = posEvents.indexOf('quota:3');
     const firstScaleTime = posEvents.findIndex(e => e.startsWith('scale:'));
     assert.ok(settlementCapTime >= 0 && preQuiesceQuotaReadTime > settlementCapTime && firstScaleTime > preQuiesceQuotaReadTime,
       `Expected pre-quiesce quota re-read after projects-config-settlement capability check and before scale: ${posEvents.join(', ')}`);
@@ -10660,7 +10743,7 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
     ]) {
       const lateDrift = makeScenario({
         driftProjectsConfigMap: true,
-        mutateQuotaAtCall: { at: 3, mutate }, // immediately before real apply
+        mutateQuotaAtCall: { at: 4, mutate }, // immediately before real apply
       });
       let lateDriftNow = Date.now();
       await assert.rejects(
@@ -10747,6 +10830,241 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
         assert.equal(lateDrift.state['ownerUpgrade.phase'], 'closed');
       }
     }
+
+    // 4. A freshly recorded same-original resume uses normal maintenance and omits the
+    // quota at higher, equal, or lower live capacity.
+    for (const [capacity, quota] of [
+      [
+        'higher',
+        makeQuota({
+          specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '13' },
+          statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '13' },
+          used: '2',
+        }),
+      ],
+      [
+        'equal',
+        makeQuota({
+          specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' },
+          statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' },
+          used: '9',
+        }),
+      ],
+      [
+        'lower',
+        makeQuota({
+          specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '9' },
+          statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '9' },
+          used: '8',
+        }),
+      ],
+    ]) {
+      const recorded = makeScenario({
+        liveQuota: quota,
+        maintenanceState: { 'ownerUpgrade.phase': 'recorded' },
+      });
+      let maintenanceOptions;
+      const result = await realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        resourceGroup: 'awwus2np01',
+        coreOwnerUpgrade: true,
+        resumeCoreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: true,
+      }, {
+        root: directory,
+        exec: recorded.exec,
+        fetchImpl: recorded.exec.fetchImpl,
+        sleep: async () => {},
+        deleteMaintenanceLease: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async opts => {
+          maintenanceOptions = opts;
+          await opts.ownerUpgrade.verifyUnderLock({
+            liveStateData: recorded.state,
+            consumeGuardFingerprints: {},
+          });
+          recorded.markRecordedLeaseRenewed();
+          return {
+            ownerUpgrade: {
+              operationId: recorded.recordedOperationId,
+              leaseHolder: recorded.recordedHolder,
+              originalReplicas: {
+                environment: 1,
+                orchestrator: 1,
+                'events-and-sessions': 1,
+              },
+            },
+          };
+        },
+        log() {},
+      });
+      assert.equal(result.coreOwnerUpgrade, true, capacity);
+      assert.equal(maintenanceOptions.ownerUpgrade.sameOriginalRecordedResume, true, capacity);
+      assert.equal(
+        maintenanceOptions.ownerUpgrade.useRawMaintenanceStateReadOptions,
+        true,
+        capacity,
+      );
+      assert.equal(maintenanceOptions.ownerUpgrade.sameOriginalFinalHandoff, undefined, capacity);
+      assert.equal(parse(recorded.getDryRunWorkloadsYaml()).items.some(
+        item => item.kind === 'ResourceQuota',
+      ), false, `${capacity}: admission omits quota`);
+      assert.equal(parse(recorded.getAppliedWorkloadsYaml()).items.some(
+        item => item.kind === 'ResourceQuota',
+      ), false, `${capacity}: apply omits quota`);
+      assert.equal(recorded.getQuotaReads(), 5, `${capacity}: quota checked at all checkpoints`);
+      assert.equal(recorded.wasSmokeCalled(), true, `${capacity}: normal handoff runs smoke`);
+      assert.equal(recorded.state['ownerUpgrade.phase'], 'closed', capacity);
+    }
+
+    // 5. Recorded raw-state and quota drift stop during locked verification or before
+    // a supported phase can admit a higher live limit.
+    for (const [label, mutateUnderLock, pattern] of [
+      [
+        'owner state drift under Lease',
+        recorded => {
+          recorded.state['ownerUpgrade.phase'] = 'draining';
+        },
+        /phase=recorded/,
+      ],
+      [
+        'quota drift in either direction under Lease',
+        recorded => {
+          recorded.setQuota(makeQuota({
+            specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '12' },
+            statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '12' },
+            used: '10',
+          }));
+        },
+        /limit changed from 11 to 12/,
+      ],
+    ]) {
+      const recorded = makeScenario({
+        liveQuota: makeQuota(),
+        maintenanceState: { 'ownerUpgrade.phase': 'recorded' },
+      });
+      await assert.rejects(
+        realDeployKustomize({
+          agentHostEgressAudit: 'off',
+          imageManifest: manifestPath,
+          resourceGroup: 'awwus2np01',
+          coreOwnerUpgrade: true,
+          resumeCoreOwnerUpgrade: true,
+          candidateSha,
+          candidateTree,
+          execute: true,
+        }, {
+          root: directory,
+          exec: recorded.exec,
+          fetchImpl: recorded.exec.fetchImpl,
+          sleep: async () => {},
+          deleteMaintenanceLease: async () => {},
+          verifyImageCapability: async () => {},
+          runDbMaintenance: async opts => {
+            mutateUnderLock(recorded);
+            await opts.ownerUpgrade.verifyUnderLock({
+              liveStateData: recorded.state,
+              consumeGuardFingerprints: {},
+            });
+            return {};
+          },
+          log() {},
+        }),
+        pattern,
+        label,
+      );
+      assert.equal(kubernetesWriteCalls(recorded.calls).length, 0, label);
+    }
+
+    const unsupported = makeScenario({
+      liveQuota: makeQuota({
+        specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '12' },
+        statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '12' },
+        used: '2',
+      }),
+      maintenanceState: { 'ownerUpgrade.phase': 'migrations-settled' },
+    });
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        resourceGroup: 'awwus2np01',
+        coreOwnerUpgrade: true,
+        resumeCoreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: true,
+      }, {
+        root: directory,
+        exec: unsupported.exec,
+        fetchImpl: unsupported.exec.fetchImpl,
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async () => assert.fail('unsupported phase must fail before maintenance'),
+        log() {},
+      }),
+      /required omission evidence is invalid/,
+    );
+    assert.equal(unsupported.getDryRunWorkloadsYaml(), undefined);
+    assert.equal(kubernetesWriteCalls(unsupported.calls).length, 0);
+
+    const unsupportedLateRaise = makeScenario({
+      liveQuota: makeQuota({
+        specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' },
+        statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' },
+        used: '9',
+      }),
+      mutateQuotaAtCall: {
+        at: 2,
+        mutate: q => ({
+          ...q,
+          spec: {
+            ...q.spec,
+            hard: { ...q.spec.hard, persistentvolumeclaims: '11' },
+          },
+          status: {
+            ...q.status,
+            hard: { ...q.status.hard, persistentvolumeclaims: '11' },
+          },
+        }),
+      },
+    });
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        resourceGroup: 'awwus2np01',
+        coreOwnerUpgrade: true,
+        resumeCoreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: true,
+      }, {
+        root: directory,
+        exec: unsupportedLateRaise.exec,
+        fetchImpl: unsupportedLateRaise.exec.fetchImpl,
+        sleep: async () => {},
+        deleteMaintenanceLease: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async () => ({
+          ownerUpgrade: {
+            operationId: originalOpId,
+            leaseHolder: leaseRunId,
+            originalReplicas: {
+              environment: 1,
+              orchestrator: 1,
+              'events-and-sessions': 1,
+            },
+          },
+        }),
+        log() {},
+      }),
+      /required omission evidence is invalid/,
+    );
+    assert.equal(unsupportedLateRaise.getAppliedWorkloadsYaml(), undefined);
+    assert.equal(kubernetesWriteCalls(unsupportedLateRaise.calls).length, 0);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

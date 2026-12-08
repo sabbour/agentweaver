@@ -338,8 +338,8 @@ plus one with the live hard limit and the rendered workload hard limit. It
 does not predict cleanup or a prospective quota increase. Missing, denied,
 malformed, incomplete, or scoped quota evidence stops the operation. Retained
 workspace claims remain counted until their owner removes them. On
-`awwus2np01` in namespace `agentweaver`, two guarded core-owner paths preserve a
-raised live `persistentvolumeclaims` limit when all other quota fields and
+`awwus2np01` in namespace `agentweaver`, three guarded core-owner paths preserve
+the live `persistentvolumeclaims` limit when all other quota fields and
 labels match: a fresh core-owner upgrade when the Lease is absent, any previous
 owner upgrade is absent or closed without roll-forward or incomplete successor
 state, and both `identity-broker` and `projects-config` have observed their
@@ -353,22 +353,40 @@ Both `projectsConfig.consumeGuardPending` and
 `projectsConfig.consumeGuardRequired` must be exactly `'true'`, with no active,
 unknown, unreadable, or malformed Projects & Config migration, settlement, or
 Pair A verification Jobs or Job Pods;
-and an explicit same-original resume at `owners-ready` with no successor binding
-and exact matching candidate evidence. Both paths omit the quota from server
-admission and final apply. When quota omission is selected on a retained
-both-true guard, the fresh path checks the namespace Jobs and Pods inventory
+an explicit same-original resume at `recorded` after the original Lease
+expires, with the exact original candidate, tree, plan, target, owner images,
+final image map, rendered hash, holder, run, and recorded owner Deployment
+identities, replicas, and original template hashes; and an explicit
+same-original resume at `owners-ready` with no successor binding and exact
+matching candidate evidence. The recorded path requires both consume-guard
+flags and the retained `identityBroker.disableFenceRequired=true`, no drain,
+stage, Job, migration, successor, closure, or roll-forward evidence, settled
+namespace Jobs and Pods, and all three owner Deployments ready at the recorded
+generation. It atomically records the new holder and run after takeover. It uses
+normal database maintenance and the shared final apply.
+All three paths omit the quota from server admission and final apply. The
+recorded path always omits it at lower, equal, or higher live capacity. When
+quota omission is selected on a retained both-true guard, the runner checks the
+namespace Jobs and Pods inventory
 before admission. Under the maintenance Lease, the fresh path reruns the same
 state classifier and rechecks operation authority fields, both raw consume-guard
 flags, namespace inventory, service readiness, and live quota before writing
 operation state, mutating owners, or running migrations. For a recovered
 refusal, the Lease check also compares the refusal reason, target, start and
 completion times, and restored Environment and Orchestrator record. Both
-consume-guard flags remain preserved. Both paths recheck the live quota again
-before quiescing and before final apply.
+consume-guard flags remain preserved. The recorded path rereads the raw
+maintenance state under the Lease and checks the exact operation, original
+Lease holder, owner Deployments, namespace inventory, and quota before it writes
+the new holder or starts work. It rolls the expired Lease holder back if the
+locked check stops before the first state write. All three paths recheck the
+live quota immediately after maintenance returns, before any Lease renewal or
+final-phase write, before quiescing, and before final apply. The recorded path
+requires the same live limit at every checkpoint and rejects an increase or
+decrease.
 If a fresh approved `awwus2np01` upgrade starts with equal live and rendered
 limits, the helper also checks the boundary under the maintenance Lease and
 immediately before final workload apply. A later live limit above the rendered
-limit stops the run.
+limit stops an unsupported run.
 
 The owner upgrade holds its Lease for the final handoff, not only for database
 maintenance. Before each final mutation and rollout, the wrapper verifies the

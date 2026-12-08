@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import {
   CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, MAINTENANCE_STATE_READ_OPTIONS, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STARTUP_CUTOVER_DIAGNOSTIC_MARKER, STATE_NAME,
   connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, isRecoveredStartupRefusalFreshOwnerUpgradeState, isSettledConsumeGuardClosedOwnerUpgradeState, parseDbMaintenanceArgs, parseStartupCutoverMarker, planServiceOrder, prepareJob, projectFreshQuotaMaintenanceStateConfigMap, readImageSchemaRange, runDbMaintenance,
   requireGuardAwareOwnerPods, schemaRangeFromSource, verifyGrantsMarker, verifyNoActiveFreshProjectsConsumeGuardWork,
+  verifySameOriginalRecordedOwnerUpgradeState,
 } from '../lib/db-maintenance.mjs';
 import { p1PostgresPlanHash } from '../lib/p1-postgres-plan.mjs';
 import { redact, run } from '../lib/exec.mjs';
@@ -2927,7 +2929,7 @@ test('Environment Policy ledger cutover rejects mixed image source revisions or 
   } finally { fakeWrongSha.done(); }
 });
 
-test('MAINTENANCE_STATE_READ_OPTIONS preserves the six owner Deployment fields through real exec redaction while protecting secrets and rejecting invalid values', async () => {
+test('MAINTENANCE_STATE_READ_OPTIONS preserves owner Deployment fields through real exec redaction while protecting secrets and rejecting invalid values', async () => {
   const validConfigMap = {
     apiVersion: 'v1',
     kind: 'ConfigMap',
@@ -2941,26 +2943,33 @@ test('MAINTENANCE_STATE_READ_OPTIONS preserves the six owner Deployment fields t
       'ownerUpgrade.phase': 'migrations-settled',
       'ownerUpgrade.deployment.environment.uid': '11111111-2222-4333-8444-555555555555',
       'ownerUpgrade.deployment.environment.replicas': '2',
+      'ownerUpgrade.deployment.environment.originalTemplateSha256': '1'.repeat(64),
       'ownerUpgrade.deployment.orchestrator.uid': '22222222-2222-4333-8444-555555555555',
       'ownerUpgrade.deployment.orchestrator.replicas': '0',
+      'ownerUpgrade.deployment.orchestrator.originalTemplateSha256': '2'.repeat(64),
       'ownerUpgrade.deployment.events-and-sessions.uid': '33333333-2222-4333-8444-555555555555',
       'ownerUpgrade.deployment.events-and-sessions.replicas': '1',
+      'ownerUpgrade.deployment.events-and-sessions.originalTemplateSha256': '3'.repeat(64),
       unrelatedSecret: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
       unrelatedConn: 'AccountKey=body-secret-value==',
       multilineConn: 'AccountKey=first-line\nsecond-line',
     },
   };
 
-  // Without the projection, exec.mjs redacts all six dotted keys as JWT false positives.
+  // Without the projection, exec.mjs redacts the dotted keys as JWT false positives.
   const unprojected = JSON.parse(
     run(process.execPath, ['-e', `process.stdout.write(${JSON.stringify(JSON.stringify(validConfigMap))})`]).stdout,
   );
   for (const name of ['environment', 'orchestrator', 'events-and-sessions']) {
     assert.equal(unprojected.data[`ownerUpgrade.deployment.${name}.uid`], undefined);
     assert.equal(unprojected.data[`ownerUpgrade.deployment.${name}.replicas`], undefined);
+    assert.equal(
+      unprojected.data[`ownerUpgrade.deployment.${name}.originalTemplateSha256`],
+      undefined,
+    );
   }
 
-  // With the projection, all six valid fields and metadata.resourceVersion survive; secrets and extra metadata do not.
+  // With the projection, valid fields and metadata.resourceVersion survive; secrets and extra metadata do not.
   const projected = JSON.parse(
     run(
       process.execPath,
@@ -2973,10 +2982,13 @@ test('MAINTENANCE_STATE_READ_OPTIONS preserves the six owner Deployment fields t
   assert.equal(projected.data['ownerUpgrade.phase'], 'migrations-settled');
   assert.equal(projected.data['ownerUpgrade.deployment.environment.uid'], '11111111-2222-4333-8444-555555555555');
   assert.equal(projected.data['ownerUpgrade.deployment.environment.replicas'], '2');
+  assert.equal(projected.data['ownerUpgrade.deployment.environment.originalTemplateSha256'], '1'.repeat(64));
   assert.equal(projected.data['ownerUpgrade.deployment.orchestrator.uid'], '22222222-2222-4333-8444-555555555555');
   assert.equal(projected.data['ownerUpgrade.deployment.orchestrator.replicas'], '0');
+  assert.equal(projected.data['ownerUpgrade.deployment.orchestrator.originalTemplateSha256'], '2'.repeat(64));
   assert.equal(projected.data['ownerUpgrade.deployment.events-and-sessions.uid'], '33333333-2222-4333-8444-555555555555');
   assert.equal(projected.data['ownerUpgrade.deployment.events-and-sessions.replicas'], '1');
+  assert.equal(projected.data['ownerUpgrade.deployment.events-and-sessions.originalTemplateSha256'], '3'.repeat(64));
   assert.equal(projected.data.unrelatedSecret, '[redacted]');
   assert.equal(projected.data.unrelatedConn, '[redacted]');
   assert.equal(projected.data.multilineConn, '[redacted]');
@@ -2992,6 +3004,7 @@ test('MAINTENANCE_STATE_READ_OPTIONS preserves the six owner Deployment fields t
       'ownerUpgrade.deployment.orchestrator.uid': '22222222-2222-4333-8444-555555555555',
       'ownerUpgrade.deployment.orchestrator.replicas': '01',
       'ownerUpgrade.deployment.events-and-sessions.replicas': '2.5',
+      'ownerUpgrade.deployment.events-and-sessions.originalTemplateSha256': 'not-a-hash',
     },
   };
   const invalidProjected = JSON.parse(
@@ -3006,6 +3019,12 @@ test('MAINTENANCE_STATE_READ_OPTIONS preserves the six owner Deployment fields t
   assert.equal(invalidProjected.data['ownerUpgrade.deployment.orchestrator.uid'], '22222222-2222-4333-8444-555555555555');
   assert.equal(invalidProjected.data['ownerUpgrade.deployment.orchestrator.replicas'], undefined);
   assert.equal(invalidProjected.data['ownerUpgrade.deployment.events-and-sessions.replicas'], undefined);
+  assert.equal(
+    invalidProjected.data[
+      'ownerUpgrade.deployment.events-and-sessions.originalTemplateSha256'
+    ],
+    undefined,
+  );
   assert.ok(!JSON.stringify(invalidProjected).includes('leak'));
 
   // Both preflight and under-Lease rereads in runDbMaintenance pass the projection options.
@@ -6168,6 +6187,362 @@ test('same-original final handoff passes dry-run and execute with CAS takeover, 
     } finally {
       invalid.fake.done();
     }
+  }
+});
+
+test('same-original recorded resume accepts only the exact freshly recorded operation', () => {
+  const expected = {
+    candidateSha: 'a'.repeat(40),
+    candidateTree: 'b'.repeat(40),
+    target: `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+      `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: ownerImages,
+    finalSpecSha256: 'c'.repeat(64),
+    finalImages: Object.fromEntries(IMAGE_REPOSITORIES.map((repository, index) =>
+      [repository, digest((index + 1).toString(16))])),
+  };
+  const operationId = coreOwnerOperationId(expected);
+  const runId = 'recorded-run';
+  const state = {
+    'ownerUpgrade.operationId': operationId,
+    'ownerUpgrade.candidateSha': expected.candidateSha,
+    'ownerUpgrade.candidateTree': expected.candidateTree,
+    'ownerUpgrade.target': expected.target,
+    'ownerUpgrade.planSha256': expected.planSha256,
+    'ownerUpgrade.finalSpecSha256': expected.finalSpecSha256,
+    'ownerUpgrade.finalImages': JSON.stringify(expected.finalImages),
+    'ownerUpgrade.startedAt': '2026-12-04T05:00:00.000Z',
+    'ownerUpgrade.phase': 'recorded',
+    'ownerUpgrade.runId': runId,
+    'ownerUpgrade.holder': `${operationId}-${runId}`,
+    'projectsConfig.consumeGuardPending': 'true',
+    'projectsConfig.consumeGuardRequired': 'true',
+    'identityBroker.disableFenceRequired': 'true',
+    ...Object.fromEntries(Object.entries(ownerDeployments()).flatMap(([name, deployment]) => [
+      [`ownerUpgrade.image.${name}`, expected.images[name]],
+      [`ownerUpgrade.deployment.${name}.uid`, `${'1'.repeat(8)}-${'2'.repeat(4)}-${'3'.repeat(4)}-${'4'.repeat(4)}-${'5'.repeat(12)}`],
+      [`ownerUpgrade.deployment.${name}.replicas`, '1'],
+      [
+        `ownerUpgrade.deployment.${name}.originalTemplateSha256`,
+        createHash('sha256').update(JSON.stringify(deployment.spec.template)).digest('hex'),
+      ],
+    ])),
+  };
+
+  assert.deepEqual(
+    verifySameOriginalRecordedOwnerUpgradeState(state, expected),
+    { operationId, runId, holder: `${operationId}-${runId}` },
+  );
+  for (const [label, changed, pattern] of [
+    ['phase', { 'ownerUpgrade.phase': 'draining' }, /phase=recorded/],
+    ['candidate', { 'ownerUpgrade.candidateSha': '9'.repeat(40) }, /candidateSha/],
+    ['holder', { 'ownerUpgrade.holder': `${operationId}-other` }, /holder/],
+    ['run', { 'ownerUpgrade.runId': '' }, /holder/],
+    ['pending flag', { 'projectsConfig.consumeGuardPending': 'false' }, /consume-guard flags/],
+    ['required flag', { 'projectsConfig.consumeGuardRequired': undefined }, /consume-guard flags/],
+    ['broker fence', { 'identityBroker.disableFenceRequired': undefined }, /disable fence/],
+    ['migration Job', { 'ownerUpgrade.job.environment': 'environment-migration-old' }, /later ownerUpgrade\.job/],
+    ['candidate mutation', { 'ownerUpgrade.candidateMutationStartedAt': '2026-12-04T05:01:00.000Z' }, /later ownerUpgrade\.candidate/],
+    ['successor', { 'ownerUpgrade.successorOperationId': `upgrade-${'f'.repeat(20)}` }, /later ownerUpgrade\.successor/],
+    ['closure', { 'ownerUpgrade.completedAt': '2026-12-04T06:00:00.000Z' }, /later ownerUpgrade\.completed/],
+    ['roll-forward', { 'rollForward.runId': 'run1' }, /rollForward\.runId/],
+  ]) {
+    assert.throws(
+      () => verifySameOriginalRecordedOwnerUpgradeState({ ...state, ...changed }, expected),
+      pattern,
+      label,
+    );
+  }
+});
+
+test('recorded resume uses raw maintenance state and refuses drift before holder or work writes', async () => {
+  const expected = {
+    candidateSha: 'a'.repeat(40),
+    candidateTree: 'b'.repeat(40),
+    target: `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+      `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: ownerImages,
+    finalSpecSha256: 'c'.repeat(64),
+    finalImages: Object.fromEntries(IMAGE_REPOSITORIES.map((repository, index) =>
+      [repository, digest((index + 1).toString(16))])),
+  };
+  const operationId = coreOwnerOperationId(expected);
+  const runId = 'recorded-run';
+  const holder = `${operationId}-${runId}`;
+  const deploymentEntries = Object.entries(ownerDeployments()).flatMap(([name, deployment], index) => {
+    const uid = `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`;
+    return [
+      [`ownerUpgrade.image.${name}`, ownerImages[name]],
+      [`ownerUpgrade.deployment.${name}.uid`, uid],
+      [`ownerUpgrade.deployment.${name}.replicas`, '1'],
+      [
+        `ownerUpgrade.deployment.${name}.originalTemplateSha256`,
+        createHash('sha256').update(JSON.stringify(deployment.spec.template)).digest('hex'),
+      ],
+    ];
+  });
+  const recordedState = {
+    'ownerUpgrade.operationId': operationId,
+    'ownerUpgrade.candidateSha': expected.candidateSha,
+    'ownerUpgrade.candidateTree': expected.candidateTree,
+    'ownerUpgrade.target': expected.target,
+    'ownerUpgrade.planSha256': expected.planSha256,
+    'ownerUpgrade.finalSpecSha256': expected.finalSpecSha256,
+    'ownerUpgrade.finalImages': JSON.stringify(expected.finalImages),
+    'ownerUpgrade.startedAt': '2026-10-22T08:00:00.000Z',
+    'ownerUpgrade.phase': 'recorded',
+    'ownerUpgrade.runId': runId,
+    'ownerUpgrade.holder': holder,
+    'projectsConfig.consumeGuardPending': 'true',
+    'projectsConfig.consumeGuardRequired': 'true',
+    'identityBroker.disableFenceRequired': 'true',
+    ...Object.fromEntries(deploymentEntries),
+  };
+  const fake = world({
+    state: {
+      kind: 'ConfigMap',
+      metadata: { name: STATE_NAME, resourceVersion: '11' },
+      data: { ...recordedState },
+    },
+    lease: {
+      apiVersion: 'coordination.k8s.io/v1',
+      kind: 'Lease',
+      metadata: { name: LOCK_NAME, uid: 'lease-recorded', resourceVersion: '7' },
+      spec: {
+        holderIdentity: holder,
+        acquireTime: '2026-10-22T08:00:00.000Z',
+        renewTime: '2026-10-22T08:00:00.000Z',
+        leaseDurationSeconds: 3600,
+      },
+    },
+    appImages: { ...ownerImages },
+  });
+  try {
+    let stateReads = 0;
+    let lockedConsumeGuardFingerprints;
+    const exec = (command, args, settings) => {
+      const base = fake.deps.exec(command, args, settings);
+      if (command === 'kubectl' && args[4] === 'get' && args[5] === 'configmap' &&
+          args[6] === STATE_NAME && base.status === 0) {
+        stateReads += 1;
+        if (stateReads >= 2) return fail('forbidden under maintenance lock');
+        const raw = JSON.parse(base.stdout);
+        const projected = settings?.projectJson ? settings.projectJson(raw) : raw;
+        return ok(JSON.stringify(projected));
+      }
+      if (command === 'kubectl' && args[4] === 'get' && args[5] === 'deployment' &&
+          args[7] === '-o' && args[8] === 'json' && ownerImages[args[6]]) {
+        const index = Object.keys(ownerImages).indexOf(args[6]);
+        const dep = ownerDeployments()[args[6]];
+        dep.spec.replicas = JSON.parse(base.stdout).spec.replicas;
+        dep.metadata = {
+          ...dep.metadata,
+          uid: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+          resourceVersion: '3',
+          generation: 1,
+        };
+        const replicas = dep.spec.replicas;
+        dep.status = {
+          observedGeneration: 1,
+          replicas,
+          updatedReplicas: replicas,
+          readyReplicas: replicas,
+          availableReplicas: replicas,
+          conditions: [{ type: 'Available', status: replicas > 0 ? 'True' : 'False' }],
+        };
+        return ok(JSON.stringify(dep));
+      }
+      return base;
+    };
+    const opts = ownerArgs();
+    opts.ownerUpgrade.resumeOwnerUpgrade = true;
+    opts.ownerUpgrade.sameOriginalRecordedResume = true;
+    opts.ownerUpgrade.useRawMaintenanceStateReadOptions = true;
+    opts.ownerUpgrade.verifyUnderLock = ({ liveStateData, consumeGuardFingerprints }) => {
+      lockedConsumeGuardFingerprints = consumeGuardFingerprints;
+      verifySameOriginalRecordedOwnerUpgradeState(liveStateData, expected);
+    };
+    await assert.rejects(
+      runDbMaintenance(opts, {
+        ...fake.deps,
+        exec,
+        readPlan: () => plan,
+        deleteLease: async () => {
+          throw new Error('recorded takeover rollback must not use deletion');
+        },
+      }),
+        /Could not reread p1-db-maintenance-state under lock/,
+    );
+    assert.equal(lockedConsumeGuardFingerprints, undefined);
+    assert.equal(fake.cluster.get(`configmap/${STATE_NAME}`).data['ownerUpgrade.holder'], holder);
+    assert.equal(fake.cluster.get(`lease/${LOCK_NAME}`).spec.holderIdentity, holder);
+    assert.equal(
+      fake.calls.some(call => call.command === 'kubectl' &&
+        call.args[4] === 'patch' && call.args[5] === 'configmap'),
+      false,
+    );
+    assert.equal(
+      fake.calls.some(call => call.command === 'kubectl' &&
+        call.args[4] === 'create' && call.args[5] === 'job'),
+      false,
+    );
+  } finally {
+    fake.done();
+  }
+});
+
+test('recorded resume atomically updates holder and runId, then accepts an exact retry', async () => {
+  const expected = {
+    candidateSha: 'a'.repeat(40),
+    candidateTree: 'b'.repeat(40),
+    target: `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
+      `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`,
+    planSha256: REVIEWED_PLAN_SHA256,
+    images: ownerImages,
+    finalSpecSha256: 'c'.repeat(64),
+    finalImages: Object.fromEntries(IMAGE_REPOSITORIES.map((repository, index) =>
+      [repository, digest((index + 1).toString(16))])),
+  };
+  const operationId = coreOwnerOperationId(expected);
+  const originalRunId = 'recorded-run';
+  const originalHolder = `${operationId}-${originalRunId}`;
+  const recordedState = {
+    'ownerUpgrade.operationId': operationId,
+    'ownerUpgrade.candidateSha': expected.candidateSha,
+    'ownerUpgrade.candidateTree': expected.candidateTree,
+    'ownerUpgrade.target': expected.target,
+    'ownerUpgrade.planSha256': expected.planSha256,
+    'ownerUpgrade.finalSpecSha256': expected.finalSpecSha256,
+    'ownerUpgrade.finalImages': JSON.stringify(expected.finalImages),
+    'ownerUpgrade.startedAt': '2026-10-22T08:00:00.000Z',
+    'ownerUpgrade.phase': 'recorded',
+    'ownerUpgrade.runId': originalRunId,
+    'ownerUpgrade.holder': originalHolder,
+    'projectsConfig.consumeGuardPending': 'true',
+    'projectsConfig.consumeGuardRequired': 'true',
+    'identityBroker.disableFenceRequired': 'true',
+    ...Object.fromEntries(Object.entries(ownerDeployments()).flatMap(
+      ([name, deployment], index) => [
+        [`ownerUpgrade.image.${name}`, ownerImages[name]],
+        [
+          `ownerUpgrade.deployment.${name}.uid`,
+          `00000000-0000-4000-8000-${String(index + 20).padStart(12, '0')}`,
+        ],
+        [`ownerUpgrade.deployment.${name}.replicas`, '1'],
+        [
+          `ownerUpgrade.deployment.${name}.originalTemplateSha256`,
+          createHash('sha256').update(JSON.stringify(deployment.spec.template)).digest('hex'),
+        ],
+      ],
+    )),
+  };
+  const fake = world({
+    state: {
+      kind: 'ConfigMap',
+      metadata: { name: STATE_NAME, resourceVersion: '11' },
+      data: { ...recordedState },
+    },
+    lease: {
+      apiVersion: 'coordination.k8s.io/v1',
+      kind: 'Lease',
+      metadata: { name: LOCK_NAME, uid: 'lease-recorded-retry', resourceVersion: '7' },
+      spec: {
+        holderIdentity: originalHolder,
+        acquireTime: '2026-10-22T08:00:00.000Z',
+        renewTime: '2026-10-22T08:00:00.000Z',
+        leaseDurationSeconds: 3600,
+      },
+    },
+    appImages: { ...ownerImages },
+  });
+  const runIds = ['resume-one', 'resume-two'];
+  let failOwnerReadAfterStatePatch = true;
+  let deploymentReadFailureInjected = false;
+  const exec = (command, args, settings) => {
+    const state = fake.cluster.get(`configmap/${STATE_NAME}`);
+    if (failOwnerReadAfterStatePatch &&
+        state?.data?.['ownerUpgrade.runId'] !== originalRunId &&
+        command === 'kubectl' &&
+        args[4] === 'get' &&
+        args[5] === 'deployment' &&
+        args[6] === 'environment' &&
+        args[7] === '-o' &&
+        args[8] === 'json') {
+      failOwnerReadAfterStatePatch = false;
+      deploymentReadFailureInjected = true;
+      return fail('simulated owner read failure after holder commit');
+    }
+    const base = fake.deps.exec(command, args, settings);
+    if (command === 'kubectl' && args[4] === 'get' && args[5] === 'deployment' &&
+        args[7] === '-o' && args[8] === 'json' && ownerImages[args[6]]) {
+      const index = Object.keys(ownerImages).indexOf(args[6]);
+      const dep = ownerDeployments()[args[6]];
+      dep.spec.replicas = JSON.parse(base.stdout).spec.replicas;
+      dep.metadata = {
+        ...dep.metadata,
+        uid: `00000000-0000-4000-8000-${String(index + 20).padStart(12, '0')}`,
+        resourceVersion: '3',
+        generation: 1,
+      };
+      const replicas = dep.spec.replicas;
+      dep.status = {
+        observedGeneration: 1,
+        replicas,
+        updatedReplicas: replicas,
+        readyReplicas: replicas,
+        availableReplicas: replicas,
+        conditions: [{ type: 'Available', status: replicas > 0 ? 'True' : 'False' }],
+      };
+      return ok(JSON.stringify(dep));
+    }
+    return base;
+  };
+  const run = () => {
+    const opts = ownerArgs();
+    opts.ownerUpgrade.resumeOwnerUpgrade = true;
+    opts.ownerUpgrade.sameOriginalRecordedResume = true;
+    opts.ownerUpgrade.useRawMaintenanceStateReadOptions = true;
+    return runDbMaintenance(opts, {
+      ...fake.deps,
+      exec,
+      readPlan: () => plan,
+      newRunId: () => runIds.shift(),
+    });
+  };
+  try {
+    await assert.rejects(run(), /simulated owner read failure after holder commit/);
+    assert.equal(deploymentReadFailureInjected, true);
+    const firstState = fake.cluster.get(`configmap/${STATE_NAME}`).data;
+    assert.equal(firstState['ownerUpgrade.runId'], 'resume-one');
+    assert.equal(firstState['ownerUpgrade.holder'], `${operationId}-resume-one`);
+    assert.equal(
+      fake.cluster.get(`lease/${LOCK_NAME}`).spec.holderIdentity,
+      `${operationId}-resume-one`,
+    );
+    assert.equal(
+      fake.calls.some(call => call.command === 'kubectl' &&
+        call.args[4] === 'create' && call.args[5] === 'job'),
+      false,
+    );
+    assert.equal(
+      fake.calls.some(call => call.command === 'kubectl' && call.args[4] === 'scale'),
+      false,
+    );
+
+    const retainedLease = fake.cluster.get(`lease/${LOCK_NAME}`);
+    retainedLease.spec.renewTime = '2026-10-22T08:00:00.000Z';
+    const receipt = await run();
+    assert.equal(receipt.result, 'succeeded');
+    const finalState = fake.cluster.get(`configmap/${STATE_NAME}`).data;
+    assert.equal(finalState['ownerUpgrade.runId'], 'resume-two');
+    assert.equal(finalState['ownerUpgrade.holder'], `${operationId}-resume-two`);
+    assert.equal(finalState['projectsConfig.consumeGuardPending'], 'true');
+    assert.equal(finalState['projectsConfig.consumeGuardRequired'], 'true');
+    assert.equal(finalState['identityBroker.disableFenceRequired'], 'true');
+  } finally {
+    fake.done();
   }
 });
 

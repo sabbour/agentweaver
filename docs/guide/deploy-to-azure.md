@@ -1571,10 +1571,22 @@ still count against the live quota. Obtain approved capacity or use
 owner-authorized workspace cleanup, then rerun.
 
 On the registered non-production test target `awwus2np01` in namespace
-`agentweaver`, two guarded core-owner paths preserve a raised live
+`agentweaver`, three guarded core-owner paths preserve the live
 `persistentvolumeclaims` limit when the live unscoped quota matches all other
 rendered fields and labels and leaves at least one free slot:
 
+- An explicit same-original resume at the freshly recorded `recorded` phase
+  after its original Lease expires. The raw maintenance state must bind the
+  exact candidate SHA and tree, plan, target, owner images, final image map,
+  rendered candidate hash, holder, and run. It must contain no drain, stage,
+  migration Job, successor, closure, or roll-forward progress. The three owner
+  Deployments must retain their recorded UIDs, replica counts, and original
+  pod-template hashes and be ready at the current generation. Both Projects &
+  Config consume-guard flags and the retained
+  `identityBroker.disableFenceRequired` flag must equal `'true'`, with settled
+  Jobs and Pods. The helper takes over the original Lease by compare-and-swap,
+  then atomically records the new holder and run before continuing through
+  normal database maintenance and the shared final workload handoff.
 - A fresh core-owner upgrade when the maintenance Lease is absent, any previous
   owner upgrade is absent or closed without roll-forward or incomplete successor
   state, and both `identity-broker` and `projects-config` have observed their
@@ -1593,27 +1605,34 @@ rendered fields and labels and leaves at least one free slot:
 - An explicit same-original resume at `owners-ready` with no successor binding
   and exact matching candidate hash and image digests.
 
-Both paths keep the rendered quota in the candidate hash and omit
+All three paths keep the rendered quota in the candidate hash and omit
 `ResourceQuota/agentweaver-quota` from server admission and final workload
-apply. When quota omission is selected on a retained both-true guard, the fresh
-path validates the namespace Jobs and Pods inventory before admission. Under the
-maintenance Lease, the fresh path reruns the same state classifier and
+apply. The recorded path omits the quota at a lower, equal, or higher live
+limit. When quota omission is selected on a retained both-true guard, the
+helper validates the namespace Jobs and Pods inventory before admission. Under
+the maintenance Lease, the fresh path reruns the same state classifier and
 rechecks the operation authority fields, both raw consume-guard flags, the
 namespace inventory, `identity-broker` and `projects-config` readiness, and the
 live quota UID, limit, labels, fields, and free slot before writing operation
 state, mutating owners, or running migrations. The recovered-refusal path also
 rechecks the refusal reason, target, start and completion times, and the
 recorded Environment and Orchestrator deployment identities and replicas. Both
-consume-guard flags remain preserved. Both paths recheck the live quota again
-before quiescing services and before final apply, and stop on drift without
-lowering the live limit. On the same-original resume omission path, Projects &
+consume-guard flags remain preserved. The recorded path reads the raw
+maintenance state again under the Lease and rejects operation, deployment,
+inventory, or quota drift before it records the new holder or starts work.
+All three paths recheck the live quota immediately after maintenance returns,
+before a Lease renewal or final-phase write, before quiescing services, and
+before final apply. The recorded path requires the exact same live limit at
+every checkpoint and stops on any increase or decrease. On the `owners-ready`
+same-original resume omission path, Projects &
 Config stays stopped during runtime configuration activation so late quota drift
 leaves both `identity-broker` and `projects-config` stopped with their restore
-annotations for the guarded same-original retry.
+annotations for the guarded same-original retry. The recorded path uses the
+normal shared handoff instead.
 If a fresh approved `awwus2np01` upgrade starts with equal live and rendered
 limits, the helper rechecks that boundary under the maintenance Lease and
 immediately before final workload apply. A limit raised above the rendered
-limit stops the run instead of applying the lower rendered value.
+limit stops an unsupported run instead of applying the lower rendered value.
 
 If the check fails or does not finish in 10 minutes, the deployment fails and
 the message names the cause. The helper always deletes the pod and claim, and

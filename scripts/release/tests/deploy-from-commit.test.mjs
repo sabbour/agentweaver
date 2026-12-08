@@ -175,6 +175,7 @@ function setup({
   const deployKustomize = async (options, overrides) => {
     deployment = {
       root: overrides.root,
+      operatorRoot: overrides.operatorRoot,
       context: overrides.context,
       heldMaintenanceRunId: overrides.heldMaintenanceRunId,
       registry: options.registry,
@@ -288,6 +289,7 @@ test('core owner upgrade pins candidate identity and executes through updated op
     assert.equal(fixture.deployment.candidateTree, sourceTree);
     assert.equal(fixture.deployment.execute, false);
     assert.equal(fixture.deployment.root, fixture.worktreePath);
+    assert.equal(fixture.deployment.operatorRoot, root);
     assert.equal(fixture.calls.some(call => call.name === 'git' && call.args[0] === 'worktree' &&
       call.args.includes(sourceSha)), true);
   } finally {
