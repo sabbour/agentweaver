@@ -4008,6 +4008,11 @@ public static partial class CoordinationEndpoints
             }
             if (error?.Code is "runtime_host_not_ready" or "runtime_placement_not_ready")
                 return null;
+            if (error?.Code is { } allowedCode && IsAllowedHostPolicyDiagnostic(response.StatusCode, allowedCode))
+                throw new CoordinationException(allowedCode, (int)response.StatusCode);
+            throw new CoordinationException(
+                "maf_execution_host_request_rejected",
+                (int)response.StatusCode);
         }
         if (response.StatusCode != HttpStatusCode.OK)
         {
