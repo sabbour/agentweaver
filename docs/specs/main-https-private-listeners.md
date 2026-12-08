@@ -2,11 +2,11 @@
 
 **Status:** Implemented on branch `fix/3204-main-https-listener`; pending review and merge.
 
-This specification covers `Agentweaver.Identity`, `Agentweaver.Environment`, and `Agentweaver.Projects.Config` in Agentweaver v1.
+This specification covers `Agentweaver.Identity`, `Agentweaver.Environment`, `Agentweaver.Projects.Config`, and `Agentweaver.Orchestrator` in Agentweaver v1.
 
 ## Problem and goals
 
-In the installer deployment, Environment and Projects & Config receive their main public address from `ASPNETCORE_URLS=https://+:8443` and their default certificate from `Kestrel:Certificates:Default`. When the `--provider-host-request` overlay adds the private mutual-TLS listener (`Kestrel:Endpoints:ProviderHostRequest:Url=https://+:8444`) and the loopback Certificate Revocation List (CRL) listener (`ServiceBackendCrl:LoopbackPort=8445`), ASP.NET Core Kestrel overrides `ASPNETCORE_URLS` and stops listening on port `8443`, causing Kubernetes probes and callers on `8443` to fail with connection refused.
+In the installer deployment, Environment, Projects & Config, and Orchestrator receive their main public address from `ASPNETCORE_URLS=https://+:8443` and their default certificate from `Kestrel:Certificates:Default`. When the `--provider-host-request` or `--runtime-policy-read` overlay adds a private mutual-TLS listener (`Kestrel:Endpoints:ProviderHostRequest:Url=https://+:8444` or `Kestrel:Endpoints:RuntimePolicyRead:Url=https://+:8447`) and the loopback Certificate Revocation List (CRL) listener (`ServiceBackendCrl:LoopbackPort=8445`), ASP.NET Core Kestrel overrides `ASPNETCORE_URLS` and stops listening on port `8443`, causing Kubernetes probes and callers on `8443` to fail with connection refused.
 
 The goal is to keep the main HTTPS listener bound on its configured address and port alongside registered private and loopback listeners without modifying rendered Kubernetes manifests, overlays, or Identity Broker (which already configures an explicit main endpoint).
 
@@ -27,7 +27,8 @@ The goal is to keep the main HTTPS listener bound on its configured address and 
    - Leaves custom multi-URL values and non-HTTPS single URLs unchanged.
 2. **Service wiring:**
    - `Agentweaver.Environment` passes `["ProviderHostRequest"]` when `providerHostRequestEnabled` is true (otherwise `[]`), plus `hasLoopbackListener: loopbackCrl is not null`.
-   - `Agentweaver.Projects.Config` passes `["ProviderHostRequest"]` when `providerHostRequestEnabled` is true (otherwise `[]`), plus `hasLoopbackListener: loopbackCrl is not null`.
+   - `Agentweaver.Projects.Config` passes `["ProviderHostRequest"]` / `["RuntimePolicyRead"]` when enabled, plus `hasLoopbackListener: loopbackCrl is not null`.
+   - `Agentweaver.Orchestrator` registers `LoopbackCrlEndpoint.AddLoopbackCrl(builder)`, calls `KestrelEndpointComposition.AddHostingUrlFallback(builder, knownProviderListenerNames: [], hasLoopbackListener: loopbackCrl is not null)`, and maps `app.MapLoopbackCrl(loopbackCrl)`.
 
 ## Contracts and boundaries
 

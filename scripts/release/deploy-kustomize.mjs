@@ -76,7 +76,10 @@ import {
 import {
   applyRuntimePolicyReadOverlay,
   inspectTlsSecretCertificate,
+  ORCHESTRATOR_RUNTIME_POLICY_READ_DNS,
   parseRuntimePolicyReadOverlay,
+  PROJECTS_RUNTIME_POLICY_READ_DNS,
+  requireFirstEnablementRuntimePolicyReadImages,
   requireLiveRuntimePolicyReadPreserved,
 } from './runtime-policy-read-overlay.mjs';
 
@@ -1804,6 +1807,34 @@ function verifyServiceBackendCrlConfigMap(exec, context, root) {
     (typeof binaryCrl === 'string' && binaryCrl.length > 0);
   if (!hasCrl) {
     fail(`ConfigMap/service-backend-crl in namespace ${NAMESPACE} must contain a nonempty ca.crl entry.`);
+  }
+}
+
+export function verifyRuntimePolicyReadClusterInputs({ exec, context, root, runtimePolicyRead, now = Date.now }) {
+  verifyServiceBackendCrlConfigMap(exec, context, root);
+  const caPem = kubectl(exec, context, [
+    'get', 'configmap', 'service-backend-ca', '--output=jsonpath={.data.ca\\.crt}',
+  ], root, 'Could not read ConfigMap/service-backend-ca').stdout.trim();
+  const readCertPem = (secretName, optional = false) => {
+    const args = ['get', 'secret', secretName, ...(optional ? ['--ignore-not-found=true'] : []), '--output=jsonpath={.data.tls\\.crt}'];
+    const b64 = kubectl(exec, context, args, root, `Could not read public certificate from Secret/${secretName}`).stdout.trim();
+    return b64 ? Buffer.from(b64, 'base64').toString('utf8') : undefined;
+  };
+  const publicPin = (secretName) => {
+    const pem = readCertPem(secretName, true);
+    return pem ? createHash('sha256').update(new X509Certificate(pem).raw).digest('hex') : undefined;
+  };
+  const projPin = inspectTlsSecretCertificate(readCertPem('projects-config-runtime-policy-read-tls'), 'projects-config-runtime-policy-read-tls', {
+    now: now(), caPem, expectedDnsName: PROJECTS_RUNTIME_POLICY_READ_DNS, publicCertPin: publicPin('projects-config-tls'),
+  });
+  const orchPin = inspectTlsSecretCertificate(readCertPem('orchestrator-runtime-policy-read-tls'), 'orchestrator-runtime-policy-read-tls', {
+    now: now(), caPem, expectedDnsName: ORCHESTRATOR_RUNTIME_POLICY_READ_DNS, publicCertPin: publicPin('orchestrator-tls'),
+  });
+  if (projPin !== runtimePolicyRead.projectsCertificateSha256) {
+    fail('Secret/projects-config-runtime-policy-read-tls does not match --runtime-policy-read projectsCertificateSha256.');
+  }
+  if (orchPin !== runtimePolicyRead.orchestratorCertificateSha256) {
+    fail('Secret/orchestrator-runtime-policy-read-tls does not match --runtime-policy-read orchestratorCertificateSha256.');
   }
 }
 
@@ -4348,8 +4379,11 @@ export async function verifyImageCapability({
     const program = exec('git', [
       'show', `${sourceSha}:services/orchestrator/Agentweaver.Orchestrator/Program.cs`,
     ], { check: false, cwd: root });
-    if (program.status !== 0 || !program.stdout.includes('RuntimePolicyReadChannelKey')) {
-      fail(`Orchestrator image ${image} (${sourceSha}) does not support RuntimePolicyRead; ` +
+    if (program.status !== 0 ||
+        !program.stdout.includes('RuntimePolicyReadChannelKey') ||
+        !program.stdout.includes('AddLoopbackCrl') ||
+        !program.stdout.includes('AddHostingUrlFallback')) {
+      fail(`Orchestrator image ${image} (${sourceSha}) does not support RuntimePolicyRead with loopback CRL; ` +
         'co-deploy a capable agentweaver.orchestrator image or omit --runtime-policy-read.');
     }
     return;
@@ -4368,8 +4402,14 @@ export async function verifyImageCapability({
     const hasEndpoints = exec('git', [
       'cat-file', '-e', `${sourceSha}:services/projects-config/Agentweaver.Projects.Config/RuntimePolicyReadEndpoints.cs`,
     ], { check: false, cwd: root });
-    if (hasEndpoints.status !== 0) {
-      fail(`Projects & Config image ${image} (${sourceSha}) does not support RuntimePolicyRead; ` +
+    const program = exec('git', [
+      'show', `${sourceSha}:services/projects-config/Agentweaver.Projects.Config/Program.cs`,
+    ], { check: false, cwd: root });
+    if (hasEndpoints.status !== 0 ||
+        program.status !== 0 ||
+        !program.stdout.includes('AddLoopbackCrl') ||
+        !program.stdout.includes('AddHostingUrlFallback')) {
+      fail(`Projects & Config image ${image} (${sourceSha}) does not support RuntimePolicyRead with loopback CRL; ` +
         'co-deploy a capable agentweaver.projects.config image.');
     }
     return;
@@ -5521,6 +5561,31 @@ export async function deployKustomize(options, overrides = {}) {
     }
     const probeUrls = egressMode === 'canonical' ? [] : byokEndpointProbeUrls(resources);
     const prerequisites = verifyClusterPrerequisites(exec, context, root, resources, auditMode, log);
+    const verifyCapability = overrides.verifyImageCapability ?? verifyImageCapability;
+    const runtimeConfig = resources.find(resource => resource.kind === 'ConfigMap' &&
+      resource.metadata?.name === PROJECTS_CONFIG_RUNTIME_CONFIG);
+    if (!runtimeConfig) fail(`Kustomize must render ConfigMap/${PROJECTS_CONFIG_RUNTIME_CONFIG}.`);
+    const desiredOrchestratorConfig = resources.find(resource => resource.kind === 'ConfigMap' &&
+      resource.metadata?.name === ORCHESTRATOR_RUNTIME_CONFIG);
+    const liveProjectsConfig = readExistingNamedRuntimeConfigMap(
+      exec, context, root, PROJECTS_CONFIG_RUNTIME_CONFIG);
+    const liveOrchestratorConfig = readExistingNamedRuntimeConfigMap(
+      exec, context, root, ORCHESTRATOR_RUNTIME_CONFIG);
+    requireLiveRuntimePolicyReadPreserved(
+      liveProjectsConfig,
+      liveOrchestratorConfig,
+      runtimeConfig,
+      desiredOrchestratorConfig);
+    requireFirstEnablementRuntimePolicyReadImages(
+      runtimePolicyRead,
+      liveProjectsConfig,
+      liveOrchestratorConfig,
+      requestedImages);
+    if (runtimePolicyRead) {
+      verifyRuntimePolicyReadClusterInputs({ exec, context, root, runtimePolicyRead, now });
+    } else if (providerHostRequest || providerRemoval) {
+      verifyServiceBackendCrlConfigMap(exec, context, root);
+    }
     const isFreshCoreOwnerUpgrade = Boolean(
       options.coreOwnerUpgrade &&
       !options.resumeCoreOwnerUpgrade &&
@@ -5568,6 +5633,29 @@ export async function deployKustomize(options, overrides = {}) {
         ? `Allowed AgentHost model egress to ${modelHosts.join(', ')} on TCP 443.`
         : 'No HostedCopilot or BYOK model bindings; AgentHost model egress allows DNS only.');
     }
+    if (runtimePolicyRead) {
+      for (const [depName, capability] of [
+        ['projects-config', 'projects-config-runtime-policy-read'],
+        ['orchestrator', 'orchestrator-runtime-policy-read'],
+      ]) {
+        const dep = resources.find(r => r.kind === 'Deployment' && r.metadata?.name === depName);
+        const image = dep?.spec?.template?.spec?.containers?.[0]?.image;
+        if (typeof image === 'string' && image.length > 0) {
+          await verifyCapability({ image, capability, root, exec });
+        }
+      }
+    } else {
+      const orchDep = resources.find(r => r.kind === 'Deployment' && r.metadata?.name === 'orchestrator');
+      const orchImage = orchDep?.spec?.template?.spec?.containers?.[0]?.image;
+      if (typeof orchImage === 'string' && orchImage.length > 0) {
+        await verifyCapability({
+          image: orchImage,
+          capability: 'orchestrator-runtime-policy-read-required',
+          root,
+          exec,
+        });
+      }
+    }
     if (needsProjectsConfigMigrationGuard && !options.coreOwnerUpgrade) {
       leaseState = acquireOrVerifyMaintenanceLease(exec, context, root, overrides.heldMaintenanceRunId, now);
     }
@@ -5584,14 +5672,8 @@ export async function deployKustomize(options, overrides = {}) {
       log(`Preserved Identity Broker provider setup from ConfigMap/${providerSetup.configMap}.`);
     }
     verifyRequiredSecrets(exec, context, root, resources);
-    if (providerHostRequest || providerRemoval) {
-      verifyServiceBackendCrlConfigMap(exec, context, root);
-    }
     const brokerDeployment = resources.find(resource =>
       resource.kind === 'Deployment' && resource.metadata?.name === 'identity-broker');
-    const runtimeConfig = resources.find(resource => resource.kind === 'ConfigMap' &&
-      resource.metadata?.name === PROJECTS_CONFIG_RUNTIME_CONFIG);
-    if (!runtimeConfig) fail(`Kustomize must render ConfigMap/${PROJECTS_CONFIG_RUNTIME_CONFIG}.`);
     const desiredRuntimeMaps = resources.filter(resource =>
       resource.kind === 'ConfigMap' && RUNTIME_CONFIG_MAPS.has(resource.metadata?.name));
     if (desiredRuntimeMaps.length !== RUNTIME_CONFIG_MAPS.size ||
@@ -5603,8 +5685,6 @@ export async function deployKustomize(options, overrides = {}) {
     ]));
     requireLiveByokBindingsPreserved(existingRuntimeMaps.get(AGENTHOST_RUNTIME_CONFIG),
       desiredRuntimeMaps.find(resource => resource.metadata.name === AGENTHOST_RUNTIME_CONFIG), removals);
-    const liveProjectsConfig = readExistingNamedRuntimeConfigMap(
-      exec, context, root, PROJECTS_CONFIG_RUNTIME_CONFIG);
     const liveEnvironmentConfig = existingRuntimeMaps.get(ENVIRONMENT_RUNTIME_CONFIG);
     stampEnvironmentEgressAudit(
       resources,
@@ -5636,58 +5716,14 @@ export async function deployKustomize(options, overrides = {}) {
       liveEventsConfig,
       requestedImages);
     const liveBrokerDeployment = readExistingDeployment(exec, context, root, 'identity-broker');
-    const verifyCapability = overrides.verifyImageCapability ?? verifyImageCapability;
     requireLiveAgentHostMtlsPreserved(
       [
         existingRuntimeMaps.get(AGENTHOST_RUNTIME_CONFIG),
         liveEnvironmentConfig,
-        readExistingNamedRuntimeConfigMap(exec, context, root, 'orchestrator-runtime-config'),
+        liveOrchestratorConfig,
         readExistingNamedRuntimeConfigMap(exec, context, root, 'gateway-runtime-config'),
       ],
       agentHostMtls);
-    requireLiveRuntimePolicyReadPreserved(
-      liveProjectsConfig,
-      readExistingNamedRuntimeConfigMap(exec, context, root, ORCHESTRATOR_RUNTIME_CONFIG),
-      runtimeConfig,
-      desiredRuntimeMaps.find(resource => resource.metadata.name === ORCHESTRATOR_RUNTIME_CONFIG));
-    if (runtimePolicyRead) {
-      const readPublicCertPin = (secretName) => {
-        const res = kubectl(exec, context, [
-          'get', 'secret', secretName, '--output=jsonpath={.data.tls\\.crt}',
-        ], root, `Could not read public certificate from Secret/${secretName}`);
-        const pem = Buffer.from(res.stdout.trim(), 'base64').toString('utf8');
-        return inspectTlsSecretCertificate(pem, secretName, now());
-      };
-      const liveProjectsPin = readPublicCertPin('projects-config-tls');
-      const liveOrchestratorPin = readPublicCertPin('orchestrator-tls');
-      if (liveProjectsPin !== runtimePolicyRead.projectsCertificateSha256) {
-        fail(`Secret/projects-config-tls does not match --runtime-policy-read projectsCertificateSha256.`);
-      }
-      if (liveOrchestratorPin !== runtimePolicyRead.orchestratorCertificateSha256) {
-        fail(`Secret/orchestrator-tls does not match --runtime-policy-read orchestratorCertificateSha256.`);
-      }
-      for (const [depName, capability] of [
-        ['projects-config', 'projects-config-runtime-policy-read'],
-        ['orchestrator', 'orchestrator-runtime-policy-read'],
-      ]) {
-        const dep = resources.find(r => r.kind === 'Deployment' && r.metadata?.name === depName);
-        const image = dep?.spec?.template?.spec?.containers?.[0]?.image;
-        if (typeof image === 'string' && image.length > 0) {
-          await verifyCapability({ image, capability, root, exec });
-        }
-      }
-    } else {
-      const orchDep = resources.find(r => r.kind === 'Deployment' && r.metadata?.name === 'orchestrator');
-      const orchImage = orchDep?.spec?.template?.spec?.containers?.[0]?.image;
-      if (typeof orchImage === 'string' && orchImage.length > 0) {
-        await verifyCapability({
-          image: orchImage,
-          capability: 'orchestrator-runtime-policy-read-required',
-          root,
-          exec,
-        });
-      }
-    }
     if (agentHostMtls !== undefined) {
       await verifyCapability({
         image: agentHostTuple.image,

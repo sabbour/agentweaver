@@ -393,6 +393,12 @@ builder.Services.ConfigureHttpJsonOptions(json =>
         System.Text.Json.JsonNamingPolicy.CamelCase));
 });
 
+var loopbackCrl = LoopbackCrlEndpoint.AddLoopbackCrl(builder);
+KestrelEndpointComposition.AddHostingUrlFallback(
+    builder,
+    knownProviderListenerNames: [],
+    hasLoopbackListener: loopbackCrl is not null);
+
 var app = builder.Build();
 var dataSource = app.Services.GetRequiredService<NpgsqlDataSource>();
 var readinessFailureLogger = new ReadinessFailureLogger(app.Logger);
@@ -457,6 +463,7 @@ app.MapPlatformComponentOwner(platformComponentAuthentication, (services, ct) =>
         ],
         services.GetRequiredService<TimeProvider>(),
         ct));
+app.MapLoopbackCrl(loopbackCrl);
 app.Run();
 
 static string Required(IConfiguration configuration, string key) =>

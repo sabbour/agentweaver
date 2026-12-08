@@ -645,6 +645,126 @@ ConfigMap, and restart the workloads.
 To make sure that a service uses a replaced certificate, restart the
 Deployment that mounts the Secret.
 
+#### Example: Issue from a Windows certificate-store CA without exporting the CA key
+
+When the `service-backend-ca` private key is held in the Windows user
+certificate store (`Cert:\CurrentUser\My`) instead of a PEM file, use
+PowerShell and .NET `CertificateRequest` in memory with the existing P-256
+signer. Never export the CA private key, write leaf private keys to disk,
+log key material, or use `kubectl apply` (which stores `last-applied-configuration`
+annotations).
+
+1. Set `$context` to the approved Kubernetes context (require `openssl` on
+   `PATH`), match the live `ConfigMap/service-backend-ca` certificate to
+   `Cert:\CurrentUser\My` by exact `RawData`, and verify `HasPrivateKey` and an
+   ECDSA private key:
+
+   ```powershell
+   $ErrorActionPreference = 'Stop'
+   $context = '<approved-context>'
+   if ([string]::IsNullOrWhiteSpace($context) -or $context -eq '<approved-context>') { throw 'Set $context to the approved kubectl context.' }
+   if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) { throw 'openssl must be available on PATH.' }
+
+   $caPem = kubectl --context $context get configmap service-backend-ca --namespace agentweaver --output=jsonpath='{.data.ca\.crt}'
+   if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($caPem)) { throw 'Failed to read ConfigMap/service-backend-ca.' }
+   $caPublic = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem($caPem)
+   $caSigner = Get-ChildItem Cert:\CurrentUser\My | Where-Object {
+     [System.Linq.Enumerable]::SequenceEqual($_.RawData, $caPublic.RawData) -and $_.HasPrivateKey
+   } | Select-Object -First 1
+   if (-not $caSigner -or -not [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($caSigner)) {
+     throw 'Matching P-256 CA signer with private key is unavailable in Cert:\CurrentUser\My.'
+   }
+   ```
+
+2. Issue both short-lived P-256 leaves in memory, verify CRL signature,
+   freshness, leaf EKUs, hostname, CDP, and non-revocation with `openssl`
+   using only public staged files, and then pipe each in-memory
+   `kubernetes.io/tls` Secret JSON object to
+   `kubectl --context $context create --filename -`:
+
+   ```powershell
+   $targets = @(
+     @{ Secret = 'projects-config-runtime-policy-read-tls'; Dns = 'projects-config.agentweaver.svc.cluster.local' },
+     @{ Secret = 'orchestrator-runtime-policy-read-tls'; Dns = 'orchestrator.agentweaver.svc.cluster.local' }
+   )
+   $cdpUrl = 'http://127.0.0.1:8445/ca.crl'
+   $stagingDir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('aw-rpr-stage-' + [guid]::NewGuid().ToString('N')))
+   try {
+     [IO.File]::WriteAllText((Join-Path $stagingDir 'ca.crt'), $caPem)
+     $crlB64 = kubectl --context $context get configmap service-backend-crl --namespace agentweaver --output=jsonpath='{.binaryData.ca\.crl}'
+     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($crlB64)) { throw 'Failed to read ConfigMap/service-backend-crl.' }
+     [IO.File]::WriteAllBytes((Join-Path $stagingDir 'ca.crl'), [Convert]::FromBase64String($crlB64))
+
+     openssl crl -in "$stagingDir\ca.crl" -inform DER -CAfile "$stagingDir\ca.crt" -noout -lastupdate -nextupdate | Out-Null
+     if ($LASTEXITCODE -ne 0) { throw 'CRL signature check failed.' }
+     openssl crl -in "$stagingDir\ca.crl" -inform DER -outform PEM -out "$stagingDir\ca-crl.pem"
+     if ($LASTEXITCODE -ne 0) { throw 'CRL PEM conversion failed.' }
+
+     $staged = @()
+     foreach ($target in $targets) {
+       $leafKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+       $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+         "CN=$($target.Dns)", $leafKey, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+       $req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true))
+       $req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+         [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature, $true))
+       $ekus = [System.Security.Cryptography.OidCollection]::new()
+       [void]$ekus.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.1')) # serverAuth
+       [void]$ekus.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.2')) # clientAuth
+       $req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($ekus, $true))
+       $san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+       $san.AddDnsName($target.Dns)
+       $req.CertificateExtensions.Add($san.Build())
+       $req.CertificateExtensions.Add(
+         [System.Security.Cryptography.X509Certificates.CertificateRevocationListBuilder]::BuildCrlDistributionPointExtension([string[]]@($cdpUrl)))
+
+       $nowUtc = [DateTimeOffset]::UtcNow
+       $caEnd = [DateTimeOffset]::new($caSigner.NotAfter.ToUniversalTime(), [TimeSpan]::Zero)
+       $leafEnd = if ($nowUtc.AddDays(90) -lt $caEnd) { $nowUtc.AddDays(90) } else { $caEnd }
+       $serial = [byte[]]::new(16); [System.Security.Cryptography.RandomNumberGenerator]::Fill($serial); $serial[0] = $serial[0] -band 0x7f
+       $leaf = $req.Create($caSigner, $nowUtc.AddMinutes(-5), $leafEnd, $serial)
+       $sha256 = [Convert]::ToHexStringLower([System.Security.Cryptography.SHA256]::HashData($leaf.RawData))
+       $crtPem = $leaf.ExportCertificatePem()
+       $keyPem = $leafKey.ExportPkcs8PrivateKeyPem()
+       $leafKey.Dispose(); $leaf.Dispose()
+
+       $crtStagePath = Join-Path $stagingDir "$($target.Secret).crt"
+       [IO.File]::WriteAllText($crtStagePath, $crtPem)
+       $x509Info = openssl x509 -in $crtStagePath -noout -checkhost $target.Dns -ext extendedKeyUsage,subjectAltName,crlDistributionPoints
+       if ($LASTEXITCODE -ne 0 -or
+           (($x509Info -join "`n") -notmatch '127\.0\.0\.1:8445/ca\.crl') -or
+           (($x509Info -join "`n") -notmatch 'TLS Web Server Authentication') -or
+           (($x509Info -join "`n") -notmatch 'TLS Web Client Authentication')) {
+         throw "Staged certificate validation failed for $($target.Secret)."
+       }
+
+       $secretJson = @{
+         apiVersion = 'v1'
+         kind = 'Secret'
+         metadata = @{ name = $target.Secret; namespace = 'agentweaver' }
+         type = 'kubernetes.io/tls'
+         data = @{
+           'tls.crt' = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($crtPem))
+           'tls.key' = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($keyPem))
+         }
+       } | ConvertTo-Json -Compress
+       $staged += @{ Secret = $target.Secret; Sha256 = $sha256; SecretJson = $secretJson }
+     }
+
+     openssl verify -CAfile "$stagingDir\ca.crt" -CRLfile "$stagingDir\ca-crl.pem" -crl_check "$stagingDir\projects-config-runtime-policy-read-tls.crt" "$stagingDir\orchestrator-runtime-policy-read-tls.crt" | Out-Null
+     if ($LASTEXITCODE -ne 0) { throw 'OpenSSL CRL verification failed against staged certificates.' }
+
+     foreach ($item in $staged) {
+       $item.SecretJson | kubectl --context $context create --filename - | Out-Null
+       if ($LASTEXITCODE -ne 0) { throw "Failed to create Secret/$($item.Secret)." }
+       Write-Output "$($item.Secret) SHA-256: $($item.Sha256)"
+     }
+   } finally {
+     Remove-Item -Recurse -Force $stagingDir -ErrorAction SilentlyContinue
+     $caPublic.Dispose()
+   }
+   ```
+
 #### Issue and rotate provider host-request channel certificates
 
 To enable the private provider host-request channel between Projects & Config
@@ -689,6 +809,49 @@ To rotate both fingerprints, issue new `projects-config-host-request-tls` and
 `environment-host-request-tls` Secrets, update the off-repo JSON file with the
 new digests, redeploy with `--provider-host-request`, and restart both
 Deployments.
+
+#### Issue and enable runtime policy read channel certificates
+
+To enable the private `RuntimePolicyRead` channel between Projects & Config
+and Orchestrator on TCP port `8447`, issue two dedicated leaf certificates from
+`service-backend-ca` using the [internal service certificate procedure](#issue-an-internal-service-certificate)
+instead of rotating `projects-config-tls` or `orchestrator-tls`. Retain the
+existing `projects-config-tls` leaf and Projects Broker certificate pin
+unchanged.
+
+1. Issue `projects-config-runtime-policy-read-tls` with
+   `DNS:projects-config.agentweaver.svc.cluster.local`,
+   `extendedKeyUsage=serverAuth,clientAuth`, and
+   `crlDistributionPoints=URI:http://127.0.0.1:8445/ca.crl`.
+2. Issue `orchestrator-runtime-policy-read-tls` with
+   `DNS:orchestrator.agentweaver.svc.cluster.local`,
+   `extendedKeyUsage=serverAuth,clientAuth`, and
+   `crlDistributionPoints=URI:http://127.0.0.1:8445/ca.crl`.
+3. Reuse and verify the existing signed `service-backend-crl` ConfigMap in
+   namespace `agentweaver` (do not regenerate the CRL or weaken validation).
+   Run this mandatory OpenSSL preflight on the staged public certificates,
+   `ca.crt`, and `ca.crl` before creating the Secrets or starting the rollout:
+
+   ```bash
+   openssl crl -in ca.crl -inform DER -CAfile ca.crt -noout -lastupdate -nextupdate
+   openssl verify -CAfile ca.crt -CRLfile <(openssl crl -in ca.crl -inform DER -outform PEM) -crl_check projects-config-runtime-policy-read-tls.crt orchestrator-runtime-policy-read-tls.crt
+   openssl x509 -in projects-config-runtime-policy-read-tls.crt -noout -ext extendedKeyUsage,subjectAltName,crlDistributionPoints
+   openssl x509 -in orchestrator-runtime-policy-read-tls.crt -noout -ext extendedKeyUsage,subjectAltName,crlDistributionPoints
+   ```
+
+4. Write both distinct 64-character lowercase SHA-256 hex digests into an
+   off-repo JSON file with `kind` set to
+   `agentweaver.runtime-policy-read-overlay`, `schemaVersion` set to `1`,
+   `projectsCertificateSha256`, and `orchestratorCertificateSha256`.
+5. Pass `--runtime-policy-read <file.json>` to `npm run deploy:kustomize` or
+   `npm run azure:deploy-from-commit`. The deployer verifies image loopback-CRL
+   support, both dedicated certificates (CA issuance, EKUs, DNS names, distinct
+   pins), and `ConfigMap/service-backend-crl` presence before any cluster write;
+   the OpenSSL preflight above covers CRL signature, freshness, and CDP checks.
+
+If rollout fails, restore Orchestrator first, then Projects & Config, and delete
+`projects-config-runtime-policy-read-tls` and
+`orchestrator-runtime-policy-read-tls` only after neither Deployment mounts them.
 
 ### Enable private Projects-to-Events rate-card reads
 
