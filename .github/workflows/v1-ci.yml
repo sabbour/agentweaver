@@ -715,6 +715,8 @@ jobs:
             const expected = [
               "ProviderHostRequestMtlsTests.LoopbackCrlEndpointServesConcurrentMtlsSwapsFileAndIsolatesFromHttpsPort",
               "ProviderHostRequestMtlsTests.LoopbackCrlEndpointRefreshesAfterNextUpdateAndRejectsNewlyRevokedPeer",
+              "RuntimePolicyReadMtlsTests.LoopbackCrlEndpointRuntimePolicyReadValidAndMainHttpsRegression",
+              "RuntimePolicyReadMtlsTests.LoopbackCrlEndpointRuntimePolicyReadRejectsRevokedPeersMissingAndExpiredCrl",
             ];
             const results = [...xml.matchAll(/<UnitTestResult\b([^>]*)\/?>/g)].map(([, s]) => {
               const attrs = new Map([...s.matchAll(/([A-Za-z_][\w:.-]*)="([^"]*)"/g)].map(([, k, v]) => [k, v]));
