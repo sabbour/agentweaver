@@ -356,31 +356,65 @@ directory cleanup, custom policy denial, and `503` diagnostic logging:
 dotnet test tests\Agentweaver.Policy.Acs.Tests\Agentweaver.Policy.Acs.Tests.csproj --configuration Release --filter "FullyQualifiedName~RuntimeNativePolicyGateTests"
 ```
 
-To verify the published `Agentweaver.Orchestrator` and
+To verify the locally built `Agentweaver.Orchestrator` and
 `Agentweaver.Projects.Config` container images with a read-only root filesystem,
-download the pinned `0.70.0` OPA binary to `eng\acs\opa_linux_amd64_static`,
-build both `linux/amd64` service images, build the read-only probe without
-service or native asset copies, and run both containers under `--read-only` as
-UID `1654`:
+download the pinned `0.70.0` OPA binary to `eng/acs/opa_linux_amd64_static`,
+build both `linux/amd64` service images with BuildKit, build the read-only probe
+with its startup hook, and run both containers through their image entrypoints
+under `--read-only` as UID `1654`:
 
-```powershell
-$env:DOCKER_BUILDKIT = "0"
-docker build --platform linux/amd64 -f services/orchestrator/Agentweaver.Orchestrator/Dockerfile -t agentweaver-orchestrator:readonly-check .
-docker build --platform linux/amd64 -f services/projects-config/Agentweaver.Projects.Config/Dockerfile -t agentweaver-projects-config:readonly-check .
-dotnet build tests\Agentweaver.Acs.ReadOnlyPolicyProbe\Agentweaver.Acs.ReadOnlyPolicyProbe.csproj --configuration Release --output artifacts\readonly-probe
-Get-ChildItem artifacts\readonly-probe -Filter "Agentweaver.*" -Exclude "Agentweaver.Acs.ReadOnlyPolicyProbe.*" | Remove-Item -Force
-docker run --rm --platform linux/amd64 --network none --read-only --user 1654:1654 --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev --mount "type=bind,source=$PWD\artifacts\readonly-probe,target=/tests,readonly" --entrypoint /bin/sh agentweaver-orchestrator:readonly-check -c '/app/opa version >/dev/null && dotnet exec --runtimeconfig /app/Agentweaver.Orchestrator.runtimeconfig.json --depsfile /app/Agentweaver.Orchestrator.deps.json /tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll orchestrator'
-docker run --rm --platform linux/amd64 --network none --read-only --user 1654:1654 --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev --mount "type=bind,source=$PWD\artifacts\readonly-probe,target=/tests,readonly" --entrypoint /bin/sh agentweaver-projects-config:readonly-check -c '/app/opa version >/dev/null && dotnet exec --runtimeconfig /app/Agentweaver.Projects.Config.runtimeconfig.json --depsfile /app/Agentweaver.Projects.Config.deps.json /tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll projects-config'
+```bash
+dotnet build tests/Agentweaver.Acs.ReadOnlyPolicyProbe/Agentweaver.Acs.ReadOnlyPolicyProbe.csproj --configuration Release --output artifacts/readonly-probe
+docker buildx build --load --platform linux/amd64 -f services/orchestrator/Agentweaver.Orchestrator/Dockerfile -t agentweaver-orchestrator:readonly-check .
+docker buildx build --load --platform linux/amd64 -f services/projects-config/Agentweaver.Projects.Config/Dockerfile -t agentweaver-projects-config:readonly-check .
+docker run --rm --platform linux/amd64 --network none --read-only --user 1654:1654 --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev --mount "type=bind,source=$PWD/artifacts/readonly-probe/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,target=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,readonly" -e DOTNET_STARTUP_HOOKS=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll agentweaver-orchestrator:readonly-check orchestrator
+docker run --rm --platform linux/amd64 --network none --read-only --user 1654:1654 --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev --mount "type=bind,source=$PWD/artifacts/readonly-probe/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,target=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,readonly" -e DOTNET_STARTUP_HOOKS=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll agentweaver-projects-config:readonly-check projects-config
 ```
 
-The Orchestrator check exercises `AddRuntimeRegistrationOwner` composed
-`model.turn` default Platform allow, custom deny (`runtime_native_policy_denied`),
-`/tmp/runtime-native-policy-work` cleanup, and the former
-`/app/runtime-native-policy-work` negative control (`native_evaluation_failed`
-and HTTP `503` diagnostic logging). The Projects & Config check exercises
-Skills-domain allow and deny for both the injected `Program.cs` path and the
-`SkillAdmissionService` fallback path, `/tmp/acs-evaluation` cleanup, and the
-former `/app/acs-evaluation` negative control (`native_evaluation_failed`).
+To verify `SIGTERM` forwarding and exit status `23` on the same locally built
+images without `--rm`, create each container with `signal` after the service
+argument, wait for `policy-probe-ready`, send `SIGTERM`, and check the
+`docker wait` output and logs before removing the container:
+
+```bash
+set -euo pipefail
+for service in orchestrator projects-config; do (
+  id=
+  trap '[ -n "$id" ] && docker rm -f "$id" >/dev/null' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  id=$(docker create --platform linux/amd64 --network none --read-only \
+    --user 1654:1654 --cap-drop ALL --security-opt no-new-privileges \
+    --tmpfs /tmp:rw,noexec,nosuid,nodev \
+    --mount "type=bind,source=$PWD/artifacts/readonly-probe/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,target=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,readonly" \
+    -e DOTNET_STARTUP_HOOKS=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll \
+    "agentweaver-$service:readonly-check" "$service" signal)
+  timeout 30s docker start "$id" >/dev/null
+  deadline=$((SECONDS + 30))
+  until timeout 2s docker logs "$id" 2>&1 | grep -Fxq 'policy-probe-ready'; do
+    [ "$SECONDS" -lt "$deadline" ] || exit 1
+    sleep 0.2
+  done
+  timeout 30s docker kill --signal=TERM "$id" >/dev/null
+  status=$(timeout 30s docker wait "$id")
+  logs=$(timeout 30s docker logs "$id" 2>&1)
+  printf '%s\n' "$logs" | grep -Fx 'policy-probe-sigterm'
+  printf '%s\n' "$logs" | grep -Fx 'policy-probe-complete'
+  test "$status" = 23
+); done
+```
+
+Both service checks verify Tini at PID 1, `.NET` as its direct child, and
+canonical `ValidateComposed` on the default Platform policy before running the
+service-specific checks. The Orchestrator check exercises
+`AddRuntimeRegistrationOwner` composed `model.turn` default Platform allow,
+custom deny (`runtime_native_policy_denied`), `/tmp/runtime-native-policy-work`
+cleanup, and the former `/app/runtime-native-policy-work` negative control
+(`native_evaluation_failed` and HTTP `503` diagnostic logging). The Projects &
+Config check exercises Skills-domain allow and deny for both the injected
+`Program.cs` path and the `SkillAdmissionService` fallback path,
+`/tmp/acs-evaluation` cleanup, and the former `/app/acs-evaluation` negative
+control (`native_evaluation_failed`).
 
 These checks use fixture policy sources and do not call a live model provider or
 deploy to a cluster.
