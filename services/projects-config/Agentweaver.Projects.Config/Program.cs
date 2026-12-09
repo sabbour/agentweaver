@@ -270,15 +270,7 @@ builder.Services.AddScoped<SkillAdmissionService>();
 builder.Services.AddScoped<SkillTrustProjectionService>();
 builder.Services.AddMemoryCache();
 // Missing OPA must not stop unrelated service functions. Policy validation then reports that OPA is unavailable.
-if (builder.Configuration["ACS_OPA_PATH"] is { } acsOpaPath &&
-    !string.IsNullOrWhiteSpace(acsOpaPath) &&
-    Path.IsPathFullyQualified(acsOpaPath))
-{
-    builder.Services.AddSingleton(new NativeAcsArtifactValidator(acsOpaPath));
-    builder.Services.AddScoped(provider => new NativeAcsPolicyEvaluator(
-        provider.GetRequiredService<NativeAcsArtifactValidator>(),
-        Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, "acs-evaluation"))));
-}
+ProjectsConfigNativePolicyRegistration.AddNativeAcsPolicyEvaluator(builder.Services, builder.Configuration);
 builder.Services.AddSingleton<NativeAcsPolicyRequestGate>();
 // History stays in Knowledge, so use the mounted backend CA and forward only the request caller.
 builder.Services.AddHttpClient<KnowledgeAgentHistoryClient>(client =>
@@ -523,3 +515,24 @@ app.MapSkillContentEndpoints();
 app.Run();
 
 public partial class Program;
+
+namespace Agentweaver.Projects.Config
+{
+    internal static class ProjectsConfigNativePolicyRegistration
+    {
+        internal static void AddNativeAcsPolicyEvaluator(
+            IServiceCollection services,
+            IConfiguration configuration)
+        {
+            if (configuration["ACS_OPA_PATH"] is { } acsOpaPath &&
+                !string.IsNullOrWhiteSpace(acsOpaPath) &&
+                Path.IsPathFullyQualified(acsOpaPath))
+            {
+                services.AddSingleton(new NativeAcsArtifactValidator(acsOpaPath));
+                services.AddScoped(provider => new NativeAcsPolicyEvaluator(
+                    provider.GetRequiredService<NativeAcsArtifactValidator>(),
+                    Path.GetFullPath(Path.Combine(Path.GetTempPath(), "acs-evaluation"))));
+            }
+        }
+    }
+}

@@ -330,7 +330,11 @@ public sealed class RuntimeNativePolicyGate(
             {
                 if (!OperatingSystem.IsLinux() ||
                     result.RetainedPolicyInput is not { } input)
-                    throw new RuntimeAuthorizationException(UnavailableCode);
+                    throw new RuntimeAuthorizationException(UnavailableCode)
+                    {
+                        EvaluatorDiagnosticCode = result.DiagnosticCode,
+                        NativePolicyBranch = "guardrails"
+                    };
                 escalations.Add(new(
                     ToReference(revision),
                     result.ArtifactSha256,
@@ -338,7 +342,7 @@ public sealed class RuntimeNativePolicyGate(
                     result.RetainedApproval?.Clone()));
                 continue;
             }
-            RequireAllowed(result);
+            RequireAllowed(result, "guardrails");
         }
         var material = preparation.Binding.BindingHash + "\n" +
             string.Join("\n", checks.Select(check =>
@@ -795,7 +799,7 @@ public sealed class RuntimeNativePolicyGate(
                     registration,
                     request,
                     modelUse: verifiedModelFacts),
-                cancellationToken).ConfigureAwait(false));
+                cancellationToken).ConfigureAwait(false), "model_use");
             return;
         }
         var tool = ReadToolFacts(registration, request);
@@ -804,13 +808,13 @@ public sealed class RuntimeNativePolicyGate(
             NativeAcsDomainId.Actions,
             InterventionPoint.PreModelCall,
             Snapshot(registration, request, tool: tool),
-            cancellationToken).ConfigureAwait(false));
+            cancellationToken).ConfigureAwait(false), "actions");
         RequireAllowed(await EvaluateComposedAsync(
             revision.Source,
             NativeAcsDomainId.ToolPermissions,
             InterventionPoint.PreModelCall,
             Snapshot(registration, request, tool: tool),
-            cancellationToken).ConfigureAwait(false));
+            cancellationToken).ConfigureAwait(false), "tool_permissions");
     }
 
     private Task<NativeAcsEvaluationResult> EvaluateComposedAsync(
@@ -862,13 +866,18 @@ public sealed class RuntimeNativePolicyGate(
         return combined.ToImmutableArray();
     }
 
-    private static void RequireAllowed(NativeAcsEvaluationResult result)
+    private static void RequireAllowed(NativeAcsEvaluationResult result, string branch)
     {
         if (result.Outcome == PolicyEvaluationOutcome.Allow &&
             result.ReasonCode == PolicyEvaluationReasonCode.Allowed)
             return;
-        throw new RuntimeAuthorizationException(
-            result.Outcome == PolicyEvaluationOutcome.Deny ? DeniedCode : UnavailableCode);
+        if (result.Outcome == PolicyEvaluationOutcome.Deny)
+            throw new RuntimeAuthorizationException(DeniedCode);
+        throw new RuntimeAuthorizationException(UnavailableCode)
+        {
+            EvaluatorDiagnosticCode = result.DiagnosticCode,
+            NativePolicyBranch = branch
+        };
     }
 
     private static bool IsDefaultPlatformModelUseEligible(RuntimeNativePolicyRevision source) =>

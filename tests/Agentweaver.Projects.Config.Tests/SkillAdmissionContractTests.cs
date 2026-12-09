@@ -5,6 +5,8 @@ using System.Text;
 using Agentweaver.Projects.Config;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace Agentweaver.Projects.Config.Tests;
@@ -226,6 +228,99 @@ public sealed class SkillAdmissionContractTests
             service.ActivateAsync(caller, inventory, CancellationToken.None));
 
         Assert.Equal(StatusCodes.Status403Forbidden, forbidden.StatusCode);
+    }
+
+    [ProjectsConfigPostgresTests.SkillAdmissionNativeAcsFact]
+    public async Task SkillsEvaluatorInjectedAndFallbackPathsAllowDenyAndCleanTempRoot()
+    {
+        var opaPath = Environment.GetEnvironmentVariable("ACS_OPA_PATH")
+            ?? throw new InvalidOperationException("Set ACS_OPA_PATH to the pinned OPA executable.");
+        var baseFiles = global::Agentweaver.Policy.Acs.NativeAcsUnifiedPolicyProfile.DefaultPlatformPolicyArtifact.Files
+            .ToDictionary(file => file.RelativePath, StringComparer.Ordinal);
+        var allowArtifact = global::Agentweaver.Policy.Acs.NativeAcsUnifiedPolicyProfile.CreateArtifact(
+            Encoding.UTF8.GetString(baseFiles["policy/actions/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(baseFiles["policy/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(baseFiles["policy/model_use/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(baseFiles["policy/guardrails/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(baseFiles["policy/tool_permissions/data.json"].Bytes.AsSpan()),
+            """{"schemaVersion":1,"minimumScore":500,"requireCompletedEvidence":true}""");
+        var denyArtifact = global::Agentweaver.Policy.Acs.NativeAcsUnifiedPolicyProfile.CreateArtifact(
+            Encoding.UTF8.GetString(baseFiles["policy/actions/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(baseFiles["policy/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(baseFiles["policy/model_use/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(baseFiles["policy/guardrails/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(baseFiles["policy/tool_permissions/data.json"].Bytes.AsSpan()),
+            """{"schemaVersion":1,"minimumScore":900,"requireCompletedEvidence":true}""");
+        var snapshot = new global::Agentweaver.Abstractions.NativeAcsEvaluationSnapshot(
+            new global::Agentweaver.Abstractions.SessionIdentity("project-1", "skill-admission", "skill-admission"),
+            "tenant-1",
+            "skill-admission",
+            "skill.admit",
+            Skills: new global::Agentweaver.Abstractions.NativeAcsSkillsEvaluationFacts(600, true, false));
+
+        var tempAcsRoot = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "acs-evaluation"));
+        var beforeDirs = Directory.Exists(tempAcsRoot)
+            ? Directory.GetDirectories(tempAcsRoot).ToHashSet(StringComparer.Ordinal)
+            : [];
+
+        var services = new ServiceCollection();
+        var configuration = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["ACS_OPA_PATH"] = opaPath })
+            .Build();
+        ProjectsConfigNativePolicyRegistration.AddNativeAcsPolicyEvaluator(services, configuration);
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var injectedEvaluator = scope.ServiceProvider.GetRequiredService<global::Agentweaver.Policy.Acs.NativeAcsPolicyEvaluator>();
+        var injectedAllow = await injectedEvaluator.EvaluateComposedAsync(
+            allowArtifact,
+            global::Agentweaver.Policy.Acs.NativeAcsDomainId.Skills,
+            global::AgentControlSpecification.InterventionPoint.PreModelCall,
+            snapshot,
+            projectScope: false,
+            CancellationToken.None);
+        Assert.Equal(global::Agentweaver.Abstractions.PolicyEvaluationOutcome.Allow, injectedAllow.Outcome);
+        var injectedDeny = await injectedEvaluator.EvaluateComposedAsync(
+            denyArtifact,
+            global::Agentweaver.Policy.Acs.NativeAcsDomainId.Skills,
+            global::AgentControlSpecification.InterventionPoint.PreModelCall,
+            snapshot,
+            projectScope: false,
+            CancellationToken.None);
+        Assert.Equal(global::Agentweaver.Abstractions.PolicyEvaluationOutcome.Deny, injectedDeny.Outcome);
+
+        var options = new DbContextOptionsBuilder<ProjectsConfigDbContext>()
+            .UseNpgsql("Host=localhost;Database=skill_admission_fallback")
+            .Options;
+        await using var db = new ProjectsConfigDbContext(options);
+        var fallbackService = new SkillAdmissionService(db, TimeProvider.System);
+        var evaluatorField = typeof(SkillAdmissionService).GetField(
+            "_evaluator",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(evaluatorField);
+        var fallbackEvaluator = Assert.IsType<global::Agentweaver.Policy.Acs.NativeAcsPolicyEvaluator>(
+            evaluatorField.GetValue(fallbackService));
+
+        var fallbackAllow = await fallbackEvaluator.EvaluateComposedAsync(
+            allowArtifact,
+            global::Agentweaver.Policy.Acs.NativeAcsDomainId.Skills,
+            global::AgentControlSpecification.InterventionPoint.PreModelCall,
+            snapshot,
+            projectScope: false,
+            CancellationToken.None);
+        Assert.Equal(global::Agentweaver.Abstractions.PolicyEvaluationOutcome.Allow, fallbackAllow.Outcome);
+        var fallbackDeny = await fallbackEvaluator.EvaluateComposedAsync(
+            denyArtifact,
+            global::Agentweaver.Policy.Acs.NativeAcsDomainId.Skills,
+            global::AgentControlSpecification.InterventionPoint.PreModelCall,
+            snapshot,
+            projectScope: false,
+            CancellationToken.None);
+        Assert.Equal(global::Agentweaver.Abstractions.PolicyEvaluationOutcome.Deny, fallbackDeny.Outcome);
+
+        var afterDirs = Directory.Exists(tempAcsRoot)
+            ? Directory.GetDirectories(tempAcsRoot)
+            : [];
+        Assert.DoesNotContain(afterDirs, dir => !beforeDirs.Contains(dir));
     }
 
     private static ProjectSkillAdmissionRecord Admission(

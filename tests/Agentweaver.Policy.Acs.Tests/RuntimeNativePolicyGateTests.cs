@@ -119,6 +119,172 @@ public sealed class RuntimeNativePolicyGateTests
     }
 
     [RuntimeNativePolicyFact]
+    public async Task ProductionRegistrationComposedModelTurnAllowsDefaultPlatformAndDeniesCustomPolicyUnderTempWorkRoot()
+    {
+        var defaultArtifact = NativeAcsUnifiedPolicyProfile.DefaultPlatformPolicyArtifact;
+        var source = new FixtureSource(defaultArtifact);
+        var store = new FixtureAdmissionStore();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["Orchestrator:RuntimeRegistration:EnvironmentOwnerAddress"] =
+                    "https://environment.test/",
+                ["ACS_OPA_PATH"] = RequirePinnedOpa()
+            }).Build();
+        var services = new ServiceCollection();
+        Assert.True(services.AddRuntimeRegistrationOwner(
+            configuration,
+            new OrchestratorOptions(
+                "https://issuer.test/", "orchestrator",
+                "https://projects.test/", "projects",
+                "https://events.test/", "events")));
+        services.AddSingleton<IRuntimeNativePolicySource>(source);
+        services.AddSingleton<IRuntimeNativePolicyAdmissionStore>(store);
+
+        var tempWorkRoot = Path.Combine(Path.GetTempPath(), "runtime-native-policy-work");
+        var beforeDirs = Directory.Exists(tempWorkRoot)
+            ? Directory.GetDirectories(tempWorkRoot).ToHashSet(StringComparer.Ordinal)
+            : [];
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var gate = scope.ServiceProvider.GetRequiredService<RuntimeNativePolicyGate>();
+        var (registration, accepted) = RunBinding("byok-model");
+        var request = ModelTurnRequest(registration);
+
+        var preparation = await gate.PrepareAuthorizeAsync(registration, accepted, request, default);
+        await gate.CommitAsync(preparation, null, default);
+        Assert.NotNull(await gate.RequireVerifyAsync(registration, accepted, request, default));
+
+        var files = defaultArtifact.Files.ToDictionary(file => file.RelativePath, StringComparer.Ordinal);
+        var customDeny = NativeAcsUnifiedPolicyProfile.CreateArtifact(
+            Encoding.UTF8.GetString(files["policy/actions/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/data.json"].Bytes.AsSpan()),
+            "{ \"rules\": [] }",
+            Encoding.UTF8.GetString(files["policy/guardrails/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/tool_permissions/data.json"].Bytes.AsSpan()),
+            Encoding.UTF8.GetString(files["policy/skills/data.json"].Bytes.AsSpan()));
+        source.SetArtifact(customDeny);
+
+        var denied = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            gate.PrepareAuthorizeAsync(registration, accepted, request with { EventId = Guid.NewGuid() }, default));
+        Assert.Equal(RuntimeNativePolicyGate.DeniedCode, denied.Code);
+
+        var afterDirs = Directory.Exists(tempWorkRoot)
+            ? Directory.GetDirectories(tempWorkRoot)
+            : [];
+        Assert.DoesNotContain(afterDirs, dir => !beforeDirs.Contains(dir));
+    }
+
+    [Fact]
+    public async Task ExecuteAsyncLogsEvaluatorDiagnosticCodeAndBranchOn503WithoutSecrets()
+    {
+        var failure = new RuntimeAuthorizationException(RuntimeNativePolicyGate.UnavailableCode)
+        {
+            EvaluatorDiagnosticCode = "native_evaluation_failed",
+            NativePolicyBranch = "model_use"
+        };
+        var logs = new List<string>();
+        var services = new ServiceCollection()
+            .AddLogging()
+            .AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(new CapturingLoggerProvider(logs))
+            .BuildServiceProvider();
+        var httpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+        {
+            RequestServices = services
+        };
+        httpContext.Response.Body = new MemoryStream();
+
+        var result = await RuntimeActionEndpoints.ExecuteAsync<object>(
+            httpContext,
+            () => Task.FromException<object>(failure));
+        await result.ExecuteAsync(httpContext);
+
+        Assert.Equal(503, httpContext.Response.StatusCode);
+        httpContext.Response.Body.Position = 0;
+        var body = await new StreamReader(httpContext.Response.Body).ReadToEndAsync();
+        Assert.Equal("{\"error\":\"runtime_native_policy_unavailable\"}", body);
+        var logLine = Assert.Single(logs, line => line.Contains("Runtime native policy evaluation unavailable", StringComparison.Ordinal));
+        Assert.Contains("native_evaluation_failed", logLine, StringComparison.Ordinal);
+        Assert.Contains("model_use", logLine, StringComparison.Ordinal);
+    }
+
+    [RuntimeNativePolicyFact]
+    public async Task EvaluatorWorkDirectoryFailurePreservesDiagnosticCodeAndLogs503WithoutSecrets()
+    {
+        var blockingFile = Path.GetTempFileName();
+        try
+        {
+            var unwritableWorkRoot = Path.Combine(blockingFile, "runtime-native-policy-work");
+            var evaluator = new NativeAcsPolicyEvaluator(
+                new NativeAcsArtifactValidator(RequirePinnedOpa()), unwritableWorkRoot);
+            var gate = new RuntimeNativePolicyGate(
+                new FixtureSource(NativeAcsUnifiedPolicyProfile.DefaultPlatformPolicyArtifact),
+                new FixtureAdmissionStore(),
+                evaluator);
+            var (registration, accepted) = RunBinding("byok-model");
+            var request = ModelTurnRequest(registration);
+
+            var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+                gate.PrepareAuthorizeAsync(registration, accepted, request, default));
+            Assert.Equal(RuntimeNativePolicyGate.UnavailableCode, failure.Code);
+            Assert.Equal("native_evaluation_failed", failure.EvaluatorDiagnosticCode);
+            Assert.Equal("model_use", failure.NativePolicyBranch);
+
+            var logs = new List<string>();
+            var services = new ServiceCollection()
+                .AddLogging()
+                .AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(new CapturingLoggerProvider(logs))
+                .BuildServiceProvider();
+            var httpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+            {
+                RequestServices = services
+            };
+            httpContext.Response.Body = new MemoryStream();
+
+            var result = await RuntimeActionEndpoints.ExecuteAsync<object>(
+                httpContext,
+                () => Task.FromException<object>(failure));
+            await result.ExecuteAsync(httpContext);
+
+            Assert.Equal(503, httpContext.Response.StatusCode);
+            httpContext.Response.Body.Position = 0;
+            var body = await new StreamReader(httpContext.Response.Body).ReadToEndAsync();
+            Assert.Equal("{\"error\":\"runtime_native_policy_unavailable\"}", body);
+            var logLine = Assert.Single(logs, line => line.Contains("Runtime native policy evaluation unavailable", StringComparison.Ordinal));
+            Assert.Contains("native_evaluation_failed", logLine, StringComparison.Ordinal);
+            Assert.Contains("model_use", logLine, StringComparison.Ordinal);
+            Assert.DoesNotContain(blockingFile, logLine, StringComparison.Ordinal);
+            Assert.DoesNotContain("byok-model", logLine, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(blockingFile);
+        }
+    }
+
+    private sealed class CapturingLoggerProvider(List<string> logs) : Microsoft.Extensions.Logging.ILoggerProvider
+    {
+        public Microsoft.Extensions.Logging.ILogger CreateLogger(string categoryName) =>
+            new CapturingLogger(logs);
+
+        public void Dispose() { }
+
+        private sealed class CapturingLogger(List<string> logs) : Microsoft.Extensions.Logging.ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+            public void Log<TState>(
+                Microsoft.Extensions.Logging.LogLevel logLevel,
+                Microsoft.Extensions.Logging.EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter) =>
+                logs.Add(formatter(state, exception));
+        }
+    }
+
+    [RuntimeNativePolicyFact]
     public async Task NativeToolPolicyBindsSecondaryPermissionAndRejectsLateTightening()
     {
         var evaluator = new NativeAcsPolicyEvaluator(
