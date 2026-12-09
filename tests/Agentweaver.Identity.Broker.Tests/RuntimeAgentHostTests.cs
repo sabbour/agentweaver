@@ -3352,8 +3352,11 @@ public sealed class RuntimeAgentHostTests
         Assert.DoesNotContain("accepted-model-reference", warning.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task ActivationDenialFallsBackToRuntimeOwnerDeniedForUnknownCodeWithoutChangingResponse()
+    [Theory]
+    [InlineData("unreviewed_activation_code_detail secret-value")]
+    [InlineData("runtime_registration_mismatch")]
+    public async Task ActivationDenialFallsBackToRuntimeOwnerDeniedForUnknownCodeWithoutChangingResponse(
+        string failureCode)
     {
         await using var fixture = new HostFixture();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -3370,13 +3373,13 @@ public sealed class RuntimeAgentHostTests
         Assert.Equal(HttpStatusCode.OK, configure.StatusCode);
 
         fixture.BeforeNextRegistrationRead = _ =>
-            throw new RuntimeAuthorizationException("unreviewed_activation_code_detail secret-value");
+            throw new RuntimeAuthorizationException(failureCode);
         using var denied = await client.PostAsJsonAsync(
             "/runtime/v1/configure/activate", fixture.Configure, HostFixture.Json, timeout.Token);
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
         using (var error = JsonDocument.Parse(await denied.Content.ReadAsStringAsync(timeout.Token)))
         {
-            Assert.Equal("unreviewed_activation_code_detail secret-value",
+            Assert.Equal(failureCode,
                 error.RootElement.GetProperty("code").GetString());
         }
 
@@ -3395,8 +3398,151 @@ public sealed class RuntimeAgentHostTests
         var traceId = Assert.IsType<string>(warning.Properties.Single(pair => pair.Key == "TraceId").Value);
         Assert.False(string.IsNullOrWhiteSpace(traceId));
         Assert.Equal(capturedTraceId, traceId);
-        Assert.DoesNotContain("unreviewed_activation_code_detail", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(failureCode, warning.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("secret-value", warning.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConfigureDenialLogsSingleStructuredWarningWithAllowlistedCodeAndTraceIdWithoutChangingResponse()
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var loggerProvider = new RecordingLoggerProvider();
+        string? capturedTraceId = null;
+        using var server = await fixture.StartHttpAsync(
+            loggerProvider, onConfigureTraceId: traceId => capturedTraceId = traceId);
+        using var client = server.GetTestClient();
+        client.BaseAddress = fixture.Registration.Binding.ConfigureEndpoint;
+
+        using var anonymous = await client.PostAsJsonAsync(
+            "/runtime/v1/configure", fixture.CreateDeliveryRequest(), HostFixture.Json, timeout.Token);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+
+        client.DefaultRequestHeaders.Authorization = new("Bearer", fixture.Token);
+        client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+        using var wrongAudience = await client.PostAsJsonAsync(
+            "http://runtime.test/runtime/v1/configure", fixture.CreateDeliveryRequest(), HostFixture.Json, timeout.Token);
+        Assert.Equal(HttpStatusCode.BadRequest, wrongAudience.StatusCode);
+        Assert.DoesNotContain(loggerProvider.Entries, entry => entry.Level == LogLevel.Warning);
+
+        using var success = await client.PostAsJsonAsync(
+            "/runtime/v1/configure", fixture.CreateDeliveryRequest(), HostFixture.Json, timeout.Token);
+        Assert.Equal(HttpStatusCode.OK, success.StatusCode);
+        Assert.DoesNotContain(loggerProvider.Entries, entry => entry.Level == LogLevel.Warning);
+
+        var invalidDelivery = fixture.CreateDeliveryRequest() with { RuntimeInstanceId = Guid.NewGuid() };
+        using var denied = await client.PostAsJsonAsync(
+            "/runtime/v1/configure", invalidDelivery, HostFixture.Json, timeout.Token);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.True(denied.Headers.CacheControl?.NoStore);
+        using (var error = JsonDocument.Parse(await denied.Content.ReadAsStringAsync(timeout.Token)))
+        {
+            Assert.Equal("runtime_registration_mismatch", error.RootElement.GetProperty("code").GetString());
+        }
+
+        var warning = Assert.Single(loggerProvider.Entries,
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning &&
+                entry.Message.StartsWith("AgentHost configure denied:", StringComparison.Ordinal));
+        Assert.Null(warning.Exception);
+        Assert.Equal(3, warning.Properties.Count);
+        Assert.Equal("runtime_registration_mismatch",
+            warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
+        var traceId = Assert.IsType<string>(warning.Properties.Single(pair => pair.Key == "TraceId").Value);
+        Assert.False(string.IsNullOrWhiteSpace(traceId));
+        Assert.Equal(capturedTraceId, traceId);
+        Assert.DoesNotContain(fixture.Token, warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(nameof(RuntimeAuthorizationException), warning.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConfigureDenialFallsBackToRuntimeOwnerDeniedForUnknownCodeWithoutChangingResponse()
+    {
+        await using var fixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var loggerProvider = new RecordingLoggerProvider();
+        string? capturedTraceId = null;
+        using var server = await fixture.StartHttpAsync(
+            loggerProvider, onConfigureTraceId: traceId => capturedTraceId = traceId);
+        using var client = server.GetTestClient();
+        client.BaseAddress = fixture.Registration.Binding.ConfigureEndpoint;
+        client.DefaultRequestHeaders.Authorization = new("Bearer", fixture.Token);
+        client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+
+        fixture.BeforeNextRegistrationRead = _ =>
+            throw new RuntimeAuthorizationException("unreviewed_configure_code_detail secret-canary");
+        using var denied = await client.PostAsJsonAsync(
+            "/runtime/v1/configure", fixture.CreateDeliveryRequest(), HostFixture.Json, timeout.Token);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.True(denied.Headers.CacheControl?.NoStore);
+        using (var error = JsonDocument.Parse(await denied.Content.ReadAsStringAsync(timeout.Token)))
+        {
+            Assert.Equal("unreviewed_configure_code_detail secret-canary",
+                error.RootElement.GetProperty("code").GetString());
+        }
+
+        var warning = Assert.Single(loggerProvider.Entries,
+            entry => entry.Category == nameof(RuntimeAgentHostEndpoints) &&
+                entry.Level == LogLevel.Warning &&
+                entry.Message.StartsWith("AgentHost configure denied:", StringComparison.Ordinal));
+        Assert.Null(warning.Exception);
+        Assert.Equal(3, warning.Properties.Count);
+        Assert.Equal("runtime_owner_denied",
+            warning.Properties.Single(pair => pair.Key == "ReasonCode").Value);
+        var traceId = Assert.IsType<string>(warning.Properties.Single(pair => pair.Key == "TraceId").Value);
+        Assert.False(string.IsNullOrWhiteSpace(traceId));
+        Assert.Equal(capturedTraceId, traceId);
+        Assert.DoesNotContain("unreviewed_configure_code_detail", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-canary", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(fixture.Token, warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(nameof(RuntimeAuthorizationException), warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(warning.Properties,
+            pair => pair.Value?.ToString()?.Contains("unreviewed_configure_code_detail", StringComparison.Ordinal) == true ||
+                pair.Value?.ToString()?.Contains("secret-canary", StringComparison.Ordinal) == true ||
+                pair.Value?.ToString()?.Contains(fixture.Token, StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task ConfigureUnavailable503AndThrowingLoggerPreserveResponsesAndWriteNoConfigureWarning()
+    {
+        await using var unavailableFixture = new HostFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var loggerProvider = new RecordingLoggerProvider();
+        unavailableFixture.BeforeNextRegistrationRead = _ =>
+            throw new RuntimeAuthorizationException("runtime_owner_unavailable");
+        using (var server = await unavailableFixture.StartHttpAsync(loggerProvider))
+        {
+            using var client = server.GetTestClient();
+            client.BaseAddress = unavailableFixture.Registration.Binding.ConfigureEndpoint;
+            client.DefaultRequestHeaders.Authorization = new("Bearer", unavailableFixture.Token);
+            client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+
+            using var unavailable = await client.PostAsJsonAsync(
+                "/runtime/v1/configure", unavailableFixture.CreateDeliveryRequest(), HostFixture.Json, timeout.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
+            Assert.True(unavailable.Headers.CacheControl?.NoStore);
+            using var error = JsonDocument.Parse(await unavailable.Content.ReadAsStringAsync(timeout.Token));
+            Assert.Equal("runtime_owner_unavailable", error.RootElement.GetProperty("code").GetString());
+        }
+        Assert.DoesNotContain(loggerProvider.Entries, entry => entry.Level == LogLevel.Warning);
+
+        await using var throwingFixture = new HostFixture();
+        using var throwingProvider = new ThrowingWarningLoggerProvider();
+        using (var server = await throwingFixture.StartHttpAsync(throwingProvider))
+        {
+            using var client = server.GetTestClient();
+            client.BaseAddress = throwingFixture.Registration.Binding.ConfigureEndpoint;
+            client.DefaultRequestHeaders.Authorization = new("Bearer", throwingFixture.Token);
+            client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+
+            var invalidDelivery = throwingFixture.CreateDeliveryRequest() with { RuntimeInstanceId = Guid.NewGuid() };
+            using var denied = await client.PostAsJsonAsync(
+                "/runtime/v1/configure", invalidDelivery, HostFixture.Json, timeout.Token);
+            Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            Assert.True(denied.Headers.CacheControl?.NoStore);
+            using var error = JsonDocument.Parse(await denied.Content.ReadAsStringAsync(timeout.Token));
+            Assert.Equal("runtime_registration_mismatch", error.RootElement.GetProperty("code").GetString());
+        }
     }
 
     [Theory]
@@ -4626,7 +4772,9 @@ public sealed class RuntimeAgentHostTests
                 "user", [new("text", text)], new(proof, mode)));
 
         public Task<IHost> StartHttpAsync(
-            ILoggerProvider? loggerProvider = null, Action<string>? onActivateTraceId = null) => new HostBuilder().ConfigureWebHost(web =>
+            ILoggerProvider? loggerProvider = null,
+            Action<string>? onActivateTraceId = null,
+            Action<string>? onConfigureTraceId = null) => new HostBuilder().ConfigureWebHost(web =>
         {
             web.UseTestServer();
             web.ConfigureServices(services =>
@@ -4652,12 +4800,16 @@ public sealed class RuntimeAgentHostTests
             web.Configure(app =>
             {
                 app.UseRouting(); app.UseAuthentication(); app.UseAuthorization();
-                if (onActivateTraceId is not null)
+                if (onActivateTraceId is not null || onConfigureTraceId is not null)
                 {
                     app.Use((context, next) =>
                     {
-                        if (context.Request.Path == "/runtime/v1/configure/activate")
+                        if (onActivateTraceId is not null &&
+                            context.Request.Path == "/runtime/v1/configure/activate")
                             onActivateTraceId(context.TraceIdentifier);
+                        if (onConfigureTraceId is not null &&
+                            context.Request.Path == "/runtime/v1/configure")
+                            onConfigureTraceId(context.TraceIdentifier);
                         return next(context);
                     });
                 }

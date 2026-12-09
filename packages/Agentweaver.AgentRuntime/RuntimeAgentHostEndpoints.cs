@@ -47,7 +47,8 @@ public static class RuntimeAgentHostEndpoints
         endpoints.MapPost(configure.AbsolutePath,
             (HttpContext context, RuntimeBootstrapDeliveryRequest request, CancellationToken token) =>
                 ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
-                    actor => host.ReceiveAsync(request, actor, token))).RequireAuthorization();
+                    actor => host.ReceiveAsync(request, actor, token),
+                    logConfigureDenial: true)).RequireAuthorization();
         endpoints.MapPost(configure.AbsolutePath + "/activate",
             (HttpContext context, RuntimeHostConfigureRequest request, CancellationToken token) =>
                 ExecuteAsync(context, configure, timeProvider, requireServiceCaller,
@@ -244,6 +245,25 @@ public static class RuntimeAgentHostEndpoints
             ? code
             : "runtime_owner_denied";
 
+    private static readonly HashSet<string> SafeConfigureDenialCodes = new(StringComparer.Ordinal)
+    {
+        "runtime_checkpoint_recovery_unavailable",
+        "runtime_delivery_binding_invalid",
+        "runtime_delivery_conflict",
+        "runtime_owner_binding_changed",
+        "runtime_owner_cache_contract_invalid",
+        "runtime_owner_redirect_rejected",
+        "runtime_pending_delivery_invalid",
+        "runtime_receiver_unavailable",
+        "runtime_registration_invalid",
+        "runtime_registration_mismatch"
+    };
+
+    private static string SafeConfigureDenialCode(string? code) =>
+        code is not null && (SafeConfigureDenialCodes.Contains(code) || SafeActivationDenialCodes.Contains(code))
+            ? code
+            : "runtime_owner_denied";
+
     private static readonly HashSet<string> SafeStartupFailureCodes = new(StringComparer.Ordinal)
     {
         "runtime_startup_evidence_invalid",
@@ -260,7 +280,8 @@ public static class RuntimeAgentHostEndpoints
     private static async Task<IResult> ExecuteAsync<T>(
         HttpContext context, Uri audience, TimeProvider time,
         Func<HttpContext, bool>? requireServiceCaller, Func<RuntimeActorAuthorization, Task<T>> action,
-        bool logActivationDenial = false, RuntimeReadinessDiagnostics? readinessDiagnostics = null)
+        bool logActivationDenial = false, bool logConfigureDenial = false,
+        RuntimeReadinessDiagnostics? readinessDiagnostics = null)
     {
         context.Response.Headers.CacheControl = "no-store";
         if (requireServiceCaller is not null && !requireServiceCaller(context))
@@ -294,6 +315,21 @@ public static class RuntimeAgentHostEndpoints
                 : failure.Code == "runtime_numeric_limit_denial_not_found"
                     ? StatusCodes.Status404NotFound
                 : StatusCodes.Status403Forbidden;
+            if (logConfigureDenial && statusCode == StatusCodes.Status403Forbidden)
+            {
+                try
+                {
+                    context.RequestServices.GetRequiredService<ILoggerFactory>()
+                        .CreateLogger(nameof(RuntimeAgentHostEndpoints))
+                        .LogWarning(
+                            "AgentHost configure denied: reason {ReasonCode}, trace {TraceId}.",
+                            SafeConfigureDenialCode(failure.Code),
+                            context.TraceIdentifier);
+                }
+                catch
+                {
+                }
+            }
             if (logActivationDenial && statusCode == StatusCodes.Status403Forbidden)
             {
                 context.RequestServices.GetRequiredService<ILoggerFactory>()
