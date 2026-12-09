@@ -288,7 +288,8 @@ public sealed class RuntimeAgentHostTests
     [Theory]
     [InlineData(RuntimeWorkflowPolicyReadNoSend.ReadDenied, false, true)]
     [InlineData(RuntimeWorkflowPolicyReadNoSend.ReadUnavailable, false, true)]
-    [InlineData("runtime_native_policy_unavailable", false, false)]
+    [InlineData("runtime_native_policy_unavailable", false, true)]
+    [InlineData("runtime_native_policy_unavailable", true, false)]
     [InlineData(RuntimeWorkflowPolicyReadNoSend.ReadUnavailable, true, false)]
     public async Task WorkflowPolicyReadFailureReturnsProofOnlyForMarkedEmptyNativeRange(
         string ownerCode, bool incompleteRange, bool expectProof)
@@ -335,6 +336,64 @@ public sealed class RuntimeAgentHostTests
             registration.RuntimeInstanceId, registration.Revision, registration.Binding.ExecutionFence));
         Assert.Equal(RuntimeContractValidation.RegistrationHash(registration), proof.RegistrationHash);
         Assert.Equal(0, proof.NativeCalls.SendSequenceAfter);
+    }
+
+    [Theory]
+    [InlineData("post-checkpoint-event")]
+    [InlineData("verify-503")]
+    [InlineData("transport-failure")]
+    public async Task WorkflowPolicyUnavailableDoesNotReturnProofAfterEventVerifyOrTransportFailure(string fault)
+    {
+        await using var fixture = new HostFixture(coordinatorRoot: true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var readiness = await fixture.ConfigureAsync(timeout.Token);
+        var request = fixture.Message(fixture.Proof(readiness));
+        var jobId = Guid.NewGuid();
+        request = new(request.Message with
+        {
+            Metadata = request.Message.Metadata with
+            {
+                RequireRootCompletionLedger = true, ReadOnlyToolsOnly = true
+            }
+        });
+        if (fault == "post-checkpoint-event")
+        {
+            fixture.ActionGrantHttpErrorJson = """{"error":"runtime_native_policy_unavailable"}""";
+            fixture.ActionGrantHttpErrorStatus = HttpStatusCode.ServiceUnavailable;
+            fixture.ActionGrantOwner = async (_, _) =>
+                await fixture.Sdk.EmitUsageAsync(fixture.Sdk.UsageData());
+        }
+        else if (fault == "verify-503")
+        {
+            fixture.ActionVerifyHttpErrorJson = """{"error":"runtime_native_policy_unavailable"}""";
+            fixture.ActionVerifyHttpErrorStatus = HttpStatusCode.ServiceUnavailable;
+        }
+        else if (fault == "transport-failure")
+        {
+            fixture.ActionGrantOwner = (_, _) =>
+                throw new HttpRequestException("Simulated owner transport loss.");
+        }
+
+        using var server = await fixture.StartHttpAsync();
+        using var client = server.GetTestClient();
+        client.BaseAddress = fixture.Registration.Binding.ConfigureEndpoint;
+        client.DefaultRequestHeaders.Authorization = new("Bearer", fixture.Token);
+        client.DefaultRequestHeaders.Add("X-Agentweaver-Tenant", "tenant");
+        client.DefaultRequestHeaders.Add(RuntimeA2AMetadata.WorkflowGenerationJobHeader, jobId.ToString("D"));
+        using var response = await client.PostAsJsonAsync(
+            "/runtime/v1/a2a/message:send", request, HostFixture.Json, timeout.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var failure = await response.Content.ReadFromJsonAsync<JsonDocument>(HostFixture.Json, timeout.Token);
+        Assert.NotNull(failure);
+        Assert.DoesNotContain(fixture.Sdk.Requests, native => native.Method == "session.send");
+        if (fault == "verify-503")
+            Assert.Single(fixture.ModelTurnActions);
+        else
+            Assert.Empty(fixture.ModelTurnActions);
+        Assert.False(failure.RootElement.TryGetProperty("policyReadNoSend", out _));
+        Assert.Equal(
+            fault == "transport-failure" ? "runtime_owner_unavailable" : "runtime_native_policy_unavailable",
+            failure.RootElement.GetProperty("code").GetString());
     }
 
     [Theory]
@@ -4243,6 +4302,8 @@ public sealed class RuntimeAgentHostTests
         public Func<RuntimeActionRequest, CancellationToken, Task>? ActionGrantOwner { get; set; }
         public string? ActionGrantHttpErrorJson { get; set; }
         public HttpStatusCode ActionGrantHttpErrorStatus { get; set; } = HttpStatusCode.Forbidden;
+        public string? ActionVerifyHttpErrorJson { get; set; }
+        public HttpStatusCode ActionVerifyHttpErrorStatus { get; set; } = HttpStatusCode.ServiceUnavailable;
         public ConcurrentQueue<string> NativePathEvents { get; } = new();
         public ImmutableArray<SessionEventEnvelope> SessionEvents { get; private set; } = [];
         public int PositionIncrement { get; set; } = 1;
@@ -4854,6 +4915,8 @@ public sealed class RuntimeAgentHostTests
                 {
                     if (ActionGrantOwner is { } actionGrantOwner)
                         await actionGrantOwner(_admission.Request, token);
+                    if (ActionVerifyHttpErrorJson is { } verifyErrorJson)
+                        return JsonResponse(request, verifyErrorJson, ActionVerifyHttpErrorStatus);
                     NativePathEvents.Enqueue("action-verify");
                 }
                 return Response(request, _admission!);

@@ -1283,6 +1283,10 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         {
             Assert.Equal(storesProof ? "workflow_generation_policy_read_failed" :
                 "workflow_generation_outcome_indeterminate", failed.FailureCode);
+            if (storesProof)
+                Assert.Equal(
+                    "Model authorization failed before the model request. No model request was sent.",
+                    failed.FailureMessage);
             if (!ownerRace)
                 await CancelAsync();
         }
@@ -1328,6 +1332,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
             Client(new ProjectsHandler(CancellationSelection())), _options,
             new ReviewedRemoteToolSnapshotStore(fixture.DataSource, _schema));
         var startStore = new CoordinationRuntimeRunStartStore(fixture.DataSource, _schema);
+        var cleanupLogs = new List<string>();
         var cleanup = new RuntimeRunStartCleanupContinuation(
             startStore, cancelProjects, _registrationOwner, _jobs,
             new RuntimeRunStartOptions(new Uri("https://environment.test/"), new Uri("https://broker.test/")),
@@ -1339,17 +1344,20 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
                 {
                     SandboxResource = resource
                 });
-            })));
+            })),
+            new CapturingLogger<RuntimeRunStartCleanupContinuation>(cleanupLogs));
         var credential = new SecretCredential("cancel-token", DateTimeOffset.UtcNow.AddMinutes(5));
+        RuntimeRunStartCleanupOutcome cleanupOutcome;
         try
         {
-            await cleanup.ContinueAsync(new RuntimeRunStartCleanupWork(
+            cleanupOutcome = await cleanup.ContinueAsync(new RuntimeRunStartCleanupWork(
                 Project, Run, Tenant, _actor, new RuntimeActorAuthorization(credential, Tenant)), token);
         }
         finally
         {
             credential.Invalidate();
         }
+        Assert.Equal(RuntimeRunStartCleanupOutcome.Terminal, cleanupOutcome);
         Assert.Equal(clearsCleanup ? 1 : 0, environmentCalls);
         Assert.Equal(clearsCleanup ? "cleanup_complete" : "cleanup_pending",
             (await startStore.FindCleanupIntentAsync(Tenant, Project, Run, token))!.State);
@@ -1357,6 +1365,15 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
         Assert.Equal(!clearsCleanup, await _jobs.HasUnresolvedNativeWorkAsync(Project, Run, token));
         Assert.Equal(clearsCleanup ? "quiesced" : "send-admitted",
             (await _jobs.ReadAsync(Project, jobId, token))!.ExecutionPhase);
+        if (clearsCleanup)
+            Assert.Empty(cleanupLogs);
+        else
+        {
+            var warning = Assert.Single(cleanupLogs);
+            Assert.Contains(Run, warning, StringComparison.Ordinal);
+            Assert.Contains("verified evidence that workflow generation stopped is missing", warning,
+                StringComparison.Ordinal);
+        }
     }
 
     [Fact]

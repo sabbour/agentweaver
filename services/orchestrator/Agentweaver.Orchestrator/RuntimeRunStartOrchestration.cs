@@ -2553,7 +2553,8 @@ internal sealed class RuntimeRunStartCleanupContinuation(
     RuntimeRegistrationOwner registrations,
     WorkflowGenerationJobStore workflowGenerationJobs,
     RuntimeRunStartOptions options,
-    IHttpClientFactory clients)
+    IHttpClientFactory clients,
+    ILogger<RuntimeRunStartCleanupContinuation>? logger = null)
 {
     private static readonly JsonSerializerOptions LinkJsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly JsonSerializerOptions StrictReceiptJsonOptions = new(JsonSerializerDefaults.Web)
@@ -2620,7 +2621,12 @@ internal sealed class RuntimeRunStartCleanupContinuation(
                 }, cancellationToken).ConfigureAwait(false);
             if (await workflowGenerationJobs.HasUnresolvedNativeWorkAsync(
                     work.ProjectId, work.RunId, cancellationToken).ConfigureAwait(false))
+            {
+                logger?.LogWarning(
+                    "Runtime cleanup remains pending for run {RunId}: verified evidence that workflow generation stopped is missing.",
+                    work.RunId);
                 return RuntimeRunStartCleanupOutcome.Terminal;
+            }
         }
         Exception? firstFailure = null;
         var pending = false;

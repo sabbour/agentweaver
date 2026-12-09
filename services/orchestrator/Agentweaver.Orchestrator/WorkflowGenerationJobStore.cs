@@ -562,7 +562,7 @@ internal sealed class WorkflowGenerationJobStore(NpgsqlDataSource dataSource, st
         await using var update = new NpgsqlCommand($"""
             UPDATE {_table} j
             SET status = 'failed', failure_code = 'workflow_generation_policy_read_failed',
-                failure_message = 'AgentHost could not read the policy snapshot. No model request was sent.',
+                failure_message = 'Model authorization failed before the model request. No model request was sent.',
                 updated_at = clock_timestamp()
             FROM {_schema}.maf_root_model_turn_admissions a
             WHERE j.project_id = @project AND j.job_id = @job AND j.run_id = @run

@@ -509,18 +509,22 @@ and marks the job `quiesced` before continuing owned Environment cleanup. Older
 receipts without a job-scoped proof and missing or mismatched proofs leave the
 job unresolved. Cleanup does not start another turn.
 
-If AgentHost stops at the policy snapshot read, it checks that the native
-call counters are unchanged and that the native event interval is complete
-and empty. It returns proof for the exact generation job. Orchestrator verifies
-the Host registration and original admission. It locks the current run, root
-session, and decision while saving the failure and proof in one transaction.
-A same-key generation replay does not resend the request. If that replay
-marks the job indeterminate, Orchestrator still accepts the original Host
-proof when admission and authority still match and cancellation has not won.
-The terminal reconciler checks that proof under the job lock before releasing
-resources. If cleanup already stopped, replay the
-original cancellation with the same idempotency key and current authority.
-A lost reply or invalid proof leaves cleanup pending.
+If AgentHost stops at the policy snapshot read or receives a validated HTTP 503
+`runtime_native_policy_unavailable` from `authorize` or `authorize-content`,
+it checks that the native call counters are unchanged and that the native event
+interval is complete and empty. It returns proof for the exact generation job.
+For the non-marked authorize 503 path, if optional observation cannot establish
+proof, AgentHost preserves the original 503 failure without a witness.
+Orchestrator verifies the Host registration and original admission. It locks the
+current run, root session, and decision while saving the failure and proof in
+one transaction. A same-key generation replay does not resend the request. If
+that replay marks the job indeterminate, Orchestrator still accepts the original
+Host proof when admission and authority still match and cancellation has not
+won. The terminal reconciler checks that proof under the job lock before
+releasing resources. If cleanup already stopped, replay the original
+cancellation with the same idempotency key and current authority. A lost reply,
+invalid proof, or missing proof leaves cleanup pending, and the cleanup worker
+logs one warning with the run ID before stopping without scheduling a retry.
 
 For an active run, an identical POST can attempt to reconcile the saved native
 request after a lost reply or a temporary storage failure. The result can remain
