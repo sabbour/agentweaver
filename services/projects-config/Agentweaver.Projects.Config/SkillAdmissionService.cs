@@ -34,7 +34,7 @@ public sealed class SkillAdmissionService(
             ? new NativeAcsPolicyEvaluator(
                 new NativeAcsArtifactValidator(opaPath),
                 Path.GetFullPath(Path.Combine(
-                    AppContext.BaseDirectory, "acs-evaluation")))
+                    Path.GetTempPath(), "acs-evaluation")))
             : null;
     }
 

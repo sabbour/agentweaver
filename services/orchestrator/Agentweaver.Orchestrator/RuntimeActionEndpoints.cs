@@ -687,7 +687,7 @@ public static class RuntimeActionEndpoints
     /// <summary>
     /// Executes an action-owner call and maps expected authorization, coordination, and transport failures to no-store responses.
     /// </summary>
-    private static async Task<IResult> ExecuteAsync<T>(HttpContext context, Func<Task<T>> action)
+    internal static async Task<IResult> ExecuteAsync<T>(HttpContext context, Func<Task<T>> action)
     {
         context.Response.Headers.CacheControl = "no-store";
         try
@@ -720,6 +720,14 @@ public static class RuntimeActionEndpoints
                     ? RuntimeWorkflowPolicyReadNoSend.ReadDenied
                     : RuntimeWorkflowPolicyReadNoSend.ReadUnavailable
                 : failure.Code;
+            if (status == StatusCodes.Status503ServiceUnavailable &&
+                failure.EvaluatorDiagnosticCode is { } diagnosticCode)
+            {
+                context.RequestServices.GetService<ILogger<RuntimeActionOwner>>()?.LogWarning(
+                    "Runtime native policy evaluation unavailable: {DiagnosticCode} on branch {GateBranch}.",
+                    diagnosticCode,
+                    failure.NativePolicyBranch ?? "unknown");
+            }
             return Results.Json(new { error = code }, statusCode: status);
         }
         catch (ArgumentException)

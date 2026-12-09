@@ -67,7 +67,7 @@ public static class RuntimeRegistrationEndpoints
             services.AddSingleton(new NativeAcsArtifactValidator(acsOpaPath));
             services.AddSingleton(serviceProvider => new NativeAcsPolicyEvaluator(
                 serviceProvider.GetRequiredService<NativeAcsArtifactValidator>(),
-                Path.Combine(AppContext.BaseDirectory, "runtime-native-policy-work")));
+                Path.Combine(Path.GetTempPath(), "runtime-native-policy-work")));
         }
         services.AddScoped<IRuntimeNativePolicySource, RuntimeNativePolicySource>();
         services.AddSingleton<IRuntimeNativePolicyAdmissionStore, RuntimeNativePolicyAdmissionStore>();

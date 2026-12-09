@@ -261,6 +261,8 @@ public sealed class RuntimeAuthorizationException : Exception
     public bool PolicySnapshotReadFailed { get; init; }
     public bool AuthorizePolicyUnavailable { get; init; }
     public RuntimeWorkflowPolicyReadNoSend? PolicyReadNoSend { get; init; }
+    public string? EvaluatorDiagnosticCode { get; init; }
+    public string? NativePolicyBranch { get; init; }
 }
 
 /// <summary>Result of exchanging a grant, including whether it was an idempotent replay.</summary>

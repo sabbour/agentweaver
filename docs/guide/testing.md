@@ -346,6 +346,45 @@ approved non-production AKS target. It must prove that Web and CLI return only
 the caller's attributed run and that a failed batch resumes from its durable
 source cursor without losing or duplicating a record.
 
+## Test native policy evaluation on a read-only root
+
+Run the native policy gate suite on Linux with the pinned Open Policy Agent (OPA)
+executable (`ACS_OPA_PATH`) to verify production registration, temporary work
+directory cleanup, custom policy denial, and `503` diagnostic logging:
+
+```powershell
+dotnet test tests\Agentweaver.Policy.Acs.Tests\Agentweaver.Policy.Acs.Tests.csproj --configuration Release --filter "FullyQualifiedName~RuntimeNativePolicyGateTests"
+```
+
+To verify the published `Agentweaver.Orchestrator` and
+`Agentweaver.Projects.Config` container images with a read-only root filesystem,
+download the pinned `0.70.0` OPA binary to `eng\acs\opa_linux_amd64_static`,
+build both `linux/amd64` service images, build the read-only probe without
+service or native asset copies, and run both containers under `--read-only` as
+UID `1654`:
+
+```powershell
+$env:DOCKER_BUILDKIT = "0"
+docker build --platform linux/amd64 -f services/orchestrator/Agentweaver.Orchestrator/Dockerfile -t agentweaver-orchestrator:readonly-check .
+docker build --platform linux/amd64 -f services/projects-config/Agentweaver.Projects.Config/Dockerfile -t agentweaver-projects-config:readonly-check .
+dotnet build tests\Agentweaver.Acs.ReadOnlyPolicyProbe\Agentweaver.Acs.ReadOnlyPolicyProbe.csproj --configuration Release --output artifacts\readonly-probe
+Get-ChildItem artifacts\readonly-probe -Filter "Agentweaver.*" -Exclude "Agentweaver.Acs.ReadOnlyPolicyProbe.*" | Remove-Item -Force
+docker run --rm --platform linux/amd64 --network none --read-only --user 1654:1654 --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev --mount "type=bind,source=$PWD\artifacts\readonly-probe,target=/tests,readonly" --entrypoint /bin/sh agentweaver-orchestrator:readonly-check -c '/app/opa version >/dev/null && dotnet exec --runtimeconfig /app/Agentweaver.Orchestrator.runtimeconfig.json --depsfile /app/Agentweaver.Orchestrator.deps.json /tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll orchestrator'
+docker run --rm --platform linux/amd64 --network none --read-only --user 1654:1654 --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev --mount "type=bind,source=$PWD\artifacts\readonly-probe,target=/tests,readonly" --entrypoint /bin/sh agentweaver-projects-config:readonly-check -c '/app/opa version >/dev/null && dotnet exec --runtimeconfig /app/Agentweaver.Projects.Config.runtimeconfig.json --depsfile /app/Agentweaver.Projects.Config.deps.json /tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll projects-config'
+```
+
+The Orchestrator check exercises `AddRuntimeRegistrationOwner` composed
+`model.turn` default Platform allow, custom deny (`runtime_native_policy_denied`),
+`/tmp/runtime-native-policy-work` cleanup, and the former
+`/app/runtime-native-policy-work` negative control (`native_evaluation_failed`
+and HTTP `503` diagnostic logging). The Projects & Config check exercises
+Skills-domain allow and deny for both the injected `Program.cs` path and the
+`SkillAdmissionService` fallback path, `/tmp/acs-evaluation` cleanup, and the
+former `/app/acs-evaluation` negative control (`native_evaluation_failed`).
+
+These checks use fixture policy sources and do not call a live model provider or
+deploy to a cluster.
+
 ## Run the standard test suites
 
 Run the following commands to restore, build, and test the main .NET and Node.js
