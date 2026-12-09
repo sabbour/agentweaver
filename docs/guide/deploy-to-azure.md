@@ -1746,9 +1746,9 @@ still count against the live quota. Obtain approved capacity or use
 owner-authorized workspace cleanup, then rerun.
 
 On the registered non-production test target `awwus2np01` in namespace
-`agentweaver`, three guarded core-owner paths preserve the live
-`persistentvolumeclaims` limit when the live unscoped quota matches all other
-rendered fields and labels and leaves at least one free slot:
+`agentweaver`, three guarded core-owner paths can preserve a qualifying live
+quota when the live unscoped quota matches the required rendered fields and
+labels and leaves at least one free slot:
 
 - An explicit same-original resume at the freshly recorded `recorded` phase
   after its original Lease expires. The raw maintenance state must bind the
@@ -1780,15 +1780,30 @@ rendered fields and labels and leaves at least one free slot:
 - An explicit same-original resume at `owners-ready` with no successor binding
   and exact matching candidate hash and image digests.
 
-All three paths keep the rendered quota in the candidate hash and omit
-`ResourceQuota/agentweaver-quota` from server admission and final workload
-apply. The recorded path omits the quota at a lower, equal, or higher live
-limit. When quota omission is selected on a retained both-true guard, the
+All three paths keep the rendered quota in the candidate hash. When an eligible
+path selects quota preservation, it omits `ResourceQuota/agentweaver-quota`
+from server admission and final workload apply. Before every keep-or-omit
+decision and recheck, the runner requires
+`requests.memory` in both `spec.hard` and `status.hard`. The two live values
+must agree exactly and must use whole bytes or the binary `Ki`, `Mi`, `Gi`,
+`Ti`, `Pi`, or `Ei` unit. The runner compares these values as exact whole-byte
+counts. A live memory value below the rendered `8Gi` stops the run. Equal
+values such as `8192Mi` and `8Gi` add no omission reason.
+
+A raised memory limit triggers quota omission even when the PVC limit is equal.
+On the fresh and `owners-ready` paths, a raised-memory omission also requires
+the live PVC limit to be at least the rendered limit. The recorded path keeps
+its existing lower, equal, or higher live PVC behavior. Other live hard fields
+and labels must match the rendered quota, and one live PVC slot must remain
+available. A kept quota that becomes raised or disagrees between live spec and
+status later stops the run before it can apply the lower value.
+
+When quota omission is selected on a retained both-true guard, the
 helper validates the namespace Jobs and Pods inventory before admission. Under
 the maintenance Lease, the fresh path reruns the same state classifier and
 rechecks the operation authority fields, both raw consume-guard flags, the
 namespace inventory, `identity-broker` and `projects-config` readiness, and the
-live quota UID, limit, labels, fields, and free slot before writing operation
+live quota UID, hard snapshot, labels, and free slot before writing operation
 state, mutating owners, or running migrations. The recovered-refusal path also
 rechecks the refusal reason, target, start and completion times, and the
 recorded Environment and Orchestrator deployment identities and replicas. Both
@@ -1797,8 +1812,12 @@ maintenance state again under the Lease and rejects operation, deployment,
 inventory, or quota drift before it records the new holder or starts work.
 All three paths recheck the live quota immediately after maintenance returns,
 before a Lease renewal or final-phase write, before quiescing services, and
-before final apply. The recorded path requires the exact same live limit at
-every checkpoint and stops on any increase or decrease. On the `owners-ready`
+before final apply. Raised-memory preservation rechecks the observed UID and
+exact live hard snapshot at every checkpoint and rejects any change. PVC-only
+fresh and `owners-ready` preservation keeps the existing rule that allows a
+later increase in the PVC limit. The recorded PVC-only path requires the exact
+same live PVC limit at every checkpoint and stops on any increase or decrease.
+On the `owners-ready`
 same-original resume omission path, Projects &
 Config stays stopped during runtime configuration activation so late quota drift
 leaves both `identity-broker` and `projects-config` stopped with their restore
@@ -1808,6 +1827,9 @@ If a fresh approved `awwus2np01` upgrade starts with equal live and rendered
 limits, the helper rechecks that boundary under the maintenance Lease and
 immediately before final workload apply. A limit raised above the rendered
 limit stops an unsupported run instead of applying the lower rendered value.
+If a check fails, keep the observed `9Gi` limit and retry with a candidate that
+supports quota preservation. Older installers are not a safe fallback: when
+PVC limits are equal, they can apply the rendered `8Gi` memory limit.
 
 If the check fails or does not finish in 10 minutes, the deployment fails and
 the message names the cause. The helper always deletes the pod and claim, and

@@ -464,7 +464,7 @@ function fakeExec(calls, {
   liveQuota = {
     ...structuredClone(renderedResourceQuota),
     status: {
-      hard: { persistentvolumeclaims: '10' },
+      hard: { ...renderedResourceQuota.spec.hard },
       used: { persistentvolumeclaims: '0' },
     },
   },
@@ -4265,7 +4265,7 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       liveQuota: {
         ...structuredClone(resourceQuota),
         status: {
-          hard: { persistentvolumeclaims: '10' },
+          hard: { ...resourceQuota.spec.hard },
           used: { persistentvolumeclaims: '9' },
         },
       },
@@ -4322,7 +4322,7 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       liveQuota: {
         ...structuredClone(resourceQuota),
         status: {
-          hard: { persistentvolumeclaims: '10' },
+          hard: { ...resourceQuota.spec.hard },
           used: { persistentvolumeclaims: '9' },
         },
       },
@@ -5230,7 +5230,7 @@ test('install smoke quota preflight accepts the last slot and rejects lower rend
   const live = {
     ...structuredClone(resourceQuota),
     status: {
-      hard: { persistentvolumeclaims: '10' },
+      hard: { ...resourceQuota.spec.hard },
       used: { persistentvolumeclaims: '9' },
     },
   };
@@ -5258,7 +5258,7 @@ test('install smoke quota preflight accepts the last slot and rejects lower rend
     [{ ...live, spec: { ...live.spec, scopeSelector: {} } }, /unexpectedly scoped/],
     [{ ...live, spec: { ...live.spec, scopeSelector: null } }, /unexpectedly scoped/],
     [{ ...live, metadata: { ...live.metadata, name: 'other' } }, /unexpectedly scoped/],
-    [{ ...live, status: { ...live.status, hard: { persistentvolumeclaims: '11' } } },
+    [{ ...live, status: { ...live.status, hard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' } } },
       /invalid persistentvolumeclaims status or hard limit/],
   ]) {
     assert.throws(() => assertInstallSmokeQuota(
@@ -5286,6 +5286,101 @@ test('install smoke quota preflight accepts the last slot and rejects lower rend
   ]) {
     assert.throws(() => assertInstallSmokeQuota(exec, 'selected-context', root, [renderedInvalid]),
       /unexpectedly scoped/);
+  }
+});
+
+test('install smoke quota preserves raised memory with exact quantity and PVC guards', () => {
+  const makeLiveQuota = ({
+    memory = '9Gi',
+    pvc = '10',
+    used = pvc === '9' ? '8' : '9',
+    specMemory = memory,
+    statusMemory = memory,
+    uid = 'quota-memory-uid',
+  } = {}) => ({
+    ...structuredClone(renderedResourceQuota),
+    metadata: { ...renderedResourceQuota.metadata, uid },
+    spec: {
+      ...renderedResourceQuota.spec,
+      hard: {
+        ...renderedResourceQuota.spec.hard,
+        'requests.memory': specMemory,
+        persistentvolumeclaims: pvc,
+      },
+    },
+    status: {
+      hard: {
+        ...renderedResourceQuota.spec.hard,
+        'requests.memory': statusMemory,
+        persistentvolumeclaims: pvc,
+      },
+      used: { persistentvolumeclaims: used },
+    },
+  });
+  const execFor = live => () => ({ status: 0, stdout: JSON.stringify(live), stderr: '' });
+
+  assert.equal(assertInstallSmokeQuota(
+    execFor(makeLiveQuota({ memory: '8192Mi' })),
+    'selected-context', root, [renderedResourceQuota],
+  ).omitQuota, undefined);
+  assert.equal(assertInstallSmokeQuota(
+    execFor(makeLiveQuota({ memory: '8192Mi', pvc: '11' })),
+    'selected-context', root, [renderedResourceQuota],
+    { eligibleForTestQuotaOmission: true },
+  ).preservesRaisedMemory, false);
+
+  for (const pvc of ['10', '100']) {
+    const result = assertInstallSmokeQuota(
+      execFor(makeLiveQuota({ pvc })),
+      'selected-context', root, [renderedResourceQuota],
+      { eligibleForTestQuotaOmission: true },
+    );
+    assert.equal(result.omitQuota, true, `PVC ${pvc}`);
+    assert.equal(result.preservesRaisedMemory, true, `PVC ${pvc}`);
+  }
+  assert.throws(() => assertInstallSmokeQuota(
+    execFor(makeLiveQuota({ pvc: '9' })),
+    'selected-context', root, [renderedResourceQuota],
+    { eligibleForTestQuotaOmission: true },
+  ), /below rendered limit 10; refusing memory-driven quota omission/);
+  assert.equal(assertInstallSmokeQuota(
+    execFor(makeLiveQuota({ pvc: '9' })),
+    'selected-context', root, [renderedResourceQuota],
+    { eligibleForTestQuotaOmission: true, alwaysOmitEligibleQuota: true },
+  ).omitQuota, true);
+
+  const aboveSafeInteger = 9_007_199_254_740_992n;
+  const byteRendered = structuredClone(renderedResourceQuota);
+  byteRendered.spec.hard['requests.memory'] = String(aboveSafeInteger);
+  const oneByteHigher = makeLiveQuota({ memory: String(aboveSafeInteger + 1n) });
+  assert.equal(assertInstallSmokeQuota(
+    execFor(oneByteHigher),
+    'selected-context', root, [byteRendered],
+    { eligibleForTestQuotaOmission: true },
+  ).preservesRaisedMemory, true);
+  assert.throws(() => assertInstallSmokeQuota(
+    execFor(makeLiveQuota({ memory: String(aboveSafeInteger) })),
+    'selected-context', root, [{ ...byteRendered, spec: {
+      ...byteRendered.spec, hard: { ...byteRendered.spec.hard, 'requests.memory': String(aboveSafeInteger + 1n) },
+    } }],
+  ), /lower than rendered requests\.memory/);
+
+  const missingSpecMemory = makeLiveQuota();
+  delete missingSpecMemory.spec.hard['requests.memory'];
+  const missingStatusMemory = makeLiveQuota();
+  delete missingStatusMemory.status.hard['requests.memory'];
+  for (const [quota, pattern] of [
+    [makeLiveQuota({ memory: '7Gi' }), /lower than rendered requests\.memory/],
+    [missingSpecMemory, /missing, invalid, unsupported, or disagreeing requests\.memory/],
+    [missingStatusMemory, /missing, invalid, unsupported, or disagreeing requests\.memory/],
+    [makeLiveQuota({ specMemory: '9Gi', statusMemory: '9216Mi' }), /missing, invalid, unsupported, or disagreeing requests\.memory/],
+    [makeLiveQuota({ memory: '9G' }), /missing, invalid, unsupported, or disagreeing requests\.memory/],
+    [makeLiveQuota({ memory: '9.5Gi' }), /missing, invalid, unsupported, or disagreeing requests\.memory/],
+  ]) {
+    assert.throws(() => assertInstallSmokeQuota(
+      execFor(quota), 'selected-context', root, [renderedResourceQuota],
+      { eligibleForTestQuotaOmission: true },
+    ), pattern);
   }
 });
 
@@ -7504,7 +7599,7 @@ test('guarded core owner forms read smoke quota once before admission, maintenan
           liveQuota: {
             ...structuredClone(resourceQuota),
             status: {
-              hard: { persistentvolumeclaims: '10' },
+              hard: { ...resourceQuota.spec.hard },
               used: { persistentvolumeclaims: '10' },
             },
           },
@@ -10072,8 +10167,8 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
       uid = 'quota-uid-11',
       labels = { 'agentweaver.io/environment': 'v1-p0' },
       annotations = { 'kubectl.kubernetes.io/last-applied-configuration': '{}' },
-      specHard = { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' },
-      statusHard = { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' },
+      specHard = { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '11' },
+      statusHard = { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '11' },
       used = '10',
       scopes,
       scopeSelector,
@@ -10577,8 +10672,14 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
       };
     };
 
-    // 1. Exact both-running resume with live 10/11, rendered 10, unchanged hash, no quota in both payloads, smoke + close.
-    const pos = makeScenario();
+    // 1. Exact both-running resume with 9Gi memory and rendered-equal PVC 10/10.
+    const pos = makeScenario({
+      liveQuota: makeQuota({
+        specHard: { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '10' },
+        statusHard: { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '10' },
+        used: '9',
+      }),
+    });
     let posMaintOpts;
     let settlementCapTime;
     let preQuiesceQuotaReadTime;
@@ -10787,6 +10888,22 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
         /ResourceQuota\/agentweaver-quota labels changed/,
         true,
       ],
+      [
+        'raised-memory hard drift',
+        q => ({
+          ...q,
+          spec: {
+            ...q.spec,
+            hard: { ...q.spec.hard, 'requests.memory': '10Gi' },
+          },
+          status: {
+            ...q.status,
+            hard: { ...q.status.hard, 'requests.memory': '10Gi' },
+          },
+        }),
+        /hard fields changed while preserving raised requests\.memory/,
+        false,
+      ],
     ]) {
       const lateDrift = makeScenario({
         driftProjectsConfigMap: true,
@@ -10884,24 +11001,24 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
       [
         'higher',
         makeQuota({
-          specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '13' },
-          statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '13' },
+          specHard: { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '13' },
+          statusHard: { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '13' },
           used: '2',
         }),
       ],
       [
         'equal',
         makeQuota({
-          specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' },
-          statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '10' },
+          specHard: { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '10' },
+          statusHard: { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '10' },
           used: '9',
         }),
       ],
       [
         'lower',
         makeQuota({
-          specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '9' },
-          statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '9' },
+          specHard: { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '9' },
+          statusHard: { ...resourceQuota.spec.hard, 'requests.memory': '9Gi', persistentvolumeclaims: '9' },
           used: '8',
         }),
       ],
@@ -10990,7 +11107,13 @@ test('awwus2np01 same-original owners-ready resume preserves raised live PVC quo
       ],
     ]) {
       const recorded = makeScenario({
-        liveQuota: makeQuota(),
+        liveQuota: label === 'quota drift in either direction under Lease'
+          ? makeQuota({
+              specHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' },
+              statusHard: { ...resourceQuota.spec.hard, persistentvolumeclaims: '11' },
+              used: '10',
+            })
+          : makeQuota(),
         maintenanceState: { 'ownerUpgrade.phase': 'recorded' },
       });
       await assert.rejects(
@@ -11147,12 +11270,19 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
     const awwus2Server = 'https://awwus2np01-aks-88n4s6n7.hcp.westus2.azmk8s.io:443';
     const plan = buildIdentityBrokerProviderPlan(providerSetupInput, root, 'awwus2np01');
 
-    const makeQuota = ({ hard = '12', used = '11', uid = 'quota-uid-12', labels = { 'agentweaver.io/environment': 'v1-p0' }, otherHard = {} } = {}) => ({
+    const makeQuota = ({
+      hard = '12',
+      used = '11',
+      memory = '9Gi',
+      uid = 'quota-uid-12',
+      labels = { 'agentweaver.io/environment': 'v1-p0' },
+      otherHard = {},
+    } = {}) => ({
       apiVersion: 'v1',
       kind: 'ResourceQuota',
       metadata: { name: 'agentweaver-quota', namespace: 'agentweaver', uid, labels },
-      spec: { hard: { ...resourceQuota.spec.hard, persistentvolumeclaims: hard, ...otherHard } },
-      status: { hard: { ...resourceQuota.spec.hard, persistentvolumeclaims: hard, ...otherHard }, used: { ...resourceQuota.spec.hard, persistentvolumeclaims: used, ...otherHard } },
+      spec: { hard: { ...resourceQuota.spec.hard, 'requests.memory': memory, persistentvolumeclaims: hard, ...otherHard } },
+      status: { hard: { ...resourceQuota.spec.hard, 'requests.memory': memory, persistentvolumeclaims: hard, ...otherHard }, used: { ...resourceQuota.spec.hard, persistentvolumeclaims: used, ...otherHard } },
     });
 
     const awwus2Rendered = applyTargetValues(
@@ -11268,7 +11398,7 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       root: directory,
       exec: (cmd, args, opts) => {
         if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'resourcequota' && args[2] === 'agentweaver-quota') {
-          return { status: 0, stdout: JSON.stringify(makeQuota({ hard: '10', used: '5' })), stderr: '' };
+          return { status: 0, stdout: JSON.stringify(makeQuota({ hard: '10', used: '5', memory: '8Gi' })), stderr: '' };
         }
         if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' && args[2] && seededDeps.has(args[2])) {
           const dep = seededDeps.get(args[2]);
@@ -11608,14 +11738,22 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
 
     // 1b. Execute with closed prior state AND closed successor history: omits only ResourceQuota/agentweaver-quota in admission & apply,
     // verifies under lock, runs smoke before closure, and closes.
-    for (const [label, mState] of [
-      ['closed prior state', closedPriorState],
-      ['settled both-true consumeGuard state', settledConsumeGuardState],
-      ['recovered startup refusal', recoveredStartupRefusalState],
-      ['closed successor history', closedSuccessorHistoryState],
-      ['absent maintenance state', undefined],
+    for (const [label, mState, liveQuota] of [
+      ['closed prior state, memory-only preservation', closedPriorState, makeQuota({
+        hard: '10', used: '9', memory: '9Gi',
+      })],
+      ['closed prior state, PVC-only preservation', closedPriorState, makeQuota({
+        hard: '12', used: '11', memory: '8Gi',
+      })],
+      ['settled both-true consumeGuard state', settledConsumeGuardState, undefined],
+      ['recovered startup refusal', recoveredStartupRefusalState, undefined],
+      ['closed successor history', closedSuccessorHistoryState, undefined],
+      ['absent maintenance state', undefined, undefined],
     ]) {
-      const pos = makeScenario({ maintenanceState: mState });
+      const pos = makeScenario({
+        maintenanceState: mState,
+        ...(liveQuota ? { liveQuota } : {}),
+      });
       let nowMs = Date.now();
       let maintOpts;
       await realDeployKustomize({
@@ -11845,7 +11983,10 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
 
     // 3. Drift under the maintenance Lease aborts before writes/migrations and never falls back to lowering quota.
     for (const [driftLabel, scenarioOpts, mutateUnderLock, pattern] of [
-      ['quota limit lowered to 10', {}, ({ setQuota }) => setQuota(makeQuota({ hard: '10', used: '10' })), /persistentvolumeclaims limit decreased from 12 to 10/],
+      ['quota limit lowered to 10', {
+        liveQuota: makeQuota({ hard: '12', used: '11', memory: '8Gi' }),
+      }, ({ setQuota }) => setQuota(makeQuota({ hard: '10', used: '10', memory: '8Gi' })), /persistentvolumeclaims limit decreased from 12 to 10/],
+      ['raised memory changed under Lease', {}, ({ setQuota }) => setQuota(makeQuota({ hard: '12', used: '11', memory: '10Gi' })), /hard fields changed while preserving raised requests\.memory/],
       ['quota full 12/12', {}, ({ setQuota }) => setQuota(makeQuota({ hard: '12', used: '12' })), /no longer has a free persistentvolumeclaim slot/],
       ['maintenance state drifted', {}, ({ state }) => { state['ownerUpgrade.phase'] = 'owners-ready'; }, /Maintenance state drifted before acquiring the maintenance lock/],
       ['recovered refusal reason drifted under Lease', { maintenanceState: recoveredStartupRefusalState }, ({ state }) => { state['ownerUpgrade.refusalReason'] = 'other'; }, /Maintenance state drifted before acquiring the maintenance lock/],
@@ -11905,11 +12046,17 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       ['raised quota immediately before final apply', 4],
     ]) {
       const equal = makeScenario({
-        liveQuota: makeQuota({ hard: '10', used: '5' }),
+        liveQuota: makeQuota({ hard: '10', used: '5', memory: '8Gi' }),
         maintenanceState: closedPriorState,
         mutateQuotaAtCall: {
           at: callIndex,
-          mutate: q => makeQuota({ hard: '13', used: '5' }),
+          mutate: q => ({
+            ...q,
+            spec: {
+              ...q.spec,
+              hard: { ...q.spec.hard, 'requests.memory': '9Gi' },
+            },
+          }),
         },
       });
       let nowMs = Date.now();
@@ -11942,7 +12089,7 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
           },
           log() {},
         }),
-        /required omission evidence is invalid/,
+        /disagreeing requests\.memory evidence/,
         driftLabel,
       );
       assert.equal(equal.getAppliedWorkloadsYaml(), undefined, `${driftLabel}: must not apply workloads`);
@@ -11951,9 +12098,10 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
     // 4. Late quota drift (pre-quiesce and pre-apply) aborts without falling back to lowering quota.
     for (const [lateLabel, callIndex] of [['pre-quiesce', 3], ['pre-apply', 4]]) {
       const late = makeScenario({
+        liveQuota: makeQuota({ hard: '12', used: '11', memory: '8Gi' }),
         mutateQuotaAtCall: {
           at: callIndex,
-          mutate: q => makeQuota({ ...q, hard: '10', used: '10' }),
+          mutate: q => makeQuota({ ...q, hard: '10', used: '10', memory: '8Gi' }),
         },
       });
       let nowMs = Date.now();
