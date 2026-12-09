@@ -203,23 +203,39 @@ public sealed class AuthorizedRuntimeSession : IAsyncDisposable
                     .ConfigureAwait(false);
                 throw;
             }
-            catch (RuntimeAuthorizationException failure) when (observePolicyRead && failure.PolicySnapshotReadFailed)
+            catch (RuntimeAuthorizationException failure) when (observePolicyRead &&
+                (failure.PolicySnapshotReadFailed || failure.AuthorizePolicyUnavailable))
             {
-                await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
-                var range = await _session.RequireNoNativeEventsSinceAsync(nativeCursor!, cancellationToken)
-                    .ConfigureAwait(false);
-                await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
-                var registration = Registration;
-                var witness = new RuntimeWorkflowPolicyReadNoSend(
-                    1, workflowGenerationJobId!.Value, turnId,
-                    RuntimeContractValidation.Hash(System.Text.Encoding.UTF8.GetBytes(prompt)),
-                    RuntimeContractValidation.RegistrationHash(registration), registration.Binding.ExecutionFence,
-                    _session.CaptureNativeCallSequence(registration, nativeCalls),
-                    new(range.BeforeCursorHash, range.AfterCursorHash, range.ObservedEventCount, range.IsComplete));
-                if (!witness.Matches(workflowGenerationJobId.Value, turnId, witness.PromptHash,
-                        registration.RuntimeInstanceId, registration.Revision, registration.Binding.ExecutionFence))
+                RuntimeWorkflowPolicyReadNoSend? witness = null;
+                try
+                {
+                    await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+                    var range = await _session.RequireNoNativeEventsSinceAsync(nativeCursor!, cancellationToken)
+                        .ConfigureAwait(false);
+                    await RequireCurrentAsync(cancellationToken).ConfigureAwait(false);
+                    var registration = Registration;
+                    var candidate = new RuntimeWorkflowPolicyReadNoSend(
+                        1, workflowGenerationJobId!.Value, turnId,
+                        RuntimeContractValidation.Hash(System.Text.Encoding.UTF8.GetBytes(prompt)),
+                        RuntimeContractValidation.RegistrationHash(registration), registration.Binding.ExecutionFence,
+                        _session.CaptureNativeCallSequence(registration, nativeCalls),
+                        new(range.BeforeCursorHash, range.AfterCursorHash, range.ObservedEventCount, range.IsComplete));
+                    if (candidate.Matches(workflowGenerationJobId.Value, turnId, candidate.PromptHash,
+                            registration.RuntimeInstanceId, registration.Revision, registration.Binding.ExecutionFence))
+                        witness = candidate;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
                     throw;
-                throw new RuntimeAuthorizationException(failure.Code) { PolicyReadNoSend = witness };
+                }
+                catch when (!failure.PolicySnapshotReadFailed)
+                {
+                    // Optional observation could not establish proof; preserve the original failure without a witness.
+                }
+
+                if (witness is not null)
+                    throw new RuntimeAuthorizationException(failure.Code) { PolicyReadNoSend = witness };
+                throw;
             }
             // Preserve the A2A caller's read-only restriction through the authorized runtime wrapper.
             RuntimeCopilotNativeTurnResult? nativeTurn = null;

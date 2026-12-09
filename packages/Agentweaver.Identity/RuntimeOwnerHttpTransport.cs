@@ -565,7 +565,7 @@ public static class RuntimeOwnerHttpTransport
                 response.Headers.CacheControl?.NoStore == true &&
                 await ReadAllowedFailureCodeAsync(response, effectiveFailureCodes, cancellationToken)
                     .ConfigureAwait(false) is { } failureCode)
-                throw new RuntimeAuthorizationException(failureCode);
+                throw new RuntimeAuthorizationException(failureCode) { OwnerResponseStatus = response.StatusCode };
             throw new RuntimeAuthorizationException(
                 response.StatusCode switch
                 {

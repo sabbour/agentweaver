@@ -257,7 +257,9 @@ public sealed class RuntimeAuthorizationException : Exception
 
     public string Code { get; }
     public RuntimeFixedCreditGuardReadResult? FixedCreditGuard { get; }
+    public System.Net.HttpStatusCode? OwnerResponseStatus { get; init; }
     public bool PolicySnapshotReadFailed { get; init; }
+    public bool AuthorizePolicyUnavailable { get; init; }
     public RuntimeWorkflowPolicyReadNoSend? PolicyReadNoSend { get; init; }
 }
 

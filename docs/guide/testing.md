@@ -1542,16 +1542,18 @@ the #2659 provider-host denial and enforcement contract.
 
 ## Test workflow generation through the Gateway
 
-Run the local policy snapshot read and cleanup regressions with a controlled
-native runtime and a disposable PostgreSQL container:
+Run the local policy snapshot read, pre-send authorize 503, and cleanup
+regressions with a controlled native runtime and a disposable PostgreSQL
+container:
 
 ```powershell
-dotnet test tests\Agentweaver.Identity.Broker.Tests\Agentweaver.Identity.Broker.Tests.csproj --configuration Release --filter "FullyQualifiedName~WorkflowPolicyReadFailureReturnsProof|FullyQualifiedName~RuntimePolicyReadMtlsTests"
+dotnet test tests\Agentweaver.Identity.Broker.Tests\Agentweaver.Identity.Broker.Tests.csproj --configuration Release --filter "FullyQualifiedName~WorkflowPolicyReadFailureReturnsProof|FullyQualifiedName~WorkflowPolicyUnavailableDoesNotReturnProof|FullyQualifiedName~AuthorizePolicyUnavailableFlagsOnlyValidated503|FullyQualifiedName~RuntimePolicyReadMtlsTests"
 dotnet test tests\Agentweaver.Orchestrator.Core.Tests\Agentweaver.Orchestrator.Core.Tests.csproj --configuration Release --filter FullyQualifiedName~WorkflowPolicyReadWitnessGatesTerminalReconciliation
 ```
 
-The tests check zero native sends, persistence of exact proof, and the
-cleanup guard when proof is missing or invalid. They make no paid model calls.
+The tests check zero native sends, persistence of exact proof, rejection of
+post-checkpoint events or verify/transport failures, and the cleanup guard and
+warning log when proof is missing or invalid. They make no paid model calls.
 
 The workflow-generation case exercises the public POST, status, and result
 operations through native CLI `api invoke` commands. It checks both caller

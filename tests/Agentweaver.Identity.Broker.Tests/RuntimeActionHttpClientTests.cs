@@ -45,6 +45,61 @@ public sealed class RuntimeActionHttpClientTests
         Assert.All(requests, item => Assert.Equal(request, item));
         Assert.Equal(2, authorityChecks);
     }
+
+    [Theory]
+    [InlineData("authorize", HttpStatusCode.ServiceUnavailable, true)]
+    [InlineData("authorize-content", HttpStatusCode.ServiceUnavailable, true)]
+    [InlineData("verify", HttpStatusCode.ServiceUnavailable, false)]
+    [InlineData("authorize", HttpStatusCode.Forbidden, false)]
+    public async Task AuthorizePolicyUnavailableFlagsOnlyValidated503FromAuthorizeOrAuthorizeContent(
+        string failurePhase, HttpStatusCode status, bool expectedAuthorizePolicyUnavailable)
+    {
+        var registration = RuntimeCopilotSessionTests.Registration();
+        var promptBytes = "protected prompt"u8.ToArray();
+        var request = new RuntimeActionRequest(
+            1, registration.RuntimeInstanceId, registration.Revision, registration.Binding.ExecutionFence,
+            Guid.NewGuid(), "model.turn", RuntimeContractValidation.Hash(promptBytes));
+        using var http = new HttpClient(new Handler(message =>
+        {
+            var path = message.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/authorize", StringComparison.Ordinal))
+            {
+                if (failurePhase == "authorize")
+                    return Task.FromResult(ErrorResponse(message, status, "runtime_native_policy_unavailable"));
+                if (failurePhase == "authorize-content")
+                    return Task.FromResult(ErrorResponse(message, HttpStatusCode.PreconditionRequired, "runtime_owner_content_required"));
+                return Task.FromResult(Response(message, new RuntimeActionAdmission(
+                    1, request, request.EventId.ToString("N"), "1", request.EventId,
+                    PolicyEvaluationOutcome.Allow, PolicyEvaluationReasonCode.Allowed)));
+            }
+            if (path.EndsWith("/authorize-content", StringComparison.Ordinal) && failurePhase == "authorize-content")
+                return Task.FromResult(ErrorResponse(message, status, "runtime_native_policy_unavailable"));
+            if (path.EndsWith("/verify", StringComparison.Ordinal) && failurePhase == "verify")
+                return Task.FromResult(ErrorResponse(message, status, "runtime_native_policy_unavailable"));
+            throw new InvalidOperationException($"Unexpected path: {path}");
+        }));
+        var actor = new RuntimeActorAuthorization(
+            new SecretCredential("protected-actor", DateTimeOffset.UtcNow.AddMinutes(1)), "tenant");
+        var actions = new RuntimeActionHttpClient(http, new("https://orchestrator.test/"), actor);
+
+        var failure = await Assert.ThrowsAsync<RuntimeAuthorizationException>(() =>
+            actions.RequireAsync(registration, "model.turn", request.EventId, promptBytes, _ => Task.CompletedTask, default));
+
+        Assert.Equal(expectedAuthorizePolicyUnavailable, failure.AuthorizePolicyUnavailable);
+        Assert.False(failure.PolicySnapshotReadFailed);
+        Assert.Equal("runtime_native_policy_unavailable", failure.Code);
+
+        static HttpResponseMessage ErrorResponse(HttpRequestMessage request, HttpStatusCode status, string code) =>
+            new(status)
+            {
+                RequestMessage = request,
+                Headers = { CacheControl = new CacheControlHeaderValue { NoStore = true } },
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new { error = code }),
+                    System.Text.Encoding.UTF8,
+                    "application/json")
+            };
+    }
     [Fact]
     public async Task NativePermissionAuthorizationIsBoundToTheHookToolCall()
     {

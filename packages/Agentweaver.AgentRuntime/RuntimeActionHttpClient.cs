@@ -180,7 +180,21 @@ public sealed class RuntimeActionHttpClient(HttpClient client, Uri orchestratorA
             {
                 throw new RuntimeAuthorizationException(failure.Code == RuntimeWorkflowPolicyReadNoSend.ReadDenied
                     ? "runtime_native_policy_read_denied" : "runtime_native_policy_unavailable")
-                    { PolicySnapshotReadFailed = true };
+                    {
+                        PolicySnapshotReadFailed = true,
+                        OwnerResponseStatus = failure.OwnerResponseStatus
+                    };
+            }
+            catch (RuntimeAuthorizationException failure) when (
+                failure.Code == "runtime_native_policy_unavailable" &&
+                failure.OwnerResponseStatus == System.Net.HttpStatusCode.ServiceUnavailable &&
+                path is "/internal/runtime/actions/authorize" or "/internal/runtime/actions/authorize-content")
+            {
+                throw new RuntimeAuthorizationException(failure.Code)
+                    {
+                        OwnerResponseStatus = failure.OwnerResponseStatus,
+                        AuthorizePolicyUnavailable = true
+                    };
             }
         }
     }
