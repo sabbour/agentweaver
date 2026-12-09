@@ -29,6 +29,7 @@
     "docs/specs/session-material-persistence-and-recovery.md",
     "docs/specs/project-switcher-storage-failures.md",
     "docs/specs/byok-provider-response-field-cleanup.md",
+    "docs/specs/agenthost-configure-403-diagnostics.md",
     "docs/architecture/decisions/0003-events-owned-session-material.md",
     "docs/guide/find-cli-commands.md",
     "docs/index.md",
