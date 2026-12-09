@@ -267,6 +267,12 @@ the shared `NativeAcsArtifactValidator`.
 
 Each image build downloads OPA `0.70.0` from the official OPA site, checks its
 SHA-256, and places it at `/app/opa`. The image sets `ACS_OPA_PATH=/app/opa`.
+The Orchestrator and Projects & Config Dockerfiles also install the pinned
+static Tini `v0.19.0` binary at `/usr/local/bin/tini` (verified by BuildKit
+`ADD --checksum`) and start `dotnet` as Tini's direct child. When `.NET` runs
+as PID 1, its child collector reaps the native validator's OPA child process
+and causes `No child processes (os error 10)` (`ECHILD`). Running under Tini
+preserves native wait ownership and forwards `SIGTERM` to `.NET`.
 The probe runs inside each final image. It loads the image's native library
 and checks OPA allow, deny, and fail-closed behavior. It does not use a
 fallback OPA path. For package source, build pins, and hashes, see the

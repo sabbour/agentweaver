@@ -162,6 +162,89 @@ jobs:
             --output eng/acs/opa_linux_amd64_static
           echo '00d114b94fdb1606a48cccdfc73c9ccdc62c38721150131ae578d5ff3df5c084  eng/acs/opa_linux_amd64_static' | sha256sum --check -
           chmod 0755 eng/acs/opa_linux_amd64_static
+      - name: Verify Orchestrator and Projects Config policy evaluation and init signal handling
+        run: |
+          set -euo pipefail
+          dotnet build tests/Agentweaver.Acs.ReadOnlyPolicyProbe/Agentweaver.Acs.ReadOnlyPolicyProbe.csproj \
+            --configuration Release --output artifacts/readonly-probe
+          mkdir -p artifacts/policy-init
+          for service in orchestrator projects-config; do
+            case "$service" in
+              orchestrator) app=Agentweaver.Orchestrator ;;
+              projects-config) app=Agentweaver.Projects.Config ;;
+            esac
+            docker buildx build --load --platform linux/amd64 \
+              -f "services/$service/$app/Dockerfile" -t "agentweaver-$service:ci" .
+            image=$(docker image inspect --format '{{.Id}}' "agentweaver-$service:ci")
+            (
+              evidence="artifacts/policy-init/$service-fixed"
+              printf '%s\n' "$image" > "$evidence.image-id"
+              id=
+              trap 'if [ -n "$id" ]; then
+                if [ ! -s "$evidence.log" ]; then
+                  timeout 30s docker logs "$id" > "$evidence.log" 2>&1 || true
+                fi
+                printf "evidence=%s image=%s container=%s status=%s\n" \
+                  "$evidence" "$image" "$id" "$(cat "$evidence.status" 2>/dev/null || printf unknown)"
+                cat "$evidence.log" 2>/dev/null || true
+                docker rm -f "$id" >/dev/null
+              fi' EXIT
+              trap 'exit 130' INT
+              trap 'exit 143' TERM
+              id=$(docker create --platform linux/amd64 --network none --read-only \
+                --user 1654:1654 --cap-drop ALL --security-opt no-new-privileges \
+                --tmpfs /tmp:rw,noexec,nosuid,nodev \
+                --mount "type=bind,source=$PWD/artifacts/readonly-probe/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,target=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,readonly" \
+                -e DOTNET_STARTUP_HOOKS=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll \
+                "$image" "$service")
+              printf '%s\n' "$id" > "$evidence.container-id"
+              timeout 30s docker start "$id" >/dev/null
+              timeout 60s docker wait "$id" > "$evidence.status"
+              timeout 30s docker logs "$id" > "$evidence.log" 2>&1
+              grep -Fx 'policy-probe-complete' "$evidence.log"
+              test "$(cat "$evidence.status")" = 0
+            )
+            (
+              evidence="artifacts/policy-init/$service-signal"
+              printf '%s\n' "$image" > "$evidence.image-id"
+              id=
+              trap 'if [ -n "$id" ]; then
+                if [ ! -s "$evidence.log" ]; then
+                  timeout 30s docker logs "$id" > "$evidence.log" 2>&1 || true
+                fi
+                printf "evidence=%s image=%s container=%s status=%s\n" \
+                  "$evidence" "$image" "$id" "$(cat "$evidence.status" 2>/dev/null || printf unknown)"
+                cat "$evidence.log" 2>/dev/null || true
+                docker rm -f "$id" >/dev/null
+              fi' EXIT
+              trap 'exit 130' INT
+              trap 'exit 143' TERM
+              id=$(docker create --platform linux/amd64 --network none --read-only \
+                --user 1654:1654 --cap-drop ALL --security-opt no-new-privileges \
+                --tmpfs /tmp:rw,noexec,nosuid,nodev \
+                --mount "type=bind,source=$PWD/artifacts/readonly-probe/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,target=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll,readonly" \
+                -e DOTNET_STARTUP_HOOKS=/tests/Agentweaver.Acs.ReadOnlyPolicyProbe.dll \
+                "$image" "$service" signal)
+              printf '%s\n' "$id" > "$evidence.container-id"
+              timeout 30s docker start "$id" >/dev/null
+              deadline=$((SECONDS + 30))
+              ready=false
+              while [ "$SECONDS" -lt "$deadline" ]; do
+                if timeout 2s docker logs "$id" 2>&1 | grep -Fxq 'policy-probe-ready'; then
+                  ready=true
+                  break
+                fi
+                sleep 0.2
+              done
+              test "$ready" = true
+              timeout 30s docker kill --signal=TERM "$id" >/dev/null
+              timeout 30s docker wait "$id" > "$evidence.status"
+              timeout 30s docker logs "$id" > "$evidence.log" 2>&1
+              grep -Fx 'policy-probe-sigterm' "$evidence.log"
+              grep -Fx 'policy-probe-complete' "$evidence.log"
+              test "$(cat "$evidence.status")" = 23
+            )
+          done
       - name: Build unpublished AgentHost amd64 image and verify its native SDK runtime
         run: |
           mkdir -p artifacts/images

@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.6
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0.401-noble@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317 AS build
 WORKDIR /src
 ENV TMPDIR=/src TEMP=/src TMP=/src
@@ -29,6 +30,8 @@ RUN mkdir /app/.acs-probe && chown 1654:1654 /app/.acs-probe
 ENV ASPNETCORE_URLS=https://+:8443 \
     ACS_OPA_PATH=/app/opa \
     LD_LIBRARY_PATH=/app
+ADD --checksum=sha256:c5b0666b4cb676901f90dfcb37106783c5fe2077b04590973b885950611b30ee --chmod=0555 \
+    https://github.com/krallin/tini/releases/download/v0.19.0/tini-static-amd64 /usr/local/bin/tini
 USER 1654:1654
 EXPOSE 8443
 RUN --mount=type=bind,from=build,source=/acs-probe,target=/acs-probe,readonly \
@@ -39,4 +42,4 @@ RUN --mount=type=bind,from=build,source=/acs-probe,target=/acs-probe,readonly \
     ACS_PROBE_TEMP_DIRECTORY=/app/.acs-probe TMPDIR=/app/.acs-probe \
     TEMP=/app/.acs-probe TMP=/app/.acs-probe \
     dotnet /acs-probe/Agentweaver.Acs.ImageProbe.dll
-ENTRYPOINT ["dotnet", "/app/Agentweaver.Projects.Config.dll"]
+ENTRYPOINT ["/usr/local/bin/tini", "--", "dotnet", "/app/Agentweaver.Projects.Config.dll"]

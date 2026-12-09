@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json;
@@ -16,26 +18,139 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
-// Load all service and native assemblies from /app, never from /tests.
-AssemblyLoadContext.Default.Resolving += (alc, name) =>
+StartupHook.RegisterAppResolver();
+return await ProbeRunner.RunAsync(args);
+
+static class ProbeRunner
 {
-    var candidate = Path.Combine("/app", $"{name.Name}.dll");
-    return File.Exists(candidate) ? alc.LoadFromAssemblyPath(candidate) : null;
-};
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static int RunFromStartupHook()
+    {
+        var hookArgs = Environment.GetCommandLineArgs().Skip(1).ToArray();
+        return RunAsync(hookArgs).GetAwaiter().GetResult();
+    }
 
-var mode = args.Length > 0 ? args[0] : throw new InvalidOperationException("Specify orchestrator or projects-config.");
-var opaPath = Environment.GetEnvironmentVariable("ACS_OPA_PATH") ?? throw new InvalidOperationException("ACS_OPA_PATH missing.");
-if (!File.Exists(opaPath))
-    throw new FileNotFoundException("Pinned OPA not found.", opaPath);
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static async Task<int> RunAsync(string[] args)
+    {
+        var mode = args.Length > 0 ? args[0] : throw new InvalidOperationException("Specify orchestrator or projects-config.");
+        if (mode != "orchestrator" && mode != "projects-config")
+            throw new InvalidOperationException($"Unknown mode: {mode}");
 
-if (mode == "orchestrator")
-    await RunOrchestratorChecksAsync(opaPath);
-else if (mode == "projects-config")
-    await RunProjectsConfigChecksAsync(opaPath);
-else
-    throw new InvalidOperationException($"Unknown mode: {mode}");
+        if (args.Length > 1 && args[1] == "signal")
+            return RunSignalCheck();
 
-static async Task RunOrchestratorChecksAsync(string opaPath)
+        var opaPath = Environment.GetEnvironmentVariable("ACS_OPA_PATH") ?? throw new InvalidOperationException("ACS_OPA_PATH missing.");
+        if (!File.Exists(opaPath))
+            throw new FileNotFoundException("Pinned OPA not found.", opaPath);
+
+        if (!RunCanonicalValidationAndCheckProcessLayout(mode, opaPath))
+        {
+            Console.WriteLine("policy-probe-complete");
+            Console.Out.Flush();
+            return 1;
+        }
+
+        if (mode == "orchestrator")
+            await RunOrchestratorChecksAsync(opaPath);
+        else
+            await RunProjectsConfigChecksAsync(opaPath);
+
+        Console.WriteLine("policy-probe-complete");
+        Console.Out.Flush();
+        return 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int RunSignalCheck()
+    {
+        using var received = new ManualResetEventSlim(false);
+        using var registration = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+        {
+            context.Cancel = true;
+            Console.WriteLine("policy-probe-sigterm");
+            Console.Out.Flush();
+            received.Set();
+        });
+
+        Console.WriteLine("policy-probe-ready");
+        Console.Out.Flush();
+
+        if (!received.Wait(TimeSpan.FromSeconds(25)))
+        {
+            Console.Error.WriteLine("Timed out waiting for SIGTERM.");
+            return 1;
+        }
+
+        Console.WriteLine("policy-probe-complete");
+        Console.Out.Flush();
+        return 23;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool RunCanonicalValidationAndCheckProcessLayout(string mode, string opaPath)
+    {
+        Require(typeof(NativeAcsArtifactValidator).Assembly.Location.StartsWith("/app/", StringComparison.Ordinal),
+            $"Expected Policy.Acs assembly from /app, got {typeof(NativeAcsArtifactValidator).Assembly.Location}");
+
+        var pid1Comm = ReadPid1Comm();
+        var dotnetPid = Environment.ProcessId;
+        var parentPid = ReadParentPid();
+        var defaultArtifact = NativeAcsUnifiedPolicyProfile.DefaultPlatformPolicyArtifact;
+
+        Console.WriteLine($"Probe context: service={mode} pid1={pid1Comm} dotnetPid={dotnetPid} ppid={parentPid} policySha256={defaultArtifact.ContentSha256}");
+
+        var validator = new NativeAcsArtifactValidator(opaPath);
+        var validationResult = validator.ValidateComposed(defaultArtifact);
+        Console.WriteLine($"ValidateComposed: isValid={validationResult.IsValid} dependencyFailure={validationResult.DependencyFailure?.ToString() ?? "none"} diagnostics={validationResult.Diagnostics.Length}");
+        foreach (var diag in validationResult.Diagnostics)
+            Console.WriteLine($"ValidateComposed diagnostic: code={diag.Code} path={diag.RelativePath} message={diag.Message}");
+
+        if (validationResult.DependencyFailure == NativeAcsValidationDependencyFailure.OpaUnavailable)
+        {
+            var manifest = Encoding.UTF8.GetString(defaultArtifact.ManifestBytes.AsSpan());
+            var regoModules = defaultArtifact.Files
+                .Where(f => f.RelativePath.EndsWith(".rego", StringComparison.Ordinal))
+                .ToDictionary(f => f.RelativePath, f => Encoding.UTF8.GetString(f.Bytes.AsSpan()), StringComparer.Ordinal);
+            var nativeResult = ArtifactValidator.Validate(manifest, regoModules, opaPath);
+            Console.WriteLine($"Native diagnostic rerun: diagnostics={nativeResult.Diagnostics.Count}");
+            foreach (var diag in nativeResult.Diagnostics)
+                Console.WriteLine($"Native diagnostic rerun: code={diag.Code} message={diag.Message}");
+        }
+
+        var processLayoutOk = string.Equals(pid1Comm, "tini", StringComparison.Ordinal) &&
+                              dotnetPid != 1 &&
+                              parentPid == 1;
+        if (!processLayoutOk)
+            Console.Error.WriteLine($"Unexpected process layout: pid1={pid1Comm} dotnetPid={dotnetPid} ppid={parentPid}");
+
+        return validationResult.IsValid && validationResult.DependencyFailure is null && processLayoutOk;
+    }
+
+    private static string ReadPid1Comm()
+    {
+        const string path = "/proc/1/comm";
+        return File.Exists(path) ? File.ReadAllText(path).Trim() : "unknown";
+    }
+
+    private static int ReadParentPid()
+    {
+        const string path = "/proc/self/status";
+        if (!File.Exists(path))
+            return -1;
+        foreach (var line in File.ReadLines(path))
+        {
+            if (line.StartsWith("PPid:", StringComparison.Ordinal))
+            {
+                if (int.TryParse(line.AsSpan(5).Trim(), out var ppid))
+                    return ppid;
+            }
+        }
+        return -1;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task RunOrchestratorChecksAsync(string opaPath)
 {
     Require(typeof(RuntimeRegistrationEndpoints).Assembly.Location.StartsWith("/app/", StringComparison.Ordinal),
         $"Expected Orchestrator assembly from /app, got {typeof(RuntimeRegistrationEndpoints).Assembly.Location}");
@@ -142,7 +257,8 @@ static async Task RunOrchestratorChecksAsync(string opaPath)
     Console.WriteLine("Orchestrator read-only container check passed: allow, custom deny, cleanup, and control /app failure.");
 }
 
-static async Task RunProjectsConfigChecksAsync(string opaPath)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task RunProjectsConfigChecksAsync(string opaPath)
 {
     Require(typeof(SkillAdmissionService).Assembly.Location.StartsWith("/app/", StringComparison.Ordinal),
         $"Expected Projects.Config assembly from /app, got {typeof(SkillAdmissionService).Assembly.Location}");
@@ -224,49 +340,74 @@ static async Task RunProjectsConfigChecksAsync(string opaPath)
     Console.WriteLine("Projects & Config read-only container check passed: injected, fallback, cleanup, and control /app failure.");
 }
 
-static void Require(bool condition, string message)
-{
-    if (!condition) throw new InvalidOperationException(message);
-}
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
 
-static (RuntimeRegistration Registration, Agentweaver.Orchestrator.AuthorizedRunSelection Accepted) RunBinding(string reference)
-{
-    var pin = new RuntimeModelBindingPin(1, reference, "deployment-1", ModelSourceMode.Byok, "7", new string('a', 64))
+    private static (RuntimeRegistration Registration, Agentweaver.Orchestrator.AuthorizedRunSelection Accepted) RunBinding(string reference)
     {
-        ProviderType = "azure"
-    };
-    var binding = new RuntimeBinding(
-        "https://issuer.test/", Guid.NewGuid().ToString("D"), "tenant-1", "project-1", "run-1",
-        "session-1", "agent-1", "turn-1", 1, 1, 1, "context-1", new string('b', 64),
-        1, "environment-1", "placement-1", 1, "profile-1",
-        new Uri("https://runtime.test/configure"), new Uri("https://runtime.test/observe"))
-    {
-        EnvironmentCurrentFencingGeneration = 1,
-        EnvironmentProviderFencingGeneration = 1,
-        ModelSelectionReference = reference,
-        ModelSourceMode = ModelSourceMode.Byok,
-        ModelBindingPin = pin
-    };
-    var registration = new RuntimeRegistration(Guid.NewGuid(), 1, binding, RuntimeRegistrationState.Active, DateTimeOffset.UtcNow.AddMinutes(5));
-    var selection = JsonSerializer.SerializeToElement(
-        new { modelSelection = new { reference, sourceMode = "byok", reasoningEffort = "high", modelBindingPin = pin } },
-        new JsonSerializerOptions(JsonSerializerDefaults.Web));
-    var accepted = new Agentweaver.Orchestrator.AuthorizedRunSelection(
-        new Agentweaver.Orchestrator.EffectiveRunSelection("project-1", "run-1", 1, 1, 1, "context-1", selection),
-        new Agentweaver.Orchestrator.ProjectsAuthorizationContext(1, binding.ActorIssuer, binding.ActorId, binding.TenantId, 1, "project-1", "run-1", []));
-    registration = registration with
-    {
-        Binding = registration.Binding with
+        var pin = new RuntimeModelBindingPin(1, reference, "deployment-1", ModelSourceMode.Byok, "7", new string('a', 64))
         {
-            AcceptedSelectionHash = RuntimeContractValidation.Hash(Encoding.UTF8.GetBytes(selection.GetRawText()))
-        }
-    };
-    return (registration, accepted);
+            ProviderType = "azure"
+        };
+        var binding = new RuntimeBinding(
+            "https://issuer.test/", Guid.NewGuid().ToString("D"), "tenant-1", "project-1", "run-1",
+            "session-1", "agent-1", "turn-1", 1, 1, 1, "context-1", new string('b', 64),
+            1, "environment-1", "placement-1", 1, "profile-1",
+            new Uri("https://runtime.test/configure"), new Uri("https://runtime.test/observe"))
+        {
+            EnvironmentCurrentFencingGeneration = 1,
+            EnvironmentProviderFencingGeneration = 1,
+            ModelSelectionReference = reference,
+            ModelSourceMode = ModelSourceMode.Byok,
+            ModelBindingPin = pin
+        };
+        var registration = new RuntimeRegistration(Guid.NewGuid(), 1, binding, RuntimeRegistrationState.Active, DateTimeOffset.UtcNow.AddMinutes(5));
+        var selection = JsonSerializer.SerializeToElement(
+            new { modelSelection = new { reference, sourceMode = "byok", reasoningEffort = "high", modelBindingPin = pin } },
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var accepted = new Agentweaver.Orchestrator.AuthorizedRunSelection(
+            new Agentweaver.Orchestrator.EffectiveRunSelection("project-1", "run-1", 1, 1, 1, "context-1", selection),
+            new Agentweaver.Orchestrator.ProjectsAuthorizationContext(1, binding.ActorIssuer, binding.ActorId, binding.TenantId, 1, "project-1", "run-1", []));
+        registration = registration with
+        {
+            Binding = registration.Binding with
+            {
+                AcceptedSelectionHash = RuntimeContractValidation.Hash(Encoding.UTF8.GetBytes(selection.GetRawText()))
+            }
+        };
+        return (registration, accepted);
+    }
+
+    private static RuntimeActionRequest ModelTurnRequest(RuntimeRegistration registration) =>
+        new(1, registration.RuntimeInstanceId, registration.Revision, registration.Binding.ExecutionFence,
+            Guid.NewGuid(), "model.turn", RuntimeContractValidation.Hash("prompt"u8));
 }
 
-static RuntimeActionRequest ModelTurnRequest(RuntimeRegistration registration) =>
-    new(1, registration.RuntimeInstanceId, registration.Revision, registration.Binding.ExecutionFence,
-        Guid.NewGuid(), "model.turn", RuntimeContractValidation.Hash("prompt"u8));
+internal static class StartupHook
+{
+    private static int _resolverRegistered;
+
+    internal static void RegisterAppResolver()
+    {
+        if (Interlocked.Exchange(ref _resolverRegistered, 1) == 0)
+        {
+            AssemblyLoadContext.Default.Resolving += (alc, name) =>
+            {
+                var candidate = Path.Combine("/app", $"{name.Name}.dll");
+                return File.Exists(candidate) ? alc.LoadFromAssemblyPath(candidate) : null;
+            };
+        }
+    }
+
+    public static void Initialize()
+    {
+        RegisterAppResolver();
+        var exitCode = ProbeRunner.RunFromStartupHook();
+        Environment.Exit(exitCode);
+    }
+}
 
 file sealed class FixtureSource(NativeAcsArtifact artifact) : IRuntimeNativePolicySource
 {

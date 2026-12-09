@@ -540,6 +540,18 @@
       ]
     },
     {
+      "name": "Native policy container init and read-only probe",
+      "sourcePrefixes": [
+        "services/orchestrator/Agentweaver.Orchestrator/Dockerfile",
+        "services/projects-config/Agentweaver.Projects.Config/Dockerfile",
+        "tests/Agentweaver.Acs.ReadOnlyPolicyProbe/"
+      ],
+      "required": [
+        "docs/guide/testing.md",
+        "docs/deep-dive/infra-deployment.md"
+      ]
+    },
+    {
       "name": "Events & Sessions journal",
       "sourcePrefixes": [
         "packages/Agentweaver.Abstractions/CostContracts.cs",
