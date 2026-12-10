@@ -338,6 +338,28 @@ public sealed partial class ProjectsConfigPostgresTests
                 values[item.Name.Replace("__", ":", StringComparison.Ordinal)] = item.Value.GetString();
         }
 
+        var deploymentPath = Path.Combine(
+            AppContext.BaseDirectory, "workloads", "environment-deployment.json");
+        using (var document = JsonDocument.Parse(File.ReadAllBytes(deploymentPath)))
+        {
+            foreach (var container in document.RootElement.GetProperty("spec").GetProperty("template")
+                .GetProperty("spec").GetProperty("containers").EnumerateArray())
+            {
+                if (!string.Equals(container.GetProperty("name").GetString(), "environment", StringComparison.Ordinal))
+                    continue;
+                foreach (var entry in container.GetProperty("env").EnumerateArray())
+                {
+                    if (entry.TryGetProperty("name", out var nameElement) &&
+                        entry.TryGetProperty("value", out var valueElement) &&
+                        nameElement.GetString() is { } name &&
+                        valueElement.GetString() is { } value)
+                    {
+                        values[name.Replace("__", ":", StringComparison.Ordinal)] = value;
+                    }
+                }
+            }
+        }
+
         values.Remove("Environment:RuntimeBootstrap:OrchestratorOwnerAddress");
         values.Remove("Environment:RuntimeBootstrap:BrokerOwnerAddress");
         values.Remove("Environment:RuntimeBootstrap:EventsOwnerAddress");
