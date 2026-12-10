@@ -32,6 +32,7 @@ test('Events runtime values preserve validated model additions and the default r
 
   const result = renderEventsProfile({ configuration });
 
+  assert.equal(result.data.EventsAndSessions__RuntimeUsage__Enabled, 'true');
   assert.equal(result.data.AgentHost__ModelBindings__reasoning__ModelId, 'gpt-5-mini');
   assert.equal(result.data.AgentHost__ModelBindings__analyst__ModelId, 'gpt-5.4-mini');
   assert.equal(result.data.EventsAndSessions__Cost__Copilot__RateCard__Json,

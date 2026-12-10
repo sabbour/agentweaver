@@ -12,10 +12,14 @@ const connection = `Host=${postgresHost};Port=5432;Database=agentweaver;Username
 const rateCardKey = 'EventsAndSessions__Cost__Copilot__RateCard__Json';
 const runtimeConfigPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
   '..', '..', 'runtime-configs', 'events-and-sessions-runtime-config.json');
-const defaultRateCardJson = JSON.parse(readFileSync(runtimeConfigPath, 'utf8'))
-  .data?.[rateCardKey];
+const runtimeUsageEnabledKey = 'EventsAndSessions__RuntimeUsage__Enabled';
+const sourceConfiguration = JSON.parse(readFileSync(runtimeConfigPath, 'utf8')).data;
+const defaultRateCardJson = sourceConfiguration?.[rateCardKey];
 if (typeof defaultRateCardJson !== 'string' || !defaultRateCardJson.trim())
   throw new Error(`The deployment rate-card snapshot is missing '${rateCardKey}'.`);
+const defaultRuntimeUsageEnabled = sourceConfiguration?.[runtimeUsageEnabledKey];
+if (defaultRuntimeUsageEnabled !== 'true')
+  throw new Error(`The deployment runtime-usage setting is missing '${runtimeUsageEnabledKey}'.`);
 const fixedConfiguration = {
   ConnectionStrings__EventsAndSessions: connection,
   EventsAndSessions__Database__WorkloadIdentity__TenantId: tenantId,
@@ -184,17 +188,23 @@ export function renderEventsProfile(input) {
   const data = input.configuration;
   exactFields(data, requiredConfiguration, 'Events configuration',
     key => modelBindingFieldPattern.test(key) || key === rateCardKey ||
+      key === runtimeUsageEnabledKey ||
       azureModelRatePattern.test(key) ||
       azureCostFields.some(field => key === `${azureCostPrefix}${field}`));
-  // Use the checked-in rate card when no target-specific value is supplied.
-  const resolvedData = Object.hasOwn(data, rateCardKey)
-    ? data : { ...data, [rateCardKey]: defaultRateCardJson };
+  const resolvedData = {
+    ...data,
+    ...(Object.hasOwn(data, rateCardKey) ? {} : { [rateCardKey]: defaultRateCardJson }),
+    ...(Object.hasOwn(data, runtimeUsageEnabledKey)
+      ? {} : { [runtimeUsageEnabledKey]: defaultRuntimeUsageEnabled }),
+  };
   for (const key of requiredConfiguration) {
     if (typeof resolvedData[key] !== 'string' || !resolvedData[key].trim() ||
         resolvedData[key] !== resolvedData[key].trim() || /[\u0000-\u001f\u007f]/.test(resolvedData[key]))
       throw new Error(`Events configuration: '${key}' requires an explicit nonempty string.`);
   }
   validateModelBindings(resolvedData);
+  if (resolvedData[runtimeUsageEnabledKey] !== 'true')
+    throw new Error(`Events configuration: '${runtimeUsageEnabledKey}' must be 'true'.`);
   validateRateCardJson(resolvedData[rateCardKey]);
   validateAzureCost(resolvedData);
   for (const [key, value] of Object.entries(fixedConfiguration)) {

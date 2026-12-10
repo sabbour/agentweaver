@@ -2278,6 +2278,7 @@ routes additionally validate current immutable runtime source evidence.
 | POST | `/internal/runtime/sources/{runtimeInstanceId:guid}/cost-preflight` | Check current pinned cost source. | No |
 | GET | `/internal/projects/{projectId}/runs/{runId}/usage` | Read persisted run usage totals. | `/api/v1/projects/{projectId}/runs/{runId}/usage` |
 | POST | `/internal/projects/{projectId}/runs/{runId}/usage/copilot-cost-snapshot` | Read current Copilot cost snapshot. | No |
+| POST | `/internal/projects/{projectId}/runs/{runId}/usage/spend-evidence` | Read bounded spend evidence for the exact project and run. | No |
 
 See [events](./events.md) for wire shapes and
 [Events & Sessions](../architecture/events-sessions.md) for admission rules.
