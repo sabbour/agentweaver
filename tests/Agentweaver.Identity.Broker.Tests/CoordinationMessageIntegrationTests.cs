@@ -103,6 +103,89 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
     };
 
     [Fact]
+    public async Task NativeUsageRouteConfigurationTestsProductionGate()
+    {
+        var schema = "events_route_gate_" + Guid.NewGuid().ToString("N");
+        await using (var dataSource = NpgsqlDataSource.Create(_connectionString))
+            await EventsAndSessionsMigrator.MigrateAsync(dataSource, schema);
+        using var certificate = X509CertificateLoader.LoadPkcs12FromFile(
+            _signingCertificate.PfxPath, _signingCertificate.Password, X509KeyStorageFlags.EphemeralKeySet);
+        var signingKey = new X509SecurityKey(certificate);
+        static HttpMessageHandler unexpected() => new RouteGateNoNetworkHandler();
+
+        foreach (var setting in new[] { true, false, (bool?)null })
+        {
+            using var environment = new TemporaryEnvironment(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings__EventsAndSessions"] = _connectionString,
+                ["EventsAndSessions__Database__WorkloadIdentity__TenantId"] = Guid.NewGuid().ToString(),
+                ["EventsAndSessions__Database__WorkloadIdentity__ClientId"] = Guid.NewGuid().ToString(),
+                ["EventsAndSessions__Database__WorkloadIdentity__TokenFilePath"] = TestTokenFile,
+                ["EventsAndSessions__Provider__ResourceId"] = "postgres-test",
+                ["EventsAndSessions__Provider__DatabaseName"] =
+                    new NpgsqlConnectionStringBuilder(_connectionString).Database,
+                ["EventsAndSessions__Provider__ResourceGeneration"] = "1",
+                ["EventsAndSessions__Provider__Schema"] = schema,
+                ["EventsAndSessions__Provider__OptionsRevision"] = "integration-v1",
+                ["EventsAndSessions__Messaging__OptionsRevision"] = "integration-messaging-v1",
+                ["EventsAndSessions__Knowledge__BaseAddress"] = "https://knowledge.test/",
+                ["ProjectsConfig__BaseAddress"] = "https://projects.test/",
+                ["Identity__Issuer"] = IdentityBrokerWebApplicationFactory.Issuer,
+                ["Identity__Audience"] = "https://api.test",
+                ["ProjectsConfig__AuthorizationContext__OwnerBaseAddress"] = "https://projects.test/",
+                ["ProjectsConfig__AuthorizationContext__Audience"] = "https://api.test",
+                ["EventsAndSessions__OrchestratorOwner__OwnerBaseAddress"] = "https://orchestrator.test/",
+                ["EventsAndSessions__OrchestratorOwner__Audience"] = "https://api.test",
+                ["EventsAndSessions__RuntimeUsage__Enabled"] =
+                    setting is null ? null : setting.Value.ToString().ToLowerInvariant(),
+                ["AgentHost__ModelBindingsRevision"] = setting == true ? "native-route-test-v1" : null,
+                ["AgentHost__ModelBindings__accepted-reference__ModelId"] =
+                    setting == true ? "gpt-6.1-sol" : null,
+                ["AgentHost__ModelBindings__accepted-reference__SourceMode"] =
+                    setting == true ? "HostedCopilot" : null,
+            });
+            await using var factory = new EventsIntegrationFactory(
+                _connectionString,
+                schema,
+                signingKey,
+                unexpected,
+                unexpected,
+                setting == true ? unexpected : null,
+                omitRuntimeUsageSetting: setting is null);
+            using var client = factory.CreateClient(new()
+            {
+                BaseAddress = new Uri("https://events.test/")
+            });
+            foreach (var (method, path) in new[]
+            {
+                (HttpMethod.Get, "/internal/projects/project-1/runs/run-1/usage"),
+                (HttpMethod.Post, "/internal/projects/project-1/runs/run-1/usage/spend-evidence")
+            })
+            {
+                using var request = new HttpRequestMessage(method, path);
+                if (method == HttpMethod.Post)
+                    request.Content = JsonContent.Create(new UsageSpendEvidenceRequest(
+                        UsageSpendEvidenceContract.CurrentVersion,
+                        SdkMeterSources.CopilotNanoAiu,
+                        "AIC",
+                        null,
+                        []));
+                using var response = await client.SendAsync(request);
+                Assert.Equal(setting == true ? HttpStatusCode.Unauthorized : HttpStatusCode.NotFound,
+                    response.StatusCode);
+            }
+        }
+    }
+
+    private sealed class RouteGateNoNetworkHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException(
+                $"Unexpected HTTP request during route-gate startup: {request.Method} {request.RequestUri}.");
+    }
+
+    [Fact]
     public async Task RealOwnerResponseLossReconcilesCommittedPullRequest()
     {
         await AssertOwnerResponseLossPassThroughAsync();
@@ -8182,7 +8265,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         Func<HttpMessageHandler> orchestratorHandler,
         Func<HttpMessageHandler>? nativeUsageHandler = null,
         IObjectStore? sessionMaterialObjects = null,
-        bool simulateDirectTls = false)
+        bool simulateDirectTls = false,
+        bool omitRuntimeUsageSetting = false)
         : WebApplicationFactory<EventsHost::Program>
     {
         public string Schema { get; } = schema;
@@ -8217,7 +8301,9 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                     ["ProjectsConfig:AuthorizationContext:Audience"] = "https://api.test",
                     ["EventsAndSessions:OrchestratorOwner:OwnerBaseAddress"] = "https://orchestrator.test/",
                     ["EventsAndSessions:OrchestratorOwner:Audience"] = "https://api.test",
-                    ["EventsAndSessions:RuntimeUsage:Enabled"] = nativeUsageHandler is null ? "false" : "true",
+                    ["EventsAndSessions:RuntimeUsage:Enabled"] = omitRuntimeUsageSetting
+                        ? null
+                        : nativeUsageHandler is null ? "false" : "true",
                     ["EventsAndSessions:SessionMaterial:ContainerUri"] = sessionMaterialObjects is null
                         ? null : "https://owned.blob.core.windows.net/session-material"
                 }));

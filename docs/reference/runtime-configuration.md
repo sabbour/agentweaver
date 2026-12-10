@@ -1098,6 +1098,7 @@ The `events-and-sessions-runtime-config.json` map contains:
 | `EventsAndSessions__Messaging__OptionsRevision` | Messaging revision matching the platform-singleton catalog registration. Defaults to `native-postgres-messaging-v1`. |
 | `EventsAndSessions__Messaging__ClaimLeaseSeconds` | Addressed-message claim lease in seconds. Default is `120`; allowed range is `10`-`3600`. |
 | `EventsAndSessions__Messaging__MaximumMessageLifetimeDays` | Maximum message lifetime in days. Default is `1`; allowed range is `1`-`7`. |
+| `EventsAndSessions__RuntimeUsage__Enabled` | Enables the authenticated native usage routes, including run-usage and spend-evidence reads. The checked-in deployment sets this to `true`; code defaults to `false` when the setting is absent, and explicit `false` keeps the routes disabled. |
 | `EventsAndSessions__Cost__Copilot__OptionsSchemaVersion` | Required version `2` for the published Copilot rate-card contract. |
 | `EventsAndSessions__Cost__Copilot__OptionsRevision` | Required Copilot Cost options revision matching the catalog. |
 | `EventsAndSessions__Cost__Copilot__ResourceId` | Required stable Cost resource label. |

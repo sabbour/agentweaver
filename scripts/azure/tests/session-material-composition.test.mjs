@@ -9,6 +9,7 @@ import { renderEventsProfile } from '../../../deploy/k8s/profiles/events-and-ses
 
 const containerUriKey = 'EventsAndSessions__SessionMaterial__ContainerUri';
 const clientIdKey = 'EventsAndSessions__Database__WorkloadIdentity__ClientId';
+const runtimeUsageEnabledKey = 'EventsAndSessions__RuntimeUsage__Enabled';
 const runtimeConfigName = 'events-and-sessions-runtime-config';
 const credentialKey = /(?:AccountKey|SharedAccessKey|SharedAccessSignature|(?:Blob|SessionMaterial).*(?:Sas|Token|Secret|ConnectionString|Credential)|ConnectionStrings?.*(?:Blob|SessionMaterial))/i;
 const credentialValue = /(?:AccountKey|SharedAccessKey|SharedAccessSignature)\s*=|(?:\?|&)(?:sig|sv|se|sp|sr)=|(?:DefaultEndpointsProtocol|BlobEndpoint)=/i;
@@ -61,6 +62,8 @@ function assertSourceComposition(input) {
   const runtimeConfig = resource(input.runtimeResources, 'ConfigMap', runtimeConfigName);
   assert.deepEqual(runtimeConfig.data, input.runtimeConfigSource.data,
     'Kustomize must render the checked-in Events runtime ConfigMap unchanged');
+  assert.equal(input.runtimeConfigSource.data[runtimeUsageEnabledKey], 'true');
+  assert.equal(runtimeConfig.data[runtimeUsageEnabledKey], 'true');
   assert.ok(input.runtimeKustomization.resources.includes(
     'runtime-configs/events-and-sessions-runtime-config.json'),
   'the root Kustomization must include the Events runtime ConfigMap source');
@@ -165,6 +168,7 @@ function assertSourceComposition(input) {
     variable.name === clientIdKey ||
     variable.name === 'ConnectionStrings__EventsAndSessions' ||
     variable.name === 'ConnectionStrings__EventsAndSessionsMigration' ||
+    variable.name === runtimeUsageEnabledKey ||
     variable.name.includes('__Migration__')), false,
   'runtime storage, database, and identity settings must arrive through the ConfigMap, not direct overrides');
   for (const variable of directEnvironment) {
@@ -371,6 +375,17 @@ test('Events session material source composition rejects broken links', async co
   assertSourceComposition(sources);
 
   const mutations = [
+    ['Events runtime usage is disabled in the source map', input => {
+      delete input.runtimeConfigSource.data[runtimeUsageEnabledKey];
+      delete resource(input.runtimeResources, 'ConfigMap', runtimeConfigName).data[runtimeUsageEnabledKey];
+    }],
+    ['Events Deployment overrides runtime usage', input => {
+      resource(input.runtimeResources, 'Deployment', 'events-and-sessions')
+        .spec.template.spec.containers[0].env.push({
+          name: runtimeUsageEnabledKey,
+          value: 'false',
+        });
+    }],
     ['omitted configured container', input => {
       delete input.runtimeConfigSource.data[containerUriKey];
       delete resource(input.runtimeResources, 'ConfigMap', runtimeConfigName).data[containerUriKey];

@@ -41,12 +41,14 @@ test('validator returns runtime data only and applies the checked-in rate-card d
   assert.equal(result.kind, undefined);
   assert.equal(result.data.EventsAndSessions__SessionMaterial__ContainerUri,
     'https://agentweaverblob.blob.core.windows.net/session-material');
+  assert.equal(result.data.EventsAndSessions__RuntimeUsage__Enabled, 'true');
   assert.equal(result.data.AgentHost__ModelBindings__reasoning__ModelId, 'gpt-6.1-sol');
   assert.equal(result.data.AgentHost__ModelBindings__coding__ModelId, 'gpt-6-luna');
 });
 
 test('required configuration rejects missing, empty and non-string values', () => {
   for (const key of Object.keys(fixture().configuration)) {
+    if (key === 'EventsAndSessions__RuntimeUsage__Enabled') continue;
     const missing = fixture();
     delete missing.configuration[key];
     assert.throws(() => renderEventsProfile(missing), /missing field|incomplete or invalid/, key);
@@ -88,6 +90,21 @@ test('database role, identity, schema and approved resource IDs remain exact', (
       input.configuration[key] = value;
       assert.throws(() => renderEventsProfile(input), Error, key);
     }
+  }
+});
+
+test('checked-in Events profile requires native usage routes enabled', () => {
+  const legacy = fixture();
+  delete legacy.configuration.EventsAndSessions__RuntimeUsage__Enabled;
+  const before = structuredClone(legacy);
+  const rendered = renderEventsProfile(legacy);
+  assert.equal(rendered.data.EventsAndSessions__RuntimeUsage__Enabled, 'true');
+  assert.deepEqual(legacy, before);
+
+  for (const value of ['false', 'TRUE', '', null, 1]) {
+    const input = fixture();
+    input.configuration.EventsAndSessions__RuntimeUsage__Enabled = value;
+    assert.throws(() => renderEventsProfile(input), Error);
   }
 });
 

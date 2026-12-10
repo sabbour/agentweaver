@@ -1878,9 +1878,12 @@ node can still receive the old values. A `rollout restart` does not clear this
 cache. A short interval without the map is expected while workloads are
 stopped. Do not use a broad delete.
 
-`events-and-sessions-runtime-config` is mutable in the checked-in profile.
-Apply its reviewed data with the bundle, then restart the Events & Sessions
-Deployment so the process reads the new environment.
+`events-and-sessions-runtime-config` is mutable in the checked-in profile. The
+deployment helper stamps the sorted Events map data into the Pod template
+annotation `agentweaver.io/runtime-config-sha256`, so applying a reviewed bundle
+rolls out Events & Sessions when that data changes. A map-only update does not
+change the process environment in running Pods; restart the Events & Sessions
+Deployment after a manual map-only update.
 
 ## Teardown boundary
 

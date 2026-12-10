@@ -1376,6 +1376,9 @@ test('Events rolls out when its runtime map data changes', () => {
   };
   assert.equal(digest(render({ a: '1', b: '2' })), digest(render({ b: '2', a: '1' })));
   assert.notEqual(digest(render({ a: '1' })), digest(render({ a: '2' })));
+  assert.notEqual(
+    digest(render({ EventsAndSessions__RuntimeUsage__Enabled: 'true' })),
+    digest(render({ EventsAndSessions__RuntimeUsage__Enabled: 'false' })));
 });
 
 test('deploy adds environment model bindings from a file to all runtime maps and rolls out Events', async () => {
@@ -1428,6 +1431,7 @@ test('deploy adds environment model bindings from a file to all runtime maps and
     assert.equal(agentHost.ModelBindingsRevision, `${product.ModelBindingsRevision}-byok`);
     assert.equal(agentHost.ModelBindings['byok-gpt-5.4'].SourceMode, 'Byok');
     const events = item('ConfigMap', 'events-and-sessions-runtime-config').data;
+    assert.equal(events.EventsAndSessions__RuntimeUsage__Enabled, 'true');
     assert.equal(events['AgentHost__ModelBindings__byok-gpt-5.4__Provider__BaseUrl'],
       'https://demo.openai.azure.com/openai/v1');
     assert.equal(events.EventsAndSessions__Cost__Azure__ResourceId, `azure-cost:${product.ModelBindingsRevision}-byok`);
