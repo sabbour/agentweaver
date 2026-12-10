@@ -14,6 +14,7 @@ import {
   sourceSupportsPairAVerifier,
   verifyRuntimePolicyReadClusterInputs,
 } from './deploy-kustomize.mjs';
+import { resolveActiveAgentHostConfigMap } from './immutable-runtime-config-maps.mjs';
 import { targetValuePairs } from './target-values.mjs';
 import { hasHostRequestKeys } from './provider-host-request-overlay.mjs';
 import { hasBrokerRemovalEnv, hasProjectsRemovalKeys } from './provider-removal-overlay.mjs';
@@ -517,30 +518,46 @@ function requireLiveProviderRemovalDisabledForOlderDeployer(exec, context, workt
   }
 }
 
+function readOptionalClusterResource(exec, context, worktreePath, kind, name) {
+  const read = command(
+    exec,
+    'kubectl',
+    [
+      'get', kind, name, '--ignore-not-found=true', '--output=json',
+      '--context', context, '--namespace', 'agentweaver',
+    ],
+    worktreePath,
+    `Could not read ${kind}/${name}`);
+  if (!read.stdout.trim()) return undefined;
+  try {
+    return JSON.parse(read.stdout);
+  } catch {
+    fail(`Kubernetes returned invalid JSON for ${kind}/${name}.`);
+  }
+}
+
 function requireLiveAgentHostMtlsDisabledForOlderDeployer(exec, context, worktreePath, resourceGroup, sourceSha) {
   assertTargetContext(exec, context, worktreePath, resourceGroup ?? 'agentweaver');
-  for (const name of [
-    'agenthost-runtime-v1',
-    'environment-runtime-config',
-    'orchestrator-runtime-config',
-    'gateway-runtime-config',
-  ]) {
-    const read = command(
-      exec,
-      'kubectl',
-      [
-        'get', 'configmap', name, '--ignore-not-found=true', '--output=json',
-        '--context', context, '--namespace', 'agentweaver',
-      ],
-      worktreePath,
-      `Could not read ConfigMap/${name}`);
-    if (!read.stdout.trim()) continue;
-    let configMap;
-    try {
-      configMap = JSON.parse(read.stdout);
-    } catch {
-      fail(`Kubernetes returned invalid JSON for ConfigMap/${name}.`);
-    }
+  const liveEnvironmentDeployment = readOptionalClusterResource(exec, context, worktreePath, 'deployment', 'environment');
+  const liveEnvironmentConfig = readOptionalClusterResource(exec, context, worktreePath, 'configmap', 'environment-runtime-config');
+  const activeAgentHostMap = resolveActiveAgentHostConfigMap({
+    exec,
+    context,
+    root: worktreePath,
+    namespace: 'agentweaver',
+    liveEnvironmentDeployment,
+    liveEnvironmentConfig,
+    fail,
+  });
+  const mapsToCheck = [
+    ...(activeAgentHostMap ? [[activeAgentHostMap.metadata.name, activeAgentHostMap]] : []),
+    ...['environment-runtime-config', 'orchestrator-runtime-config', 'gateway-runtime-config']
+      .map(name => [name, name === 'environment-runtime-config'
+        ? liveEnvironmentConfig
+        : readOptionalClusterResource(exec, context, worktreePath, 'configmap', name)]),
+  ];
+  for (const [name, configMap] of mapsToCheck) {
+    if (!configMap) continue;
     if (hasAgentHostMtlsConfig(configMap)) {
       fail(
         `The live cluster has AgentHost mTLS enabled, and source ${sourceSha} ` +

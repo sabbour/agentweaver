@@ -420,10 +420,15 @@ repair the map; for a first install, use the
 When `environment-runtime-config` changes, the helper checks permissions
 before writes, stops the Environment Deployment, waits for its Pods and the
 immutable ConfigMap cache window, then replaces only the observed map with
-UID and resource-version delete preconditions. It restores the prior replica
-count and verifies rollout. If replacement or rollout fails, the Environment
-recovery annotation remains; rerun the same deployment command to resume.
-A change to only `agenthost-runtime-v1` does not restart Environment.
+UID and resource-version delete preconditions. When paired with a changed
+AgentHost revision, Environment stays stopped until the candidate Deployment
+template is applied. For AgentHost settings, the helper creates each
+content-derived `agenthost-runtime-v1-<first32>.<last32>` ConfigMap without
+deleting prior revisions, updates the named `configmaps` `get` grant when
+authorized, and sets `Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName`
+on the `environment` Deployment container so Environment rolls out the new
+revision. If replacement or rollout fails, the Environment recovery annotation
+remains; rerun the same deployment command to resume.
 See the [Kustomize guide](../deploy/k8s/README.md) for replacement details.
 
 The Projects & Config migration identity must already have `CONNECT` and

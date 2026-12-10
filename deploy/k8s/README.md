@@ -437,13 +437,23 @@ is still applied after the migrations pass, and all nine Deployment rollouts
 are checked.
 
 The helper checks permissions before replacing any changed immutable runtime
-ConfigMap. Its allow-list includes `agenthost-runtime-v1` and
-`environment-runtime-config`; it uses UID and resource-version preconditions
-when deleting each observed map, then verifies the replacement data. When the
-Environment map changes, it records the Environment replica count, stops that
-Deployment, waits for its Pods to terminate and for the 70-second
-immutable-ConfigMap cache window, then replaces the map. A change to only the
-AgentHost ConfigMap does not restart Environment.
+ConfigMap. Its Environment allow-list contains `environment-runtime-config`; it
+uses UID and resource-version preconditions when deleting an observed map, then
+verifies the replacement data. For AgentHost settings, the helper finalizes the
+logical `agenthost-runtime-v1` ConfigMap into a content-derived immutable
+revision named `agenthost-runtime-v1-<first32>.<last32>`, creates and reads it
+back before Environment activation, and sets
+`Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName` as a
+literal `env` entry on the `environment` Deployment container. Existing
+`agenthost-runtime-v1` and prior revisions remain in place.
+
+When `environment-runtime-config` changes, the helper records the Environment
+replica count, stops that Deployment, waits for its Pods to terminate and for
+the 70-second immutable-ConfigMap cache window, then replaces the map. When
+that replacement is paired with a changed AgentHost revision, the helper keeps
+Environment stopped until the candidate Deployment template is applied. A
+revision-only change rolls out Environment normally with the updated literal
+setting.
 
 If Environment replacement, workload apply, or rollout fails, the helper
 keeps a recovery annotation on `environment`. Rerun the same deployment
@@ -451,15 +461,24 @@ command to resume the stop/wait/replace/resume sequence; if the ConfigMap is
 absent, the helper keeps the Deployment stopped until the retry recreates it.
 Do not clear the annotation manually.
 
-Before any writes, the helper checks the effective Agent Sandbox permissions
-of the Environment ServiceAccount. After it renders the bundle, and before any
-writes, it checks the metadata of every required Secret. Required Secrets are
-`agenthost-tls` and each Secret that a rendered Deployment references without
-`optional: true`. A Secret volume that projects `tls.crt` and `tls.key` must
-have type `kubernetes.io/tls`. The helper reports every missing Secret or wrong
-type in one error. These checks do not grant permissions or create Secrets. The
-proposed rules in `proposed/environment-agent-sandbox-rbac.yaml` are not part
-of the active Kustomize bundle and are never applied by this command.
+Before any writes, the helper checks the effective non-ConfigMap Agent Sandbox
+permissions of the Environment ServiceAccount. After the namespace exists and
+the AgentHost revision is final, an authorized installer updates only the named
+`configmaps` `get` rule in `Role/environment-agent-sandbox-runtime-proposed`
+(keeping the prior name while old Environment Pods run and pruning it to the
+current revision after rollout), or creates that narrow Role and RoleBinding on
+a fresh install, and verifies effective `get` access before Environment
+activation. When the installer lacks Role-update authority, an administrator-
+installed grant that covers the required names is reused; otherwise the helper
+reports the exact `configmaps` `resourceNames` needed. After it renders the
+bundle, and before any writes, it checks the metadata of every required Secret.
+Required Secrets are `agenthost-tls` and each Secret that a rendered Deployment
+references without `optional: true`. A Secret volume that projects `tls.crt` and
+`tls.key` must have type `kubernetes.io/tls`. The helper reports every missing
+Secret or wrong type in one error. These checks do not grant permissions or
+create Secrets. The proposed rules in
+`proposed/environment-agent-sandbox-rbac.yaml` are not part of the active
+Kustomize bundle.
 
 For an upgrade, a newer source may require a permission that is not present in
 the live Environment Role. If the preflight reports a missing permission, an

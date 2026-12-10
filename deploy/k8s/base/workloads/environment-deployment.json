@@ -146,6 +146,10 @@
               {
                 "name": "Environment__Sandbox__AgentSandbox__ContainerImageCompressedPullBytes",
                 "value": "322214685"
+              },
+              {
+                "name": "Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName",
+                "value": "agenthost-runtime-v1"
               }
             ],
             "envFrom": [

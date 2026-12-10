@@ -23,7 +23,6 @@
     "Environment__EgressAudit__ContainerNetworkLogs__ClusterResourceId": "/subscriptions/90ab3701-83f0-4ba1-a90a-f2e68683adab/resourceGroups/agentweaver/providers/Microsoft.ContainerService/managedClusters/agentweaver-aks",
     "Environment__Sandbox__AgentSandbox__OptionsSchemaVersion": "2",
     "Environment__Sandbox__AgentSandbox__Namespace": "agentweaver",
-    "Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName": "agenthost-runtime-v1",
     "Environment__Sandbox__AgentSandbox__AgentHost__TlsSecretName": "agenthost-tls",
     "Environment__Sandbox__AgentSandbox__WorkspaceStorageProviderId": "azure-files-csi",
     "Environment__Sandbox__AgentSandbox__RuntimeClassName": "kata-vm-isolation",

@@ -1159,7 +1159,7 @@ are not stored in the two runtime ConfigMaps:
 | `Environment:Sandbox:AgentSandbox:ContainerImage` | Required OCI image pinned to the AgentHost platform-manifest SHA-256 digest. The deploy helper writes the same selected or validated live image reference into the Environment options and AgentHost runtime profile. |
 | `Environment:Sandbox:AgentSandbox:ContainerImagePlatform` | Required value `linux/amd64`. The deploy helper resolves and checks this platform for a selected AgentHost image. |
 | `Environment:Sandbox:AgentSandbox:ContainerImageCompressedPullBytes` | Required positive byte count for the platform manifest and its compressed config and layers. The deploy helper measures the selected image from GHCR or preserves the validated live value for an omitted image. |
-| `Environment:Sandbox:AgentSandbox:AgentHost:ConfigurationMapName`, `TlsSecretName` | Optional AgentHost profile. When present, both values are required Kubernetes DNS subdomains; use `agenthost-runtime-v1` and the operator-owned `agenthost-tls` Secret. |
+| `Environment:Sandbox:AgentSandbox:AgentHost:ConfigurationMapName`, `TlsSecretName` | Optional AgentHost profile. When present, both values are required Kubernetes DNS subdomains. The source bundle uses logical map name `agenthost-runtime-v1`; the deploy helper finalizes it to content-derived `agenthost-runtime-v1-<first32>.<last32>`, sets `ConfigurationMapName` as a literal `env` entry on the `environment` Deployment container, and uses the operator-owned `agenthost-tls` Secret. |
 | `Environment:NetworkPolicy:Cilium:AdapterVersion` | Required parseable version with no default. Match the adapter version in the provider registration. |
 | `Environment:NetworkPolicy:Cilium:OptionsRevision` | Required nonempty, non-whitespace revision with no default. Match the catalog registration. |
 | `Environment:NetworkPolicy:Cilium:ExactHostVerifiedForKata` | Optional boolean, default `false`. Set to `true` only after exact-host enforcement is verified for Kata pods on the target; when `false`, `Allowlist` reconciliation fails closed with `capability_unavailable`. |
@@ -1179,7 +1179,9 @@ bootstrap setting (environment-variable form:
 When present, it must contain 1-256 ASCII letters, digits, `.`, `_`, `-`, or `:`,
 and must not equal any static `Environment:RuntimeBootstrap:Profiles` ID.
 Startup fails if either bootstrap owner address or the AgentHost launch profile
-is missing. The checked-in Environment map names `agenthost-runtime-v1` and
+is missing. The `environment` Deployment container sets
+`Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName` to the
+finalized AgentHost revision name, and `environment-runtime-config` names
 `agenthost-tls`. Configure the global source profile with these reviewed
 settings, not as a per-run profile entry.
 The matching ID derives a source from the authorized Sandbox lease, the observed
@@ -1256,12 +1258,15 @@ RuntimeClass, Azure Files CSI driver, or the underlying Azure resources.
 
 ## AgentHost runtime settings
 
-The root Kustomize bundle includes the immutable
+The root Kustomize bundle includes the logical immutable
 `agenthost-runtime-v1` ConfigMap from
-`deploy/k8s/profiles/agenthost/runtime-config.example.yaml`. Its
-`appsettings.json` values configure the optional AgentHost runtime used by
-Environment Sandboxes. The shared profile does not create an AgentHost
-Deployment.
+`deploy/k8s/profiles/agenthost/runtime-config.example.yaml`. The deploy helper
+finalizes it to a content-derived `agenthost-runtime-v1-<first32>.<last32>`
+ConfigMap after all overlays and egress steps, and sets
+`Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName` on the
+`environment` Deployment container. Its `appsettings.json` values configure the
+optional AgentHost runtime used by Environment Sandboxes. The shared profile
+does not create an AgentHost Deployment.
 
 | Setting | Contract |
 | --- | --- |

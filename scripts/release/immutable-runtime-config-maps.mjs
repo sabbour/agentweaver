@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 
+export const LOGICAL_AGENTHOST_RUNTIME_CONFIG = 'agenthost-runtime-v1';
+export const AGENTHOST_CONFIG_MAP_REVISION_NAME = /^agenthost-runtime-v1-([a-f0-9]{32})\.([a-f0-9]{32})$/;
+export const AGENTHOST_CONFIG_MAP_SETTING = 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName';
+const RESTORE_REPLICAS_ANNOTATION = 'agentweaver.io/local-deploy-restore-replicas';
+
 export const REPLACEABLE_IMMUTABLE_RUNTIME_CONFIG_MAPS = new Set([
-  'agenthost-runtime-v1',
   'environment-runtime-config',
   'projects-config-runtime-config',
   'gateway-runtime-config',
@@ -206,4 +210,237 @@ export function verifyImmutableRuntimeConfigMap(resource, namespace, { root, run
       actual.binaryDataDigest !== expected.binaryDataDigest) {
     reject(`ConfigMap/${name} does not match the source-owned data`, fail);
   }
+}
+
+export function isAgentHostRuntimeConfigMapName(name) {
+  return name === LOGICAL_AGENTHOST_RUNTIME_CONFIG || AGENTHOST_CONFIG_MAP_REVISION_NAME.test(name ?? '');
+}
+
+function sortedConfigMapEntries(entries, label, fail) {
+  if (entries === undefined) return [];
+  if (entries === null || typeof entries !== 'object' || Array.isArray(entries)) {
+    reject(`ConfigMap ${label} must be a string map.`, fail);
+  }
+  const pairs = [];
+  for (const [key, value] of Object.entries(entries)) {
+    if (typeof value !== 'string') {
+      reject(`ConfigMap ${label}[${key}] must be a string.`, fail);
+    }
+    pairs.push([key, value]);
+  }
+  return pairs.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+export function agentHostRuntimeConfigMapDigest(resource, fail) {
+  const payload = [
+    sortedConfigMapEntries(resource?.data, 'data', fail),
+    sortedConfigMapEntries(resource?.binaryData, 'binaryData', fail),
+  ];
+  return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+}
+
+export function agentHostRuntimeConfigMapName(resource, fail) {
+  const digest = agentHostRuntimeConfigMapDigest(resource, fail);
+  return `${LOGICAL_AGENTHOST_RUNTIME_CONFIG}-${digest.slice(0, 32)}.${digest.slice(32)}`;
+}
+
+export function finalizeAgentHostRuntimeConfigMap(resources, { namespace = 'agentweaver', fail } = {}) {
+  const matches = resources.filter(resource =>
+    resource?.kind === 'ConfigMap' && resource.metadata?.name === LOGICAL_AGENTHOST_RUNTIME_CONFIG);
+  if (matches.length !== 1) {
+    reject(`Kustomize must render exactly one ConfigMap/${LOGICAL_AGENTHOST_RUNTIME_CONFIG}.`, fail);
+  }
+  const agentHostMap = matches[0];
+  if (agentHostMap.metadata?.namespace !== namespace || agentHostMap.immutable !== true) {
+    reject(`ConfigMap/${LOGICAL_AGENTHOST_RUNTIME_CONFIG} must be immutable in namespace ${namespace}.`, fail);
+  }
+  const rawSettings = agentHostMap.data?.['appsettings.json'];
+  if (typeof rawSettings !== 'string') {
+    reject(`ConfigMap/${LOGICAL_AGENTHOST_RUNTIME_CONFIG} must contain appsettings.json.`, fail);
+  }
+  let parsedSettings;
+  try {
+    parsedSettings = JSON.parse(rawSettings);
+  } catch {
+    reject(`ConfigMap/${LOGICAL_AGENTHOST_RUNTIME_CONFIG} must contain valid appsettings.json.`, fail);
+  }
+  if (!parsedSettings || typeof parsedSettings !== 'object' || Array.isArray(parsedSettings)) {
+    reject(`ConfigMap/${LOGICAL_AGENTHOST_RUNTIME_CONFIG} appsettings.json must be a JSON object.`, fail);
+  }
+
+  const revisionName = agentHostRuntimeConfigMapName(agentHostMap, fail);
+  agentHostMap.metadata.name = revisionName;
+
+  const envDeployment = resources.find(resource =>
+    resource?.kind === 'Deployment' && resource.metadata?.name === 'environment' &&
+    resource.metadata?.namespace === namespace);
+  const envContainer = envDeployment?.spec?.template?.spec?.containers?.find(c => c?.name === 'environment');
+  if (!envContainer) {
+    reject('Kustomize must render the Environment container to set the AgentHost ConfigMap revision.', fail);
+  }
+  const existingEntries = (envContainer.env ?? []).filter(entry => entry?.name === AGENTHOST_CONFIG_MAP_SETTING);
+  if (existingEntries.length > 1) {
+    reject(`Kustomize rendered duplicate Environment setting ${AGENTHOST_CONFIG_MAP_SETTING}.`, fail);
+  }
+  const updatedEntry = {
+    ...(existingEntries[0] ?? {}),
+    name: AGENTHOST_CONFIG_MAP_SETTING,
+    value: revisionName,
+  };
+  delete updatedEntry.valueFrom;
+  envContainer.env = [
+    ...(envContainer.env ?? []).filter(entry => entry?.name !== AGENTHOST_CONFIG_MAP_SETTING),
+    updatedEntry,
+  ];
+
+  const envConfigMap = resources.find(resource =>
+    resource?.kind === 'ConfigMap' && resource.metadata?.name === 'environment-runtime-config' &&
+    resource.metadata?.namespace === namespace);
+  if (envConfigMap?.data && Object.hasOwn(envConfigMap.data, AGENTHOST_CONFIG_MAP_SETTING)) {
+    delete envConfigMap.data[AGENTHOST_CONFIG_MAP_SETTING];
+  }
+
+  return { configMap: agentHostMap, revisionName };
+}
+
+function readLiveAgentHostMap(exec, context, root, namespace, name, fail) {
+  const result = exec('kubectl', [
+    'get', 'configmap', name, '--ignore-not-found=true', '--output=json',
+    '--context', context, '--namespace', namespace,
+  ], { check: false, cwd: root });
+  if (result.status !== 0) {
+    reject(`Could not read ConfigMap/${name}: ${(result.stderr || result.stdout || `exit ${result.status}`).trim()}`, fail);
+  }
+  const text = typeof result.stdout === 'string' ? result.stdout.trim() : '';
+  if (!text) return undefined;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    reject(`Kubernetes returned invalid JSON for ConfigMap/${name}: ${error.message}`, fail);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      parsed.kind !== 'ConfigMap' || parsed.metadata?.name !== name ||
+      parsed.metadata?.namespace !== namespace) {
+    reject(`Live ConfigMap/${name} does not match its expected namespace and name.`, fail);
+  }
+  if (parsed.immutable !== true) {
+    reject(`Live ConfigMap/${name} is not immutable as required by the source bundle.`, fail);
+  }
+  return parsed;
+}
+
+export function ensureDesiredAgentHostRuntimeConfigMap(resource, namespace, {
+  exec, context, root, fail, readOnly = false,
+}) {
+  const name = resource?.metadata?.name;
+  if (typeof name !== 'string' || !AGENTHOST_CONFIG_MAP_REVISION_NAME.test(name) ||
+      resource?.kind !== 'ConfigMap' || resource?.metadata?.namespace !== namespace ||
+      resource?.immutable !== true) {
+    reject(`Desired AgentHost ConfigMap must be immutable with a valid revision name in namespace ${namespace}.`, fail);
+  }
+  const expectedDigest = agentHostRuntimeConfigMapDigest(resource, fail);
+  if (agentHostRuntimeConfigMapName(resource, fail) !== name) {
+    reject(`Desired AgentHost ConfigMap/${name} does not match its content digest.`, fail);
+  }
+
+  const assertMatches = (actual) => {
+    const actualDigest = agentHostRuntimeConfigMapDigest(actual, fail);
+    if (actualDigest !== expectedDigest) {
+      reject(`ConfigMap/${name} already exists in namespace ${namespace} with differing data.`, fail);
+    }
+    return actual;
+  };
+
+  const existing = readLiveAgentHostMap(exec, context, root, namespace, name, fail);
+  if (existing) {
+    return assertMatches(existing);
+  }
+  if (readOnly) {
+    reject(`ConfigMap/${name} is absent in namespace ${namespace} and cannot be created during a read-only handoff.`, fail);
+  }
+
+  const created = exec('kubectl', [
+    'create', '--filename', '-', '--context', context, '--namespace', namespace,
+  ], { check: false, cwd: root, input: JSON.stringify(resource) });
+  if (created.status !== 0) {
+    const diagnostic = (created.stderr || created.stdout || `exit ${created.status}`).trim();
+    if (!/already\s*exists/i.test(diagnostic)) {
+      reject(`Could not create ConfigMap/${name}: ${diagnostic}`, fail);
+    }
+  }
+  const readback = readLiveAgentHostMap(exec, context, root, namespace, name, fail);
+  if (!readback) {
+    reject(`ConfigMap/${name} could not be read back after creation.`, fail);
+  }
+  return assertMatches(readback);
+}
+
+function sameEnvironmentConfigData(left, right) {
+  if (!left || !right || left.immutable !== true || right.immutable !== true) return false;
+  return agentHostRuntimeConfigMapDigest(left) === agentHostRuntimeConfigMapDigest(right);
+}
+
+export function resolveActiveAgentHostConfigMap({
+  exec, context, root, namespace = 'agentweaver', liveEnvironmentDeployment, liveEnvironmentConfig,
+  desiredEnvironmentConfig, allowFirstInstallReplay = false, fail,
+}) {
+  if (!liveEnvironmentDeployment && !liveEnvironmentConfig) {
+    return undefined;
+  }
+  let activeName;
+  if (liveEnvironmentDeployment) {
+    const containers = liveEnvironmentDeployment.spec?.template?.spec?.containers ?? [];
+    const envContainer = containers.find(c => c?.name === 'environment') ?? containers[0];
+    const matches = (envContainer?.env ?? []).filter(entry => entry?.name === AGENTHOST_CONFIG_MAP_SETTING);
+    if (matches.length > 1) {
+      reject(`Live Deployment/environment has duplicate ${AGENTHOST_CONFIG_MAP_SETTING} entries.`, fail);
+    }
+    if (matches.length === 1) {
+      const entry = matches[0];
+      if (entry.valueFrom !== undefined || typeof entry.value !== 'string' || !entry.value.trim()) {
+        reject(`Live Deployment/environment has a malformed ${AGENTHOST_CONFIG_MAP_SETTING} setting.`, fail);
+      }
+      activeName = entry.value;
+    } else if (liveEnvironmentConfig && Object.hasOwn(liveEnvironmentConfig.data ?? {}, AGENTHOST_CONFIG_MAP_SETTING)) {
+      activeName = liveEnvironmentConfig.data[AGENTHOST_CONFIG_MAP_SETTING];
+      if (typeof activeName !== 'string' || !activeName.trim()) {
+        reject(`Live ConfigMap/environment-runtime-config has a malformed ${AGENTHOST_CONFIG_MAP_SETTING}.`, fail);
+      }
+    } else if (liveEnvironmentDeployment.spec?.replicas === 0 &&
+        liveEnvironmentDeployment.metadata?.annotations?.[RESTORE_REPLICAS_ANNOTATION] !== undefined &&
+        (!liveEnvironmentConfig ||
+          (desiredEnvironmentConfig && sameEnvironmentConfigData(liveEnvironmentConfig, desiredEnvironmentConfig)))) {
+      activeName = LOGICAL_AGENTHOST_RUNTIME_CONFIG;
+    } else if (liveEnvironmentConfig) {
+      reject(`Live ConfigMap/environment-runtime-config is missing ${AGENTHOST_CONFIG_MAP_SETTING}.`, fail);
+    } else {
+      reject(`Live ConfigMap/environment-runtime-config is missing on an established installation.`, fail);
+    }
+  } else if (Object.hasOwn(liveEnvironmentConfig.data ?? {}, AGENTHOST_CONFIG_MAP_SETTING)) {
+    activeName = liveEnvironmentConfig.data[AGENTHOST_CONFIG_MAP_SETTING];
+    if (typeof activeName !== 'string' || !activeName.trim()) {
+      reject(`Live ConfigMap/environment-runtime-config is missing ${AGENTHOST_CONFIG_MAP_SETTING}.`, fail);
+    }
+  } else if (allowFirstInstallReplay && desiredEnvironmentConfig &&
+      sameEnvironmentConfigData(liveEnvironmentConfig, desiredEnvironmentConfig)) {
+    return undefined;
+  } else {
+    reject(`Live ConfigMap/environment-runtime-config is missing ${AGENTHOST_CONFIG_MAP_SETTING}.`, fail);
+  }
+
+  if (!isAgentHostRuntimeConfigMapName(activeName)) {
+    reject(`Active AgentHost ConfigMap reference "${activeName}" is malformed.`, fail);
+  }
+  const activeMap = readLiveAgentHostMap(exec, context, root, namespace, activeName, fail);
+  if (!activeMap) {
+    reject(`Active AgentHost ConfigMap/${activeName} is missing on an established installation.`, fail);
+  }
+  if (AGENTHOST_CONFIG_MAP_REVISION_NAME.test(activeName)) {
+    const expectedName = agentHostRuntimeConfigMapName(activeMap, fail);
+    if (expectedName !== activeName) {
+      reject(`Active AgentHost ConfigMap/${activeName} does not match its content hash (${expectedName}).`, fail);
+    }
+  }
+  return activeMap;
 }

@@ -215,7 +215,7 @@ The deploy helper adds these items to the rendered runtime maps:
 
 | Runtime map | Change |
 | --- | --- |
-| `ConfigMap/agenthost-runtime-v1` | Adds the binding and the new revision. |
+| `ConfigMap/agenthost-runtime-v1` (finalized to `agenthost-runtime-v1-<first32>.<last32>`) | Adds the binding and the new revision. |
 | `ConfigMap/events-and-sessions-runtime-config` | Copies the binding, and sets the Azure rate card and the `byok.tokens` USD meter. |
 | `ConfigMap/projects-config-runtime-config` | Copies the source mode, enabled state, and efforts, so that projects can select the model. |
 
@@ -330,9 +330,11 @@ valid:
 
 1. Make the file from the product source, as in [Make the plan](#make-the-plan).
    Use the same `reference` and `revision` that you applied.
-2. Compare the file with the live maps. Read the binding from
-   `ConfigMap/agenthost-runtime-v1`. Read the rate card ID, version, and
-   model rates from the `EventsAndSessions__Cost__Azure__` keys in
+2. Compare the file with the live maps. Read the active AgentHost ConfigMap
+   named by `Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName`
+   on `Deployment/environment` (or `ConfigMap/environment-runtime-config` on a
+   legacy Deployment). Read the rate card ID, version, and model rates from the
+   `EventsAndSessions__Cost__Azure__` keys in
    `ConfigMap/events-and-sessions-runtime-config`.
 3. If the rate card version or a rate is different, set the live value in
    `rateCard` and `modelRates`. Retail prices and the rate card version can
