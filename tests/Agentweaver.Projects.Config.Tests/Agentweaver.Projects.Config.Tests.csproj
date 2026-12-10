@@ -68,6 +68,9 @@
     <None Include="..\..\deploy\k8s\runtime-configs\environment-runtime-config.json"
           Link="runtime-configs\environment-runtime-config.json"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\deploy\k8s\base\workloads\environment-deployment.json"
+          Link="workloads\environment-deployment.json"
+          CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\services\orchestrator\Agentweaver.Orchestrator\Program.cs"
           Link="provider-catalog\Orchestrator.Program.cs"
           CopyToOutputDirectory="PreserveNewest" />
