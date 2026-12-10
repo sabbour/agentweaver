@@ -509,8 +509,20 @@ function fakeExec(calls, {
     if (value.kind === 'ConfigMap') live.configMaps[value.metadata.name] = value;
     else live.migrationResources[value.metadata.name] = value;
   }
+  const hasInitialEnvironmentDeployment = Boolean(live.deployments?.environment);
+  let appliedEnvironmentDeployment = false;
   live.configMaps['agenthost-runtime-v1'] ??= withIdentity(agentHostRuntimeConfig);
-  live.configMaps['environment-runtime-config'] ??= withIdentity(environmentRuntimeConfig);
+  live.configMaps['environment-runtime-config'] ??= withIdentity(
+    (liveEnvironmentPresent || hasInitialEnvironmentDeployment)
+      ? environmentRuntimeConfig
+      : {
+          ...environmentRuntimeConfig,
+          data: {
+            ...environmentRuntimeConfig.data,
+            Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName: 'agenthost-runtime-v1',
+          },
+        },
+  );
   live.configMaps['orchestrator-runtime-config'] ??= withIdentity(orchestratorRuntimeConfig);
   if (!missingBrokerRuntimeConfig) {
     live.configMaps[brokerRuntimeConfigName] ??= withIdentity(liveBrokerRuntimeConfig);
@@ -799,7 +811,7 @@ function fakeExec(calls, {
     }
     if (args[0] === 'get' && args[1] === 'deployment') {
       if (args.includes('--ignore-not-found=true') && args[2] === 'environment' &&
-          !liveEnvironmentPresent && !live.deployments?.environment) {
+          !liveEnvironmentPresent && !hasInitialEnvironmentDeployment && !appliedEnvironmentDeployment) {
         return { status: 0, stdout: '', stderr: '' };
       }
       return { status: 0, stdout: JSON.stringify(live.deployments?.[args[2]] ?? liveDeployment(args[2])), stderr: '' };
@@ -820,6 +832,16 @@ function fakeExec(calls, {
       return { status: 0, stdout: JSON.stringify({ items: amaLogsPods ?? [] }), stderr: '' };
     }
     if (args[0] === 'get' && args[1] === 'pods') {
+      const selIdx = args.indexOf('--selector');
+      const sel = selIdx >= 0 ? args[selIdx + 1] : '';
+      if (sel.includes('environment')) {
+        if (live.deployments?.environment?.spec?.replicas !== 0) {
+          return { status: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+        }
+        const envItems = !podList && podPolls > 0 ? [{ metadata: { name: 'environment-0' } }] : [];
+        if (!podList) podPolls = Math.max(0, podPolls - 1);
+        return { status: 0, stdout: JSON.stringify({ items: envItems }), stderr: '' };
+      }
       const items = podList
         ? podList(podListIndex++, calls)
         : podPolls > 0 ? [{ metadata: { name: 'projects-config-0' } }] : [];
@@ -880,6 +902,16 @@ function fakeExec(calls, {
     }
     if (args[0] === 'get' && args[1] === 'pod' && args[2].startsWith('agentweaver-install-smoke-')) {
       return { status: 0, stdout: JSON.stringify(smokePod), stderr: '' };
+    }
+    if (args[0] === 'get' && args[1] === 'role') {
+      const role = live.roles?.[args[2]];
+      if (!role) return { status: 0, stdout: '', stderr: '' };
+      return { status: 0, stdout: JSON.stringify(role), stderr: '' };
+    }
+    if (args[0] === 'get' && args[1] === 'rolebinding') {
+      const binding = live.roleBindings?.[args[2]];
+      if (!binding) return { status: 0, stdout: '', stderr: '' };
+      return { status: 0, stdout: args.includes('--output=name') ? `rolebinding/${args[2]}\n` : JSON.stringify(binding), stderr: '' };
     }
     if (args[0] === 'get') {
       const name = args[2];
@@ -1099,6 +1131,9 @@ function fakeExec(calls, {
       return { status: 0, stdout: 'containernetworklog patched\n', stderr: '' };
     }
     if (args[0] === 'apply') {
+      if (args.includes('--dry-run=server')) {
+        return { status: 0, stdout: 'dry-run ok\n', stderr: '' };
+      }
       if (failedApplies > 0) {
         failedApplies -= 1;
         return { status: 1, stdout: '', stderr: 'simulated workload apply failure' };
@@ -1122,6 +1157,7 @@ function fakeExec(calls, {
           else live.configMaps[name] = resource;
         }
         if (resource.kind === 'Deployment') {
+          if (resource.metadata.name === 'environment') appliedEnvironmentDeployment = true;
           const current = live.deployments[resource.metadata.name];
           const marker = current?.metadata?.annotations?.[restoreReplicasAnnotation];
           if (marker !== undefined) {
@@ -1382,7 +1418,13 @@ test('deploy adds environment model bindings from a file to all runtime maps and
     assert.equal(messages.some(message => /Warning: .*b\.example\.com/.test(message)), false);
     const applied = parse(calls.find(call => call.command === 'kubectl' && call.args[0] === 'apply').options.input);
     const item = (kind, name) => applied.items.find(resource => resource.kind === kind && resource.metadata.name === name);
-    const agentHost = JSON.parse(item('ConfigMap', 'agenthost-runtime-v1').data['appsettings.json']).AgentHost;
+    const createdAgentHost = calls.filter(call => call.command === 'kubectl' && call.args[0] === 'create')
+      .map(call => parse(call.options.input))
+      .find(resource => resource.kind === 'ConfigMap' && resource.metadata?.name?.startsWith('agenthost-runtime-v1-'));
+    assert.ok(createdAgentHost, 'Expected revisioned AgentHost ConfigMap to be created');
+    assert.equal(applied.items.some(resource =>
+      resource.kind === 'ConfigMap' && resource.metadata?.name?.startsWith('agenthost-runtime-v1')), false);
+    const agentHost = JSON.parse(createdAgentHost.data['appsettings.json']).AgentHost;
     assert.equal(agentHost.ModelBindingsRevision, `${product.ModelBindingsRevision}-byok`);
     assert.equal(agentHost.ModelBindings['byok-gpt-5.4'].SourceMode, 'Byok');
     const events = item('ConfigMap', 'events-and-sessions-runtime-config').data;
@@ -2704,8 +2746,13 @@ test('active installer stamps the selected AgentHost platform digest and measure
         resource.kind === 'Deployment' && resource.metadata.name === 'environment');
       const envSettings = Object.fromEntries(environment.spec.template.spec.containers
         .find(container => container.name === 'environment').env.map(({ name, value }) => [name, value]));
-      const agentHostConfig = applied.items.find(resource =>
-        resource.kind === 'ConfigMap' && resource.metadata.name === 'agenthost-runtime-v1');
+      const agentHostConfig = calls.filter(call =>
+        call.command === 'kubectl' && call.args[0] === 'create')
+        .map(call => parse(call.options.input))
+        .find(resource => resource.kind === 'ConfigMap' && resource.metadata?.name?.startsWith('agenthost-runtime-v1-'));
+      assert.ok(agentHostConfig);
+      assert.equal(envSettings.Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName,
+        agentHostConfig.metadata.name);
       const agentHostImage = JSON.parse(agentHostConfig.data['appsettings.json']).AgentHost.Image;
       const tuple = {
         Digest: fixture.childDigest,
@@ -3117,14 +3164,16 @@ test('deployment creates existing migration Jobs directly before one namespaced 
         .map(verb => `${verb}:deployment/${name}`)).sort(),
     );
     assert.equal(calls.some(call => call.command === 'kubectl' && call.args.includes('--resource-name')), false);
+    const envChecks = calls.filter(call => call.command === 'kubectl' && call.args[0] === 'auth' &&
+      call.args[1] === 'can-i' && call.args.includes('system:serviceaccount:agentweaver:environment'))
+      .map(({ args }) => {
+        const subresource = args.find(arg => arg.startsWith('--subresource='));
+        return `${args[2]} ${args[3]}${subresource ? ` ${subresource}` : ''}` +
+          `${args.includes('--namespace') ? '' : ' cluster'}`;
+      }).sort();
+    assert.ok(envChecks.some(check => /^get configmaps\/agenthost-runtime-v1-[a-f0-9]{32}\.[a-f0-9]{32}$/.test(check)));
     assert.deepEqual(
-      calls.filter(call => call.command === 'kubectl' && call.args[0] === 'auth' &&
-        call.args[1] === 'can-i' && call.args.includes('system:serviceaccount:agentweaver:environment'))
-        .map(({ args }) => {
-          const subresource = args.find(arg => arg.startsWith('--subresource='));
-          return `${args[2]} ${args[3]}${subresource ? ` ${subresource}` : ''}` +
-            `${args.includes('--namespace') ? '' : ' cluster'}`;
-        }).sort(),
+      envChecks.filter(check => !check.startsWith('get configmaps/agenthost-runtime-v1-')),
       ENVIRONMENT_RBAC_REQUIREMENTS.map(({ verb, resource, resourceName, subresource, cluster }) =>
         `${verb} ${resource}${resourceName ? `/${resourceName}` : ''}` +
         `${subresource ? ` --subresource=${subresource}` : ''}${cluster ? ' cluster' : ''}`).sort(),
@@ -3418,8 +3467,12 @@ test('partial deployment preserves unselected live images and skips unrelated mi
       liveAgentHostSettings.Environment__Sandbox__AgentSandbox__ContainerImagePlatform);
     assert.equal(environmentSettings.Environment__Sandbox__AgentSandbox__ContainerImageCompressedPullBytes,
       liveAgentHostSettings.Environment__Sandbox__AgentSandbox__ContainerImageCompressedPullBytes);
-    const agentHostConfigMap = applied.items.find(resource =>
-      resource.kind === 'ConfigMap' && resource.metadata.name === 'agenthost-runtime-v1');
+    const agentHostConfigMap = calls.filter(call => call.command === 'kubectl' && call.args[0] === 'create')
+      .map(call => parse(call.options.input))
+      .find(resource => resource.kind === 'ConfigMap' && resource.metadata?.name?.startsWith('agenthost-runtime-v1-'));
+    assert.ok(agentHostConfigMap);
+    assert.equal(environmentSettings.Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName,
+      agentHostConfigMap.metadata.name);
     assert.deepEqual(JSON.parse(agentHostConfigMap.data['appsettings.json']).AgentHost.Image, {
       Digest: existingAgentHostRegistry.childDigest,
       Platform: 'linux/amd64',
@@ -3825,39 +3878,35 @@ test('active installer guards both runtime maps, activates Environment, and reco
     await assert.rejects(deployKustomize({ imageManifest: manifestPath }, options),
       /Workload apply failed: simulated workload apply failure/);
 
-    const scaleDown = calls.findIndex(call => call.command === 'kubectl' && call.args[0] === 'scale' &&
-      call.args[1] === 'deployment/environment' && call.args.includes('--replicas=0'));
-    const podWait = calls.findIndex((call, index) => index > scaleDown &&
-      call.command === 'kubectl' && call.args[0] === 'get' &&
-      call.args[1] === 'pods' && call.args.includes('--selector'));
     const deletions = calls.map((call, index) => ({ call, index }))
       .filter(({ call }) => call.command === 'kubectl' && call.args[0] === 'delete' &&
         call.args[1] === '--raw' && !isMaintenanceLeaseCall(call));
     const creations = calls.map((call, index) => ({ call, index }))
       .filter(({ call }) => call.command === 'kubectl' && call.args[0] === 'create' &&
-        ['agenthost-runtime-v1', 'environment-runtime-config']
-          .includes(parse(call.options.input).metadata?.name));
-    const scaleUp = calls.findIndex(call => call.command === 'kubectl' && call.args[0] === 'scale' &&
-      call.args[1] === 'deployment/environment' && call.args.includes('--replicas=3'));
+        (parse(call.options.input).metadata?.name === 'environment-runtime-config' ||
+          parse(call.options.input).metadata?.name?.startsWith('agenthost-runtime-v1-')));
+    const scaleDown = calls.findIndex(call => call.command === 'kubectl' && call.args[0] === 'scale' &&
+      call.args[1] === 'deployment/environment' && call.args.includes('--replicas=0'));
+    const podWait = calls.findIndex((call, index) => index > scaleDown &&
+      call.command === 'kubectl' && call.args[0] === 'get' &&
+      call.args[1] === 'pods' && call.args.includes('--selector'));
     const apply = calls.findIndex(call => call.command === 'kubectl' && call.args[0] === 'apply');
     assert.ok(scaleDown < podWait && podWait < deletions[0].index);
-    assert.deepEqual(deletions.map(({ call }) => decodeURIComponent(call.args[2].split('/').at(-1))).sort(),
-      ['agenthost-runtime-v1', 'environment-runtime-config']);
-    assert.deepEqual(creations.map(({ call }) => parse(call.options.input).metadata.name).sort(),
-      ['agenthost-runtime-v1', 'environment-runtime-config']);
+    assert.deepEqual(deletions.map(({ call }) => decodeURIComponent(call.args[2].split('/').at(-1))),
+      ['environment-runtime-config']);
+    assert.equal(creations.length, 2);
+    assert.ok(creations.some(({ call }) => parse(call.options.input).metadata.name === 'environment-runtime-config'));
+    assert.ok(creations.some(({ call }) => parse(call.options.input).metadata.name.startsWith('agenthost-runtime-v1-')));
     for (const { call, index } of deletions) {
-      const name = decodeURIComponent(call.args[2].split('/').at(-1));
-      const previous = name === 'agenthost-runtime-v1' ? agentHostMap : environmentMap;
       assert.deepEqual(JSON.parse(call.options.input).preconditions, {
-        uid: previous.metadata.uid,
-        resourceVersion: previous.metadata.resourceVersion,
+        uid: environmentMap.metadata.uid,
+        resourceVersion: environmentMap.metadata.resourceVersion,
       });
-      assert.ok(index < scaleUp);
+      assert.ok(index < apply);
     }
-    assert.ok(creations.every(({ index }) => index < scaleUp));
-    assert.ok(scaleUp < apply);
+    assert.ok(creations.every(({ index }) => index < apply));
     assert.deepEqual(sleeps, [5_000, 70_000]);
-    assert.equal(state.deployments.environment.spec.replicas, 3);
+    assert.equal(state.deployments.environment.spec.replicas, 0);
     assert.equal(state.deployments.environment.metadata.annotations[restoreReplicasAnnotation], '3');
     const applied = parse(calls[apply].options.input);
     const activeEnvironmentMap = applied.items.find(resource =>
@@ -3877,7 +3926,7 @@ test('active installer guards both runtime maps, activates Environment, and reco
     assert.deepEqual(retry.filter(call => call.command === 'kubectl' && call.args[0] === 'scale' &&
       call.args[1] === 'deployment/environment')
       .map(call => call.args[1] + ':' + call.args.find(arg => arg.startsWith('--replicas='))),
-    ['deployment/environment:--replicas=0', 'deployment/environment:--replicas=3']);
+    ['deployment/environment:--replicas=0']);
     assert.equal(state.deployments.environment.spec.replicas, 3);
     assert.equal(state.deployments.environment.metadata.annotations[restoreReplicasAnnotation], undefined);
   } finally {
@@ -3953,7 +4002,9 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
         args[2]?.includes('/configmaps/agenthost-runtime-v1')) {
       rawAgentHostDeletes.push(JSON.parse(opts.input).preconditions);
     }
-    if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('"agenthost-runtime-v1"')) {
+    if (cmd === 'kubectl' && args[0] === 'create' && !args.includes('--dry-run=server') &&
+        opts?.input && parse(opts.input)?.kind === 'ConfigMap' &&
+        parse(opts.input)?.metadata?.name?.startsWith('agenthost-runtime-v1-')) {
       agentHostCreates.push(parse(opts.input).metadata.name);
     }
     if (cmd === 'kubectl' && args[0] === 'apply' && !args.includes('--dry-run=server')) {
@@ -3961,11 +4012,12 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       const applied = parse(opts.input);
       appliedRuntimeMapNames = applied.items
         .filter(resource => resource.kind === 'ConfigMap' &&
-          ['agenthost-runtime-v1', 'environment-runtime-config'].includes(resource.metadata.name))
+          (resource.metadata.name === 'environment-runtime-config' ||
+            resource.metadata.name?.startsWith('agenthost-runtime-v1')))
         .map(resource => resource.metadata.name);
     }
     if (missingFinalMap && cmd === 'kubectl' && args[0] === 'get' &&
-        args[1] === 'configmap' && args[2] === 'agenthost-runtime-v1') {
+        args[1] === 'configmap' && args[2]?.startsWith('agenthost-runtime-v1-')) {
       calls.push({ command: cmd, args, options: opts });
       return { status: 0, stdout: '', stderr: '' };
     }
@@ -4150,17 +4202,22 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
         };
       },
     });
-    assert.equal(rawAgentHostDeletes.length, 1);
-    assert.deepEqual(rawAgentHostDeletes[0], {
-      uid: 'original-agenthost-uid',
-      resourceVersion: '41',
-    });
-    assert.deepEqual(agentHostCreates, ['agenthost-runtime-v1']);
+    assert.equal(rawAgentHostDeletes.length, 0);
+    assert.equal(agentHostCreates.length, 1);
+    assert.match(agentHostCreates[0], /^agenthost-runtime-v1-[a-f0-9]{32}\.[a-f0-9]{32}$/);
     assert.equal(applyCount, 2);
     assert.deepEqual(appliedRuntimeMapNames, []);
 
+    delete state.configMaps[agentHostCreates[0]];
     state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
     state.configMaps['environment-runtime-config'] = structuredClone(environmentRuntimeConfig);
+    const resetEnvConfigMapName = () => {
+      const entry = ownerDeployments.environment.spec.template.spec.containers
+        .find(c => c.name === 'environment').env
+        .find(e => e.name === 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName');
+      if (entry) entry.value = 'agenthost-runtime-v1';
+    };
+    resetEnvConfigMapName();
     for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
       deployment.spec.replicas = 1;
       deployment.metadata.resourceVersion = String(21 + index);
@@ -4181,7 +4238,7 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
       ...runOptions,
       runDbMaintenance: async mOpts => {
         await mOpts.ownerUpgrade.prepareOwnerRuntime();
-        delete state.configMaps['agenthost-runtime-v1'];
+        delete state.configMaps[agentHostCreates[0]];
         missingFinalMap = true;
         return {
           ownerUpgrade: {
@@ -4190,13 +4247,15 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
           },
         };
       },
-    }), /ConfigMap\/agenthost-runtime-v1 changed after the core owner handoff/);
-    assert.equal(rawAgentHostDeletes.length, 1);
-    assert.deepEqual(agentHostCreates, ['agenthost-runtime-v1']);
+    }), /is absent in namespace agentweaver and cannot be created during a read-only handoff/);
+    assert.equal(rawAgentHostDeletes.length, 0);
+    assert.equal(agentHostCreates.length, 1);
     assert.equal(applyCount, 0);
 
+    delete state.configMaps[agentHostCreates[0]];
     state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
     state.configMaps['environment-runtime-config'] = structuredClone(environmentRuntimeConfig);
+    resetEnvConfigMapName();
     for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
       deployment.spec.replicas = 1;
       deployment.metadata.resourceVersion = String(21 + index);
@@ -4227,12 +4286,14 @@ test('core owner handoff replaces only AgentHost once and rereads both live maps
         };
       },
     }), /ConfigMap\/environment-runtime-config changed after the core owner handoff/);
-    assert.equal(rawAgentHostDeletes.length, 1);
-    assert.deepEqual(agentHostCreates, ['agenthost-runtime-v1']);
+    assert.equal(rawAgentHostDeletes.length, 0);
+    assert.equal(agentHostCreates.length, 1);
     assert.equal(applyCount, 0);
 
+    delete state.configMaps[agentHostCreates[0]];
     state.configMaps['agenthost-runtime-v1'] = structuredClone(originalAgentHostMap);
     state.configMaps['environment-runtime-config'] = structuredClone(environmentRuntimeConfig);
+    resetEnvConfigMapName();
     for (const [index, [name, deployment]] of Object.entries(ownerDeployments).entries()) {
       deployment.spec.replicas = 1;
       deployment.metadata.resourceVersion = String(21 + index);
@@ -4417,6 +4478,7 @@ test('selective deployment replaces the Projects ConfigMap with run-binding TLS 
   try {
     const exec = fakeExec(calls, {
       liveRuntimeConfig,
+      liveEnvironmentPresent: true,
       state,
       failApplyCount: 1,
       distinctDigests: true,
@@ -4608,6 +4670,7 @@ test('selected Projects workload Pods block activation until removed', async () 
       const podPolls = calls.map((call, index) => ({ call, index }))
         .filter(({ call }) => call.command === 'kubectl' && call.args[0] === 'get' &&
           call.args[1] === 'pods' && call.args.includes('--selector') &&
+          !call.args[call.args.indexOf('--selector') + 1]?.includes('environment') &&
           !call.args.some(a => a.includes('agentweaver.io/db-maintenance-run=')));
       const mapDelete = calls.findIndex(call => call.command === 'kubectl' &&
         call.args[0] === 'delete' && call.args[1] === 'configmap' &&
@@ -4652,6 +4715,7 @@ test('remaining Projects workload Pod preserves the stop timeout and recovery', 
 
     const podPolls = calls.filter(call => call.command === 'kubectl' && call.args[0] === 'get' &&
       call.args[1] === 'pods' && call.args.includes('--selector') &&
+      !call.args[call.args.indexOf('--selector') + 1]?.includes('environment') &&
       !call.args.some(a => a.includes('agentweaver.io/db-maintenance-run=')));
     assert.equal(podPolls.length, 61);
     assert.deepEqual(clock.sleeps, Array(60).fill(5_000));
@@ -4747,6 +4811,7 @@ test('Projects migration and settlement Pod exemption requires full identity and
 
       const podPolls = calls.filter(call => call.command === 'kubectl' && call.args[0] === 'get' &&
         call.args[1] === 'pods' && call.args.includes('--selector') &&
+        !call.args[call.args.indexOf('--selector') + 1]?.includes('environment') &&
         !call.args.some(a => a.includes('agentweaver.io/db-maintenance-run=')));
       const mapDelete = calls.findIndex(call => call.command === 'kubectl' &&
         call.args[0] === 'delete' && call.args[1] === 'configmap' &&
@@ -4819,11 +4884,6 @@ test('runtime ConfigMap and Environment activation permission failures stop befo
   };
   const denied = [
     { permission: 'create configmaps', settings: {}, expected: /cannot create configmaps/ },
-    {
-      permission: 'delete configmaps/agenthost-runtime-v1',
-      settings: {},
-      expected: /must allow delete configmaps\/agenthost-runtime-v1/,
-    },
     {
       permission: 'update deployments.apps/environment --subresource=scale',
       settings: { state: changedEnvironmentState() },
@@ -4923,8 +4983,6 @@ test('effective Environment RBAC failures stop before workload effects', async (
   const failures = [
     [{ denyEnvironmentPermission: 'get sandboxclaims.extensions.agents.x-k8s.io' },
       /lacks effective permission get sandboxclaims.extensions.agents.x-k8s.io/],
-    [{ denyEnvironmentPermission: 'get configmaps/agenthost-runtime-v1' },
-      /lacks effective permission get configmaps\/agenthost-runtime-v1/],
     [{ denyEnvironmentPermission: 'get runtimeclasses.node.k8s.io/kata-vm-isolation' },
       /lacks effective permission get runtimeclasses\.node\.k8s\.io\/kata-vm-isolation/],
     [{ denyEnvironmentPermission: 'get pods --subresource=log' },
@@ -5537,7 +5595,7 @@ test('AgentHost egress audit selects flows, owns collector cleanup, and tags the
     };
     const partialCalls = await run(
       'allowed',
-      { ...auditReadiness, state: partialState },
+      { ...auditReadiness, liveEnvironmentPresent: true, state: partialState },
       { imageManifest: partialManifestPath, logAnalyticsWorkspaceId: undefined });
     assert.equal(
       partialCalls.some(call =>
@@ -8318,7 +8376,7 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
             apiVersion: 'apps/v1',
             kind: 'Deployment',
             metadata: { name: args[2] },
-            spec: { template: { spec: { containers: [{ name: args[2], image: `${REGISTRY}/${args[2]}@sha256:${'1'.repeat(64)}` }] } } },
+            spec: { selector: { matchLabels: { 'app.kubernetes.io/name': args[2] } }, template: { spec: { containers: [{ name: args[2], image: `${REGISTRY}/${args[2]}@sha256:${'1'.repeat(64)}`, ...(args[2] === 'environment' ? { env: [{ name: 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName', value: 'agenthost-runtime-v1' }] } : {}) }] } } },
           };
           dep.metadata = { ...(dep.metadata ?? {}), name: args[2], uid: dep.metadata?.uid ?? `uid-${args[2]}`, resourceVersion: '1' };
           dep.spec = { ...(dep.spec ?? {}), replicas: Number.isInteger(dep.spec?.replicas) ? dep.spec.replicas : 1 };
@@ -8525,15 +8583,15 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
     let postPatchEnv = null;
     let leaseRv = '7';
     let envMap = {
-      apiVersion: 'v1', kind: 'ConfigMap', immutable: true,
-      metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver', uid: 'ah-uid', resourceVersion: '9' },
-      data: { 'appsettings.json': '{"AgentHost":{"Drifted":true}}' },
+      ...structuredClone(environmentRuntimeConfig),
+      metadata: { name: 'environment-runtime-config', namespace: 'agentweaver', uid: 'env-uid', resourceVersion: '9' },
+      data: { ...environmentRuntimeConfig.data, Environment__Sandbox__AgentSandbox__OptionsRevision: 'drifted-rev' },
     };
     const execExecute = (cmd, args, opts) => {
-      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'agenthost-runtime-v1') {
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && args[2] === 'environment-runtime-config') {
         if (!envMap) return { status: 1, stdout: '', stderr: 'NotFound' };
         if (args.includes('--output=name')) {
-          return { status: 0, stdout: 'configmap/agenthost-runtime-v1\n', stderr: '' };
+          return { status: 0, stdout: 'configmap/environment-runtime-config\n', stderr: '' };
         }
         const nsIdx = args.indexOf('--namespace');
         const ns = nsIdx !== -1 ? args[nsIdx + 1] : 'agentweaver';
@@ -8545,12 +8603,12 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
         };
       }
       if (cmd === 'kubectl' && args[0] === 'delete' &&
-          (args.some(a => String(a).includes('agenthost-runtime-v1')) ||
-           opts?.input?.includes('agenthost-runtime-v1'))) {
+          (args.some(a => String(a).includes('environment-runtime-config')) ||
+           opts?.input?.includes('environment-runtime-config'))) {
         envMap = null;
         return { status: 0, stdout: 'deleted', stderr: '' };
       }
-      if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('"agenthost-runtime-v1"')) {
+      if (cmd === 'kubectl' && args[0] === 'create' && opts?.input?.includes('"environment-runtime-config"')) {
         envMap = JSON.parse(opts.input);
         return { status: 0, stdout: 'created', stderr: '' };
       }
@@ -8613,7 +8671,7 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
             resourceVersion: '2',
             annotations: { 'agentweaver.io/local-deploy-restore-replicas': '1' },
           },
-          spec: { replicas: 0 },
+          spec: { replicas: 0, selector: { matchLabels: { 'app.kubernetes.io/name': 'environment' } } },
         };
         postPatchEnv = {
           ...structuredClone(patched),
@@ -8722,9 +8780,9 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
     // Activation drift rejects before ConfigMap writes when guarded patch fails.
     appliedDeps.clear();
     envMap = {
-      apiVersion: 'v1', kind: 'ConfigMap', immutable: true,
-      metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver', uid: 'ah-uid', resourceVersion: '9' },
-      data: { 'appsettings.json': '{"AgentHost":{"Drifted":true}}' },
+      ...structuredClone(environmentRuntimeConfig),
+      metadata: { name: 'environment-runtime-config', namespace: 'agentweaver', uid: 'env-uid', resourceVersion: '9' },
+      data: { ...environmentRuntimeConfig.data, Environment__Sandbox__AgentSandbox__OptionsRevision: 'drifted-rev' },
     };
     await assert.rejects(
       realDeployKustomize({
@@ -8764,9 +8822,9 @@ test('deployKustomize treats a proven stale successor binding as absent in prefl
     simulateActivationDrift = false;
     simulatePostScaleDrift = true;
     envMap = {
-      apiVersion: 'v1', kind: 'ConfigMap', immutable: true,
-      metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver', uid: 'ah-uid', resourceVersion: '9' },
-      data: { 'appsettings.json': '{"AgentHost":{"Drifted":true}}' },
+      ...structuredClone(environmentRuntimeConfig),
+      metadata: { name: 'environment-runtime-config', namespace: 'agentweaver', uid: 'env-uid', resourceVersion: '9' },
+      data: { ...environmentRuntimeConfig.data, Environment__Sandbox__AgentSandbox__OptionsRevision: 'drifted-rev' },
     };
     await assert.rejects(
       realDeployKustomize({
@@ -9124,8 +9182,9 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
           calls.push({ command: cmd, args, options: opts });
           return { status: 0, stdout: JSON.stringify(seedDep(args[2])), stderr: '' };
         }
-        const mapName = ['agenthost-runtime-v1', 'environment-runtime-config', 'orchestrator-runtime-config', 'projects-config-runtime-config']
-          .find(name => args.includes(name));
+        const mapName = seededMaps.has(args[2]) ? args[2]
+          : ['agenthost-runtime-v1', 'environment-runtime-config', 'orchestrator-runtime-config', 'projects-config-runtime-config']
+            .find(name => args.includes(name));
         if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' && mapName) {
           const seeded = seededMaps.get(mapName);
           if (seeded && args.includes('--output=name')) {
@@ -9152,6 +9211,7 @@ test('same-original final handoff in deployKustomize projects stopped Broker, sk
           return baseExec(cmd, args, opts);
         }
         if (cmd === 'kubectl' && ['delete', 'create', 'replace'].includes(args[0]) &&
+            (args[1] === 'configmap' || (opts?.input && parse(opts.input)?.kind === 'ConfigMap')) &&
             ['agenthost-runtime-v1', 'environment-runtime-config', 'orchestrator-runtime-config', 'projects-config-runtime-config']
               .some(name => args.includes(name) || String(opts?.input ?? '').includes(name))) {
           runtimeMapMutations.push({ args, input: opts?.input });
@@ -12139,6 +12199,628 @@ test('awwus2np01 fresh core-owner upgrade preserves raised live PVC quota, reche
       );
       assert.equal(late.getAppliedWorkloadsYaml(), undefined, `${lateLabel}: must not apply workloads`);
     }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('AgentHost RBAC grant keeps prior and desired names while old Environment Pods run, prunes after rollout, and blocks unauthorized activation', async () => {
+  const directory = scratch();
+  const calls = [];
+  const priorName = 'agenthost-runtime-v1-0123456789abcdef0123456789abcdef.fedcba9876543210fedcba9876543210';
+  const priorMap = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: priorName, namespace: 'agentweaver', uid: 'prior-uid', resourceVersion: '1' },
+    immutable: true,
+    data: structuredClone(agentHostRuntimeConfig.data),
+  };
+  // Compute exact revision name for priorMap so hash verification passes.
+  const { agentHostRuntimeConfigMapName } = await import('../immutable-runtime-config-maps.mjs');
+  priorMap.metadata.name = agentHostRuntimeConfigMapName(priorMap);
+  const actualPriorName = priorMap.metadata.name;
+
+  const envDep = workloadSource(path.join(root, 'deploy', 'k8s', 'kustomization.yaml'), 'environment');
+  for (const c of envDep.spec.template.spec.containers) {
+    if (c.image?.startsWith(`${REGISTRY}/`)) c.image = c.image.replace(/:receipt-pinned$/, `:${existingTag}`);
+    for (const e of c.env ?? []) {
+      if (e.value?.startsWith(`${REGISTRY}/`)) e.value = e.value.replace(/:receipt-pinned$/, `:${existingTag}`);
+      if (e.name === 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName') e.value = actualPriorName;
+    }
+  }
+  envDep.spec.replicas = 2;
+
+  const state = {
+    runtimeConfig: structuredClone(runtimeConfig),
+    deployments: { environment: envDep },
+    configMaps: {
+      [actualPriorName]: priorMap,
+      'environment-runtime-config': structuredClone(environmentRuntimeConfig),
+    },
+    roles: {
+      'environment-agent-sandbox-runtime-proposed': {
+        apiVersion: 'rbac.authorization.k8s.io/v1',
+        kind: 'Role',
+        metadata: { name: 'environment-agent-sandbox-runtime-proposed', namespace: 'agentweaver', resourceVersion: '10' },
+        rules: [
+          { apiGroups: [''], resources: ['configmaps'], resourceNames: [actualPriorName], verbs: ['get'] },
+        ],
+      },
+    },
+  };
+
+  const manifestPath = path.join(directory, 'agenthost-only.json');
+  writeFileSync(manifestPath, JSON.stringify({ images: { 'agentweaver-agenthost': selectedTag } }));
+
+  const rolePatchHistory = [];
+  let appliedNewEnv = false;
+  const baseExec = fakeExec(calls, { distinctDigests: true, state });
+  const exec = (cmd, args, opts) => {
+    if (cmd === 'kubectl' && args[0] === 'apply' && !args.includes('--dry-run=server')) {
+      appliedNewEnv = true;
+    }
+    if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods' && args.includes('--selector') &&
+        args[args.indexOf('--selector') + 1]?.includes('environment')) {
+      const activeName = appliedNewEnv ? rolePatchHistory[0]?.[1] : actualPriorName;
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          items: [{
+            metadata: { name: 'environment-0' },
+            status: { phase: 'Running' },
+            spec: { containers: [{ name: 'environment', env: [{ name: 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName', value: activeName }] }] },
+          }],
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'role' &&
+        args[2] === 'environment-agent-sandbox-runtime-proposed') {
+      const patchOps = JSON.parse(args[args.indexOf('--patch') + 1]);
+      const rulesOp = patchOps.find(op => op.path === '/rules');
+      state.roles['environment-agent-sandbox-runtime-proposed'].rules = rulesOp.value;
+      state.roles['environment-agent-sandbox-runtime-proposed'].metadata.resourceVersion =
+        String(Number(state.roles['environment-agent-sandbox-runtime-proposed'].metadata.resourceVersion) + 1);
+      rolePatchHistory.push(rulesOp.value[0].resourceNames);
+      return { status: 0, stdout: JSON.stringify(state.roles['environment-agent-sandbox-runtime-proposed']), stderr: '' };
+    }
+    if (cmd === 'kubectl' && args[0] === 'auth' && args[1] === 'can-i' && args[2] === 'get' &&
+        args[3]?.startsWith('configmaps/') && args.includes('system:serviceaccount:agentweaver:environment')) {
+      const targetName = args[3].slice('configmaps/'.length);
+      const granted = state.roles['environment-agent-sandbox-runtime-proposed'].rules[0].resourceNames.includes(targetName);
+      return { status: 0, stdout: granted ? 'yes\n' : 'no\n', stderr: '' };
+    }
+    return baseExec(cmd, args, opts);
+  };
+  exec.fetchImpl = baseExec.fetchImpl;
+
+  try {
+    await deployKustomize({ imageManifest: manifestPath, agentHostEgressAudit: 'off' }, {
+      root: directory,
+      exec,
+      fetchImpl: exec.fetchImpl,
+      sleep: async () => {},
+      log() {},
+    });
+    assert.equal(rolePatchHistory.length, 2);
+    assert.equal(rolePatchHistory[0].length, 2);
+    assert.equal(rolePatchHistory[0][0], actualPriorName);
+    assert.match(rolePatchHistory[0][1], /^agenthost-runtime-v1-[a-f0-9]{32}\.[a-f0-9]{32}$/);
+    assert.deepEqual(rolePatchHistory[1], [rolePatchHistory[0][1]]);
+
+    // Unauthorized installer with denied effective get fails before Environment activation.
+    const desiredName = rolePatchHistory[0][1];
+    state.roles['environment-agent-sandbox-runtime-proposed'].rules[0].resourceNames = [actualPriorName];
+    const envEntry = state.deployments.environment.spec.template.spec.containers[0].env
+      .find(e => e.name === 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName');
+    envEntry.value = actualPriorName;
+    const unauthExec = (cmd, args, opts) => {
+      if (cmd === 'kubectl' && args[0] === 'auth' && args[1] === 'can-i' &&
+          args[3] === 'roles.rbac.authorization.k8s.io') {
+        return { status: 0, stdout: 'no\n', stderr: '' };
+      }
+      return exec(cmd, args, opts);
+    };
+    unauthExec.fetchImpl = exec.fetchImpl;
+    const beforeDenied = calls.length;
+    await assert.rejects(
+      deployKustomize({ imageManifest: manifestPath, agentHostEgressAudit: 'off' }, {
+        root: directory,
+        exec: unauthExec,
+        fetchImpl: unauthExec.fetchImpl,
+        sleep: async () => {},
+        log() {},
+      }),
+      new RegExp(`lacks effective permission get configmaps/${desiredName.replaceAll('.', '\\.')}.*${actualPriorName.replaceAll('.', '\\.')}`),
+    );
+    assert.equal(calls.slice(beforeDenied).some(c => c.command === 'kubectl' && c.args[0] === 'apply'), false);
+
+    // Administrator-installed grant matching both names is reused without patch permission.
+    state.roles['environment-agent-sandbox-runtime-proposed'].rules[0].resourceNames = [actualPriorName, desiredName];
+    await deployKustomize({ imageManifest: manifestPath, agentHostEgressAudit: 'off' }, {
+      root: directory,
+      exec: unauthExec,
+      fetchImpl: unauthExec.fetchImpl,
+      sleep: async () => {},
+      log() {},
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('paired Environment mTLS replacement keeps Environment stopped on failure and retry until candidate template is applied', async () => {
+  const directory = scratch();
+  const mtlsFile = path.join(directory, 'agenthost-mtls.json');
+  writeFileSync(mtlsFile, JSON.stringify({
+    kind: 'agentweaver.agenthost-mtls-overlay',
+    schemaVersion: 1,
+    environmentCertificateSha256: '1'.repeat(64),
+    orchestratorCertificateSha256: '2'.repeat(64),
+  }));
+  const { agentHostRuntimeConfigMapName } = await import('../immutable-runtime-config-maps.mjs');
+  const priorMap = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver', uid: 'prior-uid', resourceVersion: '1' },
+    immutable: true,
+    data: structuredClone(agentHostRuntimeConfig.data),
+  };
+  priorMap.metadata.name = agentHostRuntimeConfigMapName(priorMap);
+  const priorName = priorMap.metadata.name;
+
+  const envDep = workloadSource(path.join(root, 'deploy', 'k8s', 'kustomization.yaml'), 'environment');
+  for (const c of envDep.spec.template.spec.containers) {
+    if (c.image?.startsWith(`${REGISTRY}/`)) c.image = c.image.replace(/:receipt-pinned$/, `:${existingTag}`);
+    for (const e of c.env ?? []) {
+      if (e.value?.startsWith(`${REGISTRY}/`)) e.value = e.value.replace(/:receipt-pinned$/, `:${existingTag}`);
+      if (e.name === 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName') e.value = priorName;
+    }
+  }
+  envDep.spec.replicas = 2;
+
+  const liveEnvConfig = structuredClone(environmentRuntimeConfig);
+  liveEnvConfig.metadata.uid = 'env-cfg-uid';
+  liveEnvConfig.metadata.resourceVersion = '1';
+  const state = {
+    runtimeConfig: structuredClone(runtimeConfig),
+    deployments: { environment: envDep },
+    configMaps: {
+      [priorName]: priorMap,
+      'environment-runtime-config': liveEnvConfig,
+    },
+  };
+  const calls = [];
+  const manifestPath = path.join(directory, 'agenthost-only.json');
+  writeFileSync(manifestPath, JSON.stringify({ images: { 'agentweaver-agenthost': selectedTag } }));
+  const exec = fakeExec(calls, { distinctDigests: true, state, failApplyCount: 1 });
+  try {
+    await assert.rejects(
+      deployKustomize({ imageManifest: manifestPath, agentHostMtls: mtlsFile, agentHostEgressAudit: 'off' }, {
+        root: directory,
+        exec,
+        fetchImpl: exec.fetchImpl,
+        sleep: async () => {},
+        verifyImageCapability: async () => {},
+        log() {},
+      }),
+      /Workload apply failed: simulated workload apply failure/,
+    );
+    assert.equal(state.deployments.environment.spec.replicas, 0);
+    assert.equal(state.deployments.environment.metadata.annotations[restoreReplicasAnnotation], '2');
+    assert.equal(
+      state.deployments.environment.spec.template.spec.volumes.some(v => v.name === 'environment-agenthost-client-tls'),
+      false,
+    );
+
+    // Retry with the same candidate applies the candidate template with certificate mounts and restores replicas.
+    await deployKustomize({ imageManifest: manifestPath, agentHostMtls: mtlsFile, agentHostEgressAudit: 'off' }, {
+      root: directory,
+      exec,
+      fetchImpl: exec.fetchImpl,
+      sleep: async () => {},
+      verifyImageCapability: async () => {},
+      log() {},
+    });
+    assert.equal(state.deployments.environment.spec.replicas, 2);
+    assert.equal(state.deployments.environment.metadata.annotations[restoreReplicasAnnotation], undefined);
+    assert.equal(
+      state.deployments.environment.spec.template.spec.volumes.some(v => v.name === 'environment-agenthost-client-tls'),
+      true,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('compareCoreOwnerUpgradeSuccessorSettings accepts legacy-to-revisioned image upgrade and rejects non-image settings change', async () => {
+  const { compareCoreOwnerUpgradeSuccessorSettings } = await import('../deploy-kustomize.mjs');
+  const { finalizeAgentHostRuntimeConfigMap } = await import('../immutable-runtime-config-maps.mjs');
+  const origDigest = `sha256:${'a'.repeat(64)}`;
+  const succDigest = `sha256:${'b'.repeat(64)}`;
+  const origDigests = new Map([['agentweaver.environment', origDigest], ['agentweaver-agenthost', origDigest]]);
+  const succDigests = new Map([['agentweaver.environment', succDigest], ['agentweaver-agenthost', succDigest]]);
+  const registries = new Map([['agentweaver.environment', REGISTRY], ['agentweaver-agenthost', REGISTRY]]);
+  const origTuple = { digest: origDigest, platform: 'linux/amd64', compressedPullBytes: 100, image: `${REGISTRY}/agentweaver-agenthost@${origDigest}` };
+  const succTuple = { digest: succDigest, platform: 'linux/amd64', compressedPullBytes: 200, image: `${REGISTRY}/agentweaver-agenthost@${succDigest}` };
+
+  const makeLegacy = () => [
+    {
+      apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver' }, immutable: true,
+      data: { 'appsettings.json': JSON.stringify({ AgentHost: { MaximumPendingTurns: 4, Image: { Digest: origTuple.digest, Platform: origTuple.platform, CompressedPullBytes: origTuple.compressedPullBytes } } }, null, 2) },
+    },
+    {
+      apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'environment-runtime-config', namespace: 'agentweaver' }, immutable: true,
+      data: { Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName: 'agenthost-runtime-v1' },
+    },
+    {
+      apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'environment', namespace: 'agentweaver' },
+      spec: { template: { spec: { containers: [{ name: 'environment', image: `${REGISTRY}/agentweaver.environment@${origDigest}`, env: [
+        { name: 'Environment__Sandbox__AgentSandbox__ContainerImage', value: origTuple.image },
+        { name: 'Environment__Sandbox__AgentSandbox__ContainerImagePlatform', value: origTuple.platform },
+        { name: 'Environment__Sandbox__AgentSandbox__ContainerImageCompressedPullBytes', value: String(origTuple.compressedPullBytes) },
+      ] }] } } },
+    },
+  ];
+  const makeSuccessor = (maxPendingTurns = 4) => {
+    const resources = [
+      {
+        apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver' }, immutable: true,
+        data: { 'appsettings.json': JSON.stringify({ AgentHost: { MaximumPendingTurns: maxPendingTurns, Image: { Digest: succTuple.digest, Platform: succTuple.platform, CompressedPullBytes: succTuple.compressedPullBytes } } }, null, 2) },
+      },
+      { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'environment-runtime-config', namespace: 'agentweaver' }, immutable: true, data: {} },
+      {
+        apiVersion: 'apps/v1', kind: 'Deployment', metadata: { name: 'environment', namespace: 'agentweaver' },
+        spec: { template: { spec: { containers: [{ name: 'environment', image: `${REGISTRY}/agentweaver.environment@${succDigest}`, env: [
+          { name: 'Environment__Sandbox__AgentSandbox__ContainerImage', value: succTuple.image },
+          { name: 'Environment__Sandbox__AgentSandbox__ContainerImagePlatform', value: succTuple.platform },
+          { name: 'Environment__Sandbox__AgentSandbox__ContainerImageCompressedPullBytes', value: String(succTuple.compressedPullBytes) },
+          { name: 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName', value: 'agenthost-runtime-v1' },
+        ] }] } } },
+      },
+    ];
+    const { revisionName } = finalizeAgentHostRuntimeConfigMap(resources, { namespace: 'agentweaver' });
+    return { resources, revisionName };
+  };
+
+  const validSucc = makeSuccessor(4);
+  compareCoreOwnerUpgradeSuccessorSettings({
+    originalResources: makeLegacy(),
+    successorResources: validSucc.resources,
+    originalDigests: origDigests,
+    originalRegistries: registries,
+    originalAgentHostTuple: origTuple,
+    originalAgentHostConfigMapName: 'agenthost-runtime-v1',
+    successorDigests: succDigests,
+    successorRegistries: registries,
+    successorAgentHostTuple: succTuple,
+    successorAgentHostConfigMapName: validSucc.revisionName,
+  });
+
+  const invalidSucc = makeSuccessor(8);
+  assert.throws(() => compareCoreOwnerUpgradeSuccessorSettings({
+    originalResources: makeLegacy(),
+    successorResources: invalidSucc.resources,
+    originalDigests: origDigests,
+    originalRegistries: registries,
+    originalAgentHostTuple: origTuple,
+    originalAgentHostConfigMapName: 'agenthost-runtime-v1',
+    successorDigests: succDigests,
+    successorRegistries: registries,
+    successorAgentHostTuple: succTuple,
+    successorAgentHostConfigMapName: invalidSucc.revisionName,
+  }), /changes settings in ConfigMap\/<agenthost-config-map> beyond verified images/);
+});
+
+test('core owner upgrade prepares desired AgentHost revision before staging Deployment/environment and rejects mismatched existing revision during admission', async () => {
+  const directory = scratch();
+  mkdirSync(path.join(directory, 'scripts', 'azure', 'lib'), { recursive: true });
+  writeFileSync(
+    path.join(directory, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json'),
+    readFileSync(path.join(root, 'scripts', 'azure', 'lib', 'p1-postgres-plan.json')),
+  );
+  const manifestPath = path.join(directory, 'images.json');
+  writeFileSync(manifestPath, JSON.stringify({ images: { 'agentweaver-agenthost': selectedTag } }));
+  const candidateSha = 'c'.repeat(40);
+  const candidateTree = 'd'.repeat(40);
+
+  const envDep = workloadSource(path.join(root, 'deploy', 'k8s', 'kustomization.yaml'), 'environment');
+  const orchDep = workloadSource(path.join(root, 'deploy', 'k8s', 'kustomization.yaml'), 'orchestrator');
+  const eventsDep = workloadSource(path.join(root, 'deploy', 'k8s', 'kustomization.yaml'), 'events-and-sessions');
+  for (const [i, dep] of [envDep, orchDep, eventsDep].entries()) {
+    for (const c of dep.spec.template.spec.containers) {
+      if (c.image?.startsWith(`${REGISTRY}/`)) c.image = c.image.replace(/:receipt-pinned$/, `:${existingTag}`);
+      for (const e of c.env ?? []) {
+        if (e.value?.startsWith(`${REGISTRY}/`)) e.value = e.value.replace(/:receipt-pinned$/, `:${existingTag}`);
+      }
+    }
+    dep.spec.replicas = 1;
+    dep.metadata.uid = `${dep.metadata.name}-uid`;
+    dep.metadata.resourceVersion = String(10 + i);
+  }
+  const state = {
+    runtimeConfig: structuredClone(runtimeConfig),
+    deployments: { environment: envDep, orchestrator: orchDep, 'events-and-sessions': eventsDep },
+    maintenanceLease: {
+      metadata: { name: 'p1-db-maintenance-lock', uid: 'lease-uid', resourceVersion: '51' },
+      spec: { holderIdentity: 'lease-holder' },
+    },
+    configMaps: {
+      'agenthost-runtime-v1': { ...structuredClone(agentHostRuntimeConfig), metadata: { ...agentHostRuntimeConfig.metadata, uid: 'ah-uid', resourceVersion: '1' } },
+      'environment-runtime-config': structuredClone(environmentRuntimeConfig),
+      'orchestrator-runtime-config': structuredClone(orchestratorRuntimeConfig),
+    },
+  };
+  const calls = [];
+  const baseExec = fakeExec(calls, { distinctDigests: true, state });
+  const eventsOrder = [];
+  const exec = (cmd, args, opts) => {
+    if (cmd === 'kubectl' && args[0] === 'create' && !args.includes('--dry-run=server') &&
+        opts?.input && parse(opts.input)?.kind === 'ConfigMap' &&
+        parse(opts.input)?.metadata?.name?.startsWith('agenthost-runtime-v1-')) {
+      eventsOrder.push(`create:${parse(opts.input).metadata.name}`);
+    }
+    return baseExec(cmd, args, opts);
+  };
+  exec.fetchImpl = baseExec.fetchImpl;
+
+  try {
+    // 1. Interruption at staging boundary: prepareAgentHostRevision runs before staging Deployment/environment at 0, so retry succeeds.
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        coreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: true,
+      }, {
+        root: directory,
+        exec,
+        fetchImpl: exec.fetchImpl,
+        sleep: async () => {},
+        deleteMaintenanceLease: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async mOpts => {
+          await mOpts.ownerUpgrade.prepareAgentHostRevision();
+          eventsOrder.push('stage:environment');
+          const staged = structuredClone(mOpts.ownerUpgrade.deployments.environment);
+          staged.metadata.uid = 'environment-uid';
+          staged.metadata.resourceVersion = '11';
+          staged.spec.replicas = 0;
+          state.deployments.environment = staged;
+          throw new Error('interrupted after staging environment');
+        },
+        log() {},
+      }),
+      /interrupted after staging environment/,
+    );
+    assert.equal(eventsOrder.length, 2);
+    assert.match(eventsOrder[0], /^create:agenthost-runtime-v1-/);
+    assert.equal(eventsOrder[1], 'stage:environment');
+
+    // Retry succeeds because the revisioned ConfigMap already exists and matches.
+    await realDeployKustomize({
+      agentHostEgressAudit: 'off',
+      imageManifest: manifestPath,
+      coreOwnerUpgrade: true,
+      candidateSha,
+      candidateTree,
+      execute: true,
+    }, {
+      root: directory,
+      exec,
+      fetchImpl: exec.fetchImpl,
+      sleep: async () => {},
+      deleteMaintenanceLease: async () => {},
+      verifyImageCapability: async () => {},
+      runDbMaintenance: async mOpts => {
+        await mOpts.ownerUpgrade.prepareAgentHostRevision();
+        await mOpts.ownerUpgrade.prepareOwnerRuntime();
+        return { ownerUpgrade: { leaseHolder: 'lease-holder', originalReplicas: { environment: 1, orchestrator: 1, 'events-and-sessions': 1 } } };
+      },
+      log() {},
+    });
+
+    // 2. Existing revisioned ConfigMap with differing data fails during admission before runDbMaintenance.
+    const createdName = eventsOrder[0].slice('create:'.length);
+    for (const depName of ['environment', 'orchestrator', 'events-and-sessions']) {
+      state.deployments[depName].metadata.uid = `${depName}-uid`;
+    }
+    state.deployments.environment.spec.template.spec.containers[0].env
+      .find(e => e.name === 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName').value = 'agenthost-runtime-v1';
+    state.configMaps[createdName].data['appsettings.json'] = '{"AgentHost":{"MaximumPendingTurns":99}}';
+    let maintenanceCalled = false;
+    await assert.rejects(
+      realDeployKustomize({
+        agentHostEgressAudit: 'off',
+        imageManifest: manifestPath,
+        coreOwnerUpgrade: true,
+        candidateSha,
+        candidateTree,
+        execute: true,
+      }, {
+        root: directory,
+        exec,
+        fetchImpl: exec.fetchImpl,
+        sleep: async () => {},
+        verifyImageCapability: async () => {},
+        runDbMaintenance: async () => {
+          maintenanceCalled = true;
+          return {};
+        },
+        log() {},
+      }),
+      /already exists in namespace agentweaver with differing data/,
+    );
+    assert.equal(maintenanceCalled, false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('RBAC ensure retains live Pod Host names on template B retry and failed Pod read, creates missing RoleBinding, and preserves unrelated rules while rejecting ambiguous rules', async () => {
+  const directory = scratch();
+  const { agentHostRuntimeConfigMapName } = await import('../immutable-runtime-config-maps.mjs');
+  const mapA = {
+    apiVersion: 'v1', kind: 'ConfigMap',
+    metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver', uid: 'a-uid', resourceVersion: '1' },
+    immutable: true, data: structuredClone(agentHostRuntimeConfig.data),
+  };
+  mapA.metadata.name = agentHostRuntimeConfigMapName(mapA);
+  const nameA = mapA.metadata.name;
+
+  // Build deployment already pointing to B (will be computed on first run), while Pod A is still alive!
+  const envDep = workloadSource(path.join(root, 'deploy', 'k8s', 'kustomization.yaml'), 'environment');
+  for (const c of envDep.spec.template.spec.containers) {
+    if (c.image?.startsWith(`${REGISTRY}/`)) c.image = c.image.replace(/:receipt-pinned$/, `:${existingTag}`);
+    for (const e of c.env ?? []) {
+      if (e.value?.startsWith(`${REGISTRY}/`)) e.value = e.value.replace(/:receipt-pinned$/, `:${existingTag}`);
+      if (e.name === 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName') e.value = nameA;
+    }
+  }
+  envDep.spec.replicas = 1;
+
+  const manifestPath = path.join(directory, 'agenthost-only.json');
+  writeFileSync(manifestPath, JSON.stringify({ images: { 'agentweaver-agenthost': selectedTag } }));
+
+  const unrelatedRule = { apiGroups: [''], resources: ['secrets', 'configmaps'], verbs: ['get', 'list'] };
+  const state = {
+    runtimeConfig: structuredClone(runtimeConfig),
+    deployments: { environment: envDep },
+    configMaps: {
+      [nameA]: mapA,
+      'environment-runtime-config': structuredClone(environmentRuntimeConfig),
+    },
+    roles: {
+      'environment-agent-sandbox-runtime-proposed': {
+        apiVersion: 'rbac.authorization.k8s.io/v1',
+        kind: 'Role',
+        metadata: { name: 'environment-agent-sandbox-runtime-proposed', namespace: 'agentweaver', resourceVersion: '10' },
+        rules: [
+          structuredClone(unrelatedRule),
+          { apiGroups: [''], resources: ['configmaps'], resourceNames: [nameA], verbs: ['get'] },
+        ],
+      },
+    },
+    roleBindings: {},
+  };
+
+  let failBindingOnce = true;
+  let podListMode = 'pod-A';
+  const calls = [];
+  const baseExec = fakeExec(calls, { distinctDigests: true, state });
+  const exec = (cmd, args, opts) => {
+    if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods' && args.includes('--selector') &&
+        args[args.indexOf('--selector') + 1]?.includes('environment')) {
+      if (podListMode === 'fail') return { status: 1, stdout: '', stderr: 'apiserver timeout' };
+      const items = podListMode === 'pod-A'
+        ? [{ metadata: { name: 'environment-old' }, status: { phase: 'Running' }, spec: { containers: [{ name: 'environment', env: [{ name: 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName', value: nameA }] }] } }]
+        : [{ metadata: { name: 'environment-new' }, status: { phase: 'Running' }, spec: { containers: [{ name: 'environment', env: [{ name: 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName', value: nameB }] }] } }];
+      return { status: 0, stdout: JSON.stringify({ items }), stderr: '' };
+    }
+    if (cmd === 'kubectl' && args[0] === 'create' && opts?.input && parse(opts.input)?.kind === 'RoleBinding') {
+      if (failBindingOnce) {
+        failBindingOnce = false;
+        return { status: 1, stdout: '', stderr: 'transient RoleBinding create failure' };
+      }
+      state.roleBindings['environment-agent-sandbox-runtime-proposed'] = parse(opts.input);
+      return { status: 0, stdout: 'rolebinding created\n', stderr: '' };
+    }
+    if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'role') {
+      const ops = JSON.parse(args[args.indexOf('--patch') + 1]);
+      state.roles['environment-agent-sandbox-runtime-proposed'].rules = ops.find(op => op.path === '/rules').value;
+      state.roles['environment-agent-sandbox-runtime-proposed'].metadata.resourceVersion =
+        String(Number(state.roles['environment-agent-sandbox-runtime-proposed'].metadata.resourceVersion) + 1);
+      return { status: 0, stdout: JSON.stringify(state.roles['environment-agent-sandbox-runtime-proposed']), stderr: '' };
+    }
+    if (cmd === 'kubectl' && args[0] === 'auth' && args[1] === 'can-i' && args[2] === 'get' &&
+        args[3]?.startsWith('configmaps/') && args.includes('system:serviceaccount:agentweaver:environment')) {
+      const targetName = args[3].slice('configmaps/'.length);
+      const granted = state.roles['environment-agent-sandbox-runtime-proposed'].rules[1].resourceNames.includes(targetName);
+      return { status: 0, stdout: granted ? 'yes\n' : 'no\n', stderr: '' };
+    }
+    return baseExec(cmd, args, opts);
+  };
+  exec.fetchImpl = baseExec.fetchImpl;
+
+  let nameB;
+  try {
+    // 1. RoleBinding create fails once after Role is patched to [nameA, nameB].
+    await assert.rejects(
+      deployKustomize({ imageManifest: manifestPath, agentHostEgressAudit: 'off' }, {
+        root: directory, exec, fetchImpl: exec.fetchImpl, sleep: async () => {}, log() {},
+      }),
+      /Could not create RoleBinding\/environment-agent-sandbox-runtime-proposed/,
+    );
+    const rulesAfterFail = state.roles['environment-agent-sandbox-runtime-proposed'].rules;
+    assert.deepEqual(rulesAfterFail[0], unrelatedRule);
+    assert.equal(rulesAfterFail[1].resourceNames.length, 2);
+    nameB = rulesAfterFail[1].resourceNames.find(n => n !== nameA);
+
+    // 2. Retry when Deployment already points to B and Pod read fails: RoleBinding is created, [nameA, nameB] retained conservatively.
+    state.deployments.environment.spec.template.spec.containers[0].env
+      .find(e => e.name === 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName').value = nameB;
+    state.configMaps[nameB] = {
+      apiVersion: 'v1', kind: 'ConfigMap',
+      metadata: { name: nameB, namespace: 'agentweaver', uid: 'b-uid', resourceVersion: '1' },
+      immutable: true, data: structuredClone(state.configMaps[nameB].data),
+    };
+    podListMode = 'fail';
+    await deployKustomize({ imageManifest: manifestPath, agentHostEgressAudit: 'off' }, {
+      root: directory, exec, fetchImpl: exec.fetchImpl, sleep: async () => {}, log() {},
+    });
+    assert.ok(state.roleBindings['environment-agent-sandbox-runtime-proposed']);
+    assert.deepEqual(state.roles['environment-agent-sandbox-runtime-proposed'].rules[1].resourceNames, [nameA, nameB]);
+
+    // 3. Legacy envFrom Pod (no literal Host name) with Deployment already at B retains existing [agenthost-runtime-v1, nameB]
+    //    until legacy Pod drains, then prunes to [nameB].
+    state.roles['environment-agent-sandbox-runtime-proposed'].rules[1].resourceNames = ['agenthost-runtime-v1', nameB];
+    podListMode = 'legacy-envFrom';
+    const legacyAwareExec = (cmd, args, opts) => {
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods' && args.includes('--selector') &&
+          args[args.indexOf('--selector') + 1]?.includes('environment') && podListMode === 'legacy-envFrom') {
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            items: [{
+              metadata: { name: 'environment-legacy' },
+              status: { phase: 'Running' },
+              spec: { containers: [{ name: 'environment', envFrom: [{ configMapRef: { name: 'environment-runtime-config' } }] }] },
+            }],
+          }),
+          stderr: '',
+        };
+      }
+      return exec(cmd, args, opts);
+    };
+    legacyAwareExec.fetchImpl = exec.fetchImpl;
+    await deployKustomize({ imageManifest: manifestPath, agentHostEgressAudit: 'off' }, {
+      root: directory, exec: legacyAwareExec, fetchImpl: legacyAwareExec.fetchImpl, sleep: async () => {}, log() {},
+    });
+    assert.deepEqual(
+      state.roles['environment-agent-sandbox-runtime-proposed'].rules[1].resourceNames,
+      ['agenthost-runtime-v1', nameB],
+    );
+
+    // 4. Once legacy/old Pods drain and only Pod B is active, retry prunes Role to [nameB].
+    podListMode = 'pod-B';
+    await deployKustomize({ imageManifest: manifestPath, agentHostEgressAudit: 'off' }, {
+      root: directory, exec, fetchImpl: exec.fetchImpl, sleep: async () => {}, log() {},
+    });
+    assert.deepEqual(state.roles['environment-agent-sandbox-runtime-proposed'].rules[0], unrelatedRule);
+    assert.deepEqual(state.roles['environment-agent-sandbox-runtime-proposed'].rules[1].resourceNames, [nameB]);
+
+    // 5. Ambiguous dedicated rules reject safely.
+    state.roles['environment-agent-sandbox-runtime-proposed'].rules.push({
+      apiGroups: [''], resources: ['configmaps'], resourceNames: [nameA], verbs: ['get'],
+    });
+    await assert.rejects(
+      deployKustomize({ imageManifest: manifestPath, agentHostEgressAudit: 'off' }, {
+        root: directory, exec, fetchImpl: exec.fetchImpl, sleep: async () => {}, log() {},
+      }),
+      /ambiguous RBAC update/,
+    );
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

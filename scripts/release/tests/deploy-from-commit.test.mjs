@@ -2337,12 +2337,43 @@ test('protects an already enabled AgentHost mTLS deployment before invoking an o
         root,
         worktreePath: fixture.worktreePath,
         exec: (name, args, options) => {
+          if (name === 'kubectl' && args[0] === 'get' && args[1] === 'deployment' &&
+              args[2] === 'environment') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                apiVersion: 'apps/v1',
+                kind: 'Deployment',
+                metadata: { name: 'environment', namespace: 'agentweaver' },
+                spec: {
+                  template: {
+                    spec: {
+                      containers: [{
+                        name: 'environment',
+                        env: [{
+                          name: 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName',
+                          value: 'agenthost-runtime-v1',
+                        }],
+                      }],
+                    },
+                  },
+                },
+              }),
+              stderr: '',
+            };
+          }
+          if (name === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' &&
+              ['environment-runtime-config', 'orchestrator-runtime-config', 'gateway-runtime-config'].includes(args[2])) {
+            return { status: 0, stdout: '', stderr: '' };
+          }
           if (name === 'kubectl' && args[0] === 'get' && args[1] === 'configmap' &&
               args[2] === 'agenthost-runtime-v1') {
             return {
               status: 0,
               stdout: JSON.stringify({
+                kind: 'ConfigMap',
                 metadata: { name: 'agenthost-runtime-v1', namespace: 'agentweaver' },
+                immutable: true,
                 data: {
                   'appsettings.json': JSON.stringify({
                     AgentHost: {

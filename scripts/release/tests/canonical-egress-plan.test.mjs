@@ -371,6 +371,16 @@ test('canonical plan-only deployKustomize renders Kustomize with model-bindings 
     assert.ok(
       Object.values(envConfig.data).includes('west.openai.azure.com'),
     );
+    assert.equal(envConfig.data.Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName, undefined);
+    const revMap = result.resources.find(r =>
+      r.kind === 'ConfigMap' && /^agenthost-runtime-v1-[a-f0-9]{32}\.[a-f0-9]{32}$/.test(r.metadata?.name ?? ''));
+    assert.ok(revMap, 'canonical preview must return the finalized revisioned AgentHost ConfigMap');
+    const envDep = result.resources.find(r => r.kind === 'Deployment' && r.metadata?.name === 'environment');
+    const envContainer = envDep.spec.template.spec.containers.find(c => c.name === 'environment');
+    assert.equal(
+      envContainer.env.find(e => e.name === 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName')?.value,
+      revMap.metadata.name,
+    );
     assert.equal(result.seedPolicy.metadata.name, 'agenthost-platform-egress');
     const renderedDnsPolicy = result.resources.find(
       r => r.kind === 'NetworkPolicy' && r.metadata?.name === 'allow-dns-egress',

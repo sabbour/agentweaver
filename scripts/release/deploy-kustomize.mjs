@@ -10,8 +10,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { parse, stringify } from 'yaml';
 import { parseKustomizeResources } from './kustomize-runtime.mjs';
 import {
+  AGENTHOST_CONFIG_MAP_REVISION_NAME,
+  AGENTHOST_CONFIG_MAP_SETTING,
+  ensureDesiredAgentHostRuntimeConfigMap,
   findImmutableRuntimeConfigMapReplacements,
+  finalizeAgentHostRuntimeConfigMap,
+  isAgentHostRuntimeConfigMapName,
   replaceImmutableRuntimeConfigMaps,
+  resolveActiveAgentHostConfigMap,
   verifyImmutableRuntimeConfigMapReplacementPermissions,
   verifyImmutableRuntimeConfigMap,
 } from './immutable-runtime-config-maps.mjs';
@@ -158,7 +164,7 @@ function startupCutoverCandidateMutationStarted(state) {
     Boolean(state?.['ownerUpgrade.candidateMutationStartedAt']);
 }
 const EVENTS_RUNTIME_CONFIG = 'events-and-sessions-runtime-config';
-const RUNTIME_CONFIG_MAPS = new Set([AGENTHOST_RUNTIME_CONFIG, ENVIRONMENT_RUNTIME_CONFIG]);
+const RUNTIME_CONFIG_MAPS = new Set([ENVIRONMENT_RUNTIME_CONFIG]);
 const AGENTHOST_CONFIGURATION_ENDPOINT =
   'https://agenthost-runtime.agentweaver.svc.cluster.local:8443/runtime/v1/configure';
 const AGENT_SANDBOX_ENV_PREFIX = 'Environment__Sandbox__AgentSandbox__';
@@ -179,7 +185,6 @@ export const ENVIRONMENT_RBAC_REQUIREMENTS = [
   ...rbacEntries('agents.x-k8s.io', 'sandboxes', ['get', 'list']),
   ...rbacEntries('', 'pods', ['get', 'list', 'create', 'patch', 'delete']),
   ...rbacEntries('', 'services', ['get']),
-  ...rbacEntries('', 'configmaps', ['get'], { resourceName: 'agenthost-runtime-v1' }),
   ...rbacEntries('', 'events', ['list']),
   ...rbacEntries('', 'persistentvolumeclaims', ['get', 'create', 'delete']),
   ...rbacEntries('cilium.io', 'ciliumnetworkpolicies', ['get', 'create', 'update', 'delete']),
@@ -222,16 +227,17 @@ export function coreOwnerUpgradeAdmissionResources(
   workloads,
   replacements,
   missingRuntimeMaps,
-  { omitSmokeQuota = false } = {},
+  { omitSmokeQuota = false, excludeApplyMaps = [] } = {},
 ) {
   const replaced = new Set([
     ...replacements.map(resource => resource.metadata.name),
     ...missingRuntimeMaps,
   ]);
+  const excluded = new Set([...replaced, ...excludeApplyMaps]);
   const admissionWorkloads = {
     ...workloads,
     items: workloads.items.filter(resource =>
-      (resource.kind !== 'ConfigMap' || !replaced.has(resource.metadata?.name)) &&
+      (resource.kind !== 'ConfigMap' || !excluded.has(resource.metadata?.name)) &&
       !(omitSmokeQuota && resource.kind === 'ResourceQuota' && resource.metadata?.name === SMOKE_QUOTA_NAME)),
   };
   const configMapCreates = workloads.items
@@ -300,7 +306,10 @@ function normalizeContainerImages(containers, imageMap) {
   }
 }
 
-function normalizeCoreOwnerUpgradeResources(resources, { digests, registries, agentHostTuple }) {
+function normalizeCoreOwnerUpgradeResources(
+  resources,
+  { digests, registries, agentHostTuple, agentHostConfigMapName },
+) {
   const imageMap = new Map();
   for (const [repository, digest] of digests.entries()) {
     const registry = registries.get(repository) ?? DEFAULT_REGISTRY;
@@ -317,6 +326,7 @@ function normalizeCoreOwnerUpgradeResources(resources, { digests, registries, ag
     if (item.kind === 'Deployment' && item.metadata?.name === 'environment') {
       const envContainer = item.spec?.template?.spec?.containers?.find(c => c.name === 'environment');
       if (envContainer && Array.isArray(envContainer.env) && agentHostTuple) {
+        const filteredEnv = [];
         for (const entry of envContainer.env) {
           if (entry.name === AGENT_SANDBOX_IMAGE_SETTING && entry.value === agentHostTuple.image) {
             entry.value = '<agenthost-tuple:image>';
@@ -325,12 +335,27 @@ function normalizeCoreOwnerUpgradeResources(resources, { digests, registries, ag
           } else if (entry.name === AGENT_SANDBOX_COMPRESSED_BYTES_SETTING &&
               entry.value === String(agentHostTuple.compressedPullBytes)) {
             entry.value = '<agenthost-tuple:compressedPullBytes>';
+          } else if (entry.name === AGENTHOST_CONFIG_MAP_SETTING &&
+              agentHostConfigMapName && entry.value === agentHostConfigMapName) {
+            continue;
           }
+          filteredEnv.push(entry);
         }
+        envContainer.env = filteredEnv;
       }
     }
-    if (item.kind === 'ConfigMap' && item.metadata?.name === AGENTHOST_RUNTIME_CONFIG &&
+    if (item.kind === 'ConfigMap' && item.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG &&
+        item.data && agentHostConfigMapName &&
+        item.data[AGENTHOST_CONFIG_MAP_SETTING] === agentHostConfigMapName) {
+      delete item.data[AGENTHOST_CONFIG_MAP_SETTING];
+    }
+    const isAgentHostMap = item.kind === 'ConfigMap' &&
+      (item.metadata?.name === AGENTHOST_RUNTIME_CONFIG ||
+        AGENTHOST_CONFIG_MAP_REVISION_NAME.test(item.metadata?.name ?? ''));
+    if (isAgentHostMap &&
+        (!agentHostConfigMapName || item.metadata?.name === agentHostConfigMapName) &&
         typeof item.data?.['appsettings.json'] === 'string' && agentHostTuple) {
+      item.metadata.name = '<agenthost-config-map>';
       const settings = JSON.parse(item.data['appsettings.json']);
       if (settings?.AgentHost?.Image?.Digest === agentHostTuple.digest &&
           settings.AgentHost.Image.Platform === agentHostTuple.platform &&
@@ -349,19 +374,23 @@ export function compareCoreOwnerUpgradeSuccessorSettings({
   originalDigests,
   originalRegistries,
   originalAgentHostTuple,
+  originalAgentHostConfigMapName,
   successorDigests,
   successorRegistries,
   successorAgentHostTuple,
+  successorAgentHostConfigMapName,
 }) {
   const normalizedOriginal = normalizeCoreOwnerUpgradeResources(originalResources, {
     digests: originalDigests,
     registries: originalRegistries,
     agentHostTuple: originalAgentHostTuple,
+    agentHostConfigMapName: originalAgentHostConfigMapName,
   });
   const normalizedSuccessor = normalizeCoreOwnerUpgradeResources(successorResources, {
     digests: successorDigests,
     registries: successorRegistries,
     agentHostTuple: successorAgentHostTuple,
+    agentHostConfigMapName: successorAgentHostConfigMapName,
   });
   const label = item => `${item?.kind ?? 'Unknown'}/${item?.metadata?.name ?? 'unnamed'}`;
   const origByKey = new Map(normalizedOriginal.map(item => [label(item), item]));
@@ -812,6 +841,274 @@ function applyAndVerifyCanonicalEnvironmentRbac(exec, context, root, log) {
   }, 'Could not apply canonical Environment read-only RBAC grants');
   checkEnvironmentRbacRequirements(exec, context, root, CANONICAL_ENVIRONMENT_RBAC_REQUIREMENTS);
   log(`Applied and verified canonical read-only list RBAC (${CANONICAL_ENVIRONMENT_RBAC_ROLE}) for ${ENVIRONMENT_SERVICE_ACCOUNT}.`);
+}
+
+const PROPOSED_SANDBOX_RBAC_NAME = 'environment-agent-sandbox-runtime-proposed';
+
+function hasInstallerRbacPermission(exec, context, root, verb, resource) {
+  const result = exec('kubectl', [
+    'auth', 'can-i', verb, resource, '--namespace', NAMESPACE, '--context', context,
+  ], { check: false, cwd: root });
+  return result.status === 0 && result.stdout.trim().toLowerCase() === 'yes';
+}
+
+function liveEnvironmentPodAgentHostState(exec, context, root, liveEnvironmentDeployment) {
+  const selectorLabels = liveEnvironmentDeployment?.spec?.selector?.matchLabels;
+  const selector = selectorLabels && Object.keys(selectorLabels).length
+    ? Object.entries(selectorLabels).map(([key, value]) => `${key}=${value}`).join(',')
+    : 'agentweaver.io/workload=environment';
+  const result = exec('kubectl', [
+    'get', 'pods', '--selector', selector, '--namespace', NAMESPACE, '--context', context, '--output=json',
+  ], { check: false, cwd: root });
+  if (result.status !== 0 || !result.stdout.trim()) {
+    return { ok: false, names: [], hasActivePods: true };
+  }
+  try {
+    const parsed = JSON.parse(result.stdout);
+    if (!Array.isArray(parsed?.items)) {
+      return { ok: false, names: [], hasActivePods: true };
+    }
+    const activePods = parsed.items.filter(pod => !['Succeeded', 'Failed'].includes(pod?.status?.phase));
+    const names = new Set();
+    let hasLegacyActivePod = false;
+    for (const pod of activePods) {
+      const containers = [
+        ...(pod?.spec?.containers ?? []),
+        ...(pod?.spec?.initContainers ?? []),
+      ];
+      let foundOnPod = false;
+      for (const container of containers) {
+        for (const entry of container?.env ?? []) {
+          if (entry?.name === AGENTHOST_CONFIG_MAP_SETTING &&
+              typeof entry.value === 'string' &&
+              isAgentHostRuntimeConfigMapName(entry.value)) {
+            names.add(entry.value);
+            foundOnPod = true;
+          }
+        }
+      }
+      if (!foundOnPod) hasLegacyActivePod = true;
+    }
+    return { ok: true, names: [...names], hasActivePods: activePods.length > 0, hasLegacyActivePod };
+  } catch {
+    return { ok: false, names: [], hasActivePods: true };
+  }
+}
+
+function verifyEffectiveAgentHostConfigMapGet(exec, context, root, names) {
+  for (const resourceName of names) {
+    const args = ['auth', 'can-i', 'get', `configmaps/${resourceName}`,
+      '--as', ENVIRONMENT_SERVICE_ACCOUNT, '--namespace', NAMESPACE, '--context', context];
+    const result = exec('kubectl', args, { check: false, cwd: root });
+    const answer = result.stdout.trim().toLowerCase();
+    const denied = /^no(?:\s|$)/.test(answer);
+    if (result.status !== 0 && !denied) {
+      fail(`Could not check effective permission get configmaps/${resourceName} for ${ENVIRONMENT_SERVICE_ACCOUNT}; ` +
+        `the selected identity must be allowed to impersonate that ServiceAccount: ` +
+        `${(result.stderr || result.stdout || `exit ${result.status}`).trim()}`);
+    }
+    if (answer !== 'yes') {
+      fail(`${ENVIRONMENT_SERVICE_ACCOUNT} lacks effective permission get configmaps/${resourceName} ` +
+        `in namespace ${NAMESPACE}. Ask a Kubernetes administrator to apply ` +
+        `deploy/k8s/proposed/environment-agent-sandbox-rbac.yaml with configmaps resourceNames ` +
+        `[${names.join(', ')}], then retry deployment.`);
+    }
+  }
+}
+
+function isDedicatedAgentHostConfigMapRule(rule) {
+  return Array.isArray(rule?.apiGroups) && rule.apiGroups.length === 1 && rule.apiGroups[0] === '' &&
+    Array.isArray(rule?.resources) && rule.resources.length === 1 && rule.resources[0] === 'configmaps' &&
+    Array.isArray(rule?.verbs) && rule.verbs.length === 1 && rule.verbs[0] === 'get' &&
+    Array.isArray(rule?.resourceNames) && rule.resourceNames.length > 0 &&
+    rule.resourceNames.every(name => isAgentHostRuntimeConfigMapName(name));
+}
+
+function findDedicatedAgentHostRuleIndex(rules) {
+  const indices = [];
+  for (let i = 0; i < rules.length; i += 1) {
+    if (isDedicatedAgentHostConfigMapRule(rules[i])) indices.push(i);
+  }
+  if (indices.length > 1) {
+    fail(`Role/${PROPOSED_SANDBOX_RBAC_NAME} has multiple dedicated AgentHost configmaps get rules; refusing ambiguous RBAC update.`);
+  }
+  return indices.length === 1 ? indices[0] : -1;
+}
+
+function ensureAgentHostConfigMapRoleBinding(exec, context, root, log) {
+  if (!hasInstallerRbacPermission(exec, context, root, 'get', 'rolebindings.rbac.authorization.k8s.io') ||
+      !hasInstallerRbacPermission(exec, context, root, 'create', 'rolebindings.rbac.authorization.k8s.io')) {
+    return;
+  }
+  const bindingRead = exec('kubectl', [
+    'get', 'rolebinding', PROPOSED_SANDBOX_RBAC_NAME, '--ignore-not-found=true',
+    '--namespace', NAMESPACE, '--context', context, '--output=name',
+  ], { check: false, cwd: root });
+  if (bindingRead.status === 0 && !bindingRead.stdout.trim()) {
+    const binding = {
+      apiVersion: 'rbac.authorization.k8s.io/v1',
+      kind: 'RoleBinding',
+      metadata: { name: PROPOSED_SANDBOX_RBAC_NAME, namespace: NAMESPACE },
+      subjects: [{ kind: 'ServiceAccount', name: 'environment', namespace: NAMESPACE }],
+      roleRef: {
+        apiGroup: 'rbac.authorization.k8s.io',
+        kind: 'Role',
+        name: PROPOSED_SANDBOX_RBAC_NAME,
+      },
+    };
+    must(exec, 'kubectl', ['create', '--filename', '-', '--namespace', NAMESPACE, '--context', context], {
+      cwd: root, input: stringify(binding),
+    }, `Could not create RoleBinding/${PROPOSED_SANDBOX_RBAC_NAME}`);
+    log(`Created RoleBinding/${PROPOSED_SANDBOX_RBAC_NAME}.`);
+  }
+}
+
+function ensureAgentHostConfigMapRbacGrant(
+  exec, context, root, desiredName, priorName, liveEnvironmentDeployment, log,
+) {
+  const podState = liveEnvironmentPodAgentHostState(exec, context, root, liveEnvironmentDeployment);
+  const canReadRole = hasInstallerRbacPermission(exec, context, root, 'get', 'roles.rbac.authorization.k8s.io');
+  const canPatchRole = hasInstallerRbacPermission(exec, context, root, 'patch', 'roles.rbac.authorization.k8s.io');
+
+  let existingRole;
+  let existingRuleIndex = -1;
+  let currentNames = [];
+  if (canReadRole) {
+    const roleRead = exec('kubectl', [
+      'get', 'role', PROPOSED_SANDBOX_RBAC_NAME, '--ignore-not-found=true',
+      '--namespace', NAMESPACE, '--context', context, '--output=json',
+    ], { check: false, cwd: root });
+    if (roleRead.status !== 0) {
+      fail(`Could not read Role/${PROPOSED_SANDBOX_RBAC_NAME}: ${(roleRead.stderr || roleRead.stdout || '').trim()}`);
+    }
+    if (roleRead.stdout.trim()) {
+      try {
+        existingRole = JSON.parse(roleRead.stdout);
+      } catch {
+        fail(`Kubernetes returned invalid JSON for Role/${PROPOSED_SANDBOX_RBAC_NAME}.`);
+      }
+      const rules = Array.isArray(existingRole.rules) ? existingRole.rules : [];
+      existingRuleIndex = findDedicatedAgentHostRuleIndex(rules);
+      currentNames = existingRuleIndex >= 0 ? rules[existingRuleIndex].resourceNames : [];
+    }
+  }
+
+  const requiredSet = new Set();
+  if (!podState.ok) {
+    for (const name of currentNames) requiredSet.add(name);
+    if (priorName) requiredSet.add(priorName);
+  } else {
+    for (const name of podState.names) requiredSet.add(name);
+    if (podState.hasLegacyActivePod) {
+      for (const name of currentNames) requiredSet.add(name);
+    }
+    if (priorName && priorName !== desiredName &&
+        (liveEnvironmentDeployment?.spec?.replicas > 0 || podState.hasActivePods)) {
+      requiredSet.add(priorName);
+    }
+  }
+  requiredSet.add(desiredName);
+  const requiredNames = [...requiredSet];
+
+  if (existingRole) {
+    const matches = currentNames.length === requiredNames.length &&
+      requiredNames.every(name => currentNames.includes(name));
+    if (!matches && canPatchRole) {
+      const rules = Array.isArray(existingRole.rules) ? existingRole.rules : [];
+      const nextRules = structuredClone(rules);
+      if (existingRuleIndex >= 0) {
+        nextRules[existingRuleIndex].resourceNames = requiredNames;
+      } else {
+        nextRules.push({
+          apiGroups: [''],
+          resources: ['configmaps'],
+          resourceNames: requiredNames,
+          verbs: ['get'],
+        });
+      }
+      const patch = [
+        ...(existingRole.metadata?.resourceVersion
+          ? [{ op: 'test', path: '/metadata/resourceVersion', value: existingRole.metadata.resourceVersion }]
+          : []),
+        { op: 'replace', path: '/rules', value: nextRules },
+      ];
+      must(exec, 'kubectl', [
+        'patch', 'role', PROPOSED_SANDBOX_RBAC_NAME, '--type=json', '--patch', JSON.stringify(patch),
+        '--namespace', NAMESPACE, '--context', context,
+      ], { cwd: root }, `Could not update Role/${PROPOSED_SANDBOX_RBAC_NAME} for AgentHost ConfigMap access`);
+      log(`Updated Role/${PROPOSED_SANDBOX_RBAC_NAME} configmaps get grant to [${requiredNames.join(', ')}].`);
+    }
+    ensureAgentHostConfigMapRoleBinding(exec, context, root, log);
+    verifyEffectiveAgentHostConfigMapGet(exec, context, root, requiredNames);
+    return;
+  }
+
+  if (canReadRole) {
+    const canCreateRole = hasInstallerRbacPermission(exec, context, root, 'create', 'roles.rbac.authorization.k8s.io');
+    const canReadBinding = hasInstallerRbacPermission(exec, context, root, 'get', 'rolebindings.rbac.authorization.k8s.io');
+    const canCreateBinding = hasInstallerRbacPermission(exec, context, root, 'create', 'rolebindings.rbac.authorization.k8s.io');
+    if (canCreateRole && canReadBinding && canCreateBinding) {
+      const narrowRole = {
+        apiVersion: 'rbac.authorization.k8s.io/v1',
+        kind: 'Role',
+        metadata: { name: PROPOSED_SANDBOX_RBAC_NAME, namespace: NAMESPACE },
+        rules: [{
+          apiGroups: [''],
+          resources: ['configmaps'],
+          resourceNames: requiredNames,
+          verbs: ['get'],
+        }],
+      };
+      must(exec, 'kubectl', ['create', '--filename', '-', '--namespace', NAMESPACE, '--context', context], {
+        cwd: root, input: stringify(narrowRole),
+      }, `Could not create Role/${PROPOSED_SANDBOX_RBAC_NAME}`);
+      log(`Created narrow Role/${PROPOSED_SANDBOX_RBAC_NAME} configmaps get grant for [${requiredNames.join(', ')}].`);
+      ensureAgentHostConfigMapRoleBinding(exec, context, root, log);
+    }
+  }
+
+  verifyEffectiveAgentHostConfigMapGet(exec, context, root, requiredNames);
+}
+
+function pruneAgentHostConfigMapRbacGrant(exec, context, root, desiredName, liveEnvironmentDeployment, log) {
+  if (!hasInstallerRbacPermission(exec, context, root, 'get', 'roles.rbac.authorization.k8s.io') ||
+      !hasInstallerRbacPermission(exec, context, root, 'patch', 'roles.rbac.authorization.k8s.io')) {
+    return;
+  }
+  const podState = liveEnvironmentPodAgentHostState(exec, context, root, liveEnvironmentDeployment);
+  if (!podState.ok || podState.names.some(name => name !== desiredName) || podState.hasLegacyActivePod) {
+    return;
+  }
+  const roleRead = exec('kubectl', [
+    'get', 'role', PROPOSED_SANDBOX_RBAC_NAME, '--ignore-not-found=true',
+    '--namespace', NAMESPACE, '--context', context, '--output=json',
+  ], { check: false, cwd: root });
+  if (roleRead.status !== 0 || !roleRead.stdout.trim()) return;
+  let role;
+  try {
+    role = JSON.parse(roleRead.stdout);
+  } catch {
+    return;
+  }
+  const rules = Array.isArray(role.rules) ? role.rules : [];
+  const ruleIndex = findDedicatedAgentHostRuleIndex(rules);
+  if (ruleIndex < 0) return;
+  const currentNames = rules[ruleIndex].resourceNames;
+  if (currentNames.length === 1 && currentNames[0] === desiredName) return;
+  const nextRules = structuredClone(rules);
+  nextRules[ruleIndex].resourceNames = [desiredName];
+  const patch = [
+    ...(role.metadata?.resourceVersion
+      ? [{ op: 'test', path: '/metadata/resourceVersion', value: role.metadata.resourceVersion }]
+      : []),
+    { op: 'replace', path: '/rules', value: nextRules },
+  ];
+  must(exec, 'kubectl', [
+    'patch', 'role', PROPOSED_SANDBOX_RBAC_NAME, '--type=json', '--patch', JSON.stringify(patch),
+    '--namespace', NAMESPACE, '--context', context,
+  ], { cwd: root }, `Could not prune prior AgentHost ConfigMap grant on Role/${PROPOSED_SANDBOX_RBAC_NAME}`);
+  verifyEffectiveAgentHostConfigMapGet(exec, context, root, [desiredName]);
+  log(`Pruned Role/${PROPOSED_SANDBOX_RBAC_NAME} configmaps get grant to steady-state [${desiredName}].`);
 }
 
 const WORKSPACE_MOUNT_OPTIONS = [
@@ -5499,6 +5796,7 @@ export async function deployKustomize(options, overrides = {}) {
     }
     stampEventsRuntimeConfigDigest(resources);
     const canonical = applyCanonicalEgressPlan(resources, approvedPreflight);
+    finalizeAgentHostRuntimeConfigMap(canonical.resources, { namespace: NAMESPACE, fail });
     log(canonical.modelHosts.length
       ? `Prepared ${canonical.modelHosts.length} deploy-time model host(s) for Environment canonical egress ` +
         `configuration (${canonical.modelHosts.join(', ')}); omitted CiliumNetworkPolicy/${AGENTHOST_MODEL_EGRESS_POLICY} ` +
@@ -5701,14 +5999,20 @@ export async function deployKustomize(options, overrides = {}) {
           `and kept DNS-only CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} seed.`
         : `No HostedCopilot or BYOK model bindings; omitted CiliumNetworkPolicy/${AGENTHOST_MODEL_EGRESS_POLICY}, ` +
           `added no DeployTimeModelHosts keys, and kept DNS-only CiliumNetworkPolicy/${AGENTHOST_PLATFORM_EGRESS_POLICY} seed.`);
-      const pinState = await ensureCanonicalFreshInstallOrReplay(
-        exec, context, root, resourceGroup, approvedPreflight, resources, modelHosts, digests, log);
-      canonicalPin = pinState.pin;
     } else {
       modelHosts = stampAgentHostModelEgress(resources);
       log(modelHosts.length
         ? `Allowed AgentHost model egress to ${modelHosts.join(', ')} on TCP 443.`
         : 'No HostedCopilot or BYOK model bindings; AgentHost model egress allows DNS only.');
+    }
+    const {
+      configMap: desiredAgentHostMap,
+      revisionName: desiredAgentHostMapName,
+    } = finalizeAgentHostRuntimeConfigMap(resources, { namespace: NAMESPACE, fail });
+    if (egressMode === 'canonical') {
+      const pinState = await ensureCanonicalFreshInstallOrReplay(
+        exec, context, root, resourceGroup, approvedPreflight, resources, modelHosts, digests, log);
+      canonicalPin = pinState.pin;
     }
     if (runtimePolicyRead) {
       for (const [depName, capability] of [
@@ -5755,13 +6059,12 @@ export async function deployKustomize(options, overrides = {}) {
       resource.kind === 'ConfigMap' && RUNTIME_CONFIG_MAPS.has(resource.metadata?.name));
     if (desiredRuntimeMaps.length !== RUNTIME_CONFIG_MAPS.size ||
         desiredRuntimeMaps.some(resource => resource.metadata?.namespace !== NAMESPACE || resource.immutable !== true)) {
-      fail('Kustomize must render both immutable AgentHost runtime ConfigMaps in namespace agentweaver.');
+      fail('Kustomize must render the immutable Environment runtime ConfigMap in namespace agentweaver.');
     }
     const existingRuntimeMaps = new Map([...RUNTIME_CONFIG_MAPS].map(name => [
       name, readExistingNamedRuntimeConfigMap(exec, context, root, name),
     ]));
-    requireLiveByokBindingsPreserved(existingRuntimeMaps.get(AGENTHOST_RUNTIME_CONFIG),
-      desiredRuntimeMaps.find(resource => resource.metadata.name === AGENTHOST_RUNTIME_CONFIG), removals);
+    const liveEnvironmentDeployment = readExistingDeployment(exec, context, root, 'environment');
     const liveEnvironmentConfig = existingRuntimeMaps.get(ENVIRONMENT_RUNTIME_CONFIG);
     stampEnvironmentEgressAudit(
       resources,
@@ -5769,11 +6072,26 @@ export async function deployKustomize(options, overrides = {}) {
       options.logAnalyticsWorkspaceId,
       requestedImages.has('agentweaver.environment'),
       liveEnvironmentConfig);
+    const desiredEnvironmentConfig = desiredRuntimeMaps.find(
+      resource => resource.metadata.name === ENVIRONMENT_RUNTIME_CONFIG);
+    const activeAgentHostMap = resolveActiveAgentHostConfigMap({
+      exec,
+      context,
+      root,
+      namespace: NAMESPACE,
+      liveEnvironmentDeployment,
+      liveEnvironmentConfig,
+      desiredEnvironmentConfig,
+      allowFirstInstallReplay: Boolean(canonicalPin),
+      fail,
+    });
+    const activeAgentHostMapName = activeAgentHostMap?.metadata?.name;
+    requireLiveByokBindingsPreserved(activeAgentHostMap, desiredAgentHostMap, removals);
     requireLiveProviderHostRequestPreserved(
       liveProjectsConfig,
       liveEnvironmentConfig,
       runtimeConfig,
-      desiredRuntimeMaps.find(resource => resource.metadata.name === ENVIRONMENT_RUNTIME_CONFIG));
+      desiredEnvironmentConfig);
     requireFirstEnablementImages(
       providerHostRequest,
       liveProjectsConfig,
@@ -5795,7 +6113,7 @@ export async function deployKustomize(options, overrides = {}) {
     const liveBrokerDeployment = readExistingDeployment(exec, context, root, 'identity-broker');
     requireLiveAgentHostMtlsPreserved(
       [
-        existingRuntimeMaps.get(AGENTHOST_RUNTIME_CONFIG),
+        activeAgentHostMap,
         liveEnvironmentConfig,
         liveOrchestratorConfig,
         readExistingNamedRuntimeConfigMap(exec, context, root, 'gateway-runtime-config'),
@@ -6018,8 +6336,16 @@ export async function deployKustomize(options, overrides = {}) {
         ...(orchestratorReplacement ? [orchestratorReplacement] : []),
         ...(replaceRuntimeConfig ? [runtimeConfig] : []),
       ];
+      const desiredAgentHostMapAbsent =
+        readExistingNamedRuntimeConfigMap(exec, context, root, desiredAgentHostMapName) === undefined;
+      if (!desiredAgentHostMapAbsent) {
+        ensureDesiredAgentHostRuntimeConfigMap(desiredAgentHostMap, NAMESPACE, {
+          exec, context, root, fail, readOnly: true,
+        });
+      }
       const coreOwnerMissingRuntimeMaps = new Set([
         ...missingRuntimeMaps,
+        ...(desiredAgentHostMapAbsent ? [desiredAgentHostMapName] : []),
         ...(missingOrchestratorRuntimeConfig ? [ORCHESTRATOR_RUNTIME_CONFIG] : []),
         ...(currentRuntimeConfig === undefined ? [PROJECTS_CONFIG_RUNTIME_CONFIG] : []),
       ]);
@@ -6163,6 +6489,7 @@ export async function deployKustomize(options, overrides = {}) {
       const { admissionWorkloads, configMapCreates } = coreOwnerUpgradeAdmissionResources(
         workloads, coreOwnerReplacements, coreOwnerMissingRuntimeMaps, {
           omitSmokeQuota: Boolean(preservedTestQuota),
+          excludeApplyMaps: [desiredAgentHostMapName],
         });
       kubectl(exec, context, [
         'apply', '--dry-run=server', '--filename', '-',
@@ -6238,10 +6565,29 @@ export async function deployKustomize(options, overrides = {}) {
       }
       await reconcileAgentHostEgressCollector(
         exec, context, root, auditMode, log, overrides.deleteCollector, true);
+      let agentHostRevisionPrepared = false;
+      const prepareAgentHostRevision = async () => {
+        if (agentHostRevisionPrepared) {
+          ensureDesiredAgentHostRuntimeConfigMap(desiredAgentHostMap, NAMESPACE, {
+            exec, context, root, fail, readOnly: true,
+          });
+          return;
+        }
+        ensureDesiredAgentHostRuntimeConfigMap(desiredAgentHostMap, NAMESPACE, {
+          exec, context, root, fail,
+        });
+        ensureAgentHostConfigMapRbacGrant(
+          exec, context, root, desiredAgentHostMapName, activeAgentHostMapName, environmentDeployment, log,
+        );
+        agentHostRevisionPrepared = true;
+      };
       let ownerRuntimePrepared = false;
       let ownerRuntimeResult = { updatedOwnerDeployments: {} };
       const prepareOwnerRuntime = async ({ validatedOwnerDeployments } = {}) => {
         if (ownerRuntimePrepared) {
+          ensureDesiredAgentHostRuntimeConfigMap(desiredAgentHostMap, NAMESPACE, {
+            exec, context, root, fail, readOnly: true,
+          });
           for (const resource of [...desiredRuntimeMaps, orchestratorRuntimeConfig]) {
             const live = readExistingNamedRuntimeConfigMap(exec, context, root, resource.metadata.name);
             if (!live || !sameRuntimeConfig(live, resource)) {
@@ -6250,6 +6596,7 @@ export async function deployKustomize(options, overrides = {}) {
           }
           return ownerRuntimeResult;
         }
+        await prepareAgentHostRevision();
         await activateOrchestratorRuntimeConfig(
           exec, context, root, orchestratorRuntimeConfig, orchestratorReplacement,
           missingOrchestratorRuntimeConfig,
@@ -6352,6 +6699,14 @@ export async function deployKustomize(options, overrides = {}) {
           if (agentHostMtls) applyAgentHostMtlsOverlay(origResources, agentHostMtls);
           if (runtimePolicyRead) applyRuntimePolicyReadOverlay(origResources, runtimePolicyRead);
           stampAgentHostModelEgress(origResources);
+          const origEnvConfig = origResources.find(resource =>
+            resource.kind === 'ConfigMap' && resource.metadata?.name === ENVIRONMENT_RUNTIME_CONFIG);
+          const isLegacyOriginal = Boolean(
+            origEnvConfig?.data && Object.hasOwn(origEnvConfig.data, AGENTHOST_CONFIG_MAP_SETTING),
+          );
+          const originalAgentHostConfigMapName = isLegacyOriginal
+            ? origEnvConfig.data[AGENTHOST_CONFIG_MAP_SETTING]
+            : finalizeAgentHostRuntimeConfigMap(origResources, { namespace: NAMESPACE, fail }).revisionName;
           const origBrokerRuntimeConfig = findBrokerRuntimeConfig(origResources);
           const origBrokerDeployment = origResources.find(resource =>
             resource.kind === 'Deployment' && resource.metadata?.name === 'identity-broker');
@@ -6394,9 +6749,11 @@ export async function deployKustomize(options, overrides = {}) {
             originalDigests,
             originalRegistries,
             originalAgentHostTuple,
+            originalAgentHostConfigMapName,
             successorDigests: digests,
             successorRegistries: registries,
             successorAgentHostTuple: agentHostTuple,
+            successorAgentHostConfigMapName: desiredAgentHostMapName,
           });
         }
       }
@@ -6519,6 +6876,11 @@ export async function deployKustomize(options, overrides = {}) {
             replaceRuntimeConfig || currentRuntimeConfig === undefined) {
           fail('Same-original final handoff requires matching runtime ConfigMaps without writes.');
         }
+        ensureDesiredAgentHostRuntimeConfigMap(desiredAgentHostMap, NAMESPACE, {
+          exec, context, root,
+          fail: () => fail('Same-original final handoff requires matching runtime ConfigMaps without writes.'),
+          readOnly: true,
+        });
         const brokerRestore = liveBrokerDeployment?.metadata?.annotations?.[PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION];
         if (!providerSetup?.projectedStoppedBroker ||
             !liveBrokerDeployment?.metadata?.uid ||
@@ -6586,6 +6948,7 @@ export async function deployKustomize(options, overrides = {}) {
             ? successorFinalSpecSha256
             : computeCoreOwnerCandidateSpecSha256(workloads, renderedProjectsConfigReplicas),
           deployments: ownerDeployments,
+          prepareAgentHostRevision,
           prepareOwnerRuntime,
           ...(((isFreshCoreOwnerUpgrade || isSameOriginalRecordedResume) &&
               freshPreflightQuota) ? {
@@ -7092,6 +7455,12 @@ export async function deployKustomize(options, overrides = {}) {
 
       fenceFinalHandoff();
       if (options.coreOwnerUpgrade) {
+        ensureDesiredAgentHostRuntimeConfigMap(desiredAgentHostMap, NAMESPACE, {
+          exec, context, root, fail, readOnly: true,
+        });
+        ensureAgentHostConfigMapRbacGrant(
+          exec, context, root, desiredAgentHostMapName, activeAgentHostMapName, environmentDeployment, log,
+        );
         for (const resource of [
           ...desiredRuntimeMaps,
           ...(isSameOriginalFinalHandoff ? [orchestratorRuntimeConfig, runtimeConfig] : []),
@@ -7100,13 +7469,21 @@ export async function deployKustomize(options, overrides = {}) {
           if (!current || !sameRuntimeConfig(current, resource))
             fail(`ConfigMap/${resource.metadata.name} changed after the core owner handoff.`);
         }
-      } else if (activateEnvironment) {
-        await activateEnvironmentRuntimeConfigs(exec, context, root, desiredRuntimeMaps, replacements,
-          missingRuntimeMaps, environmentDeployment,
-          overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
-          log, mapRun);
       } else {
-        replaceImmutableRuntimeConfigMaps(replacements, NAMESPACE, { root, run: mapRun, fail });
+        ensureDesiredAgentHostRuntimeConfigMap(desiredAgentHostMap, NAMESPACE, {
+          exec, context, root, fail,
+        });
+        ensureAgentHostConfigMapRbacGrant(
+          exec, context, root, desiredAgentHostMapName, activeAgentHostMapName, environmentDeployment, log,
+        );
+        if (activateEnvironment) {
+          await activateEnvironmentRuntimeConfigs(exec, context, root, desiredRuntimeMaps, replacements,
+            missingRuntimeMaps, environmentDeployment,
+            overrides.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))),
+            log, mapRun, { restoreReplicas: activeAgentHostMapName === desiredAgentHostMapName });
+        } else {
+          replaceImmutableRuntimeConfigMaps(replacements, NAMESPACE, { root, run: mapRun, fail });
+        }
       }
       if (activateProjectsConfig && !isSameOriginalFinalHandoff) {
         const restoreDuringConfigMapActivation =
@@ -7220,6 +7597,8 @@ export async function deployKustomize(options, overrides = {}) {
             !(preservedTestQuota &&
               resource.kind === 'ResourceQuota' &&
               resource.metadata?.name === SMOKE_QUOTA_NAME) &&
+            !(resource.kind === 'ConfigMap' &&
+              resource.metadata?.name === desiredAgentHostMapName) &&
             !(runtimeMapNames &&
               resource.kind === 'ConfigMap' &&
               runtimeMapNames.has(resource.metadata?.name))),
@@ -7327,6 +7706,9 @@ export async function deployKustomize(options, overrides = {}) {
             'annotate', 'deployment/environment', `${PROJECTS_CONFIG_RESTORE_REPLICAS_ANNOTATION}-`,
           ], root, 'Could not clear the Environment AgentHost ConfigMap recovery marker');
         }
+        pruneAgentHostConfigMapRbacGrant(
+          exec, context, root, desiredAgentHostMapName, environmentDeployment, log,
+        );
         await runInstallSmokeCheck(exec, context, root, prerequisites, agentHostTuple.image, probeUrls, auditMode,
           sleepFn, log, options.coreOwnerUpgrade === true);
         if (options.coreOwnerUpgrade && leaseState)

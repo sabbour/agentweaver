@@ -39,22 +39,27 @@ runtime. For host settings, see the
 
 ## Deployment profile
 
-The optional `agenthost-runtime-v1` ConfigMap supplies the AgentHost settings
+The logical `agenthost-runtime-v1` ConfigMap supplies the AgentHost settings
 for Environment Sandboxes. It does not create a shared AgentHost Deployment.
 The local Kustomize installer binds the same AgentHost digest, `linux/amd64`
 platform, and compressed image byte count into this ConfigMap and the
-Environment Sandbox options. A selected image is resolved and measured from
+Environment Sandbox options, finalizes the ConfigMap to content-derived
+`agenthost-runtime-v1-<first32>.<last32>`, and sets
+`Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName` on the
+`environment` Deployment container. A selected image is resolved and measured from
 GHCR; an omitted image keeps the validated live tuple. A missing or conflicting
 live tuple fails before Kubernetes writes.
 
 The operator supplies the `agenthost-tls` Secret. Before writes, the installer
 checks its Kubernetes TLS Secret type, the other required Secrets, and the
-effective Environment
-ServiceAccount permissions needed by the Sandbox provider. It does not inspect
-certificate or key data, create the Secret, or apply RBAC. The proposed
-Agent Sandbox permissions are kept outside the active Kustomize bundle. The
-profile retains `MaximumPendingTurns: 4`; this setup does not change queue
-semantics or select a new limit.
+effective Environment ServiceAccount permissions needed by the Sandbox
+provider. It does not inspect certificate or key data or create the Secret. After
+the namespace exists and the AgentHost revision is final, an authorized
+installer updates only the named `configmaps` `get` rule in
+`Role/environment-agent-sandbox-runtime-proposed` (or creates that narrow Role
+and RoleBinding on a fresh install) without applying the full proposed manifest
+in `deploy/k8s/proposed/`. The profile retains `MaximumPendingTurns: 4`; this
+setup does not change queue semantics or select a new limit.
 
 The current native SDK path consumes either a hosted access token or a
 bring-your-own-key (BYOK) credential inside the selected Sandbox. This is

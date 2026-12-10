@@ -6,8 +6,14 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  AGENTHOST_CONFIG_MAP_REVISION_NAME,
+  AGENTHOST_CONFIG_MAP_SETTING,
+  agentHostRuntimeConfigMapName,
+  ensureDesiredAgentHostRuntimeConfigMap,
+  finalizeAgentHostRuntimeConfigMap,
   findImmutableRuntimeConfigMapReplacements,
   replaceImmutableRuntimeConfigMaps,
+  resolveActiveAgentHostConfigMap,
 } from '../immutable-runtime-config-maps.mjs';
 import { activateOrchestratorRuntimeConfig } from '../deploy-kustomize.mjs';
 
@@ -462,4 +468,303 @@ test('settled exact retry recreates a missing Orchestrator map after a failed cr
   assert.equal(createAttempts, 2);
   assert.equal(readbacks, 1, 'the retry must read back the recreated map before owner restoration');
   assert.equal(live.data.Setting, 'new');
+});
+
+test('AgentHost ConfigMap revision name is content-derived, ignores metadata/key order, and changes on data/binaryData edits', () => {
+  const base = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: 'agenthost-runtime-v1', namespace, labels: { a: '1' } },
+    immutable: true,
+    data: { 'appsettings.json': '{"AgentHost":{"MaximumPendingTurns":4}}', extra: 'one' },
+    binaryData: { b: 'AQI=', a: 'AQ==' },
+  };
+  const reordered = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: 'other-name', namespace, annotations: { note: 'ignored' } },
+    immutable: false,
+    data: { extra: 'one', 'appsettings.json': '{"AgentHost":{"MaximumPendingTurns":4}}' },
+    binaryData: { a: 'AQ==', b: 'AQI=' },
+  };
+  const nameA = agentHostRuntimeConfigMapName(base);
+  const nameB = agentHostRuntimeConfigMapName(reordered);
+  assert.match(nameA, AGENTHOST_CONFIG_MAP_REVISION_NAME);
+  assert.equal(nameA, nameB);
+
+  const changedData = { ...base, data: { ...base.data, extra: 'two' } };
+  const changedBinary = { ...base, binaryData: { a: 'AQ==', b: 'AQM=' } };
+  assert.notEqual(agentHostRuntimeConfigMapName(changedData), nameA);
+  assert.notEqual(agentHostRuntimeConfigMapName(changedBinary), nameA);
+});
+
+test('finalizeAgentHostRuntimeConfigMap renames the logical map and sets Deployment/environment literal env', () => {
+  const resources = [
+    {
+      apiVersion: 'v1',
+      kind: 'ConfigMap',
+      metadata: { name: 'agenthost-runtime-v1', namespace },
+      immutable: true,
+      data: { 'appsettings.json': '{"AgentHost":{"MaximumPendingTurns":4}}' },
+    },
+    {
+      apiVersion: 'v1',
+      kind: 'ConfigMap',
+      metadata: { name: 'environment-runtime-config', namespace },
+      immutable: true,
+      data: { [AGENTHOST_CONFIG_MAP_SETTING]: 'agenthost-runtime-v1' },
+    },
+    {
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name: 'environment', namespace },
+      spec: {
+        template: {
+          spec: {
+            containers: [{
+              name: 'environment',
+              env: [{ name: AGENTHOST_CONFIG_MAP_SETTING, value: 'agenthost-runtime-v1' }],
+            }],
+          },
+        },
+      },
+    },
+  ];
+  const { configMap, revisionName } = finalizeAgentHostRuntimeConfigMap(resources, { namespace });
+  assert.match(revisionName, AGENTHOST_CONFIG_MAP_REVISION_NAME);
+  assert.equal(configMap.metadata.name, revisionName);
+  assert.equal(resources[1].data[AGENTHOST_CONFIG_MAP_SETTING], undefined);
+  assert.equal(
+    resources[2].spec.template.spec.containers[0].env.find(e => e.name === AGENTHOST_CONFIG_MAP_SETTING)?.value,
+    revisionName,
+  );
+});
+
+test('ensureDesiredAgentHostRuntimeConfigMap reuses matching revisions, handles AlreadyExists race, and rejects mismatch or mutable objects without deleting', () => {
+  const desired = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: 'agenthost-runtime-v1', namespace },
+    immutable: true,
+    data: { 'appsettings.json': '{"AgentHost":{"MaximumPendingTurns":4}}' },
+  };
+  desired.metadata.name = agentHostRuntimeConfigMapName(desired);
+  const revisionName = desired.metadata.name;
+
+  // Concurrent AlreadyExists race with matching object succeeds on readback.
+  let live;
+  const raceExec = (_cmd, args, opts) => {
+    if (args[0] === 'get' && args[1] === 'configmap' && args[2] === revisionName) {
+      return { status: 0, stdout: live ? JSON.stringify(live) : '', stderr: '' };
+    }
+    if (args[0] === 'create') {
+      live = JSON.parse(opts.input);
+      return { status: 1, stdout: '', stderr: `Error from server (AlreadyExists): configmaps "${revisionName}" already exists` };
+    }
+    throw new Error(`unexpected ${args.join(' ')}`);
+  };
+  const raced = ensureDesiredAgentHostRuntimeConfigMap(desired, namespace, { exec: raceExec, context: 'ctx', root: '.' });
+  assert.equal(raced.metadata.name, revisionName);
+
+  // Reuse existing matching object without create or delete.
+  const reuseCalls = [];
+  const reused = ensureDesiredAgentHostRuntimeConfigMap(desired, namespace, {
+    exec: (_cmd, args) => {
+      reuseCalls.push(args[0]);
+      return { status: 0, stdout: JSON.stringify(desired), stderr: '' };
+    },
+    context: 'ctx',
+    root: '.',
+  });
+  assert.deepEqual(reuseCalls, ['get']);
+  assert.equal(reused.metadata.name, revisionName);
+
+  // Reject mutable or differing data without deleting.
+  for (const badLive of [
+    { ...desired, immutable: false },
+    { ...desired, data: { 'appsettings.json': '{"AgentHost":{"MaximumPendingTurns":9}}' } },
+  ]) {
+    const badCalls = [];
+    assert.throws(() => ensureDesiredAgentHostRuntimeConfigMap(desired, namespace, {
+      exec: (_cmd, args) => {
+        badCalls.push(args[0]);
+        return { status: 0, stdout: JSON.stringify(badLive), stderr: '' };
+      },
+      context: 'ctx',
+      root: '.',
+    }));
+    assert.deepEqual(badCalls, ['get']);
+  }
+});
+
+test('resolveActiveAgentHostConfigMap handles fresh, revisioned, legacy, interrupted restore-marker, and rejects malformed/missing', () => {
+  assert.equal(resolveActiveAgentHostConfigMap({
+    exec: () => assert.fail('no kubectl expected'),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: undefined,
+    liveEnvironmentConfig: undefined,
+  }), undefined);
+
+  const revMap = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: 'agenthost-runtime-v1', namespace },
+    immutable: true,
+    data: { 'appsettings.json': '{"AgentHost":{"MaximumPendingTurns":4}}' },
+  };
+  revMap.metadata.name = agentHostRuntimeConfigMapName(revMap);
+  const revDep = {
+    spec: {
+      template: {
+        spec: {
+          containers: [{ name: 'environment', env: [{ name: AGENTHOST_CONFIG_MAP_SETTING, value: revMap.metadata.name }] }],
+        },
+      },
+    },
+  };
+  const resolvedRev = resolveActiveAgentHostConfigMap({
+    exec: (_cmd, args) => ({ status: 0, stdout: args[2] === revMap.metadata.name ? JSON.stringify(revMap) : '', stderr: '' }),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: revDep,
+    liveEnvironmentConfig: undefined,
+  });
+  assert.equal(resolvedRev.metadata.name, revMap.metadata.name);
+
+  // Interrupted restore-marker on legacy template falls back to agenthost-runtime-v1 when environment-runtime-config is absent
+  // OR already replaced with candidate (key removed), while rejecting unrelated data or non-stopped deployments.
+  const legacyMap = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: 'agenthost-runtime-v1', namespace },
+    immutable: true,
+    data: { 'appsettings.json': '{"AgentHost":{"MaximumPendingTurns":4}}' },
+  };
+  const interruptedLegacyDep = {
+    metadata: { annotations: { 'agentweaver.io/local-deploy-restore-replicas': '2' } },
+    spec: { replicas: 0, template: { spec: { containers: [{ name: 'environment', env: [] }] } } },
+  };
+  const candidateEnvConfig = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: 'environment-runtime-config', namespace },
+    immutable: true,
+    data: { Environment__Sandbox__AgentSandbox__Namespace: 'agentweaver' },
+  };
+  const resolvedInterrupted = resolveActiveAgentHostConfigMap({
+    exec: (_cmd, args) => ({ status: 0, stdout: args[2] === 'agenthost-runtime-v1' ? JSON.stringify(legacyMap) : '', stderr: '' }),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: interruptedLegacyDep,
+    liveEnvironmentConfig: undefined,
+    desiredEnvironmentConfig: candidateEnvConfig,
+  });
+  assert.equal(resolvedInterrupted.metadata.name, 'agenthost-runtime-v1');
+
+  const resolvedInterruptedCandidateEnv = resolveActiveAgentHostConfigMap({
+    exec: (_cmd, args) => ({ status: 0, stdout: args[2] === 'agenthost-runtime-v1' ? JSON.stringify(legacyMap) : '', stderr: '' }),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: interruptedLegacyDep,
+    liveEnvironmentConfig: candidateEnvConfig,
+    desiredEnvironmentConfig: candidateEnvConfig,
+  });
+  assert.equal(resolvedInterruptedCandidateEnv.metadata.name, 'agenthost-runtime-v1');
+
+  // Unrelated environment-runtime-config data, missing desiredEnvironmentConfig when liveEnvConfig exists,
+  // or non-stopped legacy deployment must reject.
+  assert.throws(() => resolveActiveAgentHostConfigMap({
+    exec: () => assert.fail('no kubectl expected'),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: interruptedLegacyDep,
+    liveEnvironmentConfig: { ...candidateEnvConfig, data: { Unrelated: 'true' } },
+    desiredEnvironmentConfig: candidateEnvConfig,
+  }), /missing Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName/);
+
+  assert.throws(() => resolveActiveAgentHostConfigMap({
+    exec: () => assert.fail('no kubectl expected'),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: interruptedLegacyDep,
+    liveEnvironmentConfig: candidateEnvConfig,
+    desiredEnvironmentConfig: undefined,
+  }), /missing Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName/);
+
+  assert.throws(() => resolveActiveAgentHostConfigMap({
+    exec: () => assert.fail('no kubectl expected'),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: { ...interruptedLegacyDep, spec: { ...interruptedLegacyDep.spec, replicas: 1 } },
+    liveEnvironmentConfig: candidateEnvConfig,
+    desiredEnvironmentConfig: candidateEnvConfig,
+  }), /missing Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName/);
+
+  // Partial first-install replay: EnvCM matching candidate with no Deployment returns undefined only when allowFirstInstallReplay is true.
+  assert.equal(resolveActiveAgentHostConfigMap({
+    exec: () => assert.fail('no kubectl expected'),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: undefined,
+    liveEnvironmentConfig: candidateEnvConfig,
+    desiredEnvironmentConfig: candidateEnvConfig,
+    allowFirstInstallReplay: true,
+  }), undefined);
+
+  assert.throws(() => resolveActiveAgentHostConfigMap({
+    exec: () => assert.fail('no kubectl expected'),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: undefined,
+    liveEnvironmentConfig: candidateEnvConfig,
+    desiredEnvironmentConfig: candidateEnvConfig,
+    allowFirstInstallReplay: false,
+  }), /missing Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName/);
+
+  assert.throws(() => resolveActiveAgentHostConfigMap({
+    exec: () => assert.fail('no kubectl expected'),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: undefined,
+    liveEnvironmentConfig: { ...candidateEnvConfig, data: { Unrelated: 'true' } },
+    desiredEnvironmentConfig: candidateEnvConfig,
+    allowFirstInstallReplay: true,
+  }), /missing Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName/);
+
+  // Hash mismatch on revisioned map fails.
+  assert.throws(() => resolveActiveAgentHostConfigMap({
+    exec: () => ({
+      status: 0,
+      stdout: JSON.stringify({ ...revMap, data: { 'appsettings.json': '{"AgentHost":{"MaximumPendingTurns":9}}' } }),
+      stderr: '',
+    }),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: revDep,
+    liveEnvironmentConfig: undefined,
+  }), /does not match its content hash/);
+
+  // Malformed reference fails.
+  assert.throws(() => resolveActiveAgentHostConfigMap({
+    exec: () => assert.fail('no kubectl expected'),
+    context: 'ctx',
+    root: '.',
+    namespace,
+    liveEnvironmentDeployment: {
+      spec: { template: { spec: { containers: [{ name: 'environment', env: [{ name: AGENTHOST_CONFIG_MAP_SETTING, value: 'bad-name' }] }] } } },
+    },
+    liveEnvironmentConfig: undefined,
+  }), /malformed/);
 });

@@ -1671,8 +1671,16 @@ For an Environment map change, the helper records the current replica count on
 `deployment/environment`, stops that Deployment, waits for its Pods to
 terminate, and waits 70 seconds before replacing the exact map. It uses the
 live map's UID and resource version as delete preconditions and verifies the
-replacement data before it resumes the Deployment. A change to only
-`agenthost-runtime-v1` does not stop Environment.
+replacement data. When paired with a changed AgentHost revision, Environment stays
+stopped until the candidate Deployment template is applied. For AgentHost
+settings, the helper creates each content-derived
+`agenthost-runtime-v1-<first32>.<last32>` ConfigMap without deleting prior
+revisions, updates the named `configmaps` `get` grant in
+`Role/environment-agent-sandbox-runtime-proposed` when authorized (keeping the
+prior name while old Environment Pods run), verifies effective `get` access
+before activation, and sets
+`Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName` on the
+`environment` Deployment container.
 For Projects & Config runtime activation, it ignores a retained Succeeded Pod
 from a migration or credential settlement Job. Active, failed, and unrelated
 Pods remain blockers. A changed or missing map requires
@@ -1778,7 +1786,12 @@ labels and leaves at least one free slot:
   malformed Projects & Config migration, settlement, or Pair A verification
   Jobs or Job Pods.
 - An explicit same-original resume at `owners-ready` with no successor binding
-  and exact matching candidate hash and image digests.
+  and exact matching candidate hash and image digests. To finish an open legacy
+  `owners-ready` handoff before the revision cutover, run
+  `npm run azure:deploy-from-commit` from the pre-revision operator checkout
+  (`bff61caa0a13f58e2f1ee308c310529f8dc35107`), which preserves the `9Gi` quota
+  (selecting the old candidate commit from a newer checkout still loads the
+  newer deployer).
 
 All three paths keep the rendered quota in the candidate hash. When an eligible
 path selects quota preservation, it omits `ResourceQuota/agentweaver-quota`
@@ -1844,11 +1857,13 @@ changes after preflight, Kubernetes can refuse the claim; the helper keeps
 that diagnostic and the normal cleanup and does not close the owner upgrade.
 
 The RBAC bundles in `deploy/k8s/proposed/` and
-`deploy/k8s/rbac/platform-egress/` are not in the active Kustomize bundle and
-are not applied by the helper. The helper checks permissions but does not
-update the Environment Role. For an existing installation, follow the
-[Environment RBAC upgrade procedure](#apply-environment-rbac-before-an-upgrade)
-when the deployment preflight reports a missing permission.
+`deploy/k8s/rbac/platform-egress/` are not in the active Kustomize bundle. For
+AgentHost revisions, an authorized installer updates only the named
+`configmaps` `get` rule in `Role/environment-agent-sandbox-runtime-proposed`
+(or creates that narrow Role and RoleBinding on a fresh install). When the
+installer lacks Role-update authority or another Sandbox permission is missing,
+follow the
+[Environment RBAC upgrade procedure](#apply-environment-rbac-before-an-upgrade).
 
 If Environment replacement, apply, or rollout fails, its recovery annotation
 remains; rerun the same deployment command to resume. If the ConfigMap is

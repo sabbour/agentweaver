@@ -4005,6 +4005,11 @@ export async function runDbMaintenance(options, overrides = {}) {
           'ownerUpgrade.candidateMutationStartedAt': deps.now().toISOString(),
         }, 'Could not record candidate mutation boundary');
       }
+      if (options.ownerUpgrade.prepareAgentHostRevision) {
+        heartbeatLease();
+        await options.ownerUpgrade.prepareAgentHostRevision();
+        heartbeatLease();
+      }
       for (const job of P1_JOBS) {
         const desired = structuredClone(options.ownerUpgrade.deployments[job.key]);
         desired.spec.replicas = 0;

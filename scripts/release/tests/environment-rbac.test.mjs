@@ -111,10 +111,12 @@ test('proposed Environment RBAC matches the reviewed namespaced and cluster perm
     ...ruleEntries(role, 'namespaced'),
     ...ruleEntries(clusterRole, 'cluster'),
   ].sort(), expected);
-  const expectedChecks = expected.map(entry => {
-    const [scope, group, resource, verb, resourceName] = entry.split('|');
-    return `${scope}|${group ? `${resource}.${group}` : resource}|${verb}|${resourceName}`;
-  }).sort();
+  const expectedChecks = expected
+    .filter(entry => entry !== 'namespaced||configmaps|get|agenthost-runtime-v1')
+    .map(entry => {
+      const [scope, group, resource, verb, resourceName] = entry.split('|');
+      return `${scope}|${group ? `${resource}.${group}` : resource}|${verb}|${resourceName}`;
+    }).sort();
   assert.deepEqual(ENVIRONMENT_RBAC_REQUIREMENTS.map(({ verb, resource, resourceName, subresource, cluster }) =>
     `${cluster ? 'cluster' : 'namespaced'}|${subresource ? `${resource}/${subresource}` : resource}|` +
     `${verb}|${resourceName ?? ''}`).sort(),

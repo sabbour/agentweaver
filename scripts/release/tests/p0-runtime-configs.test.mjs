@@ -442,7 +442,13 @@ test('P0 service addresses and source-backed provider defaults are exact', () =>
   assert.equal(agentHost.Authentication.Authority, broker);
   assert.equal(agentHost.Image.Platform, 'linux/amd64');
   assert.equal(environment.data['Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName'],
-    'agenthost-runtime-v1');
+    undefined);
+  const environmentDeployment = JSON.parse(readFileSync(
+    path.join(root, 'deploy', 'k8s', 'base', 'workloads', 'environment-deployment.json'), 'utf8'));
+  const envContainer = environmentDeployment.spec.template.spec.containers.find(c => c.name === 'environment');
+  assert.equal(envContainer.env.find(
+    entry => entry.name === 'Environment__Sandbox__AgentSandbox__AgentHost__ConfigurationMapName')?.value,
+  'agenthost-runtime-v1');
   assert.equal(environment.data['Environment__Sandbox__AgentSandbox__AgentHost__TlsSecretName'],
     'agenthost-tls');
   assert.equal(environment.data['Environment__RuntimeBootstrap__DefaultSourceProfileId'], 'agenthost-default');

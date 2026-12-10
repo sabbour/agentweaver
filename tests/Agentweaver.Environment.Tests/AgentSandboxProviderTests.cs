@@ -89,6 +89,8 @@ public sealed partial class AgentSandboxProviderTests
     [Theory]
     [InlineData(null, null, true)]
     [InlineData("agenthost-runtime-v1", "agenthost-runtime-tls", true)]
+    [InlineData("agenthost-runtime-v1-0123456789abcdef0123456789abcdef.fedcba9876543210fedcba9876543210", "agenthost-runtime-tls", true)]
+    [InlineData("agenthost-runtime-v1-0123456789abcdef0123456789abcdeffedcba9876543210fedcba9876543210", "agenthost-runtime-tls", false)]
     [InlineData("invalid name", "agenthost-runtime-tls", false)]
     [InlineData("agenthost-runtime-v1", "", false)]
     public void ProductionSandboxConfigurationBindsAndValidatesTheOptionalAgentHostProfile(
