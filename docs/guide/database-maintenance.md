@@ -270,6 +270,23 @@ represented by the finite `unknown` category. A shared Environment ID does not
 prove a lease, provider attempt or late cleanup belongs to the saved startup;
 those categories require an exact saved Sandbox operation and generation.
 
+The census also settles an exact retained cancellation. It requires a cancelled
+run at a newer execution fence, a cancelled or archived root session at that
+fence, a pending cleanup obligation, and the one current Active lease identified
+by the saved placement, resource, provider options, and fencing values. The
+saved provider options must contain a positive integer startup budget for every
+phase and for the total. An expired lifetime does not block a run that cannot
+resume. An Active runtime registration can remain when its current head is the
+intent's runtime instance, its binding matches the owner and placement
+identity, and its execution fence equals the intent fence below the cancelled
+run fence. Native admissions and cancelled `send-admitted` jobs can remain
+without resolving their accounting outcome. The census leaves all run, lease,
+registration, native, Host, and retained resource rows unchanged. Only a
+newer-fence cancellation qualifies. A same-fence cancellation, a nonterminal
+run, another terminal outcome, a malformed or conflicting registration, or
+incomplete cleanup evidence keeps the existing blockers. Missing, out-of-range,
+or mismatched evidence keeps those blockers too.
+
 If any unresolved root or child start (including one with an `Active` lease),
 startup provider attempt, or startup cleanup remains, the runner stops before
 staging candidate templates or changing runtime ConfigMaps: it removes the

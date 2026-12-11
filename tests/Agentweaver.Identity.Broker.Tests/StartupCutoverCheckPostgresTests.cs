@@ -2,6 +2,7 @@ extern alias OrchestratorHost;
 extern alias EnvironmentService;
 
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
@@ -83,6 +84,162 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         Assert.DoesNotContain("root-private", marker);
         Assert.DoesNotContain("env-private", marker);
         Assert.DoesNotContain(operationId.ToString(), marker, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ExactRetainedCancellationSettlesHistoryWithoutTouchingExpiredLeaseOrCleanup()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+        var retained = await SeedRetainedCancellationAsync(dataSource);
+        var before = await ReadRetainedStateAsync(dataSource, retained.RunId);
+
+        var census = await StartupCutoverCheck.RunAsync(dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.True(census.IsReady);
+        Assert.Equal(0, census.UnresolvedRootContinuations);
+        Assert.Equal(0, census.UnresolvedNonReadyLeases);
+        Assert.Equal(1, census.SettledHistory);
+        Assert.Equal(0, census.HealthyReadyPlacements);
+        Assert.Equal(before, await ReadRetainedStateAsync(dataSource, retained.RunId));
+    }
+
+    [Fact]
+    public async Task RetainedCancellationIgnoresNativeOutcomesButAllowsOnlyItsOldFenceBinding()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+        var retained = await SeedRetainedCancellationAsync(dataSource);
+        var runtimeInstanceId = Guid.NewGuid();
+        await SeedRuntimeRegistrationAsync(
+            dataSource, runtimeInstanceId, state: 0,
+            tenantId: retained.TenantId, projectId: retained.ProjectId, runId: retained.RunId,
+            sessionId: retained.RootSessionId, environmentId: retained.EnvironmentId,
+            acceptedSelectionHash: LowercaseSelectionHash, executionFence: 1,
+            lifecycleGeneration: 1, leaseRevision: 3,
+            currentFencingGeneration: 1, providerFencingGeneration: 1);
+        await SetIntentRuntimeInstanceAsync(dataSource, retained.RunId, runtimeInstanceId);
+        await SeedRetainedNativeEvidenceAsync(dataSource, retained, runtimeInstanceId);
+        await AssertRetainedNativeJobIsCancelledAsync(dataSource, retained.RunId);
+        var before = await ReadRetainedStateAsync(dataSource, retained.RunId);
+        var seededBefore = await ReadRetainedNativeStateAsync(dataSource, retained.RunId);
+        await using (var connection = await dataSource.OpenConnectionAsync())
+            Assert.True(await OrchestratorHost::Agentweaver.Orchestrator.CoordinationRuntimeRunStartStore
+                .HasUnresolvedNativeWorkAsync(
+                    connection, null, OrchestratorSchema, retained.ProjectId, retained.RunId,
+                    CancellationToken.None));
+
+        var census = await StartupCutoverCheck.RunAsync(dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.True(census.IsReady);
+        Assert.Equal(0, census.UnresolvedRootContinuations);
+        Assert.Equal(0, census.UnresolvedNonReadyLeases);
+        Assert.Equal(1, census.SettledHistory);
+        Assert.Equal(0, census.HealthyReadyPlacements);
+        Assert.Equal(before, await ReadRetainedStateAsync(dataSource, retained.RunId));
+        Assert.Equal(seededBefore, await ReadRetainedNativeStateAsync(dataSource, retained.RunId));
+        await using var after = await dataSource.OpenConnectionAsync();
+        Assert.True(await OrchestratorHost::Agentweaver.Orchestrator.CoordinationRuntimeRunStartStore
+            .HasUnresolvedNativeWorkAsync(
+                after, null, OrchestratorSchema, retained.ProjectId, retained.RunId,
+                CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("resource-id")]
+    [InlineData("lease-revision")]
+    [InlineData("resource-id-type")]
+    [InlineData("options-schema-type")]
+    [InlineData("lease-revision-nonnumeric")]
+    public async Task RetainedCancellationMismatchBlocksWithoutSqlException(string mismatch)
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+        await SeedRetainedCancellationAsync(
+            dataSource,
+            resourceId: mismatch == "resource-id"
+                ? "resource-different"
+                : mismatch == "resource-id-type"
+                    ? "123"
+                    : "resource-retained",
+            leaseRevisionJson: mismatch == "lease-revision"
+                ? JsonNode.Parse("9223372036854775808")!
+                : mismatch == "lease-revision-nonnumeric"
+                    ? "not-a-number"
+                    : 3,
+            placementResourceId: mismatch == "resource-id-type"
+                ? 123
+                : JsonNode.Parse("\"resource-retained\""),
+            optionsSchemaVersionJson: mismatch == "options-schema-type" ? "2" : 2);
+
+        var census = await StartupCutoverCheck.RunAsync(dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.False(census.IsReady);
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(1, census.UnresolvedNonReadyLeases);
+        Assert.Equal(0, census.SettledHistory);
+    }
+
+    [Theory]
+    [InlineData("nonterminal")]
+    [InlineData("missing-budget")]
+    [InlineData("provider-attempt")]
+    [InlineData("late-cleanup")]
+    [InlineData("replacement")]
+    [InlineData("active-child-registration")]
+    [InlineData("malformed-registration")]
+    [InlineData("binding-fence-2")]
+    [InlineData("binding-fence-3")]
+    [InlineData("conflicting-binding")]
+    [InlineData("double-binding")]
+    [InlineData("missing-intent-runtime")]
+    [InlineData("runtime-binding-other-owner")]
+    [InlineData("unfinished-workspace")]
+    public async Task RetainedCancellationUnresolvedEvidenceStillBlocks(string evidence)
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+        var retained = await SeedRetainedCancellationAsync(
+            dataSource, omitStartupBudget: evidence == "missing-budget", runState: evidence == "nonterminal" ? "active" : "cancelled");
+        await AddRetainedBlockerAsync(dataSource, retained, evidence);
+
+        var census = await StartupCutoverCheck.RunAsync(dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.False(census.IsReady);
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(1, census.UnresolvedNonReadyLeases);
+        Assert.Equal(0, census.SettledHistory);
+    }
+
+    [Fact]
+    public async Task RetainedCancellationWithOlderGenerationProviderAttemptStillBlocks()
+    {
+        var connectionString = await postgres.CreateDatabaseAsync();
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        await CoordinationOwnerMigrator.MigrateAsync(dataSource, OrchestratorSchema);
+        await MigrateEnvironmentAsync(dataSource);
+        var retained = await SeedRetainedCancellationAsync(dataSource, resourceGeneration: 2);
+        await SeedEnvironmentLeaseAsync(
+            dataSource, retained.TenantId, retained.ProjectId, retained.RunId,
+            retained.EnvironmentId, Guid.NewGuid(), leaseState: "Released",
+            resourceGeneration: 1, isCurrent: false, ownerState: "Active");
+        await AddRetainedBlockerAsync(dataSource, retained, "older-provider-attempt");
+
+        var census = await StartupCutoverCheck.RunAsync(dataSource, OrchestratorSchema, EnvironmentSchema);
+
+        Assert.False(census.IsReady);
+        Assert.Equal(1, census.UnresolvedRootContinuations);
+        Assert.Equal(1, census.UnresolvedProviderAttempts);
+        Assert.Equal(1, census.UnresolvedNonReadyLeases);
+        Assert.Equal(0, census.SettledHistory);
     }
 
     [Fact]
@@ -967,7 +1124,7 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
                 (project_id, run_id, session_id, parent_session_id, root_session_id,
                  node_kind, writer_issuer, writer_subject, execution_fence, lifecycle_state)
             VALUES (@project, @run, @root, NULL, @root,
-                    'coordinator', 'https://issuer.test', 'user-1', 1, @sessionState);
+                    'coordinator', 'https://issuer.test', 'user-1', @executionFence, @sessionState);
             """, conn);
         cmd.Parameters.AddWithValue("project", projectId);
         cmd.Parameters.AddWithValue("run", runId);
@@ -987,12 +1144,13 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
                     (project_id, run_id, session_id, parent_session_id, root_session_id,
                      node_kind, writer_issuer, writer_subject, execution_fence, lifecycle_state)
                 VALUES (@project, @run, @child, @root, @root,
-                        'child_work', 'https://issuer.test', 'user-1', 1, @sessionState);
+                        'child_work', 'https://issuer.test', 'user-1', @executionFence, @sessionState);
                 """, conn);
             childCmd.Parameters.AddWithValue("project", projectId);
             childCmd.Parameters.AddWithValue("run", runId);
             childCmd.Parameters.AddWithValue("child", childSessionId);
             childCmd.Parameters.AddWithValue("root", rootSessionId);
+            childCmd.Parameters.AddWithValue("executionFence", executionFence);
             childCmd.Parameters.AddWithValue("sessionState", sessionState);
             await childCmd.ExecuteNonQueryAsync();
         }
@@ -1040,6 +1198,465 @@ public sealed class StartupCutoverCheckPostgresTests(PostgresContainerFixture po
         cmd.Parameters.AddWithValue("cleanup", cleanupObligation);
         await cmd.ExecuteNonQueryAsync();
     }
+
+    private static async Task<RetainedSeed> SeedRetainedCancellationAsync(
+        NpgsqlDataSource dataSource,
+        string resourceId = "resource-retained",
+        JsonNode? leaseRevisionJson = null,
+        bool omitStartupBudget = false,
+        string runState = "cancelled",
+        JsonNode? placementResourceId = null,
+        JsonNode? optionsSchemaVersionJson = null,
+        long resourceGeneration = 1)
+    {
+        const string tenant = "tenant-retained";
+        const string project = "project-retained";
+        const string run = "run-retained";
+        const string root = "root-retained";
+        const string environment = "environment-retained";
+        var operationId = Guid.NewGuid();
+        var provisionIdempotencyKey =
+            $"coordinator-start-{new string('a', 64)}:sandbox:{Guid.NewGuid():N}";
+        var options = JsonNode.Parse("""
+            {
+              "optionsSchemaVersion": 2,
+              "optionsRevision": "rev-1",
+              "namespace": "agentweaver",
+              "workspaceStorageProviderId": "azure-files-csi",
+              "containerImage": "agentweaver@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "containerImagePlatform": "linux/amd64",
+              "containerImageCompressedPullBytes": 1,
+              "runtimeClassName": "kata",
+              "expectedRuntimeHandler": "kata-qemu",
+              "cpuRequest": "1",
+              "memoryRequest": "1Gi",
+              "reconciliationTimeoutSeconds": 600,
+              "pollIntervalMilliseconds": 1000
+            }
+            """)!.AsObject();
+        if (!omitStartupBudget)
+            options["startupBudgets"] = JsonNode.Parse("""
+                {
+                  "scheduledSeconds": 100,
+                  "imageReadySeconds": 90,
+                  "startedSeconds": 30,
+                  "configuredSeconds": 30,
+                  "readySeconds": 180,
+                  "totalSeconds": 600
+                }
+                """);
+
+        var resource = new JsonObject
+        {
+            ["resource"] = new JsonObject
+            {
+                ["seam"] = "sandbox",
+                ["providerId"] = "agent-sandbox",
+                ["resourceId"] = resourceId == "resource-retained" ? "resource-retained" : resourceId,
+                ["generation"] = resourceGeneration
+            },
+            ["endpoint"] = new JsonObject { ["scheme"] = "https", ["host"] = "sandbox-retained", ["port"] = 443 },
+            ["placement"] = new JsonObject { ["value"] = "placement-retained" },
+            ["negotiatedCapabilities"] = new JsonArray("sandbox.dispatch"),
+            ["startupPhases"] = new JsonArray(),
+            ["providerBinding"] = new JsonObject
+            {
+                ["providerId"] = "agent-sandbox",
+                ["adapterVersion"] = "1.0.0",
+                ["optionsSchemaVersion"] = optionsSchemaVersionJson?.DeepClone() ?? 2,
+                ["optionsRevision"] = "rev-1",
+                ["optionsSnapshot"] = options.DeepClone(),
+                ["releaseDescriptor"] = new JsonObject()
+            }
+        };
+
+        await SeedRunAndSessionAsync(
+            dataSource, tenant, project, run, root, null, isChild: false,
+            runState: runState,
+            completedAt: runState == "cancelled" ? DateTimeOffset.UtcNow.AddSeconds(5) : null,
+            sessionState: runState == "cancelled" ? "cancelled" : "active",
+            executionFence: 2, acceptedSelectionHash: UppercaseSelectionHash);
+        await SeedEnvironmentLeaseAsync(
+            dataSource, tenant, project, run, environment, operationId,
+            leaseState: "Active", resourceGeneration: resourceGeneration, isCurrent: true, ownerState: "Active",
+            provisionIdempotencyKey: provisionIdempotencyKey, leaseRevision: 3);
+        var placement = new JsonObject
+        {
+            ["environmentId"] = environment,
+            ["sandboxOperationId"] = operationId,
+            ["sandboxIdempotencyKey"] = provisionIdempotencyKey,
+            ["sandboxResource"] = new JsonObject
+            {
+                ["seam"] = 2,
+                ["providerId"] = "agent-sandbox",
+                ["resourceId"] = placementResourceId?.DeepClone() ?? "resource-retained",
+                ["generation"] = resourceGeneration
+            },
+            ["lifecycleGeneration"] = 1,
+            ["leaseRevision"] = leaseRevisionJson?.DeepClone() ?? 3,
+            ["currentFencingGeneration"] = 1,
+            ["providerFencingGeneration"] = 1
+        };
+        await SeedIntentAsync(
+            dataSource, tenant, project, run, root,
+            state: "cleanup_pending", currentStep: "cleanup", cleanupObligation: true,
+            environmentId: environment, runtimeInstanceId: null,
+            receiptLinksJson: new JsonObject { ["placement"] = placement }.ToJsonString(),
+            acceptedSelectionHash: LowercaseSelectionHash);
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var command = new NpgsqlCommand("""
+            UPDATE environment.sandbox_leases
+            SET resource_json = @resource,
+                options_snapshot_json = @options,
+                lease_expires_at = clock_timestamp() - interval '1 hour'
+            WHERE tenant_id = @tenant AND project_id = @project
+              AND run_id = @run AND environment_id = @environment;
+            """, connection))
+        {
+            command.Parameters.AddWithValue("resource", NpgsqlDbType.Jsonb, resource.ToJsonString());
+            command.Parameters.AddWithValue("options", NpgsqlDbType.Jsonb, options.ToJsonString());
+            command.Parameters.AddWithValue("tenant", tenant);
+            command.Parameters.AddWithValue("project", project);
+            command.Parameters.AddWithValue("run", run);
+            command.Parameters.AddWithValue("environment", environment);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        return new RetainedSeed(tenant, project, run, root, environment, operationId, resourceGeneration);
+    }
+
+    private static async Task AddRetainedBlockerAsync(
+        NpgsqlDataSource dataSource, RetainedSeed retained, string evidence)
+    {
+        if (evidence is "nonterminal" or "missing-budget")
+            return;
+
+        if (evidence == "active-child-registration")
+        {
+            await SeedRuntimeRegistrationAsync(
+                dataSource, Guid.NewGuid(), state: 0,
+                tenantId: retained.TenantId, projectId: retained.ProjectId, runId: retained.RunId,
+                sessionId: "child-without-intent", environmentId: retained.EnvironmentId,
+                acceptedSelectionHash: LowercaseSelectionHash, executionFence: 2,
+                lifecycleGeneration: 1, leaseRevision: 3,
+                currentFencingGeneration: 1, providerFencingGeneration: 1);
+            return;
+        }
+
+        if (evidence is "binding-fence-2" or "binding-fence-3" or
+            "conflicting-binding" or "double-binding" or "missing-intent-runtime" or
+            "runtime-binding-other-owner")
+        {
+            var runtimeInstanceId = Guid.NewGuid();
+            if (evidence != "missing-intent-runtime")
+                await SetIntentRuntimeInstanceAsync(dataSource, retained.RunId, runtimeInstanceId);
+            await SeedRuntimeRegistrationAsync(
+                dataSource, runtimeInstanceId, state: 0,
+                tenantId: evidence == "runtime-binding-other-owner"
+                    ? "different-tenant"
+                    : retained.TenantId,
+                projectId: evidence == "runtime-binding-other-owner"
+                    ? "different-project"
+                    : retained.ProjectId,
+                runId: evidence == "runtime-binding-other-owner"
+                    ? "different-run"
+                    : retained.RunId,
+                sessionId: retained.RootSessionId,
+                environmentId: evidence == "conflicting-binding"
+                    ? "different-environment"
+                    : retained.EnvironmentId,
+                acceptedSelectionHash: LowercaseSelectionHash,
+                executionFence: evidence == "binding-fence-3"
+                    ? 3
+                    : evidence is "double-binding" or "missing-intent-runtime"
+                        ? 1
+                        : 2,
+                lifecycleGeneration: 1, leaseRevision: 3,
+                currentFencingGeneration: 1, providerFencingGeneration: 1);
+            if (evidence == "double-binding")
+                await SeedRuntimeRegistrationAsync(
+                    dataSource, Guid.NewGuid(), state: 0,
+                    tenantId: retained.TenantId, projectId: retained.ProjectId, runId: retained.RunId,
+                    sessionId: retained.RootSessionId, environmentId: retained.EnvironmentId,
+                    acceptedSelectionHash: LowercaseSelectionHash, executionFence: 1,
+                    lifecycleGeneration: 1, leaseRevision: 3,
+                    currentFencingGeneration: 1, providerFencingGeneration: 1);
+            return;
+        }
+
+        if (evidence == "unfinished-workspace")
+        {
+            var operationId = Guid.NewGuid();
+            var workId = Guid.NewGuid();
+            await using var workspaceConnection = await dataSource.OpenConnectionAsync();
+            await using var workspaceCommand = new NpgsqlCommand("""
+                INSERT INTO environment.owner_effects
+                    (operation_id, tenant_id, project_id, run_id, environment_id,
+                     lifecycle_generation, effect_kind, resource_id,
+                     expected_provider_seam, expected_provider_id, expected_provider_resource_id,
+                     target_provider_seam, target_provider_id, target_provider_resource_id,
+                     expected_transition_revision, expected_resource_generation, expected_data_generation,
+                     target_transition_revision, target_resource_generation, target_data_generation,
+                     target_volume_state, operation, idempotency_key, request_fingerprint,
+                     effect_state, created_at)
+                VALUES (@operation, @tenant, @project, @run, @environment,
+                        1, 'WorkspaceVolume', 'volume-retained',
+                        'Storage', 'azure-files-csi', 'pvc-old',
+                        'Storage', 'azure-files-csi', 'pvc-new',
+                        1, 1, 0, 2, 2, 0, 'Ready', 'Replace', 'workspace-retained',
+                        @fingerprint, 'Completed', clock_timestamp());
+
+                INSERT INTO environment.workspace_volume_cleanup
+                    (work_id, tenant_id, project_id, run_id, environment_id,
+                     lifecycle_generation, source_replace_operation_id, volume_id,
+                     resource_generation, release_request_json, state, lease_revision,
+                     created_at, updated_at)
+                VALUES (@work, @tenant, @project, @run, @environment,
+                        1, @operation, 'volume-retained', 1, '{}'::jsonb, 'Pending', 3,
+                        clock_timestamp(), clock_timestamp());
+                """, workspaceConnection);
+            workspaceCommand.Parameters.AddWithValue("operation", operationId);
+            workspaceCommand.Parameters.AddWithValue("work", workId);
+            workspaceCommand.Parameters.AddWithValue("tenant", retained.TenantId);
+            workspaceCommand.Parameters.AddWithValue("project", retained.ProjectId);
+            workspaceCommand.Parameters.AddWithValue("run", retained.RunId);
+            workspaceCommand.Parameters.AddWithValue("environment", retained.EnvironmentId);
+            workspaceCommand.Parameters.AddWithValue("fingerprint", new string('d', 64));
+            await workspaceCommand.ExecuteNonQueryAsync();
+            return;
+        }
+
+        if (evidence == "malformed-registration")
+        {
+            var runtimeInstanceId = Guid.NewGuid();
+            var hash = new string('c', 64);
+            await using var malformed = await dataSource.OpenConnectionAsync();
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO orchestrator.runtime_registration_heads
+                    (runtime_instance_id, binding_hash, current_revision)
+                VALUES (@id, @hash, 1);
+
+                INSERT INTO orchestrator.runtime_registration_revisions
+                    (runtime_instance_id, revision, binding_json, binding_hash, state,
+                     expires_at, recorded_at)
+                VALUES (@id, 1, '{', @hash, 0, clock_timestamp() + interval '1 hour',
+                        clock_timestamp());
+                """, malformed);
+            insert.Parameters.AddWithValue("id", runtimeInstanceId);
+            insert.Parameters.AddWithValue("hash", hash);
+            await insert.ExecuteNonQueryAsync();
+            return;
+        }
+
+        await using var connection = await dataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand(evidence switch
+        {
+            "provider-attempt" or "older-provider-attempt" => """
+                INSERT INTO environment.sandbox_provider_attempts
+                    (attempt_id, tenant_id, project_id, run_id, environment_id,
+                     lifecycle_generation, resource_generation, provider_fencing_generation,
+                     operation_id, effect_kind, request_fingerprint, attempt_state,
+                     started_at, updated_at)
+                VALUES (@id, @tenant, @project, @run, @environment,
+                        1, @resourceGeneration, 1, @operation, 'Release', @fingerprint, 'InProgress',
+                        clock_timestamp(), clock_timestamp());
+                """,
+            "late-cleanup" => """
+                INSERT INTO environment.sandbox_late_resource_cleanups
+                    (tenant_id, project_id, run_id, environment_id, resource_generation,
+                     provider_resource_fingerprint, resource_json, release_idempotency_key,
+                     created_at, updated_at)
+                VALUES (@tenant, @project, @run, @environment, 1,
+                        @fingerprint, '{}'::jsonb, 'late-retained',
+                        clock_timestamp(), clock_timestamp());
+                """,
+            "replacement" => """
+                INSERT INTO orchestrator.runtime_replacement_operations
+                    (tenant_id, project_id, run_id, root_session_id, operation_id,
+                     request_hash, expected_runtime_instance_id, expected_registration_revision,
+                     accepted_selection_hash, execution_fence, state)
+                VALUES (@tenant, @project, @run, @root, @id,
+                        @fingerprint, @runtimeId, 1, @selection, 1, 'pending');
+                """,
+            _ => throw new ArgumentOutOfRangeException(nameof(evidence))
+        }, connection);
+        command.Parameters.AddWithValue("id", Guid.NewGuid());
+        command.Parameters.AddWithValue("tenant", retained.TenantId);
+        command.Parameters.AddWithValue("project", retained.ProjectId);
+        command.Parameters.AddWithValue("run", retained.RunId);
+        command.Parameters.AddWithValue("root", retained.RootSessionId);
+        command.Parameters.AddWithValue("environment", retained.EnvironmentId);
+        command.Parameters.AddWithValue("operation", retained.OperationId);
+        command.Parameters.AddWithValue(
+            "resourceGeneration", evidence == "older-provider-attempt" ? 1 : retained.ResourceGeneration);
+        command.Parameters.AddWithValue("fingerprint", new string('f', 64));
+        command.Parameters.AddWithValue("runtimeId", Guid.NewGuid());
+        command.Parameters.AddWithValue("selection", LowercaseSelectionHash);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task SetIntentRuntimeInstanceAsync(
+        NpgsqlDataSource dataSource, string runId, Guid runtimeInstanceId)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand("""
+            UPDATE orchestrator.runtime_run_start_intents
+            SET runtime_instance_id = @runtime
+            WHERE run_id = @run;
+            """, connection);
+        command.Parameters.AddWithValue("runtime", runtimeInstanceId);
+        command.Parameters.AddWithValue("run", runId);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task SeedRetainedNativeEvidenceAsync(
+        NpgsqlDataSource dataSource, RetainedSeed retained, Guid runtimeInstanceId)
+    {
+        var decisionId = Guid.NewGuid();
+        var requestId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        await using var connection = await dataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand("""
+            ALTER TABLE orchestrator.accepted_runs DISABLE TRIGGER USER;
+            UPDATE orchestrator.accepted_runs
+            SET execution_state = 'active'
+            WHERE project_id = @project AND run_id = @run;
+
+            INSERT INTO orchestrator.coordinator_decisions
+                (project_id, run_id, session_id, request_id, decision_id,
+                 actor_issuer, actor_subject, execution_fence, state_version,
+                 action_kind, idempotency_key, command_hash, decision_state, decision)
+            VALUES (@project, @run, @root, 'retained-native', @decision,
+                    'https://issuer.test', 'user-1', 1, 1, 'proof', 'retained-native',
+                    @hash, 'accepted', '{}'::jsonb);
+
+            INSERT INTO orchestrator.maf_root_model_turn_admissions
+                (project_id, run_id, root_session_id, request_id, actor_issuer, actor_id,
+                 tenant_id, accepted_selection_hash, prompt_hash, execution_fence,
+                 decision_id, decision_state_version)
+            VALUES (@project, @run, @root, @request, 'https://issuer.test', 'user-1',
+                    @tenant, @selection, @hash, 1, @decision, 1);
+
+            INSERT INTO orchestrator.workflow_generation_jobs
+                (job_id, native_request_id, project_id, run_id, session_id, tenant_id,
+                 actor_issuer, actor_id, idempotency_key, request_fingerprint, prompt,
+                 prompt_sha256, expected_decision_state_version, configuration_revision,
+                 accepted_selection_hash, execution_fence, runtime_instance_id,
+                 registration_revision, model_selection_reference, status, execution_phase)
+            VALUES (@job, @request, @project, @run, @root, @tenant,
+                    'https://issuer.test', 'user-1', 'retained-native-job', @hash, 'retained',
+                    @hash, 1, 1, @selection, 1, @runtime, 1, 'model-1',
+                    'running', 'send-admitted');
+
+            INSERT INTO orchestrator.project_run_cancellations
+                (tenant_id, project_id, run_id, actor_issuer, actor_subject,
+                 idempotency_key_hash, request_fingerprint, result)
+            VALUES (@tenant, @project, @run, 'https://issuer.test', 'user-1',
+                    @cancelHash, @hash, '{}'::jsonb);
+
+            UPDATE orchestrator.workflow_generation_jobs
+            SET status = 'cancelled',
+                failure_code = 'workflow_generation_cancelled',
+                failure_message = 'The run was cancelled.',
+                updated_at = clock_timestamp()
+            WHERE job_id = @job AND execution_phase = 'send-admitted';
+
+            ALTER TABLE orchestrator.accepted_runs ENABLE TRIGGER USER;
+            ALTER TABLE orchestrator.accepted_runs DISABLE TRIGGER USER;
+            UPDATE orchestrator.accepted_runs
+            SET execution_state = 'cancelled', execution_fence = 2
+            WHERE project_id = @project AND run_id = @run;
+            ALTER TABLE orchestrator.accepted_runs ENABLE TRIGGER USER;
+            """, connection);
+        command.Parameters.AddWithValue("project", retained.ProjectId);
+        command.Parameters.AddWithValue("run", retained.RunId);
+        command.Parameters.AddWithValue("root", retained.RootSessionId);
+        command.Parameters.AddWithValue("tenant", retained.TenantId);
+        command.Parameters.AddWithValue("decision", decisionId);
+        command.Parameters.AddWithValue("request", requestId);
+        command.Parameters.AddWithValue("job", jobId);
+        command.Parameters.AddWithValue("runtime", runtimeInstanceId);
+        command.Parameters.AddWithValue("selection", LowercaseSelectionHash);
+        command.Parameters.AddWithValue("hash", new string('a', 64));
+        command.Parameters.AddWithValue("cancelHash", new string('b', 64));
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task AssertRetainedNativeJobIsCancelledAsync(
+        NpgsqlDataSource dataSource, string runId)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT status, execution_phase, failure_code
+            FROM orchestrator.workflow_generation_jobs
+            WHERE run_id = @run;
+            """, connection);
+        command.Parameters.AddWithValue("run", runId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal("cancelled", reader.GetString(0));
+        Assert.Equal("send-admitted", reader.GetString(1));
+        Assert.Equal("workflow_generation_cancelled", reader.GetString(2));
+    }
+
+    private static async Task<string> ReadRetainedNativeStateAsync(
+        NpgsqlDataSource dataSource, string runId)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT jsonb_build_object(
+                'intents', (
+                    SELECT jsonb_agg(to_jsonb(i) ORDER BY intent_id)
+                    FROM orchestrator.runtime_run_start_intents i WHERE i.run_id = @run),
+                'leases', (
+                    SELECT jsonb_agg(to_jsonb(l) ORDER BY resource_generation)
+                    FROM environment.sandbox_leases l WHERE l.run_id = @run),
+                'registrations', (
+                    SELECT jsonb_agg(to_jsonb(v) ORDER BY v.runtime_instance_id, v.revision)
+                    FROM orchestrator.runtime_registration_revisions v
+                    JOIN orchestrator.runtime_registration_heads h
+                      ON h.runtime_instance_id = v.runtime_instance_id
+                    WHERE v.binding_json::jsonb ->> 'RunId' = @run),
+                'admissions', (
+                    SELECT jsonb_agg(to_jsonb(a) ORDER BY request_id)
+                    FROM orchestrator.maf_root_model_turn_admissions a WHERE a.run_id = @run),
+                'jobs', (
+                    SELECT jsonb_agg(to_jsonb(j) ORDER BY job_id)
+                    FROM orchestrator.workflow_generation_jobs j WHERE j.run_id = @run),
+                'cancellations', (
+                    SELECT jsonb_agg(to_jsonb(c) ORDER BY idempotency_key_hash)
+                    FROM orchestrator.project_run_cancellations c WHERE c.run_id = @run)
+            )::text;
+            """, connection);
+        command.Parameters.AddWithValue("run", runId);
+        return (string)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<string> ReadRetainedStateAsync(NpgsqlDataSource dataSource, string runId)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT to_jsonb(i)::text, to_jsonb(l)::text
+            FROM orchestrator.runtime_run_start_intents i
+            JOIN environment.sandbox_leases l
+              ON l.tenant_id = i.tenant_id AND l.project_id = i.project_id
+             AND l.run_id = i.run_id AND l.environment_id = i.environment_id
+            WHERE i.run_id = @run;
+            """, connection);
+        command.Parameters.AddWithValue("run", runId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return $"{reader.GetString(0)}|{reader.GetString(1)}";
+    }
+
+    private sealed record RetainedSeed(
+        string TenantId,
+        string ProjectId,
+        string RunId,
+        string RootSessionId,
+        string EnvironmentId,
+        Guid OperationId,
+        long ResourceGeneration);
 
     private static async Task SeedRuntimeRegistrationAsync(
         NpgsqlDataSource dataSource,
