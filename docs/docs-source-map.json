@@ -32,6 +32,7 @@
     "docs/specs/agenthost-configure-403-diagnostics.md",
     "docs/specs/agenthost-runtime-config-revisions.md",
     "docs/specs/cryptography-package-resolution.md",
+    "docs/specs/policy-journal-identities.md",
     "docs/architecture/decisions/0003-events-owned-session-material.md",
     "docs/guide/find-cli-commands.md",
     "docs/index.md",

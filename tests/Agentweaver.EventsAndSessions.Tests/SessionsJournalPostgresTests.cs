@@ -1626,6 +1626,252 @@ public sealed class SessionsJournalPostgresTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task PolicyEvaluationDerivesJournalEventIdWhenUserTurnSharesReceiptIdAndSupportsExactAndConcurrentRetries()
+    {
+        Assert.Equal(
+            Guid.Parse("8127b805-1dcb-a719-05d5-2e5eb9d22fec"),
+            PostgresSessionsJournal.CreatePolicyEvaluationEventId(
+                Guid.Parse("00000000-0000-0000-0000-000000000001")));
+
+        var principal = CaptureOwnerPrincipal();
+        var identity = new SessionIdentity("project-1", "run-1", "session-1");
+        var sharedId = Guid.NewGuid();
+        var expectedDerivedId = PostgresSessionsJournal.CreatePolicyEvaluationEventId(sharedId);
+        Assert.NotEqual(sharedId, expectedDerivedId);
+
+        var userTurn = await _journal.AppendAsync(principal, "session-1", Turn(sharedId, "turns/shared-id"));
+        Assert.Equal(1, userTurn.Event.Position);
+        Assert.Equal(sharedId, userTurn.Event.EventId);
+
+        var evidence = PolicyEvaluation(PolicyEvaluationOutcome.Allow, PolicyEvaluationReasonCode.Allowed);
+        var receipt = new PolicyEvaluationReceiptView(
+            sharedId, "https://identity.test", identity, evidence, DateTimeOffset.UtcNow);
+
+        var first = await _journal.AppendPolicyEvaluationAsync(
+            principal, "session-1", receipt, _ => Task.CompletedTask);
+        Assert.False(first.IsDuplicate);
+        Assert.Equal(expectedDerivedId, first.Event.EventId);
+        Assert.Equal(2, first.Event.Position);
+
+        var retries = await Task.WhenAll(
+            _journal.AppendPolicyEvaluationAsync(principal, "session-1", receipt, _ => Task.CompletedTask),
+            _journal.AppendPolicyEvaluationAsync(principal, "session-1", receipt, _ => Task.CompletedTask));
+        Assert.All(retries, retry =>
+        {
+            Assert.True(retry.IsDuplicate);
+            Assert.Equal(expectedDerivedId, retry.Event.EventId);
+            Assert.Equal(2, retry.Event.Position);
+        });
+
+        var changedReceipt = receipt with
+        {
+            Evidence = PolicyEvaluation(PolicyEvaluationOutcome.Deny, PolicyEvaluationReasonCode.NoEffectiveGrant)
+        };
+        await Assert.ThrowsAsync<SessionEventConflictException>(() =>
+            _journal.AppendPolicyEvaluationAsync(principal, "session-1", changedReceipt, _ => Task.CompletedTask));
+
+        var replay = await _journal.ReplayAsync(principal, new SessionEventPageRequest("session-1"));
+        Assert.Equal(2, replay.Events.Length);
+        Assert.Equal(sharedId, replay.Events[0].EventId);
+        Assert.Equal(SessionEventKind.Turn, replay.Events[0].Kind);
+        Assert.Equal(expectedDerivedId, replay.Events[1].EventId);
+        Assert.Equal(SessionEventKind.PolicyEvaluation, replay.Events[1].Kind);
+
+        await using var connection = await _fixture.DataSource.OpenConnectionAsync();
+        await using var query = new NpgsqlCommand($"""
+            SELECT
+                (SELECT count(*) FROM "{_schema}".session_events
+                    WHERE project_id = 'project-1' AND run_id = 'run-1' AND event_kind = 'PolicyEvaluation'),
+                (SELECT count(*) FROM "{_schema}".outbox_events),
+                (SELECT canonical_input->>'policyReceiptId' FROM "{_schema}".session_events
+                    WHERE project_id = 'project-1' AND run_id = 'run-1' AND event_id = @derived)
+            """, connection);
+        query.Parameters.AddWithValue("derived", expectedDerivedId);
+        await using var reader = await query.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal(1L, reader.GetInt64(0));
+        Assert.Equal(2L, reader.GetInt64(1));
+        Assert.Equal(sharedId.ToString("D"), reader.GetString(2));
+    }
+
+    [Fact]
+    public async Task PolicyEvaluationPreservesLegacyRawRowRetriesAndRejectsChangedEvidenceOrSessionOrDeniedAdmission()
+    {
+        var principal = CaptureOwnerPrincipal();
+        var identity = new SessionIdentity("project-1", "run-1", "session-1");
+        await _journal.CreateSessionAsync(principal, "session-2", _binding);
+
+        var legacyReceiptId = Guid.NewGuid();
+        var evidence = PolicyEvaluation(PolicyEvaluationOutcome.Allow, PolicyEvaluationReasonCode.Allowed);
+        var legacyReceipt = new PolicyEvaluationReceiptView(
+            legacyReceiptId, "https://identity.test", identity, evidence, DateTimeOffset.UtcNow);
+
+        var identityBytes = System.Text.Encoding.UTF8.GetBytes($"project-1\0run-1\0{legacyReceiptId:D}");
+        var digest = System.Security.Cryptography.SHA256.HashData(identityBytes);
+        var messageId = $"sessions:{Convert.ToHexString(digest)}";
+        var outboxId = new Guid(digest.AsSpan(0, 16));
+        var jsonOptions = new System.Text.Json.JsonSerializerOptions
+        {
+            PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+        };
+        var payloadJson = System.Text.Json.JsonSerializer.Serialize<SessionEventPayload>(evidence, jsonOptions);
+        var canonicalJson = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            schemaVersion = SessionsContractVersions.CurrentSchemaVersion,
+            eventVersion = SessionsContractVersions.PolicyEvaluationEventVersion,
+            eventId = legacyReceiptId,
+            projectId = "project-1",
+            runId = "run-1",
+            sessionId = "session-1",
+            payload = (SessionEventPayload)evidence
+        }, jsonOptions);
+        var occurredAt = DateTimeOffset.UtcNow;
+        var envelopeJson = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            schemaVersion = SessionsContractVersions.CurrentSchemaVersion,
+            eventVersion = SessionsContractVersions.PolicyEvaluationEventVersion,
+            eventId = legacyReceiptId,
+            identity,
+            position = 1L,
+            occurredAt,
+            payload = (SessionEventPayload)evidence,
+            objectReferences = Array.Empty<object>()
+        }, jsonOptions);
+
+        await using (var connection = await _fixture.DataSource.OpenConnectionAsync())
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            await using (var advance = new NpgsqlCommand($"""
+                UPDATE "{_schema}".session_run_streams
+                SET last_position = 1
+                WHERE project_id = 'project-1' AND run_id = 'run-1'
+                """, connection, transaction))
+                await advance.ExecuteNonQueryAsync();
+
+            await using (var insertEvent = new NpgsqlCommand($"""
+                INSERT INTO "{_schema}".session_events
+                    (event_id, project_id, run_id, session_id, position, schema_version, event_version,
+                     event_kind, occurred_at, payload, canonical_input, object_references)
+                VALUES
+                    (@event, 'project-1', 'run-1', 'session-1', 1, @schemaVersion, @eventVersion,
+                     'PolicyEvaluation', @occurred, @payload, @canonical, '[]'::jsonb)
+                """, connection, transaction))
+            {
+                insertEvent.Parameters.AddWithValue("event", legacyReceiptId);
+                insertEvent.Parameters.AddWithValue("schemaVersion", SessionsContractVersions.CurrentSchemaVersion);
+                insertEvent.Parameters.AddWithValue("eventVersion", SessionsContractVersions.PolicyEvaluationEventVersion);
+                insertEvent.Parameters.AddWithValue("occurred", occurredAt);
+                insertEvent.Parameters.AddWithValue("payload", NpgsqlTypes.NpgsqlDbType.Jsonb, payloadJson);
+                insertEvent.Parameters.AddWithValue("canonical", NpgsqlTypes.NpgsqlDbType.Jsonb, canonicalJson);
+                await insertEvent.ExecuteNonQueryAsync();
+            }
+
+            await using (var insertInbox = new NpgsqlCommand($"""
+                INSERT INTO "{_schema}".consumer_inbox_receipts (consumer_id, message_id)
+                VALUES ('events-and-sessions.session-events', @messageId)
+                """, connection, transaction))
+            {
+                insertInbox.Parameters.AddWithValue("messageId", messageId);
+                await insertInbox.ExecuteNonQueryAsync();
+            }
+
+            await using (var insertStream = new NpgsqlCommand($"""
+                INSERT INTO "{_schema}".outbox_streams (stream_id, last_sequence)
+                VALUES ('sessions/project-1/run-1', 1)
+                ON CONFLICT (stream_id) DO UPDATE SET last_sequence = 1
+                """, connection, transaction))
+                await insertStream.ExecuteNonQueryAsync();
+
+            await using (var insertOutbox = new NpgsqlCommand($"""
+                INSERT INTO "{_schema}".outbox_events
+                    (id, stream_id, sequence, idempotency_key, event_type, event_version, payload, occurred_at)
+                VALUES
+                    (@outboxId, 'sessions/project-1/run-1', 1, @messageId, 'sessions.event.PolicyEvaluation',
+                     @eventVersion, @payload, @occurred)
+                """, connection, transaction))
+            {
+                insertOutbox.Parameters.AddWithValue("outboxId", outboxId);
+                insertOutbox.Parameters.AddWithValue("messageId", messageId);
+                insertOutbox.Parameters.AddWithValue("eventVersion", SessionsContractVersions.PolicyEvaluationEventVersion);
+                insertOutbox.Parameters.AddWithValue("payload", NpgsqlTypes.NpgsqlDbType.Jsonb, envelopeJson);
+                insertOutbox.Parameters.AddWithValue("occurred", occurredAt);
+                await insertOutbox.ExecuteNonQueryAsync();
+            }
+
+            await transaction.CommitAsync();
+        }
+
+        var retry = await _journal.AppendPolicyEvaluationAsync(
+            principal, "session-1", legacyReceipt, _ => Task.CompletedTask);
+        Assert.True(retry.IsDuplicate);
+        Assert.Equal(legacyReceiptId, retry.Event.EventId);
+        Assert.Equal(1, retry.Event.Position);
+
+        var changedEvidence = legacyReceipt with
+        {
+            Evidence = PolicyEvaluation(PolicyEvaluationOutcome.Deny, PolicyEvaluationReasonCode.NoEffectiveGrant)
+        };
+        await Assert.ThrowsAsync<SessionEventConflictException>(() =>
+            _journal.AppendPolicyEvaluationAsync(principal, "session-1", changedEvidence, _ => Task.CompletedTask));
+
+        var differentSessionReceipt = legacyReceipt with
+        {
+            Identity = new SessionIdentity("project-1", "run-1", "session-2")
+        };
+        await Assert.ThrowsAsync<SessionEventConflictException>(() =>
+            _journal.AppendPolicyEvaluationAsync(
+                principal, "session-2", differentSessionReceipt, _ => Task.CompletedTask));
+
+        await Assert.ThrowsAsync<SessionAccessDeniedException>(() =>
+            _journal.AppendPolicyEvaluationAsync(
+                principal,
+                "session-1",
+                legacyReceipt,
+                _ => throw new SessionAccessDeniedException("Admission denied on retry.")));
+
+        await using var verify = await _fixture.DataSource.OpenConnectionAsync();
+        await using var countCmd = new NpgsqlCommand($"""
+            SELECT count(*) FROM "{_schema}".session_events
+            WHERE project_id = 'project-1' AND run_id = 'run-1'
+            """, verify);
+        Assert.Equal(1L, await countCmd.ExecuteScalarAsync());
+    }
+
+    [Fact]
+    public async Task PolicyEvaluationSecondReceiptMatchingFirstDerivedIdGetsSeparateDerivedEvent()
+    {
+        var principal = CaptureOwnerPrincipal();
+        var identity = new SessionIdentity("project-1", "run-1", "session-1");
+        var evidence = PolicyEvaluation(PolicyEvaluationOutcome.Allow, PolicyEvaluationReasonCode.Allowed);
+
+        var firstReceiptId = Guid.NewGuid();
+        var firstDerivedId = PostgresSessionsJournal.CreatePolicyEvaluationEventId(firstReceiptId);
+        var secondDerivedId = PostgresSessionsJournal.CreatePolicyEvaluationEventId(firstDerivedId);
+        Assert.NotEqual(firstDerivedId, secondDerivedId);
+
+        var first = await _journal.AppendPolicyEvaluationAsync(
+            principal,
+            "session-1",
+            new PolicyEvaluationReceiptView(
+                firstReceiptId, "https://identity.test", identity, evidence, DateTimeOffset.UtcNow),
+            _ => Task.CompletedTask);
+        Assert.False(first.IsDuplicate);
+        Assert.Equal(firstDerivedId, first.Event.EventId);
+        Assert.Equal(1, first.Event.Position);
+
+        var second = await _journal.AppendPolicyEvaluationAsync(
+            principal,
+            "session-1",
+            new PolicyEvaluationReceiptView(
+                firstDerivedId, "https://identity.test", identity, evidence, DateTimeOffset.UtcNow),
+            _ => Task.CompletedTask);
+        Assert.False(second.IsDuplicate);
+        Assert.Equal(secondDerivedId, second.Event.EventId);
+        Assert.Equal(2, second.Event.Position);
+    }
+
+    [Fact]
     public async Task EventPersistenceFailureRollsBackReceiptAndPositionAndIsNotReturnedAsSuccess()
     {
         await using (var connection = await _fixture.DataSource.OpenConnectionAsync())

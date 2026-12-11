@@ -419,7 +419,14 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
             receipt.Evidence);
         ValidateInput(input);
         return await AppendCoreAsync(
-            identity, input, cancellationToken, validateBeforeCommit).ConfigureAwait(false);
+            identity, input, cancellationToken, validateBeforeCommit, policyReceiptId: receipt.ReceiptId)
+            .ConfigureAwait(false);
+    }
+
+    internal static Guid CreatePolicyEvaluationEventId(Guid receiptId)
+    {
+        var material = Encoding.UTF8.GetBytes($"agentweaver:policy-evaluation:{receiptId:N}");
+        return new Guid(SHA256.HashData(material).AsSpan(0, 16));
     }
 
     /// <summary>
@@ -430,12 +437,11 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
         AppendSessionEvent input,
         CancellationToken cancellationToken,
         Func<CancellationToken, Task>? validateBeforeCommit = null,
-        Func<CancellationToken, Task>? persistMaterial = null)
+        Func<CancellationToken, Task>? persistMaterial = null,
+        Guid? policyReceiptId = null)
     {
-        var canonicalInput = CreateCanonicalInput(identity, input);
         var payload = JsonSerializer.SerializeToElement<SessionEventPayload>(input.Payload, JsonOptions);
         var references = SessionEventPayloadValidation.ValidateAndGetReferences(input.Payload);
-        var scopedEvent = CreateScopedEventIdentity(identity, input.EventId);
 
         // Release the inventory registration connection before acquiring the journal connection to avoid pool deadlocks.
         if (persistMaterial is not null)
@@ -449,12 +455,42 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
         if (session.Identity != identity)
             throw new SessionAccessDeniedException("The session belongs to a different project or run.");
 
+        var effectiveInput = input;
+        var useDerivedPolicyCanonical = false;
+        if (policyReceiptId is { } receiptId)
+        {
+            await using var legacyQuery = new NpgsqlCommand($"""
+                SELECT EXISTS (
+                    SELECT 1 FROM {_events}
+                    WHERE project_id = @project
+                      AND run_id = @run
+                      AND event_id = @event
+                      AND event_kind = @kind
+                      AND NOT jsonb_exists(canonical_input, 'policyReceiptId')
+                )
+                """, connection, transaction);
+            legacyQuery.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, identity.ProjectId);
+            legacyQuery.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, identity.RunId);
+            legacyQuery.Parameters.AddWithValue("event", NpgsqlDbType.Uuid, receiptId);
+            legacyQuery.Parameters.AddWithValue("kind", NpgsqlDbType.Varchar, nameof(SessionEventKind.PolicyEvaluation));
+            var isLegacyPolicyRow = await legacyQuery.ExecuteScalarAsync(cancellationToken) is true;
+            if (!isLegacyPolicyRow)
+            {
+                effectiveInput = input with { EventId = CreatePolicyEvaluationEventId(receiptId) };
+                useDerivedPolicyCanonical = true;
+            }
+        }
+
+        var canonicalInput = CreateCanonicalInput(
+            identity, effectiveInput, useDerivedPolicyCanonical ? policyReceiptId : null);
+        var scopedEvent = CreateScopedEventIdentity(identity, effectiveInput.EventId);
+
         var admission = await _outbox.AdmitAsync(
             connection, transaction, InboxConsumer, scopedEvent.MessageId, cancellationToken);
         if (admission == InboxAdmission.Duplicate)
         {
             var duplicate = await ReadEventByIdAsync(
-                connection, transaction, identity.ProjectId, identity.RunId, input.EventId, cancellationToken);
+                connection, transaction, identity.ProjectId, identity.RunId, effectiveInput.EventId, cancellationToken);
             if (duplicate is null)
                 throw new InvalidOperationException("An inbox receipt exists without its session event.");
             await using var compare = new NpgsqlCommand($"""
@@ -464,7 +500,7 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
             compare.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, identity.ProjectId);
             compare.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, identity.RunId);
             compare.Parameters.AddWithValue("input", NpgsqlDbType.Jsonb, canonicalInput.GetRawText());
-            compare.Parameters.AddWithValue("event", NpgsqlDbType.Uuid, input.EventId);
+            compare.Parameters.AddWithValue("event", NpgsqlDbType.Uuid, effectiveInput.EventId);
             if (await compare.ExecuteScalarAsync(cancellationToken) is not true)
                 throw new SessionEventConflictException(
                     "The event identity was already used for a different immutable event.");
@@ -500,8 +536,8 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
             new SessionObjectRetention(scopedEvent.RetentionOwnerId, retainedUntil)))
             .ToImmutableArray();
         var envelope = new SessionEventEnvelope(
-            input.SchemaVersion, input.EventVersion, input.EventId, identity,
-            position, occurredAt, input.Payload, storedReferences);
+            effectiveInput.SchemaVersion, effectiveInput.EventVersion, effectiveInput.EventId, identity,
+            position, occurredAt, effectiveInput.Payload, storedReferences);
         var referencesJson = JsonSerializer.SerializeToElement(storedReferences, JsonOptions);
 
         await using (var insert = new NpgsqlCommand($"""
@@ -514,12 +550,12 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
             """, connection, transaction))
         {
             AddIdentity(insert, identity);
-            insert.Parameters.AddWithValue("event", NpgsqlDbType.Uuid, input.EventId);
+            insert.Parameters.AddWithValue("event", NpgsqlDbType.Uuid, effectiveInput.EventId);
             insert.Parameters.AddWithValue("position", NpgsqlDbType.Bigint, position);
-            insert.Parameters.AddWithValue("schema_version", NpgsqlDbType.Integer, input.SchemaVersion);
-            insert.Parameters.AddWithValue("event_version", NpgsqlDbType.Integer, input.EventVersion);
+            insert.Parameters.AddWithValue("schema_version", NpgsqlDbType.Integer, effectiveInput.SchemaVersion);
+            insert.Parameters.AddWithValue("event_version", NpgsqlDbType.Integer, effectiveInput.EventVersion);
             insert.Parameters.AddWithValue("kind", NpgsqlDbType.Varchar,
-                SessionEventPayloadValidation.KindOf(input.Payload).ToString());
+                SessionEventPayloadValidation.KindOf(effectiveInput.Payload).ToString());
             insert.Parameters.AddWithValue("occurred", NpgsqlDbType.TimestampTz, occurredAt);
             insert.Parameters.AddWithValue("payload", NpgsqlDbType.Jsonb, payload.GetRawText());
             insert.Parameters.AddWithValue("canonical", NpgsqlDbType.Jsonb, canonicalInput.GetRawText());
@@ -536,7 +572,7 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
                 """, connection, transaction);
             insertReference.Parameters.AddWithValue("project", NpgsqlDbType.Varchar, identity.ProjectId);
             insertReference.Parameters.AddWithValue("run", NpgsqlDbType.Varchar, identity.RunId);
-            insertReference.Parameters.AddWithValue("event", NpgsqlDbType.Uuid, input.EventId);
+            insertReference.Parameters.AddWithValue("event", NpgsqlDbType.Uuid, effectiveInput.EventId);
             insertReference.Parameters.AddWithValue("key", NpgsqlDbType.Varchar, reference.Reference.Key.Value);
             insertReference.Parameters.AddWithValue("purpose", NpgsqlDbType.Varchar, reference.Reference.Purpose);
             insertReference.Parameters.AddWithValue("length", NpgsqlDbType.Bigint,
@@ -553,8 +589,8 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
             scopedEvent.OutboxId,
             $"sessions/{identity.ProjectId}/{identity.RunId}",
             scopedEvent.MessageId,
-            $"sessions.event.{SessionEventPayloadValidation.KindOf(input.Payload)}",
-            input.EventVersion,
+            $"sessions.event.{SessionEventPayloadValidation.KindOf(effectiveInput.Payload)}",
+            effectiveInput.EventVersion,
             outboxPayload,
             occurredAt), cancellationToken);
 
@@ -1401,10 +1437,15 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
         }, JsonOptions)));
 
     /// <summary>Serializes event contract and identity fields into the canonical immutable replay payload.</summary>
-    private static JsonElement CreateCanonicalInput(SessionIdentity identity, AppendSessionEvent input) =>
-        JsonSerializer.SerializeToElement(new CanonicalInput(
-            input.SchemaVersion, input.EventVersion, input.EventId,
-            identity.ProjectId, identity.RunId, identity.SessionId, input.Payload), JsonOptions);
+    private static JsonElement CreateCanonicalInput(
+        SessionIdentity identity, AppendSessionEvent input, Guid? policyReceiptId = null) =>
+        policyReceiptId is { } receiptId
+            ? JsonSerializer.SerializeToElement(new DerivedPolicyCanonicalInput(
+                input.SchemaVersion, input.EventVersion, input.EventId,
+                identity.ProjectId, identity.RunId, identity.SessionId, input.Payload, receiptId), JsonOptions)
+            : JsonSerializer.SerializeToElement(new CanonicalInput(
+                input.SchemaVersion, input.EventVersion, input.EventId,
+                identity.ProjectId, identity.RunId, identity.SessionId, input.Payload), JsonOptions);
 
     /// <summary>Derives deterministic inbox, outbox, and retention identities from project/run/event scope.</summary>
     private static ScopedEventIdentity CreateScopedEventIdentity(SessionIdentity identity, Guid eventId)
@@ -1579,4 +1620,15 @@ public sealed class PostgresSessionsJournal : ISessionsJournal
         string RunId,
         string SessionId,
         SessionEventPayload Payload);
+
+    /// <summary>Extends canonical comparison for derived policy events with the logical receipt ID.</summary>
+    private sealed record DerivedPolicyCanonicalInput(
+        int SchemaVersion,
+        int EventVersion,
+        Guid EventId,
+        string ProjectId,
+        string RunId,
+        string SessionId,
+        SessionEventPayload Payload,
+        Guid PolicyReceiptId);
 }
