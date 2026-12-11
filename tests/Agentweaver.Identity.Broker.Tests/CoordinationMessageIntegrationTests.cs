@@ -2972,8 +2972,10 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         var policyJournalEvent = Assert.Single(
             policyJournalPage.RootElement.GetProperty("events").EnumerateArray(),
             item => item.GetProperty("kind").GetString() == "policyEvaluation");
+        var expectedDerivedPolicyEventId = DerivePolicyEvaluationEventId(receiptId);
+        Assert.NotEqual(receiptId, expectedDerivedPolicyEventId);
         Assert.Equal("policyEvaluation", policyJournalEvent.GetProperty("kind").GetString());
-        Assert.Equal(receiptId, policyJournalEvent.GetProperty("eventId").GetGuid());
+        Assert.Equal(expectedDerivedPolicyEventId, policyJournalEvent.GetProperty("eventId").GetGuid());
         using var receiptRetry = await SendJsonAsync(
             events,
             HttpMethod.Post,
@@ -2985,6 +2987,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
         var retryAcknowledgment =
             await ReadJsonAsync<PolicyEvaluationAppendAcknowledgment>(receiptRetry);
         Assert.True(retryAcknowledgment.IsDuplicate);
+        Assert.Equal(receiptId, retryAcknowledgment.ReceiptId);
         Assert.Equal(policyJournalEvent.GetProperty("position").GetInt64(), retryAcknowledgment.Position);
 
         using var callerSuppliedOwner = await SendJsonAsync(
@@ -6081,6 +6084,12 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                     body.RootElement.GetProperty("error").GetString());
             }
         }
+    }
+
+    private static Guid DerivePolicyEvaluationEventId(Guid receiptId)
+    {
+        var material = Encoding.UTF8.GetBytes($"agentweaver:policy-evaluation:{receiptId:N}");
+        return new Guid(SHA256.HashData(material).AsSpan(0, 16));
     }
 
     private static AgtPolicyProviderOptions ReceiptPolicyOptions() =>
