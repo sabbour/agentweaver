@@ -1244,6 +1244,13 @@ function quotaMemoryBytes(value) {
   return BigInt(match[1]) * QUOTA_BINARY_UNITS.get(match[2] ?? '');
 }
 
+function quotaCpuMillicores(value) {
+  if (typeof value !== 'string') return;
+  const match = /^(0|[1-9]\d*)(m)?$/.exec(value);
+  if (!match) return;
+  return match[2] === 'm' ? BigInt(match[1]) : BigInt(match[1]) * 1000n;
+}
+
 const TEST_QUOTA_OMISSION_TARGET = 'awwus2np01';
 const EXPECTED_TEST_QUOTA_API_SERVER = installTarget(TEST_QUOTA_OMISSION_TARGET)?.aksApiServer;
 
@@ -1254,9 +1261,13 @@ function quotaHardWithoutPvc(hard) {
   return copy;
 }
 
-function quotaHardWithoutPvcOrMemory(hard) {
+function quotaHardWithoutPreservedResources(hard) {
   const copy = quotaHardWithoutPvc(hard);
-  if (copy) delete copy['requests.memory'];
+  if (copy) {
+    delete copy['requests.memory'];
+    delete copy['requests.cpu'];
+    delete copy['limits.cpu'];
+  }
   return copy;
 }
 
@@ -1303,7 +1314,30 @@ function readLiveSmokeQuota(exec, context, root) {
       liveSpecMemory !== liveStatusMemory) {
     fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} has missing, invalid, unsupported, or disagreeing requests.memory evidence.`);
   }
-  return { live, liveHard, used, liveSpecMemoryBytes };
+  const liveSpecCpuRequests = live.spec?.hard?.['requests.cpu'];
+  const liveStatusCpuRequests = live.status?.hard?.['requests.cpu'];
+  const liveSpecCpuRequestsMillicores = quotaCpuMillicores(liveSpecCpuRequests);
+  const liveStatusCpuRequestsMillicores = quotaCpuMillicores(liveStatusCpuRequests);
+  if (liveSpecCpuRequestsMillicores === undefined || liveStatusCpuRequestsMillicores === undefined ||
+      liveSpecCpuRequests !== liveStatusCpuRequests) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} has missing, invalid, unsupported, or disagreeing requests.cpu evidence.`);
+  }
+  const liveSpecCpuLimits = live.spec?.hard?.['limits.cpu'];
+  const liveStatusCpuLimits = live.status?.hard?.['limits.cpu'];
+  const liveSpecCpuLimitsMillicores = quotaCpuMillicores(liveSpecCpuLimits);
+  const liveStatusCpuLimitsMillicores = quotaCpuMillicores(liveStatusCpuLimits);
+  if (liveSpecCpuLimitsMillicores === undefined || liveStatusCpuLimitsMillicores === undefined ||
+      liveSpecCpuLimits !== liveStatusCpuLimits) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} has missing, invalid, unsupported, or disagreeing limits.cpu evidence.`);
+  }
+  return {
+    live,
+    liveHard,
+    used,
+    liveSpecMemoryBytes,
+    liveSpecCpuRequestsMillicores,
+    liveSpecCpuLimitsMillicores,
+  };
 }
 
 export function assertInstallSmokeQuota(exec, context, root, resources, {
@@ -1331,14 +1365,38 @@ export function assertInstallSmokeQuota(exec, context, root, resources, {
   if (renderedMemoryBytes === undefined) {
     fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} has invalid requests.memory quota.`);
   }
+  const renderedRequestsCpuMillicores = quotaCpuMillicores(rendered.spec?.hard?.['requests.cpu']);
+  if (renderedRequestsCpuMillicores === undefined) {
+    fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} has invalid requests.cpu quota.`);
+  }
+  const renderedLimitsCpuMillicores = quotaCpuMillicores(rendered.spec?.hard?.['limits.cpu']);
+  if (renderedLimitsCpuMillicores === undefined) {
+    fail(`Rendered ResourceQuota/${SMOKE_QUOTA_NAME} has invalid limits.cpu quota.`);
+  }
 
-  const { live, liveHard, used, liveSpecMemoryBytes } = readLiveSmokeQuota(exec, context, root);
+  const {
+    live,
+    liveHard,
+    used,
+    liveSpecMemoryBytes,
+    liveSpecCpuRequestsMillicores,
+    liveSpecCpuLimitsMillicores,
+  } = readLiveSmokeQuota(exec, context, root);
   if (liveSpecMemoryBytes < renderedMemoryBytes) {
     fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} requests.memory is lower than rendered requests.memory; refusing candidate admission.`);
   }
-  const preservesRaisedMemory = liveSpecMemoryBytes > renderedMemoryBytes;
+  if (liveSpecCpuRequestsMillicores < renderedRequestsCpuMillicores) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} requests.cpu is lower than rendered requests.cpu; refusing candidate admission.`);
+  }
+  if (liveSpecCpuLimitsMillicores < renderedLimitsCpuMillicores) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} limits.cpu is lower than rendered limits.cpu; refusing candidate admission.`);
+  }
+  const preservesRaisedMemoryOrCpu =
+    liveSpecMemoryBytes > renderedMemoryBytes ||
+    liveSpecCpuRequestsMillicores > renderedRequestsCpuMillicores ||
+    liveSpecCpuLimitsMillicores > renderedLimitsCpuMillicores;
   const omitQuota = eligibleForTestQuotaOmission &&
-    (alwaysOmitEligibleQuota || liveHard > renderedHard || preservesRaisedMemory);
+    (alwaysOmitEligibleQuota || liveHard > renderedHard || preservesRaisedMemoryOrCpu);
   if (omitQuota) {
     const renderedLabels = isPlainObject(rendered.metadata) ? quotaLabelsObject(rendered.metadata) : undefined;
     if (!Object.keys(rendered).every(key =>
@@ -1359,14 +1417,14 @@ export function assertInstallSmokeQuota(exec, context, root, resources, {
         !isDeepStrictEqual(live.spec.hard, live.status.hard)) {
       fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} spec.hard and status.hard do not agree.`);
     }
-    const renderedOtherHard = quotaHardWithoutPvcOrMemory(rendered.spec.hard);
-    const liveOtherHard = quotaHardWithoutPvcOrMemory(live.spec.hard);
+    const renderedOtherHard = quotaHardWithoutPreservedResources(rendered.spec.hard);
+    const liveOtherHard = quotaHardWithoutPreservedResources(live.spec.hard);
     if (!isDeepStrictEqual(liveOtherHard, renderedOtherHard)) {
       fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} differs from rendered quota outside persistentvolumeclaims.`);
     }
-    if (preservesRaisedMemory && !alwaysOmitEligibleQuota && liveHard < renderedHard) {
+    if (preservesRaisedMemoryOrCpu && !alwaysOmitEligibleQuota && liveHard < renderedHard) {
       fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} persistentvolumeclaims limit ${liveHard} ` +
-        `is below rendered limit ${renderedHard}; refusing memory-driven quota omission.`);
+        `is below rendered limit ${renderedHard}; refusing raised-quota omission.`);
     }
     const uid = live.metadata?.uid;
     if (typeof uid !== 'string' || uid.length === 0) {
@@ -1385,8 +1443,10 @@ export function assertInstallSmokeQuota(exec, context, root, resources, {
       uid,
       renderedOtherHard,
       renderedLabels,
-      preservesRaisedMemory,
+      preservesRaisedMemoryOrCpu,
       liveSpecMemoryBytes,
+      liveSpecCpuRequestsMillicores,
+      liveSpecCpuLimitsMillicores,
       liveSpecHard: structuredClone(live.spec.hard),
       liveStatusHard: structuredClone(live.status.hard),
     };
@@ -1401,8 +1461,8 @@ export function assertInstallSmokeQuota(exec, context, root, resources, {
     fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} persistentvolumeclaims limit ${liveHard} ` +
       `exceeds rendered limit ${renderedHard}, but the required omission evidence is invalid; refusing candidate admission.`);
   }
-  if (preservesRaisedMemory) {
-    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} requests.memory exceeds rendered requests.memory, ` +
+  if (preservesRaisedMemoryOrCpu) {
+    fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} requests.memory or CPU exceeds rendered quota, ` +
       'but the required omission evidence is invalid; refusing candidate admission.');
   }
   return { used, liveHard, renderedHard };
@@ -1411,7 +1471,14 @@ export function assertInstallSmokeQuota(exec, context, root, resources, {
 function verifyPreservedTestQuota(exec, context, root, preserved, {
   requireExactLimit = preserved.requireExactLimit === true,
 } = {}) {
-  const { live, liveHard, used, liveSpecMemoryBytes } = readLiveSmokeQuota(exec, context, root);
+  const {
+    live,
+    liveHard,
+    used,
+    liveSpecMemoryBytes,
+    liveSpecCpuRequestsMillicores,
+    liveSpecCpuLimitsMillicores,
+  } = readLiveSmokeQuota(exec, context, root);
   if (live.metadata?.uid !== preserved.uid) {
     fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} UID changed from ${preserved.uid} to ${live.metadata?.uid ?? 'none'}; refusing workload apply.`);
   }
@@ -1423,14 +1490,18 @@ function verifyPreservedTestQuota(exec, context, root, preserved, {
       !isDeepStrictEqual(live.spec.hard, live.status.hard)) {
     fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} spec.hard and status.hard no longer agree; refusing workload apply.`);
   }
-  if (preserved.preservesRaisedMemory) {
+  if (preserved.preservesRaisedMemoryOrCpu) {
     if (!isDeepStrictEqual(live.spec.hard, preserved.liveSpecHard) ||
         !isDeepStrictEqual(live.status.hard, preserved.liveStatusHard) ||
-        liveSpecMemoryBytes !== preserved.liveSpecMemoryBytes) {
-      fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} hard fields changed while preserving raised requests.memory; refusing workload apply.`);
+        liveSpecMemoryBytes !== preserved.liveSpecMemoryBytes ||
+        liveSpecCpuRequestsMillicores !== preserved.liveSpecCpuRequestsMillicores ||
+        liveSpecCpuLimitsMillicores !== preserved.liveSpecCpuLimitsMillicores) {
+      fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} hard fields changed while preserving raised requests.memory or CPU; refusing workload apply.`);
     }
-  } else if (!isDeepStrictEqual(quotaHardWithoutPvcOrMemory(live.spec.hard), preserved.renderedOtherHard) ||
-      liveSpecMemoryBytes !== preserved.liveSpecMemoryBytes) {
+  } else if (!isDeepStrictEqual(quotaHardWithoutPreservedResources(live.spec.hard), preserved.renderedOtherHard) ||
+      liveSpecMemoryBytes !== preserved.liveSpecMemoryBytes ||
+      liveSpecCpuRequestsMillicores !== preserved.liveSpecCpuRequestsMillicores ||
+      liveSpecCpuLimitsMillicores !== preserved.liveSpecCpuLimitsMillicores) {
     fail(`Live ResourceQuota/${SMOKE_QUOTA_NAME} changed outside persistentvolumeclaims; refusing workload apply.`);
   }
   if (liveHard !== preserved.liveHard && requireExactLimit) {
