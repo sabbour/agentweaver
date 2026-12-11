@@ -366,18 +366,21 @@ generation. It atomically records the new holder and run after takeover. It uses
 normal database maintenance and the shared final apply.
 All three paths keep the quota in the candidate hash. When an eligible path
 selects preservation, it omits the quota from server admission and final apply.
-Before each keep-or-omit decision and recheck, the runner requires a valid
-`requests.memory` value in live
-`spec.hard` and `status.hard`. The values must agree exactly. Whole bytes and
-binary `Ki`, `Mi`, `Gi`, `Ti`, `Pi`, and `Ei` units are compared as exact
-byte counts, so `8192Mi` equals `8Gi`. A lower live memory value stops the run.
+Before each keep-or-omit decision and recheck, the runner requires valid
+`requests.memory`, `requests.cpu`, and `limits.cpu` values in live
+`spec.hard` and `status.hard`. The values in live `spec.hard` and
+`status.hard` must agree exactly. Memory values use whole bytes and binary `Ki`, `Mi`,
+`Gi`, `Ti`, `Pi`, and `Ei` units compared as exact byte counts, so `8192Mi`
+equals `8Gi`. CPU values use whole cores and integer millicores (`m`) compared
+as exact millicore counts, so `5` equals `5000m`. A lower live memory or CPU
+value stops the run.
 
-A raised memory limit triggers omission even when the PVC limit equals the
-rendered limit. Fresh and `owners-ready` paths reject a raised-memory omission
-when the live PVC limit is below the rendered limit. The recorded path keeps
-its lower-PVC exception. Other hard fields and labels must match, and one live
-PVC slot must remain. When quota omission is selected on a retained both-true
-guard, the runner checks the
+A raised memory or CPU limit triggers omission even when the PVC limit equals
+the rendered limit. Fresh and `owners-ready` paths reject a raised-quota
+omission when the live PVC limit is below the rendered limit. The recorded path
+keeps its lower-PVC exception. Other hard fields and labels must match, and
+one live PVC slot must remain. When quota omission is selected on a retained
+both-true guard, the runner checks the
 namespace Jobs and Pods inventory
 before admission. Under the maintenance Lease, the fresh path reruns the same
 state classifier and rechecks operation authority fields, both raw consume-guard
@@ -392,19 +395,20 @@ the new holder or starts work. It rolls the expired Lease holder back if the
 locked check stops before the first state write. All three paths recheck the
 live quota immediately after maintenance returns, before any Lease renewal or
 final-phase write, before quiescing, and before final apply. The recorded path
-keeps its existing exact PVC-limit rechecks. When memory is raised, every path
-requires the same observed UID and exact live hard snapshot at every checkpoint
-and rejects any increase, decrease, or field change. PVC-only fresh and
-`owners-ready` preservation keeps the existing permitted PVC increase behavior.
-The recorded PVC-only path remains exact. A kept quota that becomes raised or
-gains disagreeing memory evidence stops before the final apply.
+keeps its existing exact PVC-limit rechecks. When memory or CPU is raised, every
+path requires the same observed UID and exact live hard snapshot at every
+checkpoint and rejects any increase, decrease, or field change. PVC-only fresh
+and `owners-ready` preservation keeps the existing permitted PVC increase
+behavior. The recorded PVC-only path remains exact. A kept quota that becomes
+raised or gains disagreeing memory or CPU evidence stops before the final apply.
 If a fresh approved `awwus2np01` upgrade starts with equal live and rendered
 limits, the helper also checks the boundary under the maintenance Lease and
 immediately before final workload apply. A later live limit above the rendered
 limit stops an unsupported run.
-If the check fails, keep `9Gi` and retry with a candidate that supports
-preservation. Older installers can apply the rendered `8Gi` limit when the PVC
-limits are equal, so they are not a safe fallback.
+If the check fails, keep the higher live quota and retry with a candidate that
+supports preservation. Older installers can apply the rendered `8Gi` memory,
+`4` CPU requests, and `8` CPU limits when the PVC limits are equal, so they are
+not a safe fallback.
 
 The owner upgrade holds its Lease for the final handoff, not only for database
 maintenance. Before each final mutation and rollout, the wrapper verifies the
