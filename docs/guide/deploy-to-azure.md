@@ -1743,106 +1743,22 @@ Secret, or settings. It checks that:
   deployment and names the host. The helper does not read,
   mount, or pass the API key, and it drops any query string from the BaseUrl.
 
-For a guarded core-owner upgrade, both the dry run and the execute path read
-the named `ResourceQuota/agentweaver-quota` before candidate admission,
-maintenance, a Lease, or workload writes. This applies to a fresh upgrade and
-to both resume forms. The helper requires current, unscoped quota evidence and
-compares current `persistentvolumeclaims` usage plus the one smoke claim with
-both the live hard limit and the rendered workload hard limit. It does not
-subtract cleanup or account for a planned quota increase. Retained workspaces
-still count against the live quota. Obtain approved capacity or use
-owner-authorized workspace cleanup, then rerun.
+The base and root Kustomize bundles do not render a namespace
+`ResourceQuota`. Kubernetes still applies each Pod's requests, limits, and
+the retained `LimitRange`. Applying an inventory that omits a resource leaves
+an existing live copy unchanged. Use a reviewed new source commit for fresh
+deploys and upgrades; older selected source can still render the quota. An
+in-flight same-original resume keeps its exact recorded source SHA and tree
+and does not bind that operation to a new source.
 
-On the registered non-production test target `awwus2np01` in namespace
-`agentweaver`, three guarded core-owner paths can preserve a qualifying live
-quota when the live unscoped quota matches the required rendered fields and
-labels and leaves at least one free slot:
-
-- An explicit same-original resume at the freshly recorded `recorded` phase
-  after its original Lease expires. The raw maintenance state must bind the
-  exact candidate SHA and tree, plan, target, owner images, final image map,
-  rendered candidate hash, holder, and run. It must contain no drain, stage,
-  migration Job, successor, closure, or roll-forward progress. The three owner
-  Deployments must retain their recorded UIDs, replica counts, and original
-  pod-template hashes and be ready at the current generation. Both Projects &
-  Config consume-guard flags and the retained
-  `identityBroker.disableFenceRequired` flag must equal `'true'`, with settled
-  Jobs and Pods. The helper takes over the original Lease by compare-and-swap,
-  then atomically records the new holder and run before continuing through
-  normal database maintenance and the shared final workload handoff.
-- A fresh core-owner upgrade when the maintenance Lease is absent, any previous
-  owner upgrade is absent or closed without roll-forward or incomplete successor
-  state, and both `identity-broker` and `projects-config` have observed their
-  current generation with all desired replicas ready and available. When
-  `projectsConfig.consumeGuardPending` and
-  `projectsConfig.consumeGuardRequired` are both `'true'`, the accepted closed
-  record is either a successful closure or an exact recovered
-  `startup-cutover-unresolved` refusal. The refusal must name the
-  `awwus2np01` target, have a valid operation ID and ordered start and
-  completion timestamps, contain no final source SHA, final source tree, or
-  successor fields, and retain the recorded Environment and Orchestrator
-  deployment UIDs and replica counts at their current ready generation. In
-  either both-true case, the runner rejects active, unknown, unreadable, or
-  malformed Projects & Config migration, settlement, or Pair A verification
-  Jobs or Job Pods.
-- An explicit same-original resume at `owners-ready` with no successor binding
-  and exact matching candidate hash and image digests. To finish an open legacy
-  `owners-ready` handoff before the revision cutover, run
-  `npm run azure:deploy-from-commit` from the pre-revision operator checkout
-  (`bff61caa0a13f58e2f1ee308c310529f8dc35107`), which preserves the `9Gi` quota
-  (selecting the old candidate commit from a newer checkout still loads the
-  newer deployer).
-
-All three paths keep the rendered quota in the candidate hash. When an eligible
-path selects quota preservation, it omits `ResourceQuota/agentweaver-quota`
-from server admission and final workload apply. Before every keep-or-omit
-decision and recheck, the runner requires
-`requests.memory` in both `spec.hard` and `status.hard`. The two live values
-must agree exactly and must use whole bytes or the binary `Ki`, `Mi`, `Gi`,
-`Ti`, `Pi`, or `Ei` unit. The runner compares these values as exact whole-byte
-counts. A live memory value below the rendered `8Gi` stops the run. Equal
-values such as `8192Mi` and `8Gi` add no omission reason.
-
-A raised memory limit triggers quota omission even when the PVC limit is equal.
-On the fresh and `owners-ready` paths, a raised-memory omission also requires
-the live PVC limit to be at least the rendered limit. The recorded path keeps
-its existing lower, equal, or higher live PVC behavior. Other live hard fields
-and labels must match the rendered quota, and one live PVC slot must remain
-available. A kept quota that becomes raised or disagrees between live spec and
-status later stops the run before it can apply the lower value.
-
-When quota omission is selected on a retained both-true guard, the
-helper validates the namespace Jobs and Pods inventory before admission. Under
-the maintenance Lease, the fresh path reruns the same state classifier and
-rechecks the operation authority fields, both raw consume-guard flags, the
-namespace inventory, `identity-broker` and `projects-config` readiness, and the
-live quota UID, hard snapshot, labels, and free slot before writing operation
-state, mutating owners, or running migrations. The recovered-refusal path also
-rechecks the refusal reason, target, start and completion times, and the
-recorded Environment and Orchestrator deployment identities and replicas. Both
-consume-guard flags remain preserved. The recorded path reads the raw
-maintenance state again under the Lease and rejects operation, deployment,
-inventory, or quota drift before it records the new holder or starts work.
-All three paths recheck the live quota immediately after maintenance returns,
-before a Lease renewal or final-phase write, before quiescing services, and
-before final apply. Raised-memory preservation rechecks the observed UID and
-exact live hard snapshot at every checkpoint and rejects any change. PVC-only
-fresh and `owners-ready` preservation keeps the existing rule that allows a
-later increase in the PVC limit. The recorded PVC-only path requires the exact
-same live PVC limit at every checkpoint and stops on any increase or decrease.
-On the `owners-ready`
-same-original resume omission path, Projects &
-Config stays stopped during runtime configuration activation so late quota drift
-leaves both `identity-broker` and `projects-config` stopped with their restore
-annotations for the guarded same-original retry. The recorded path uses the
-normal shared handoff instead.
-If a fresh approved `awwus2np01` upgrade starts with equal live and rendered
-limits, the helper rechecks that boundary under the maintenance Lease and
-immediately before final workload apply. A limit raised above the rendered
-limit stops an unsupported run instead of applying the lower rendered value.
-If a check fails, keep the observed `9Gi` limit and retry with a candidate that
-supports quota preservation. Older installers are not a safe fallback: when
-PVC limits are equal, they can apply the rendered `8Gi` memory limit.
+Guarded upgrades on `awwus2np01` keep their maintenance safety checks after
+quota removal. Fresh upgrades recheck the prior owner state and its raw
+consume-guard values under the maintenance Lease. They also recheck Broker and
+Projects & Config identity and readiness, plus active migration and settlement
+work. A recorded same-original resume must still bind the exact candidate,
+target, plan, owner image set, final source inventory, holder, run, and owner
+Deployment identities before work continues. Drift stops the run. New source
+does not rebind an in-flight operation created by an older source commit.
 
 If the check fails or does not finish in 10 minutes, the deployment fails and
 the message names the cause. The helper always deletes the pod and claim, and
@@ -1853,8 +1769,9 @@ and `get pods/log`, in namespace `agentweaver`. The helper checks these
 permissions before it writes. The pod does not check `kubernetes.default.svc`,
 because the AgentHost network policies block the Kubernetes API by design.
 Kubernetes still performs admission when the smoke claim is created. If usage
-changes after preflight, Kubernetes can refuse the claim; the helper keeps
-that diagnostic and the normal cleanup and does not close the owner upgrade.
+changes during the run, Kubernetes can refuse the claim. The helper keeps the
+admission diagnostic and the normal cleanup and does not close the owner
+upgrade.
 
 The RBAC bundles in `deploy/k8s/proposed/` and
 `deploy/k8s/rbac/platform-egress/` are not in the active Kustomize bundle. For

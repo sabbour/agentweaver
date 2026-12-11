@@ -330,85 +330,22 @@ mode, and approved settings unchanged. A different input is a different
 operation. Do not scale an old owner image up or roll an owner image back
 after a migration Job has been submitted.
 
-Before candidate admission or the maintenance Lease, the guarded dry run and
-execute paths read `ResourceQuota/agentweaver-quota`. A fresh core-owner
-upgrade, a same-original resume, and a successor resume must all have room for
-one additional `persistentvolumeclaim`. The runner compares current live usage
-plus one with the live hard limit and the rendered workload hard limit. It
-does not predict cleanup or a prospective quota increase. Missing, denied,
-malformed, incomplete, or scoped quota evidence stops the operation. Retained
-workspace claims remain counted until their owner removes them. On
-`awwus2np01` in namespace `agentweaver`, three guarded core-owner paths can
-preserve a qualifying live quota when the required quota fields and labels
-match: a fresh core-owner upgrade when the Lease is absent, any previous
-owner upgrade is absent or closed without roll-forward or incomplete successor
-state, and both `identity-broker` and `projects-config` have observed their
-current generation with all desired replicas ready and available; when both
-consume-guard flags are `'true'`, that closure must be a successful operation
-or an exact `startup-cutover-unresolved` refusal naming the `awwus2np01` target.
-The refusal requires a valid operation ID, ordered strict timestamps, no final
-source SHA or tree, no successor fields, and the recorded Environment and
-Orchestrator UIDs and replicas restored and ready at the current generation.
-Both `projectsConfig.consumeGuardPending` and
-`projectsConfig.consumeGuardRequired` must be exactly `'true'`, with no active,
-unknown, unreadable, or malformed Projects & Config migration, settlement, or
-Pair A verification Jobs or Job Pods;
-an explicit same-original resume at `recorded` after the original Lease
-expires, with the exact original candidate, tree, plan, target, owner images,
-final image map, rendered hash, holder, run, and recorded owner Deployment
-identities, replicas, and original template hashes; and an explicit
-same-original resume at `owners-ready` with no successor binding and exact
-matching candidate evidence. The recorded path requires both consume-guard
-flags and the retained `identityBroker.disableFenceRequired=true`, no drain,
-stage, Job, migration, successor, closure, or roll-forward evidence, settled
-namespace Jobs and Pods, and all three owner Deployments ready at the recorded
-generation. It atomically records the new holder and run after takeover. It uses
-normal database maintenance and the shared final apply.
-All three paths keep the quota in the candidate hash. When an eligible path
-selects preservation, it omits the quota from server admission and final apply.
-Before each keep-or-omit decision and recheck, the runner requires valid
-`requests.memory`, `requests.cpu`, and `limits.cpu` values in live
-`spec.hard` and `status.hard`. The values in live `spec.hard` and
-`status.hard` must agree exactly. Memory values use whole bytes and binary `Ki`, `Mi`,
-`Gi`, `Ti`, `Pi`, and `Ei` units compared as exact byte counts, so `8192Mi`
-equals `8Gi`. CPU values use whole cores and integer millicores (`m`) compared
-as exact millicore counts, so `5` equals `5000m`. A lower live memory or CPU
-value stops the run.
+Guarded core-owner upgrades do not read, create, patch, omit, or restore a
+namespace `ResourceQuota`. The Kustomize output has no quota resource. Pod
+requests and limits, `LimitRange`, and normal Kubernetes admission remain.
 
-A raised memory or CPU limit triggers omission even when the PVC limit equals
-the rendered limit. Fresh and `owners-ready` paths reject a raised-quota
-omission when the live PVC limit is below the rendered limit. The recorded path
-keeps its lower-PVC exception. Other hard fields and labels must match, and
-one live PVC slot must remain. When quota omission is selected on a retained
-both-true guard, the runner checks the
-namespace Jobs and Pods inventory
-before admission. Under the maintenance Lease, the fresh path reruns the same
-state classifier and rechecks operation authority fields, both raw consume-guard
-flags, namespace inventory, service readiness, and live quota before writing
-operation state, mutating owners, or running migrations. For a recovered
-refusal, the Lease check also compares the refusal reason, target, start and
-completion times, and restored Environment and Orchestrator record. Both
-consume-guard flags remain preserved. The recorded path rereads the raw
-maintenance state under the Lease and checks the exact operation, original
-Lease holder, owner Deployments, namespace inventory, and quota before it writes
-the new holder or starts work. It rolls the expired Lease holder back if the
-locked check stops before the first state write. All three paths recheck the
-live quota immediately after maintenance returns, before any Lease renewal or
-final-phase write, before quiescing, and before final apply. The recorded path
-keeps its existing exact PVC-limit rechecks. When memory or CPU is raised, every
-path requires the same observed UID and exact live hard snapshot at every
-checkpoint and rejects any increase, decrease, or field change. PVC-only fresh
-and `owners-ready` preservation keeps the existing permitted PVC increase
-behavior. The recorded PVC-only path remains exact. A kept quota that becomes
-raised or gains disagreeing memory or CPU evidence stops before the final apply.
-If a fresh approved `awwus2np01` upgrade starts with equal live and rendered
-limits, the helper also checks the boundary under the maintenance Lease and
-immediately before final workload apply. A later live limit above the rendered
-limit stops an unsupported run.
-If the check fails, keep the higher live quota and retry with a candidate that
-supports preservation. Older installers can apply the rendered `8Gi` memory,
-`4` CPU requests, and `8` CPU limits when the PVC limits are equal, so they are
-not a safe fallback.
+Quota removal does not weaken guarded owner maintenance. On
+`awwus2np01`, the fresh-upgrade owner preflight runs when the prior owner
+record is absent or accepted as closed or recovered, the maintenance Lease is
+absent, and Broker and Projects & Config are ready at the current generation.
+That path rereads the prior owner state and raw consume-guard values under the
+maintenance Lease, then checks Broker and Projects & Config identity and
+readiness. The active Job and Pod inventory check applies only to retained
+consume-guard closures and recovered refusal records. A recorded
+same-original resume still requires the exact candidate, target, plan, owner
+images, final image inventory, Lease holder, run, and owner Deployment state.
+Drift stops the run before the next mutation. A new installer does not adopt
+an in-flight record produced by older source.
 
 The owner upgrade holds its Lease for the final handoff, not only for database
 maintenance. Before each final mutation and rollout, the wrapper verifies the

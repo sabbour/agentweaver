@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -17,7 +17,10 @@ test('the default target keeps the tracked manifests and unknown targets fail', 
 
 test('awwus2np01 values replace every default-target value and keep the fixed P1 role names', () => {
   const files = execFileSync('git', ['ls-files', 'deploy/k8s'], { cwd: root, encoding: 'utf8' })
-    .split('\n').filter(file => file && !file.startsWith('deploy/k8s/targets/'));
+    .split('\n').filter(file =>
+      file &&
+      !file.startsWith('deploy/k8s/targets/') &&
+      existsSync(path.join(root, file)));
   const text = files.map(file => readFileSync(path.join(root, file), 'utf8')).join('\n');
   const pairs = targetValuePairs(root, 'awwus2np01');
   for (const [from] of pairs) assert.ok(text.includes(from), `${from} no longer appears in deploy/k8s`);
@@ -31,6 +34,9 @@ test('awwus2np01 values replace every default-target value and keep the fixed P1
   for (const role of ['agentweaver-id-projects-config', 'agentweaver-id-p1-postgres-migration']) {
     assert.ok(text.includes(role) && result.includes(role), `${role} must stay`);
   }
+  assert.ok(!text.includes('kind: ResourceQuota'), 'ResourceQuota must not be tracked for deployment');
+  assert.match(text, /kind: LimitRange\s+metadata:[\s\S]*?name: agentweaver-limits/,
+    'the namespace LimitRange must remain');
 });
 
 test('kustomize renders opt-in BYOK vault for agentweaver and omits ByokVaultUri for opted-out awwus2np01', () => {

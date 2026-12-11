@@ -33,7 +33,7 @@
     "docs/specs/agenthost-runtime-config-revisions.md",
     "docs/specs/cryptography-package-resolution.md",
     "docs/specs/policy-journal-identities.md",
-    "docs/specs/preserve-approved-upgrade-quota.md",
+    "docs/specs/remove-namespace-resourcequota.md",
     "docs/architecture/decisions/0003-events-owned-session-material.md",
     "docs/guide/find-cli-commands.md",
     "docs/index.md",

@@ -3,7 +3,6 @@ kind: Kustomization
 namespace: agentweaver
 resources:
   - namespace.yaml
-  - resourcequota.yaml
   - limitrange.yaml
   - networkpolicy-default-deny.yaml
   - environment-agenthost-network.yaml

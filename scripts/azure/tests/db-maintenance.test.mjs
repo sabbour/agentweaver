@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   CONNECTIVITY_MARKER, DB_MAINTENANCE_TARGET, GRANTS_MARKER, LOCK_NAME, MAINTENANCE_STATE_READ_OPTIONS, describeEgressDrift, MIGRATION_IDENTITY, REVIEWED_PLAN_SHA256, STARTUP_CUTOVER_DIAGNOSTIC_MARKER, STATE_NAME,
-  connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, isRecoveredStartupRefusalFreshOwnerUpgradeState, isSettledConsumeGuardClosedOwnerUpgradeState, parseDbMaintenanceArgs, parseStartupCutoverMarker, planServiceOrder, prepareJob, projectFreshQuotaMaintenanceStateConfigMap, readImageSchemaRange, runDbMaintenance,
+  connectivityProbeJob, coreOwnerOperationId, imageReference, isClosedOrAbsentFreshOwnerUpgradeState, isRecoveredStartupRefusalFreshOwnerUpgradeState, isSettledConsumeGuardClosedOwnerUpgradeState, parseDbMaintenanceArgs, parseStartupCutoverMarker, planServiceOrder, prepareJob, projectOwnerUpgradeMaintenanceStateConfigMap, readImageSchemaRange, runDbMaintenance,
   requireGuardAwareOwnerPods, schemaRangeFromSource, verifyGrantsMarker, verifyNoActiveFreshProjectsConsumeGuardWork,
   verifySameOriginalRecordedOwnerUpgradeState,
 } from '../lib/db-maintenance.mjs';
@@ -6546,7 +6546,7 @@ test('recorded resume atomically updates holder and runId, then accepts an exact
   }
 });
 
-test('isClosedOrAbsentFreshOwnerUpgradeState and verifyUnderLock guard fresh quota preservation before state writes', async () => {
+test('isClosedOrAbsentFreshOwnerUpgradeState and verifyUnderLock guard fresh owner work before state writes', async () => {
   const targetId = `${DB_MAINTENANCE_TARGET.subscriptionId}/${DB_MAINTENANCE_TARGET.resourceGroup}/` +
     `${DB_MAINTENANCE_TARGET.clusterName}/${DB_MAINTENANCE_TARGET.namespace}`;
   const opId = coreOwnerOperationId({
@@ -6873,8 +6873,8 @@ test('isSettledConsumeGuardClosedOwnerUpgradeState and verifyNoActiveFreshProjec
     assert.throws(() => runInventory(jobsRes, podsRes), pattern);
   }
 
-  // projectFreshQuotaMaintenanceStateConfigMap still redacts secrets even if a lookalike consumeGuardFingerprints sidecar exists.
-  const spoofed = projectFreshQuotaMaintenanceStateConfigMap({
+  // projectOwnerUpgradeMaintenanceStateConfigMap still redacts secrets even if a lookalike consumeGuardFingerprints sidecar exists.
+  const spoofed = projectOwnerUpgradeMaintenanceStateConfigMap({
     apiVersion: 'v1',
     kind: 'ConfigMap',
     data: {
