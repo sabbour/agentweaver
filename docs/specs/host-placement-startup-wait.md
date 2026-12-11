@@ -271,6 +271,124 @@ Ready, and Total pair. The guard refuses a candidate before mutation unless
 all startup work is settled. Retained Host Pods stay in place, and Kata
 autoscaler bounds stay unchanged.
 
+### Retained cancelled runs at budget cutover
+
+**Status:** In progress
+([#3316](https://github.com/sabbour/agentweaver/issues/3316)).
+
+**Problem and goal.** The [startup census][cutover-source] counts a cancelled
+root with an `Active` lease as both an unresolved root and a non-ready lease.
+It cannot qualify as a healthy ready placement because its run is terminal.
+Allow a budget cutover past an exact retained cancellation, while continuing
+to refuse unfinished startup and unresolved Sandbox effects. Keep the
+[retained runs and their resources](./agenthost-runtime-config-revisions.md#implementation-and-acceptance)
+in place.
+
+**Required behavior.** Add one retained-cancellation classification to the
+census. Use the same match to count the intent in `SettledHistory` and to
+exclude its exact lease from `UnresolvedNonReadyLeases`. Do not count it as
+healthy ready or change any stored state. Require all of the following:
+
+- The root is in `cleanup_pending` with a cleanup obligation. The exact accepted
+  run (tenant, project and run) is `cancelled` with a completion time. Its
+  execution fence is newer than the startup intent's. The exact coordinator
+  root session is `cancelled` or `archived` at the cancellation fence. The
+  accepted run and intent have matching 64-digit ASCII hexadecimal selection
+  hashes, ignoring case. These checks use the
+  [owner's cancellation and cleanup rules][cancel-source]. A same-fence
+  cancellation remains a blocker.
+- The saved placement identifies one current `Active` lease on the same
+  tenant, project, run and Environment. Match the saved Sandbox operation,
+  provision idempotency key, lifecycle generation, lease revision and both
+  Environment fencing generations. Require an active Environment owner at
+  that lifecycle generation. Treat missing, malformed, or out-of-range values
+  as non-matches. Check range as well as digit format before any `bigint` cast.
+- Match all fields of saved `placement.sandboxResource` to
+  `sandbox_leases.resource_json.resource`: `resourceId`, `providerId`,
+  `generation` (also match the lease's `resource_generation`), and `seam`.
+  Match the Sandbox seam by meaning: Orchestrator saves the number `2`;
+  Environment saves the string `"sandbox"`. Do not compare the raw JSON
+  objects. [Environment retirement][retirement-source] checks the full
+  resource and the lease's provider pin.
+- The Agent Sandbox lease and its provisioned resource agree on the pinned
+  provider, adapter version, options schema version, options revision and
+  options snapshot. The saved startup budget has positive integer phase and
+  total values. Use the [stored provider options][lease-source], not the
+  incoming rollout values.
+  The census does not reevaluate elapsed startup deadlines or require a
+  future lease expiry or a Ready receipt for a run that cannot resume.
+- The existing intent-scoped provider-attempt, late-cleanup and replacement
+  checks find no unresolved work. Unfinished workspace cleanup still blocks.
+  Independent child and other lease counts still apply.
+- An `Active` runtime registration can remain when its current head is the
+  intent's runtime instance and its binding matches the tenant, project, run,
+  root session, Environment and accepted selection hash. The binding's
+  execution fence must equal the intent fence and be strictly below the
+  cancelled run's fence. An absent binding is valid. Malformed or conflicting
+  active bindings, including a second binding for the same run, still block. The
+  [action grant owner][grant-source] requires a nonterminal run and the
+  current execution fence, so the retained binding cannot authorize new work.
+
+Native admissions, dispatches and `send-admitted` workflow jobs with unresolved
+outcomes do not block this startup classification. Cancellation can retain a
+`send-admitted` job because the outcome is unknown. The census neither resolves
+the outcome nor changes accounting, usage, or the
+[terminal cleanup proof requirements][cleanup-source]. Keep all native records,
+registration rows and cleanup obligations unchanged.
+
+**Boundary and recovery.** Keep the [maintenance runner][maintenance-source],
+drain and lock, read-only snapshot, operation-bound proof, diagnostic marker,
+healthy-ready classification and refusal recovery unchanged. If a required
+fact is absent or mismatched, the existing blockers remain. `Provisioning`,
+`Releasing` and `ReconciliationRequired` leases still block. Do not bypass the census for
+budget increases: a larger budget applies to new leases and does not settle
+work on existing leases. After a recovered pre-mutation refusal, run the
+census again through the normal guarded path.
+
+**Validation.** Extend the [existing PostgreSQL census tests][census-tests].
+Use the real query with a run cancelled at fence `2`, a root intent and an
+exact `Active` binding at fence `1`, and a pending cleanup obligation. Seed
+an `Active` lease at revision `3` with an expired lifetime and its pinned old
+budget. Use production JSON shapes, including both seam representations. Add
+an unresolved native admission and its cancelled `send-admitted` job without
+a completion or no-send receipt. Assert both blocker counts are zero,
+settled history increases, healthy ready does not, every seeded row is unchanged,
+and the normal native cleanup gate still reports unresolved work. Check that
+binding fences `2` and `3`, plus a malformed or conflicting binding, still
+block. Change just `resourceId`, then separately set `leaseRevision` to the JSON number
+`9223372036854775808`. Each case must return one unresolved root and one
+non-ready lease, not a SQL exception. An unfinished nonterminal root, missing
+saved budget, unresolved provider attempt, late cleanup, pending replacement,
+or unfinished workspace cleanup must still prevent cutover. Keep the existing
+single-blocker diagnostic case.
+
+```powershell
+dotnet test tests\Agentweaver.Identity.Broker.Tests\Agentweaver.Identity.Broker.Tests.csproj --configuration Release --filter FullyQualifiedName~StartupCutoverCheckPostgresTests
+node --test --test-name-pattern "startup cutover" scripts/azure/tests/db-maintenance.test.mjs
+npm run docs:build
+npm run docs:check-links
+npm run docs:check-drift -- --base origin/v1
+npm run docs:check-diagrams
+npm run docs:check-flagship-diagrams
+npm run test:docs-diagrams
+npm run release:validate -- --base (git merge-base HEAD origin/v1)
+```
+
+**Delivery.** Update [database maintenance](../guide/database-maintenance.md)
+to describe the exception. The resource lifecycle and rollout sequence do not
+change. Add an `Agentweaver.Orchestrator` patch changeset. No schema migration,
+API or marker change, manual version edit, new permissions, cleanup, quota
+change, deployment, or model call is part of the source fix.
+
+[cutover-source]: https://github.com/sabbour/agentweaver/blob/v1/services/orchestrator/Agentweaver.Orchestrator/StartupCutoverCheck.cs
+[cancel-source]: https://github.com/sabbour/agentweaver/blob/v1/services/orchestrator/Agentweaver.Orchestrator/ProjectRunOwnerStore.cs
+[retirement-source]: https://github.com/sabbour/agentweaver/blob/v1/services/environment/Agentweaver.Environment/EnvironmentSandboxManager.cs#L1133-L1140
+[lease-source]: https://github.com/sabbour/agentweaver/blob/v1/services/environment/Agentweaver.Environment/EnvironmentSandboxLeaseStore.cs
+[cleanup-source]: https://github.com/sabbour/agentweaver/blob/v1/services/orchestrator/Agentweaver.Orchestrator/CoordinationRuntimeRunStartStore.cs
+[grant-source]: https://github.com/sabbour/agentweaver/blob/v1/services/orchestrator/Agentweaver.Orchestrator/ExecutableActionGrantOwnerStore.cs
+[maintenance-source]: https://github.com/sabbour/agentweaver/blob/v1/scripts/azure/lib/db-maintenance.mjs
+[census-tests]: https://github.com/sabbour/agentweaver/blob/v1/tests/Agentweaver.Identity.Broker.Tests/StartupCutoverCheckPostgresTests.cs
+
 ## Acceptance and validation
 
 | Criterion | Verification |

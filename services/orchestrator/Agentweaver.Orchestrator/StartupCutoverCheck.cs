@@ -132,6 +132,19 @@ internal static class StartupCutoverCheck
         foreach (var table in RequiredEnvironmentTables)
             await RequireTableAsync(connection, transaction, environmentSchema, table, cancellationToken).ConfigureAwait(false);
 
+        var optionalTables = await ReadOptionalTableSupportAsync(
+            connection, transaction, orchestratorSchema, environmentSchema, cancellationToken).ConfigureAwait(false);
+        var retainedWorkspaceSettled = optionalTables.WorkspaceCleanup
+            ? $$"""
+                NOT EXISTS (
+                    SELECT 1 FROM {{e}}.workspace_volume_cleanup w
+                    WHERE w.tenant_id = i.tenant_id AND w.project_id = i.project_id
+                      AND w.run_id = i.run_id AND w.environment_id = i.environment_id
+                      AND w.state <> 'Completed'
+                )
+                """
+            : "FALSE";
+
         await using var command = new NpgsqlCommand($$"""
             WITH startup_leases AS (
                 SELECT l.*
@@ -142,6 +155,242 @@ internal static class StartupCutoverCheck
                        WHERE i.tenant_id = l.tenant_id AND i.project_id = l.project_id
                          AND i.run_id = l.run_id AND i.environment_id = l.environment_id
                    )
+            ),
+            active_runtime_binding_input AS (
+                SELECT
+                    v.runtime_instance_id,
+                    CASE
+                        WHEN pg_input_is_valid(v.binding_json, 'jsonb')
+                           THEN v.binding_json::jsonb
+                    END AS parsed_binding
+                FROM {{o}}.runtime_registration_heads h
+                JOIN {{o}}.runtime_registration_revisions v
+                  ON v.runtime_instance_id = h.runtime_instance_id
+                 AND v.revision = h.current_revision
+                WHERE v.state = 0
+            ),
+            active_runtime_bindings AS (
+                SELECT
+                    runtime_instance_id,
+                    CASE
+                        WHEN jsonb_typeof(parsed_binding) = 'object'
+                             AND jsonb_typeof(parsed_binding -> 'TenantId') = 'string'
+                             AND jsonb_typeof(parsed_binding -> 'ProjectId') = 'string'
+                             AND jsonb_typeof(parsed_binding -> 'RunId') = 'string'
+                             AND jsonb_typeof(parsed_binding -> 'SessionId') = 'string'
+                             AND jsonb_typeof(parsed_binding -> 'EnvironmentId') = 'string'
+                             AND jsonb_typeof(parsed_binding -> 'AcceptedSelectionHash') = 'string'
+                             AND jsonb_typeof(parsed_binding -> 'ExecutionFence') = 'number'
+                            THEN parsed_binding
+                    END AS binding_json
+                FROM active_runtime_binding_input
+            ),
+            retained_cancelled_matches AS (
+                SELECT
+                    i.tenant_id,
+                    i.project_id,
+                    i.run_id,
+                    i.environment_id,
+                    i.intent_id,
+                    l.operation_id
+                FROM {{o}}.runtime_run_start_intents i
+                JOIN {{o}}.accepted_runs r
+                  ON r.tenant_id = i.tenant_id AND r.project_id = i.project_id AND r.run_id = i.run_id
+                JOIN {{o}}.coordination_sessions s
+                  ON s.project_id = i.project_id AND s.run_id = i.run_id
+                 AND s.session_id = i.root_session_id
+                JOIN {{e}}.sandbox_leases l
+                  ON l.tenant_id = i.tenant_id AND l.project_id = i.project_id
+                 AND l.run_id = i.run_id AND l.environment_id = i.environment_id
+                JOIN {{e}}.owners ow
+                  ON ow.tenant_id = l.tenant_id AND ow.project_id = l.project_id
+                 AND ow.run_id = l.run_id AND ow.environment_id = l.environment_id
+                WHERE NOT (i.receipt_links ? 'childStart')
+                  AND i.state = 'cleanup_pending'
+                  AND i.cleanup_obligation = TRUE
+                  AND r.execution_state = 'cancelled'
+                  AND r.completed_at IS NOT NULL
+                  AND r.execution_fence > i.execution_fence
+                  AND r.accepted_selection_hash ~ '^[0123456789ABCDEFabcdef]{64}$'
+                  AND i.accepted_selection_hash ~ '^[0123456789ABCDEFabcdef]{64}$'
+                  AND lower(r.accepted_selection_hash) = lower(i.accepted_selection_hash)
+                  AND s.node_kind = 'coordinator'
+                  AND s.lifecycle_state IN ('cancelled', 'archived')
+                  AND s.execution_fence = r.execution_fence
+                  AND l.is_current = TRUE
+                  AND l.lease_state = 'Active'
+                  AND (i.receipt_links -> 'placement' -> 'sandboxOperationId')
+                      = to_jsonb(l.operation_id::text)
+                  AND jsonb_typeof(i.receipt_links -> 'placement' -> 'environmentId') = 'string'
+                  AND NULLIF(btrim(i.receipt_links -> 'placement' ->> 'environmentId'), '')
+                      IS NOT NULL
+                  AND (i.receipt_links -> 'placement' -> 'environmentId') = to_jsonb(i.environment_id)
+                  AND jsonb_typeof(i.receipt_links -> 'placement' -> 'sandboxIdempotencyKey') = 'string'
+                  AND NULLIF(btrim(i.receipt_links -> 'placement' ->> 'sandboxIdempotencyKey'), '')
+                      IS NOT NULL
+                  AND (i.receipt_links -> 'placement' -> 'sandboxIdempotencyKey')
+                      = to_jsonb(l.provision_idempotency_key)
+                  AND (i.receipt_links -> 'placement' -> 'lifecycleGeneration')
+                      = to_jsonb(l.lifecycle_generation)
+                  AND (i.receipt_links -> 'placement' -> 'leaseRevision')
+                      = to_jsonb(l.lease_revision)
+                  AND (i.receipt_links -> 'placement' -> 'currentFencingGeneration')
+                      = to_jsonb(l.current_fencing_generation)
+                  AND (i.receipt_links -> 'placement' -> 'providerFencingGeneration')
+                      = to_jsonb(l.provider_fencing_generation)
+                  AND ow.state = 'Active'
+                  AND ow.lifecycle_generation = l.lifecycle_generation
+                  AND jsonb_typeof(i.receipt_links -> 'placement' -> 'sandboxResource') = 'object'
+                  AND (i.receipt_links -> 'placement' -> 'sandboxResource' -> 'seam') = '2'::jsonb
+                  AND jsonb_typeof(i.receipt_links -> 'placement' -> 'sandboxResource' -> 'resourceId')
+                      = 'string'
+                  AND NULLIF(
+                          btrim(i.receipt_links -> 'placement' -> 'sandboxResource' ->> 'resourceId'),
+                          '') IS NOT NULL
+                  AND (i.receipt_links -> 'placement' -> 'sandboxResource' -> 'resourceId')
+                      = (l.resource_json -> 'resource' -> 'resourceId')
+                  AND jsonb_typeof(i.receipt_links -> 'placement' -> 'sandboxResource' -> 'providerId')
+                      = 'string'
+                  AND NULLIF(
+                          btrim(i.receipt_links -> 'placement' -> 'sandboxResource' ->> 'providerId'),
+                          '') IS NOT NULL
+                  AND (i.receipt_links -> 'placement' -> 'sandboxResource' -> 'providerId')
+                      = (l.resource_json -> 'resource' -> 'providerId')
+                  AND (i.receipt_links -> 'placement' -> 'sandboxResource' -> 'generation')
+                      = to_jsonb(l.resource_generation)
+                  AND (l.resource_json -> 'resource' -> 'generation')
+                      = to_jsonb(l.resource_generation)
+                  AND jsonb_typeof(l.resource_json -> 'resource' -> 'seam') = 'string'
+                  AND (l.resource_json -> 'resource' ->> 'seam') = 'sandbox'
+                  AND jsonb_typeof(l.resource_json -> 'resource' -> 'resourceId') = 'string'
+                  AND NULLIF(btrim(l.resource_json -> 'resource' ->> 'resourceId'), '') IS NOT NULL
+                  AND jsonb_typeof(l.resource_json -> 'resource' -> 'providerId') = 'string'
+                  AND (l.resource_json -> 'resource' -> 'providerId') = to_jsonb(l.provider_id)
+                  AND jsonb_typeof(l.resource_json -> 'providerBinding') = 'object'
+                  AND (l.resource_json -> 'providerBinding' -> 'providerId') = to_jsonb(l.provider_id)
+                  AND jsonb_typeof(l.resource_json -> 'providerBinding' -> 'adapterVersion') = 'string'
+                  AND (l.resource_json -> 'providerBinding' -> 'adapterVersion')
+                      = to_jsonb(l.adapter_version)
+                  AND (l.resource_json -> 'providerBinding' -> 'optionsSchemaVersion')
+                      = to_jsonb(l.options_schema_version)
+                  AND jsonb_typeof(l.resource_json -> 'providerBinding' -> 'optionsRevision') = 'string'
+                  AND (l.resource_json -> 'providerBinding' -> 'optionsRevision')
+                      = to_jsonb(l.options_revision)
+                  AND (l.resource_json -> 'providerBinding' -> 'optionsSnapshot') = l.options_snapshot_json
+                  AND jsonb_typeof(l.options_snapshot_json -> 'startupBudgets') = 'object'
+                  AND jsonb_typeof(l.options_snapshot_json -> 'startupBudgets' -> 'scheduledSeconds')
+                      = 'number'
+                  AND (l.options_snapshot_json -> 'startupBudgets' ->> 'scheduledSeconds')
+                      ~ '^[1-9][0-9]*$'
+                  AND (l.options_snapshot_json -> 'startupBudgets' -> 'scheduledSeconds')
+                      <= '2147483647'::jsonb
+                  AND jsonb_typeof(l.options_snapshot_json -> 'startupBudgets' -> 'imageReadySeconds')
+                      = 'number'
+                  AND (l.options_snapshot_json -> 'startupBudgets' ->> 'imageReadySeconds')
+                      ~ '^[1-9][0-9]*$'
+                  AND (l.options_snapshot_json -> 'startupBudgets' -> 'imageReadySeconds')
+                      <= '2147483647'::jsonb
+                  AND jsonb_typeof(l.options_snapshot_json -> 'startupBudgets' -> 'startedSeconds')
+                      = 'number'
+                  AND (l.options_snapshot_json -> 'startupBudgets' ->> 'startedSeconds')
+                      ~ '^[1-9][0-9]*$'
+                  AND (l.options_snapshot_json -> 'startupBudgets' -> 'startedSeconds')
+                      <= '2147483647'::jsonb
+                  AND jsonb_typeof(l.options_snapshot_json -> 'startupBudgets' -> 'configuredSeconds')
+                      = 'number'
+                  AND (l.options_snapshot_json -> 'startupBudgets' ->> 'configuredSeconds')
+                      ~ '^[1-9][0-9]*$'
+                  AND (l.options_snapshot_json -> 'startupBudgets' -> 'configuredSeconds')
+                      <= '2147483647'::jsonb
+                  AND jsonb_typeof(l.options_snapshot_json -> 'startupBudgets' -> 'readySeconds')
+                      = 'number'
+                  AND (l.options_snapshot_json -> 'startupBudgets' ->> 'readySeconds')
+                      ~ '^[1-9][0-9]*$'
+                  AND (l.options_snapshot_json -> 'startupBudgets' -> 'readySeconds')
+                      <= '2147483647'::jsonb
+                  AND jsonb_typeof(l.options_snapshot_json -> 'startupBudgets' -> 'totalSeconds')
+                      = 'number'
+                  AND (l.options_snapshot_json -> 'startupBudgets' ->> 'totalSeconds')
+                      ~ '^[1-9][0-9]*$'
+                  AND (l.options_snapshot_json -> 'startupBudgets' -> 'totalSeconds')
+                      <= '2147483647'::jsonb
+                  AND NOT EXISTS (
+                      SELECT 1 FROM active_runtime_bindings active
+                      WHERE active.binding_json IS NULL
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM active_runtime_bindings active
+                      WHERE ((
+                          active.binding_json -> 'TenantId' = to_jsonb(i.tenant_id)
+                          AND active.binding_json -> 'ProjectId' = to_jsonb(i.project_id)
+                          AND active.binding_json -> 'RunId' = to_jsonb(i.run_id)
+                      ) OR active.runtime_instance_id = i.runtime_instance_id)
+                      AND (
+                          i.runtime_instance_id IS NULL
+                          OR active.runtime_instance_id <> i.runtime_instance_id
+                          OR active.binding_json -> 'TenantId'
+                              IS DISTINCT FROM to_jsonb(i.tenant_id)
+                          OR active.binding_json -> 'ProjectId'
+                              IS DISTINCT FROM to_jsonb(i.project_id)
+                          OR active.binding_json -> 'RunId'
+                              IS DISTINCT FROM to_jsonb(i.run_id)
+                          OR active.binding_json -> 'SessionId'
+                              IS DISTINCT FROM to_jsonb(i.root_session_id)
+                          OR active.binding_json -> 'EnvironmentId'
+                              IS DISTINCT FROM to_jsonb(i.environment_id)
+                          OR active.binding_json -> 'AcceptedSelectionHash'
+                              IS DISTINCT FROM to_jsonb(i.accepted_selection_hash)
+                          OR active.binding_json -> 'ExecutionFence'
+                              IS DISTINCT FROM to_jsonb(i.execution_fence)
+                          OR i.execution_fence >= r.execution_fence
+                      )
+                  )
+                  AND (
+                      SELECT COUNT(*)
+                      FROM active_runtime_bindings active
+                      WHERE (
+                          active.binding_json -> 'TenantId' = to_jsonb(i.tenant_id)
+                          AND active.binding_json -> 'ProjectId' = to_jsonb(i.project_id)
+                          AND active.binding_json -> 'RunId' = to_jsonb(i.run_id)
+                      )
+                      OR active.runtime_instance_id = i.runtime_instance_id
+                  ) <= 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {{o}}.coordination_sessions child
+                      JOIN {{o}}.runtime_run_start_intents ci
+                        ON ci.project_id = child.project_id AND ci.run_id = child.run_id
+                       AND ci.root_session_id = child.session_id AND ci.receipt_links ? 'childStart'
+                      WHERE child.project_id = i.project_id AND child.run_id = i.run_id
+                        AND child.root_session_id = i.root_session_id
+                        AND child.node_kind = 'child_work'
+                        AND NOT (ci.cleanup_obligation AND ci.state = 'cleanup_complete')
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {{e}}.sandbox_provider_attempts pa
+                      WHERE pa.tenant_id = i.tenant_id AND pa.project_id = i.project_id
+                        AND pa.run_id = i.run_id AND pa.environment_id = i.environment_id
+                        AND pa.attempt_state IN ('InProgress', 'ResultRecorded', 'Unknown', 'LegacyUnknown')
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {{e}}.sandbox_late_resource_cleanups lrc
+                      WHERE lrc.tenant_id = i.tenant_id AND lrc.project_id = i.project_id
+                        AND lrc.run_id = i.run_id AND lrc.environment_id = i.environment_id
+                        AND lrc.release_receipt_json IS NULL
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {{o}}.runtime_replacement_operations ro
+                      WHERE ro.tenant_id = i.tenant_id AND ro.project_id = i.project_id
+                        AND ro.run_id = i.run_id AND ro.root_session_id = i.root_session_id
+                        AND ro.state IN ('pending', 'cleanup_pending')
+                  )
+                  AND {{retainedWorkspaceSettled}}
+            ),
+            retained_cancelled AS (
+                SELECT tenant_id, project_id, run_id, environment_id, intent_id,
+                       MIN(operation_id::text)::uuid AS operation_id
+                FROM retained_cancelled_matches
+                GROUP BY tenant_id, project_id, run_id, environment_id, intent_id
+                HAVING COUNT(*) = 1
             ),
             intent_status AS (
                 SELECT
@@ -154,9 +403,20 @@ internal static class StartupCutoverCheck
                     i.current_step AS intent_step,
                     (i.receipt_links -> 'placement' ->> 'sandboxOperationId') AS operation_id_text,
                     (i.receipt_links ? 'childStart') AS is_child,
+                    EXISTS (
+                        SELECT 1 FROM retained_cancelled rc
+                        WHERE rc.intent_id = i.intent_id
+                    ) AS is_retained_cancelled,
                     (
                         (
-                            (i.state = 'cleanup_complete' AND i.cleanup_obligation = TRUE)
+                            (
+                                i.state = 'cleanup_complete'
+                                AND i.cleanup_obligation = TRUE
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM retained_cancelled rc
+                                WHERE rc.intent_id = i.intent_id
+                            )
                             OR (
                                 i.state = 'ready'
                                 AND i.cleanup_obligation = FALSE
@@ -194,6 +454,11 @@ internal static class StartupCutoverCheck
                               AND l.run_id = i.run_id AND l.environment_id = i.environment_id
                               AND l.is_current = TRUE
                               AND l.lease_state NOT IN ('Released', 'Failed')
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM retained_cancelled rc
+                                  WHERE rc.intent_id = i.intent_id
+                                    AND rc.operation_id = l.operation_id
+                              )
                         )
                         AND NOT EXISTS (
                             SELECT 1 FROM {{e}}.sandbox_provider_attempts pa
@@ -350,7 +615,7 @@ internal static class StartupCutoverCheck
                            l.lease_state = 'Active'
                            AND NOT EXISTS (
                                SELECT 1 FROM intent_status hl
-                               WHERE hl.is_healthy_ready
+                               WHERE (hl.is_healthy_ready OR hl.is_retained_cancelled)
                                  AND hl.tenant_id = l.tenant_id AND hl.project_id = l.project_id
                                  AND hl.run_id = l.run_id AND hl.environment_id = l.environment_id
                                  AND hl.operation_id_text = l.operation_id::text
