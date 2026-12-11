@@ -2218,7 +2218,7 @@ All routes require Journal authority and exact project/run claims.
 | POST | `/{sessionId}` | Create session and persist provider binding. |
 | POST | `/{sessionId}/events` | Append typed event; generic writes cannot bypass trusted-writer requirements. |
 | POST | `/{sessionId}/fork` | Create explicit-event fork after Orchestrator admission. |
-| POST | `/{sessionId}/policy-evaluations` | Fetch, validate, and append immutable policy receipt. |
+| POST | `/{sessionId}/policy-evaluations` | Fetch, validate, and append immutable policy receipt; stores new records under a derived journal `event_id` while retrying legacy raw rows at their original `event_id`, and returns the logical `receiptId` and `position`. |
 | GET | `/{sessionId}/events` | Replay bounded event page. |
 | GET | `/{sessionId}/events/live` | Stream bounded NDJSON deliveries. |
 

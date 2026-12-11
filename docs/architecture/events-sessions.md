@@ -601,12 +601,34 @@ owner facts and cannot authorize an effect.
 
 Events repeats the owner admission check from inside the PostgreSQL transaction
 before commit, including for an identical retry. The owner repeats current Core
-authority and accepted-selection checks after owner-row lock waits. The transaction commits the
+authority and accepted-selection checks after owner-row lock waits.
+
+To let a user `TurnContent` event and its policy evaluation coexist in the same run
+when they share an ID, Events separates the logical `receiptId` from the stored
+journal `event_id`:
+- In the append transaction, Events checks whether a legacy `PolicyEvaluation` row
+  exists at the raw `receiptId` without a `policyReceiptId` property in its private
+  `canonical_input` JSON. If so, it reuses that raw `event_id` and original
+  canonical JSON for exact retries (`200` at the legacy position) and conflicts
+  (`409`) on changed evidence or session.
+- Otherwise, Events derives the journal `event_id` from the UTF-8 SHA-256 of
+  `agentweaver:policy-evaluation:` followed by the lowercase 32-digit `receiptId`
+  (`N` format, first 16 bytes in .NET mixed-endian `Guid` layout) and records
+  `policyReceiptId` (lowercase `D` format) in `canonical_input` so a second
+  receipt whose raw ID matches that derived ID gets its own event instead of
+  aliasing the first.
+
+The transaction commits the
 PolicyEvaluation event, inbox identity, run position, object references, and outbox
 records together. If the recheck fails, those writes roll back. After commit, Events
-returns a no-store acknowledgment containing the receipt identity and durable event
+returns a no-store acknowledgment containing the logical `receiptId` and durable event
 position; a new append returns `201`, an identical retry returns `200`, and
-conflicting reuse fails. The event envelope binds project/run/session; its payload
+conflicting reuse fails. Replay and live streams expose the stored journal `event_id`,
+without `policyReceiptId`, while owner receipt and admission `GET` routes remain keyed
+by the logical `receiptId`. Keep one writer version at a time (`Recreate` deployment
+strategy); after a new writer commits a derived record, stop any rollback before
+bringing an older writer online and redeploy a writer that understands derived IDs
+before resuming retries. The event envelope binds project/run/session; its payload
 stores only bounded actor, tenant/step, grant reference/revision, purpose/action/fence,
 typed outcome/reason, and provider/options identity metadata. It has no free-form
 error field or space for rule text, tool arguments, prompts, or credentials. Large

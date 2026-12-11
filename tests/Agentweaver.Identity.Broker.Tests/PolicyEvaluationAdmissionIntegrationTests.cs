@@ -198,6 +198,88 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
     }
 
     [Fact]
+    public async Task PolicyReceiptAppendSeparatesUserTurnEventId()
+    {
+        await using var harness = await CreatePolicyReceiptAdmissionHarnessAsync(
+            new PolicyOwnerAdmissionBarrier());
+        var receipt = await CreateUnappendedAllowReceiptAsync(harness);
+        var before = await ReadEventsJournalSnapshotAsync(harness);
+
+        using (var userTurnResponse = await SendJsonAsync(
+                   harness.Events,
+                   HttpMethod.Post,
+                   $"/internal/sessions/{harness.Root.RootSessionId}/events",
+                   harness.RunToken,
+                   new AppendSessionEvent(
+                       receipt.ReceiptId,
+                       SessionsContractVersions.CurrentSchemaVersion,
+                       SessionsContractVersions.CurrentEventVersion,
+                       new TurnSessionPayload(
+                           "user",
+                           new SessionObjectReference(new ObjectKey("turns/user-colliding"), "transcript", 128)))))
+        {
+            Assert.Equal(HttpStatusCode.Created, userTurnResponse.StatusCode);
+        }
+
+        using (var appendResponse = await SendJsonAsync(
+                   harness.Events,
+                   HttpMethod.Post,
+                   $"/internal/sessions/{harness.Root.RootSessionId}/policy-evaluations",
+                   harness.RunToken,
+                   new PolicyEvaluationReceiptReferenceRequest(receipt.ReceiptId)))
+        {
+            Assert.Equal(HttpStatusCode.Created, appendResponse.StatusCode);
+            var acknowledgment = await ReadJsonAsync<PolicyEvaluationAppendAcknowledgment>(appendResponse);
+            Assert.Equal(receipt.ReceiptId, acknowledgment.ReceiptId);
+            Assert.Equal(before.Position + 2, acknowledgment.Position);
+            Assert.False(acknowledgment.IsDuplicate);
+        }
+
+        using (var retryResponse = await SendJsonAsync(
+                   harness.Events,
+                   HttpMethod.Post,
+                   $"/internal/sessions/{harness.Root.RootSessionId}/policy-evaluations",
+                   harness.RunToken,
+                   new PolicyEvaluationReceiptReferenceRequest(receipt.ReceiptId)))
+        {
+            Assert.Equal(HttpStatusCode.OK, retryResponse.StatusCode);
+            var retryAck = await ReadJsonAsync<PolicyEvaluationAppendAcknowledgment>(retryResponse);
+            Assert.Equal(receipt.ReceiptId, retryAck.ReceiptId);
+            Assert.Equal(before.Position + 2, retryAck.Position);
+            Assert.True(retryAck.IsDuplicate);
+        }
+
+        using (var replayResponse = await SendAsync(
+                   harness.Events,
+                   HttpMethod.Get,
+                   $"/internal/sessions/{harness.Root.RootSessionId}/events",
+                   harness.RunToken,
+                   tenantSelectors: null))
+        {
+            Assert.Equal(HttpStatusCode.OK, replayResponse.StatusCode);
+            var page = await ReadJsonAsync<SessionEventPage>(replayResponse);
+            var userEvent = Assert.Single(page.Events, e => e.Position == before.Position + 1);
+            Assert.Equal(receipt.ReceiptId, userEvent.EventId);
+            Assert.Equal(SessionEventKind.Turn, userEvent.Kind);
+
+            var policyEvent = Assert.Single(page.Events, e => e.Position == before.Position + 2);
+            Assert.NotEqual(receipt.ReceiptId, policyEvent.EventId);
+            Assert.Equal(SessionEventKind.PolicyEvaluation, policyEvent.Kind);
+        }
+
+        using var ownerResponse = await SendAsync(
+            harness.Orchestrator,
+            HttpMethod.Get,
+            $"/api/projects/{harness.Project.ProjectId}/runs/{RunId}/coordination/policy-evaluations/{receipt.ReceiptId:D}",
+            harness.RunToken,
+            [TenantId]);
+        Assert.Equal(HttpStatusCode.OK, ownerResponse.StatusCode);
+        var ownerReceipt = await ReadJsonAsync<PolicyEvaluationReceiptView>(ownerResponse);
+        Assert.Equal(receipt.ReceiptId, ownerReceipt.ReceiptId);
+        Assert.Equal(PolicyEvaluationOutcome.Allow, ownerReceipt.Evidence.Outcome);
+    }
+
+    [Fact]
     public async Task PolicyReceiptWriterRejectsRoleLossDuringOwnerGrantLockWaitWithoutReceiptEventsOrEffect()
     {
         await using var harness = await CreatePolicyReceiptAdmissionHarnessAsync(
