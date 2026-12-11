@@ -407,7 +407,9 @@ public sealed partial class AgentSandboxProviderTests
             Assert.True(container["volumeMounts"]![5]!["readOnly"]!.GetValue<bool>());
             Assert.Equal("HTTPS", container["readinessProbe"]!["httpGet"]!["scheme"]!.GetValue<string>());
             Assert.Equal(8443, container["readinessProbe"]!["httpGet"]!["port"]!.GetValue<int>());
-            Assert.Equal(36, container["startupProbe"]!["failureThreshold"]!.GetValue<int>());
+            Assert.Equal(
+                (int)Math.Ceiling(options.StartupBudgets.TotalSeconds / 5d),
+                container["startupProbe"]!["failureThreshold"]!.GetValue<int>());
             Assert.Contains("\"agentHost\":", pinnedJson);
         }
         else

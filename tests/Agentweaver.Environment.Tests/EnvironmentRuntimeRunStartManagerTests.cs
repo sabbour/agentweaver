@@ -54,6 +54,92 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
     }
 
     [Fact]
+    public async Task FirstStartReturnsReceiptAfterLateWorkspaceAndExactScheduledBudget()
+    {
+        using var fixture = CreateFixture(
+            database,
+            8,
+            startupBudgets: new(300, 90, 30, 30, 180, 600),
+            storageProvisioningTimeoutSeconds: 600);
+        var placementStartedAt = fixture.TimeProvider.GetUtcNow();
+        fixture.Storage.OnAfterProvision = () =>
+            fixture.TimeProvider.Advance(TimeSpan.FromSeconds(600));
+        DateTimeOffset? leaseCreatedAt = null;
+        fixture.Sandbox.CustomFirstStartDescribe = (request, _) =>
+        {
+            leaseCreatedAt ??= request.LeaseCreatedAt;
+            var scheduledAt = leaseCreatedAt.Value.AddSeconds(300);
+            var imageReadyAt = leaseCreatedAt.Value.AddSeconds(390);
+            var startedAt = leaseCreatedAt.Value.AddSeconds(420);
+            fixture.TimeProvider.Advance(startedAt - fixture.TimeProvider.GetUtcNow());
+            var phases = ImmutableArray.Create(
+                new SandboxStartupPhaseObservation(
+                    SandboxStartupPhase.Scheduled, 1, scheduledAt),
+                new SandboxStartupPhaseObservation(
+                    SandboxStartupPhase.ImageReady, 1, imageReadyAt,
+                    "sha256:" + new string('a', 64), 1),
+                new SandboxStartupPhaseObservation(
+                    SandboxStartupPhase.Started, 1, startedAt));
+            var observation = new SandboxObservation(
+                request.Resource,
+                SandboxObservedState.Pending,
+                request.FencingGeneration,
+                VmIsolationVerified: true,
+                WorkspaceAttachmentVerified: true,
+                VerifiedNetworkGeneration: 1,
+                phases,
+                ProvisionOperationId: fixture.Sandbox.LastRequest!.OperationId,
+                ProvisionedResource: fixture.Sandbox.ProvisionedResource)
+            {
+                RuntimeEndpoint = new(
+                    new Uri("https://agenthost.namespace.svc.cluster.local:8443/"),
+                    "10.0.0.10",
+                    "pod-uid",
+                    "service-uid")
+                {
+                    ReceiverConfigureEndpoint = new Uri(
+                        "https://agenthost.namespace.svc.cluster.local:8443/runtime/v1/configure")
+                },
+                PodObservation = RecordingSandboxProvider.CreatePodObservation(
+                    request,
+                    fixture.Sandbox.LastRequest.OperationId,
+                    "pod-uid",
+                    startedAt,
+                    phase: "Running")
+            };
+            return (observation, "sandbox-uid", "pod-uid", false);
+        };
+        var credential = new SecretCredential(
+            "first-start-token", DateTimeOffset.UtcNow.AddMinutes(2), TimeProvider.System);
+        try
+        {
+            var receipt = await fixture.Manager.ProvisionAsync(
+                new(1, fixture.Owner, null, Guid.NewGuid()),
+                new(credential, fixture.Owner.TenantId),
+                CancellationToken.None);
+
+            Assert.Equal("pod-uid", receipt.PodUid);
+            Assert.InRange(
+                (leaseCreatedAt!.Value - placementStartedAt).TotalSeconds,
+                599.999,
+                600.001);
+            Assert.Null(fixture.Sandbox.Options.StartupBudgets.ToContract().EvaluatePlacement(
+                leaseCreatedAt!.Value,
+                [
+                    new(SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.Value.AddSeconds(300)),
+                    new(SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.Value.AddSeconds(390),
+                        "sha256:" + new string('a', 64), 1),
+                    new(SandboxStartupPhase.Started, 1, leaseCreatedAt.Value.AddSeconds(420))
+                ],
+                leaseCreatedAt.Value.AddSeconds(420)));
+        }
+        finally
+        {
+            credential.Invalidate();
+        }
+    }
+
+    [Fact]
     public async Task FirstStartPlacementObservesMissingStatusThenSucceedsInSameRequest()
     {
         using var fixture = CreateFixture(database, 8);
@@ -1155,7 +1241,7 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
     [InlineData(true)]
     public async Task FirstStartAuthorityLossAfterProviderReturnRecordsTheExactResourceWithoutReadiness(bool child)
     {
-        using var fixture = CreateFixture(database, 1, child);
+        using var fixture = CreateFixture(database, 1, child: child);
         fixture.Sandbox.AfterProvision = () => fixture.OwnerHandler.DenyOwnerContext = true;
         var environmentId = EnvironmentLifecycleManager.CreateEnvironmentId(
             fixture.Owner.TenantId, fixture.Owner.ProjectId, fixture.Owner.RunId,
@@ -1240,7 +1326,7 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
     [InlineData(true)]
     public async Task CleanupReconcilesTheExactUncertainProvisionAndNeverReprovisions(bool child)
     {
-        using var fixture = CreateFixture(database, 1, child);
+        using var fixture = CreateFixture(database, 1, child: child);
         fixture.Sandbox.LoseNextProvisionResponse = true;
         var bootstrapOperationId = Guid.NewGuid();
         var provisionCredential = new SecretCredential(
@@ -2462,6 +2548,8 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
     private static Fixture CreateFixture(
         EnvironmentPostgresFixture database,
         long maximumCapacityGiB,
+        AgentSandboxStartupBudgets? startupBudgets = null,
+        int storageProvisioningTimeoutSeconds = 60,
         bool child = false,
         Func<RuntimeOwnerContext, RuntimeOwnerContext>? configureOwner = null,
         WorkspaceVolumeReclaimPolicy? runWorkspaceReclaimPolicy = null)
@@ -2469,7 +2557,8 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
         var id = Guid.NewGuid().ToString("N");
         var selectionBase = EnvironmentEgressManagerTests.Selection();
         var storageSelectionOptions = new AzureFilesCsiOptions(
-            1, "storage-options-1", "agentweaver", "azure-files", 1, 60, 100);
+            1, "storage-options-1", "agentweaver", "azure-files", 1,
+            storageProvisioningTimeoutSeconds, 100);
         var sandboxOptions = new AgentSandboxOptions(
             AgentSandboxOptions.CurrentOptionsSchemaVersion,
             "sandbox-options-1",
@@ -2484,7 +2573,7 @@ public sealed class EnvironmentRuntimeRunStartManagerTests(EnvironmentPostgresFi
             "512Mi",
             1,
             1,
-            new(30, 90, 30, 30, 30, 180));
+            startupBudgets ?? new(30, 90, 30, 30, 30, 180));
         var selection = selectionBase with
         {
             ProjectId = "project-" + id,

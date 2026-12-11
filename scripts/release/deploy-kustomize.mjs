@@ -100,6 +100,7 @@ const AGENTHOST_RUNTIME_CONFIG = 'agenthost-runtime-v1';
 const ENVIRONMENT_RUNTIME_CONFIG = 'environment-runtime-config';
 const SCHEDULING_BUDGET_KEY = 'Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds';
 const READY_BUDGET_KEY = 'Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds';
+const TOTAL_BUDGET_KEY = 'Environment__Sandbox__AgentSandbox__StartupBudgets__TotalSeconds';
 
 function effectiveStartupBudgetSeconds(deployment, runtimeConfigMap, key, label) {
   const container = deployment?.spec?.template?.spec?.containers?.find(c => c.name === 'environment')
@@ -137,6 +138,10 @@ export function effectiveReadyBudgetSeconds(deployment, runtimeConfigMap, label 
   return effectiveStartupBudgetSeconds(deployment, runtimeConfigMap, READY_BUDGET_KEY, label);
 }
 
+export function effectiveTotalBudgetSeconds(deployment, runtimeConfigMap, label = 'environment') {
+  return effectiveStartupBudgetSeconds(deployment, runtimeConfigMap, TOTAL_BUDGET_KEY, label);
+}
+
 function parseStartupBudgetTransition(raw, label) {
   const match = /^([1-9]\d*)->([1-9]\d*)$/.exec(raw ?? '');
   if (!match) fail(`${label} is missing or invalid ("${raw ?? ''}").`);
@@ -144,16 +149,23 @@ function parseStartupBudgetTransition(raw, label) {
 }
 
 export function startupCutoverCheckForBudgets(
-  liveScheduledSeconds, desiredScheduledSeconds, liveReadySeconds, desiredReadySeconds,
+  liveScheduledSeconds, desiredScheduledSeconds,
+  liveReadySeconds, desiredReadySeconds,
+  liveTotalSeconds, desiredTotalSeconds,
 ) {
   const readyChanged = liveReadySeconds !== desiredReadySeconds;
+  const totalChanged = liveTotalSeconds !== desiredTotalSeconds;
   return {
-    required: liveScheduledSeconds !== desiredScheduledSeconds || readyChanged,
+    required: liveScheduledSeconds !== desiredScheduledSeconds || readyChanged || totalChanged,
     oldScheduledSeconds: liveScheduledSeconds,
     newScheduledSeconds: desiredScheduledSeconds,
     ...(readyChanged ? {
       oldReadySeconds: liveReadySeconds,
       newReadySeconds: desiredReadySeconds,
+    } : {}),
+    ...(totalChanged ? {
+      oldTotalSeconds: liveTotalSeconds,
+      newTotalSeconds: desiredTotalSeconds,
     } : {}),
   };
 }
@@ -6468,18 +6480,25 @@ export async function deployKustomize(options, overrides = {}) {
         ownerDeployments.environment, desiredEnvironmentConfig, 'candidate environment');
       const desiredReadySeconds = effectiveReadyBudgetSeconds(
         ownerDeployments.environment, desiredEnvironmentConfig, 'candidate environment');
+      const desiredTotalSeconds = effectiveTotalBudgetSeconds(
+        ownerDeployments.environment, desiredEnvironmentConfig, 'candidate environment');
       let startupCutoverCheck;
       if (environmentDeployment !== undefined || liveEnvironmentConfig !== undefined) {
         const liveScheduledSeconds = effectiveSchedulingBudgetSeconds(
           environmentDeployment, liveEnvironmentConfig, 'live environment');
         const liveReadySeconds = effectiveReadyBudgetSeconds(
           environmentDeployment, liveEnvironmentConfig, 'live environment');
+        const liveTotalSeconds = effectiveTotalBudgetSeconds(
+          environmentDeployment, liveEnvironmentConfig, 'live environment');
         startupCutoverCheck = startupCutoverCheckForBudgets(
-          liveScheduledSeconds, desiredScheduledSeconds, liveReadySeconds, desiredReadySeconds);
+          liveScheduledSeconds, desiredScheduledSeconds,
+          liveReadySeconds, desiredReadySeconds,
+          liveTotalSeconds, desiredTotalSeconds);
       } else {
         startupCutoverCheck = { required: false };
       }
       const currentStartupCutoverRequired = startupCutoverCheck.required;
+      const currentStartupCutoverCheck = startupCutoverCheck;
       const finalHandoffCandidate = Boolean(
         options.resumeCoreOwnerUpgrade &&
         !options.resumeCoreOwnerUpgradeFrom &&
@@ -6490,9 +6509,12 @@ export async function deployKustomize(options, overrides = {}) {
       if (options.resumeCoreOwnerUpgrade && startupCutoverCandidateMutationStarted(priorState)) {
         const plannedReady = priorState?.['ownerUpgrade.startupCutoverPlannedReadyBudgets'];
         const verifiedReady = priorState?.['ownerUpgrade.startupCutoverVerifiedReadyBudgets'];
+        const plannedTotal = priorState?.['ownerUpgrade.startupCutoverPlannedTotalBudgets'];
+        const verifiedTotal = priorState?.['ownerUpgrade.startupCutoverVerifiedTotalBudgets'];
         const verifiedScheduled = priorState?.['ownerUpgrade.startupCutoverVerifiedBudgets'];
         const resumeHasStartupProof = plannedReady !== undefined ||
-          verifiedReady !== undefined || verifiedScheduled !== undefined;
+          verifiedReady !== undefined || plannedTotal !== undefined ||
+          verifiedTotal !== undefined || verifiedScheduled !== undefined;
         if (resumeHasStartupProof) {
           const exactOperation =
             priorState?.['ownerUpgrade.operationId'] ===
@@ -6516,24 +6538,45 @@ export async function deployKustomize(options, overrides = {}) {
               plannedReady !== verifiedReady) {
             fail('Startup cutover resume is missing the matching operation-bound Ready transition proof.');
           }
+          if ((plannedTotal === undefined) !== (verifiedTotal === undefined) ||
+              plannedTotal !== verifiedTotal ||
+              Object.hasOwn(currentStartupCutoverCheck, 'oldTotalSeconds') &&
+                (plannedTotal === undefined || verifiedTotal === undefined)) {
+            fail('Startup cutover resume is missing the matching operation-bound Total transition proof.');
+          }
           const scheduled = parseStartupBudgetTransition(
             verifiedScheduled, 'Recorded startup cutover scheduling transition');
           const ready = plannedReady === undefined
             ? undefined
             : parseStartupBudgetTransition(plannedReady, 'Recorded startup cutover Ready transition');
+          const total = plannedTotal === undefined
+            ? undefined
+            : parseStartupBudgetTransition(plannedTotal, 'Recorded startup cutover Total transition');
+          if (Object.hasOwn(currentStartupCutoverCheck, 'oldTotalSeconds') &&
+              (total === undefined ||
+               total.oldSeconds !== currentStartupCutoverCheck.oldTotalSeconds ||
+               total.newSeconds !== currentStartupCutoverCheck.newTotalSeconds)) {
+            fail('Startup cutover resume transition does not match the live Total budget change.');
+          }
           startupCutoverCheck = {
             required: scheduled.oldSeconds !== scheduled.newSeconds ||
-              ready !== undefined && ready.oldSeconds !== ready.newSeconds,
+              ready !== undefined && ready.oldSeconds !== ready.newSeconds ||
+              total !== undefined && total.oldSeconds !== total.newSeconds,
             oldScheduledSeconds: scheduled.oldSeconds,
             newScheduledSeconds: scheduled.newSeconds,
             ...(ready ? {
               oldReadySeconds: ready.oldSeconds,
               newReadySeconds: ready.newSeconds,
             } : {}),
+            ...(total ? {
+              oldTotalSeconds: total.oldSeconds,
+              newTotalSeconds: total.newSeconds,
+            } : {}),
           };
           if (startupCutoverCheck.required === false ||
               startupCutoverCheck.newScheduledSeconds !== desiredScheduledSeconds ||
-              ready && startupCutoverCheck.newReadySeconds !== desiredReadySeconds) {
+              ready && startupCutoverCheck.newReadySeconds !== desiredReadySeconds ||
+              total && startupCutoverCheck.newTotalSeconds !== desiredTotalSeconds) {
             fail('Startup cutover resume transition does not match the approved candidate budgets.');
           }
           if (finalHandoffCandidate && !currentStartupCutoverRequired) {
@@ -6676,6 +6719,7 @@ export async function deployKustomize(options, overrides = {}) {
                   'ownerUpgrade.startedAt',
                   'ownerUpgrade.phase',
                   'ownerUpgrade.startupCutoverPlannedReadyBudgets',
+                  'ownerUpgrade.startupCutoverPlannedTotalBudgets',
                   'identityBroker.disableFenceRequired',
                   ...['environment', 'orchestrator', 'events-and-sessions'].flatMap(name => [
                     `ownerUpgrade.deployment.${name}.uid`,

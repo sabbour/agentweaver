@@ -144,7 +144,7 @@
       "type": "message",
       "from": "environment",
       "to": "agenthost",
-      "label": "POST /runtime/v1/configure/activate (plain first activation: 180-second transport; other runtime calls: shared 20-second transport)",
+      "label": "POST /runtime/v1/configure/activate (plain first activation: 600-second transport; other runtime calls: shared 20-second transport)",
       "line": "solid",
       "arrow": "filled"
     },
@@ -152,7 +152,7 @@
       "type": "message",
       "from": "agenthost",
       "to": "environment",
-      "label": "Return startup phases and exact readiness evidence; shipped Ready and lease-to-Ready budgets are 180 seconds",
+      "label": "Return startup phases and exact readiness evidence; shipped Ready budget is 180 seconds and lease-to-Ready total is 600 seconds",
       "line": "dashed",
       "arrow": "open"
     },

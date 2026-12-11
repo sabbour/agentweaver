@@ -9,6 +9,9 @@ using System.Text.Json.Serialization;
 using Agentweaver.Abstractions;
 using Agentweaver.Identity;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Http;
 using Npgsql;
 using OrchestratorHost::Agentweaver.Orchestrator;
 using Xunit;
@@ -441,6 +444,48 @@ public sealed class RuntimeRunStartOrchestrationTests
             () => Task.Delay(TimeSpan.FromSeconds(1), startup.Token));
         Assert.True(placement.IsCancellationRequested);
         Assert.True(startup.IsCancellationRequested);
+    }
+
+    [Fact]
+    public void PlacementHttpClientDoesNotUndercutTheLinkedWindow()
+    {
+        var services = new ServiceCollection();
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Orchestrator:RuntimeRegistration:EnvironmentOwnerAddress"] =
+                    "https://environment.test/",
+                ["Orchestrator:RuntimeUsage:BrokerOwnerAddress"] =
+                    "https://broker.test/"
+            })
+            .Build();
+        var orchestrator = new OrchestratorOptions(
+            "https://issuer.test/", "audience",
+            "https://projects.test/", "projects",
+            "https://events.test/", "events");
+
+        RuntimeRunStartComposition.AddRuntimeRunStart(
+            services, configuration, orchestrator, runtimeRegistrationEnabled: true);
+        foreach (var clientName in new[]
+                 {
+                     RuntimeRunStartOptions.PlacementHttpClientName,
+                     "runtime-run-start-environment"
+                 })
+        {
+            services.PostConfigure<HttpClientFactoryOptions>(clientName, clientOptions =>
+            {
+                clientOptions.HttpMessageHandlerBuilderActions.Clear();
+                clientOptions.HttpMessageHandlerBuilderActions.Add(
+                    builder => builder.PrimaryHandler = new HttpClientHandler());
+            });
+        }
+        using var provider = services.BuildServiceProvider();
+        var clients = provider.GetRequiredService<IHttpClientFactory>();
+        using var placement = clients.CreateClient(RuntimeRunStartOptions.PlacementHttpClientName);
+        using var environment = clients.CreateClient("runtime-run-start-environment");
+
+        Assert.Equal(RuntimeRunStartOptions.PlacementRequestTimeout, placement.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(600), environment.Timeout);
     }
 
     [Theory]
@@ -1004,6 +1049,8 @@ public sealed class RuntimeRunStartOrchestrationTests
     [InlineData(true, HttpStatusCode.RequestTimeout, "local-timeout", "runtime_startup_time_budget_exceeded", "blocked", "local-timeout")]
     [InlineData(false, HttpStatusCode.RequestTimeout, "caller-cancel", null, "pending", "caller-cancel")]
     [InlineData(true, HttpStatusCode.RequestTimeout, "caller-cancel", null, "pending", "caller-cancel")]
+    [InlineData(false, HttpStatusCode.OK, "late-valid", "runtime_start_unavailable", "pending", "late-valid")]
+    [InlineData(true, HttpStatusCode.OK, "late-valid", "runtime_start_unavailable", "pending", "late-valid")]
     public async Task PlacementFailurePersistsReasonAtTheExactStartupStep(
         bool isChild,
         HttpStatusCode statusCode,
@@ -1097,8 +1144,38 @@ public sealed class RuntimeRunStartOrchestrationTests
         };
         var store = new CoordinationRuntimeRunStartStore(dataSource, schema);
         var requests = new List<string>();
+        RuntimeRunStartPlacementReceipt? receipt = null;
+        AdjustableTimeProvider? placementClock = null;
+        if (behavior == "late-valid")
+        {
+            var startupIntent = isChild
+                ? await store.EnsureChildIntentAsync(owner, CancellationToken.None)
+                : await store.EnsureIntentAsync(owner, CancellationToken.None);
+            placementClock = new(DateTimeOffset.Parse("2026-12-11T10:40:11Z"));
+            receipt = new(
+                1,
+                RuntimeRunStartKeys.EnvironmentId(owner),
+                "agenthost-default",
+                RuntimeRunStartKeys.WorkspaceVolumeId(owner),
+                RuntimeRunStartKeys.SandboxIdempotencyKey(owner, startupIntent.BootstrapOperationId),
+                1,
+                0,
+                1,
+                Guid.NewGuid(),
+                new ProviderResourceRef(ProviderSeam.Sandbox, "agent-sandbox", "claim-uid", 1),
+                1,
+                1,
+                1,
+                1,
+                placementClock.GetUtcNow().AddHours(1));
+        }
         using var handler = new PlacementStatusHandler(
-            statusCode, returnedCode, requests, behavior);
+            statusCode,
+            returnedCode,
+            requests,
+            behavior,
+            receipt,
+            placementClock);
         using var httpClient = new HttpClient(handler);
         using var clients = new SingleClientFactory(httpClient);
         var continuation = new RuntimeRunStartContinuation(
@@ -1107,7 +1184,10 @@ public sealed class RuntimeRunStartOrchestrationTests
             {
                 PlacementTimeout = behavior == "local-timeout"
                     ? TimeSpan.FromSeconds(1)
-                    : TimeSpan.FromSeconds(180)
+                    : behavior == "late-valid"
+                        ? RuntimeRunStartOptions.PlacementRequestTimeout
+                        : TimeSpan.FromSeconds(180),
+                StartupDeadlineTimeProvider = placementClock ?? TimeProvider.System
             },
             clients, TimeProvider.System);
         var credential = new SecretCredential("placement-timeout-actor", DateTimeOffset.UtcNow.AddMinutes(1));
@@ -1132,6 +1212,14 @@ public sealed class RuntimeRunStartOrchestrationTests
                 await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 caller.Cancel();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => continuationTask);
+            }
+            else if (behavior == "late-valid")
+            {
+                await Assert.ThrowsAsync<NullReferenceException>(() => isChild
+                    ? continuation.ContinueChildAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None)
+                    : continuation.ContinueAsync(
+                        owner, new RuntimeActorAuthorization(credential, tenant), CancellationToken.None));
             }
             else
             {
@@ -1160,10 +1248,15 @@ public sealed class RuntimeRunStartOrchestrationTests
             ? "/internal/runtime/run-start/child-placement"
             : "/internal/runtime/run-start/placement";
         Assert.Equal([$"POST {expectedPath}"], requests);
+        if (behavior == "late-valid")
+        {
+            Assert.Equal([RuntimeRunStartOptions.PlacementHttpClientName], clients.CreatedClientNames);
+            Assert.True(handler.ObservedOpenRequestToken);
+        }
         var savedIntent = await store.ReadIntentForStatusAsync(project, run, sessionId, CancellationToken.None);
         Assert.NotNull(savedIntent);
         Assert.Equal(expectedState, savedIntent.State);
-        Assert.Equal("placement", savedIntent.CurrentStep);
+        Assert.Equal(behavior == "late-valid" ? "registration" : "placement", savedIntent.CurrentStep);
         Assert.Equal(expectedCode, savedIntent.FailureCode);
     }
 
@@ -1263,16 +1356,24 @@ public sealed class RuntimeRunStartOrchestrationTests
         HttpStatusCode statusCode,
         string code,
         List<string> requests,
-        string behavior = "response") : HttpMessageHandler
+        string behavior = "response",
+        RuntimeRunStartPlacementReceipt? placementReceipt = null,
+        AdjustableTimeProvider? placementClock = null) : HttpMessageHandler
     {
         public TaskCompletionSource RequestStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool ObservedOpenRequestToken { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             requests.Add($"{request.Method.Method} {request.RequestUri?.AbsolutePath}");
+            if (placementClock is not null)
+            {
+                placementClock.Advance(TimeSpan.FromSeconds(600 + 300 + 90 + 30));
+                ObservedOpenRequestToken = !cancellationToken.IsCancellationRequested;
+            }
             if (behavior is "local-timeout" or "caller-cancel")
             {
                 RequestStarted.TrySetResult();
@@ -1280,7 +1381,9 @@ public sealed class RuntimeRunStartOrchestrationTests
             }
             var response = new HttpResponseMessage(statusCode)
             {
-                Content = JsonContent.Create(new { code }, options: JsonOptions),
+                Content = placementReceipt is null
+                    ? JsonContent.Create(new { code }, options: JsonOptions)
+                    : JsonContent.Create(placementReceipt, options: JsonOptions),
                 RequestMessage = request
             };
             response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
@@ -1290,7 +1393,12 @@ public sealed class RuntimeRunStartOrchestrationTests
 
     private sealed class SingleClientFactory(HttpClient client) : IHttpClientFactory, IDisposable
     {
-        public HttpClient CreateClient(string name) => client;
+        public List<string> CreatedClientNames { get; } = [];
+        public HttpClient CreateClient(string name)
+        {
+            CreatedClientNames.Add(name);
+            return client;
+        }
         public void Dispose() { }
     }
 
@@ -1449,7 +1557,7 @@ public sealed class RuntimeRunStartOrchestrationTests
                 RuntimeEndpoint = runtimeEndpoint,
                 PodObservation = podObservation
             },
-            new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+            new SandboxStartupTimeBudgets(300, 90, 30, 30, 180, 600),
             "/workspace");
         clients.Readiness = new RuntimeHostReadinessReceipt(
             1,

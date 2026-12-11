@@ -1980,7 +1980,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
                     {
                         RuntimeEndpoint = currentPodEndpoint
                     },
-                    new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+                    new SandboxStartupTimeBudgets(300, 90, 30, 30, 180, 600),
                     "/workspace")
                 {
                     HostRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.PinnedPod)
@@ -2080,7 +2080,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
                     {
                         RuntimeEndpoint = ep
                     },
-                    new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+                    new SandboxStartupTimeBudgets(300, 90, 30, 30, 180, 600),
                     "/workspace")
                 {
                     HostRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.PinnedPod)
@@ -2482,7 +2482,7 @@ public sealed class WorkflowGenerationIntegrationTests(CoordinationPostgresFixtu
                         new(SandboxStartupPhase.Configured, 1, DateTimeOffset.UtcNow.AddSeconds(-2)),
                         new(SandboxStartupPhase.Ready, 1, DateTimeOffset.UtcNow.AddSeconds(-1))
                     ]),
-                new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+                new SandboxStartupTimeBudgets(300, 90, 30, 30, 180, 600),
                 "/workspace")
             {
                 HostRoute = new RuntimeHostRoute(1, RuntimeHostRouteMode.Direct)

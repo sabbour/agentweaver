@@ -3115,9 +3115,9 @@ public sealed class RuntimeAgentHostTests
     }
 
     [Theory]
-    [InlineData(180, true)]
-    [InlineData(181, false)]
-    public async Task ShippedReadyBudgetIsCappedByTheLeaseTotalAtTheExactBoundary(
+    [InlineData(270, true)]
+    [InlineData(271, false)]
+    public async Task ShippedReadyBudgetAcceptsTheExactBoundary(
         int elapsedSeconds, bool accepted)
     {
         await using var fixture = new HostFixture();
@@ -3140,7 +3140,7 @@ public sealed class RuntimeAgentHostTests
             {
                 ConfiguredSeconds = 30,
                 ReadySeconds = 180,
-                TotalSeconds = 180
+                TotalSeconds = 600
             }
         };
         fixture.Time.Now = leaseCreatedAt.AddSeconds(90);
@@ -3157,7 +3157,7 @@ public sealed class RuntimeAgentHostTests
         if (accepted)
         {
             var ready = await fixture.ConfigureAsync(timeout.Token);
-            Assert.Equal(leaseCreatedAt.AddSeconds(180), ready.StartupPhases.Last().ObservedAt);
+            Assert.Equal(leaseCreatedAt.AddSeconds(270), ready.StartupPhases.Last().ObservedAt);
             Assert.Equal(
                 leaseCreatedAt.AddSeconds(90),
                 ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Configured).ObservedAt);
@@ -3166,7 +3166,7 @@ public sealed class RuntimeAgentHostTests
                     ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Configured).ObservedAt)
                 > TimeSpan.FromSeconds(60));
 
-            fixture.Time.Now = leaseCreatedAt.AddSeconds(181);
+            fixture.Time.Now = leaseCreatedAt.AddSeconds(271);
             var laterReadiness = await fixture.Host.ReadinessAsync(timeout.Token);
             Assert.Equal(
                 ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Ready).ObservedAt,
@@ -3178,7 +3178,7 @@ public sealed class RuntimeAgentHostTests
             var failure = await Assert.ThrowsAsync<RuntimeStartupException>(
                 () => fixture.ConfigureAsync(timeout.Token));
             Assert.Equal("runtime_startup_time_budget_exceeded", failure.Code);
-            Assert.Equal(SandboxStartupBudgetFailureKind.TotalExceeded, failure.Failure?.Kind);
+            Assert.Equal(SandboxStartupBudgetFailureKind.PhaseExceeded, failure.Failure?.Kind);
             Assert.Equal(SandboxStartupPhase.Ready, failure.Failure?.Phase);
             Assert.DoesNotContain(fixture.Sdk.Requests, request => request.Method == "session.send");
             await Assert.ThrowsAsync<RuntimeAuthorizationException>(
@@ -3195,7 +3195,7 @@ public sealed class RuntimeAgentHostTests
     }
 
     [Fact]
-    public async Task MeasuredSlowPlacementCanReachReadyWithinTheUnchangedLeaseTotal()
+    public async Task RecordedColdPlacementCanReachReadyWithinTheAmendedLeaseTotal()
     {
         await using var fixture = new HostFixture();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -3207,36 +3207,36 @@ public sealed class RuntimeAgentHostTests
             {
                 StartupPhases =
                 [
-                    new(SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(98)),
-                    new(SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(110),
+                    new(SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(103)),
+                    new(SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(131),
                         fixture.Image.Digest, fixture.Image.CompressedPullBytes),
-                    new(SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(131))
+                    new(SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(133))
                 ]
             },
             StartupBudgets = fixture.Readiness.StartupBudgets with
             {
-                ScheduledSeconds = 100,
+                ScheduledSeconds = 300,
                 ImageReadySeconds = 90,
                 StartedSeconds = 30,
                 ConfiguredSeconds = 30,
                 ReadySeconds = 180,
-                TotalSeconds = 180
+                TotalSeconds = 600
             }
         };
-        fixture.Time.Now = leaseCreatedAt.AddSeconds(131);
+        fixture.Time.Now = leaseCreatedAt.AddSeconds(133);
         fixture.AfterMaterialWrite = material =>
         {
             if (material.Kind == SessionMaterialKind.RuntimeConfiguration)
                 fixture.BeforeNextRegistrationRead = _ =>
                 {
-                    fixture.Time.Now = leaseCreatedAt.AddSeconds(180);
+                    fixture.Time.Now = leaseCreatedAt.AddSeconds(204);
                     return Task.CompletedTask;
                 };
         };
 
         var ready = await fixture.ConfigureAsync(timeout.Token);
 
-        Assert.Equal(leaseCreatedAt.AddSeconds(180),
+        Assert.Equal(leaseCreatedAt.AddSeconds(204),
             ready.StartupPhases.Single(phase => phase.Phase == SandboxStartupPhase.Ready).ObservedAt);
     }
 

@@ -2,7 +2,8 @@
 
 **Status:** Reviewed for implementation.
 
-This specification defines the v1.1.1 runtime-startup placement fix.
+This specification defines the v1.1.1 runtime-startup placement contract and
+the proposed budget amendment for a Host that waits for a cold Kata node.
 
 ## Problem and goals
 
@@ -18,11 +19,14 @@ authentication, add provider actions, or change later startup phase limits.
 ## Intended behavior and requirements
 
 - Orchestrator sends one placement POST for each root or child first start.
-- The placement portion has a 180-second linked request deadline that starts
-  before Orchestrator saves the placement step. The deadline is not restarted
+- The placement portion has a 1,030-second linked request deadline that starts
+  before Orchestrator saves the placement step. This is the configured
+  600-second workspace provision ceiling, the approved 420-second placement
+  phase ceiling (`Scheduled` 300 + `ImageReady` 90 + `Started` 30), and the
+  existing 10-second liveness request allowance. The deadline is not restarted
   after provisioning.
 - After Orchestrator validates the placement receipt, registration, bootstrap,
-  activation, and readiness use a separate fresh 180-second linked request
+  activation, and readiness use a separate fresh 600-second linked request
   deadline. A root or child first start sends one placement POST and one
   activation request.
 - Root retirement replay and ready replay keep a separate linked 180-second
@@ -70,7 +74,7 @@ and placement startup budgets. AgentHost owns Configured and Ready evidence and
 continues to evaluate all five phases plus the lease-to-Ready total. Orchestrator
 keeps registration, bootstrap, activation, and Configure order unchanged.
 For a plain root or child first activation only, Environment sends
-`POST /runtime/v1/configure/activate` through a dedicated 180-second transport.
+`POST /runtime/v1/configure/activate` through a dedicated 600-second transport.
 Configure delivery, resume, replacement, checkpoint recovery, suspend, and all
 other runtime calls retain the shared 20-second transport. Both transports keep
 the same direct Pod TLS, client certificate, endpoint validation, bounded
@@ -113,20 +117,37 @@ receipt. Both hops require HTTP 200, `Cache-Control: no-store`, bounded JSON,
 and no redirects. A single 30-second budget covers the relay and its checks,
 with caller cancellation passed through.
 
-New leases use a 100-second scheduling budget and a 180-second Ready budget.
-The image-ready value remains 90 seconds; Started and Configured remain
-30 seconds; the lease-to-Ready total remains 180 seconds. The total therefore
-still caps the Ready phase. Configured lower Ready overrides remain in effect
-for their leases. Existing leases keep the saved options snapshot and
-deadlines. A reused operation key with changed options still returns
-`sandbox_idempotency_conflict`.
+The source-verified baseline gives new leases a 100-second scheduling budget,
+90 seconds for image readiness, 30 seconds each for Started and Configured,
+180 seconds for Ready, and 180 seconds from lease creation to Ready. The
+proposed cold-node amendment changes only Scheduled to 300 seconds and Total
+to 600 seconds. ImageReady, Started, Configured, and Ready remain separate
+budgets with their current values. Ready is still measured from Configured; a
+configured lower Ready override remains in effect. Total is measured from lease
+creation and still supplies the end-to-end ceiling.
+
+Orchestrator's placement request becomes 1,030 seconds: 600 seconds for the
+workspace operation, 420 seconds for the three placement phases, and 10 seconds
+for the final liveness request. The named Environment HTTP client uses the same
+1,030-second ceiling so it does not cancel that linked request first.
+Orchestrator's post-placement continuation and Environment's plain
+first-activation transport become 600 seconds. Retirement and Ready replay keep
+their existing 180-second request deadline. These caller windows do not expire
+before the approved lease-based path. AgentHost's phase evaluator and provider
+failure classifications remain the source of
+`runtime_startup_time_budget_exceeded`; a local cancellation retains the
+existing local-timeout state and code behavior.
+
+New leases use the amended values. Existing leases retain their saved options
+snapshot and deadlines. A reused operation key with changed options still
+returns `sandbox_idempotency_conflict`.
 
 Default provider reads, strict reads without `AllowPodStatusReread`, the
 existing missing-address wait, checkpoint recovery reads, and workspace resume
 reads remain unchanged.
 
 For a newly provisioned root or child first start, Environment keeps the
-provider read in the placement wait. A newly created backing Sandbox may omit
+provider read in the placement wait. A newly created backing Sandbox can omit
 `status` before the Pod UID is known. After exact owner and Sandbox UID checks,
 this case returns a pending placement and pins the Sandbox UID. The placement
 wait observes the same identity again. Only this freshly provisioned first-start
@@ -192,8 +213,9 @@ lease is already `Active`. Reconcile its provider observations and cleanup. The
 existing immutable Environment ConfigMap requires a replacement handoff.
 
 When a guarded core owner rollout changes the effective
-`Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds` or
-`Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds` value,
+`Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds`,
+`Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds`, or
+`Environment__Sandbox__AgentSandbox__StartupBudgets__TotalSeconds` value,
 the maintenance runner executes `Agentweaver.Orchestrator.dll --check-startup-cutover`
 as a read-only Job under the existing `p1-postgres-migration` ServiceAccount
 after `environment` and `orchestrator` stop and before staging candidate
@@ -244,11 +266,10 @@ and reads back the original replicas, closes only that operation in
 `p1-db-maintenance-state` with CAS preconditions, and releases
 `p1-db-maintenance-lock`. On any recovery uncertainty, the runner keeps the
 state and lock.
-Scheduled-only rollouts keep the existing proof format. A Ready transition
-adds the old and new Ready values to the cutover receipt and binds the exact
-transition in the recorded proof. Ready metadata must contain both positive
-old and new values, and a guarded check requires either the scheduling pair or
-the Ready pair to change.
+The cutover receipt and operation-bound proof bind every changed Scheduled,
+Ready, and Total pair. The guard refuses a candidate before mutation unless
+all startup work is settled. Retained Host Pods stay in place, and Kata
+autoscaler bounds stay unchanged.
 
 ## Acceptance and validation
 
@@ -259,18 +280,21 @@ the Ready pair to change.
 | Timely placement remains Pending with its verified endpoint after Host-only deadlines and the full elapsed total | Focused Agent Sandbox provider test |
 | Plain first start uses the original accepted delivery time through a later placement read and exact replay; a late initial delivery fails before SDK configuration | Focused RuntimeAgentHost tests with fake time |
 | Placement rejects missing or late earlier phases, applies the exact Started total boundary, and omits endpoints for failed Pods | Focused startup budget and provider tests |
-| Host accepts Ready after more than 60 seconds since Configured, accepts the exact lease +180 boundary, rejects +181, and keeps an explicitly configured 60-second Ready override | Focused RuntimeAgentHost tests and deployed runtime configuration test |
+| Host accepts Ready after more than 60 seconds since Configured, accepts the exact Ready phase boundary, rejects one second later, and keeps an explicitly configured 60-second Ready override | Focused RuntimeAgentHost tests and deployed runtime configuration test |
 | Plain first activation preserves AgentHost 503 as the fixed `runtime_owner_unavailable` response and leaves the Orchestrator run pending at activation; Host 403 and other statuses keep their existing mappings | Focused Environment endpoint and Orchestrator tests |
 | Host startup warning carries only the stable code, typed budget failure fields, and trace identifier without changing the JSON/503 response | Focused RuntimeAgentHost endpoint test |
-| Plain root and child first activation waits on the dedicated 180-second transport; caller cancellation reaches that transport, and Configure, resume, replacement, recovery, and suspend retain the shared 20-second client | Controlled Environment transport and existing route regressions |
-| Root and child placement share a 180-second linked request window from before the placement save; a validated receipt starts a fresh 180-second window for registration through readiness | Focused orchestration tests |
+| Plain root and child first activation waits on the dedicated 600-second transport; caller cancellation reaches that transport, and Configure, resume, replacement, recovery, and suspend retain the shared 20-second client | Controlled Environment transport and existing route regressions |
+| Root and child placement receive 1,030 seconds from before the placement save; a checked-in 600-second workspace delay followed by Scheduled at exact T0+300 returns a receipt without a local timeout, and the named client does not undercut the request; a validated receipt starts a fresh 600-second continuation window | Focused orchestration and registered-client tests |
 | Root and child placement delayed past the former 120-second point reaches Ready without replacing the owned Sandbox; the root path uses one placement request and one activation | Focused end-to-end root and child startup integration tests |
-| A Sandbox scheduled at 98 seconds, image-ready at 110 seconds, and started at 131 seconds reaches Ready at the unchanged 180-second total boundary | Focused RuntimeAgentHost test |
+| The checked-in deployed config accepts a cold timeline with Scheduled at T0+103, ImageReady at T0+131, Started at T0+133, and Ready at T0+204 | Configuration-backed provider and AgentHost regression tests |
+| Scheduled at T0+300 and Ready at T0+600 remain valid; one second beyond either deadline fails with the existing phase or total error | Focused startup-budget boundary tests |
 | Local placement expiry blocks the first-start placement; provider-returned budget failure keeps its existing state; caller cancellation does not write a timeout | Focused orchestration and Environment tests |
 | Same-Pod `Scheduled` budget expiry returns `runtime_startup_time_budget_exceeded` (HTTP 403 `no-store`) and stops root/child placement before registration while stale/incomplete/terminal evidence and post-liveness endpoint changes keep `runtime_start_placement_stale` | Focused Environment and orchestration tests |
 | Changed Pod identity and invalid placement stop startup | Focused Environment tests |
-| Configured scheduling budget is `100` for new leases | Runtime configuration test and release manifest test |
-| Ready-only guarded rollout and rollback run the cutover check, bind proof and receipt, and refuse unresolved startup state before candidate changes | Focused database-maintenance and deploy cutover tests |
+| New leases use Scheduled 300, ImageReady 90, Started 30, Configured 30, Ready 180, and Total 600 | Runtime configuration test and release manifest test |
+| The Pod startup probe derives its failure threshold from the selected Total budget, while the checked-in Total remains 600 | Provider and deployed runtime configuration tests |
+| Ready, Scheduled, or Total guarded rollout and rollback run the cutover check, bind proof and receipt, and refuse unresolved startup state before candidate changes | Focused database-maintenance and deploy cutover tests |
+| Scheduled and Total rollout changes bind both transitions in the cutover proof; a Total-only candidate also runs the guard | Focused database-maintenance and deploy cutover tests |
 | Exactly one unresolved root emits bounded anonymous categories from the same snapshot; overlapping lease evidence, multiple roots and unavailable optional evidence preserve the aggregate gate | Focused PostgreSQL census and database-maintenance marker tests |
 | Status-only Pod churn returns the new `resourceVersion` only after a full reread | Focused `AgentSandboxProvider` test |
 | Drift between retries (including replacement Service), expiry, and cancellation fail as specified | Focused `AgentSandboxProvider` tests |
@@ -282,7 +306,12 @@ the Ready pair to change.
 
 The change affects existing runtime startup code and provider configuration
 without a migration or API contract change. Existing lease snapshots retain their
-saved budget and fingerprint. `v1.1.1-rc1` stays unchanged.
+saved budget and fingerprint. The implementation updates the deployed
+Environment ConfigMap, request windows, exact-value tests, maintenance cutover
+proofs, runtime-configuration and architecture text, and the Sandbox lifecycle
+diagram. Release impact is patch scope for `Agentweaver.Environment` and
+`Agentweaver.Orchestrator`; the changeset workflow owns versions. No cutover or
+deployment runs in this design phase.
 
 ## Decisions
 

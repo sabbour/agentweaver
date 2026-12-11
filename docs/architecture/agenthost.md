@@ -10,8 +10,8 @@ only Scheduled, ImageReady, and Started evidence. A valid Started timestamp
 stops the placement evaluation from applying later Host-only deadlines or the
 elapsed total to endpoint reads. AgentHost keeps ownership of Configured and
 Ready and evaluates the full five-phase, lease-to-Ready startup budget.
-The shipped Ready phase budget is 180 seconds. The unchanged 180-second
-lease-to-Ready total caps that phase, and a configured lower Ready budget still
+The shipped Ready phase budget is 180 seconds. The 600-second lease-to-Ready
+total caps the complete startup, and a configured lower Ready budget still
 applies to the leases that retain it.
 For a plain first start, AgentHost records Configured from the accepted bootstrap
 delivery receipt after it validates the caller and exact registration and

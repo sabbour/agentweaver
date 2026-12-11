@@ -241,8 +241,9 @@ The execute path takes the shared maintenance Lease and records the candidate,
 target, plan, image digests, Deployment UIDs, and original replica counts in
 `p1-db-maintenance-state`. It stops Environment and Orchestrator, waits for all
 non-terminal owner pods to exit, and—when the rollout changes the effective
-`Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds` or
-`Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds` value—runs
+`Environment__Sandbox__AgentSandbox__StartupBudgets__ScheduledSeconds`,
+`Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds`, or
+`Environment__Sandbox__AgentSandbox__StartupBudgets__TotalSeconds` value—runs
 `Agentweaver.Orchestrator.dll --check-startup-cutover` under the
 `p1-postgres-migration` ServiceAccount. That Job reads both the `orchestrator`
 and `environment` schemas in one `REPEATABLE READ READ ONLY` snapshot and
@@ -276,13 +277,12 @@ check Job, verifies zero active Job pods and unchanged owner Deployments,
 restores and reads back original replicas, closes only that operation in
 `p1-db-maintenance-state`, and releases `p1-db-maintenance-lock` (keeping state
 and lock if any recovery check is uncertain). Once the current owners settle
-the unfinished work, start a fresh run. A Ready rollout from 60 to 180 seconds,
-and the reverse rollback, use the same check.
-Scheduling-only operations keep their existing proof format. Before any
-candidate template changes, the installer records the planned Ready transition
-separately from the completed check proof. An exact guarded resume uses that
-recorded transition even if a candidate Deployment or the immutable Environment
-ConfigMap was already changed, and it rejects a missing or different proof.
+the unfinished work, start a fresh run. Scheduled, Ready, and Total transitions,
+including their reverse rollbacks, use the same check. Before any candidate
+template changes, the installer records each changed transition separately from
+the completed check proof. An exact guarded resume uses those transitions even
+if a candidate Deployment or the immutable Environment ConfigMap was already
+changed, and it rejects a missing or different proof.
 
 When the check passes, the runner stages the three candidate owner
 templates at zero replicas. It then verifies or repairs the approved immutable

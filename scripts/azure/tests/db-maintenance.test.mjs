@@ -5121,8 +5121,8 @@ test('startup cutover check runs ordered after drain, before candidate staging, 
           required: true,
           oldScheduledSeconds: 100,
           newScheduledSeconds: 100,
-          oldReadySeconds: 30,
-          newReadySeconds: 60,
+          oldTotalSeconds: 180,
+          newTotalSeconds: 600,
         },
         finalImages,
         finalSpecSha256: 'f'.repeat(64),
@@ -5146,10 +5146,14 @@ test('startup cutover check runs ordered after drain, before candidate staging, 
     assert.equal(state['ownerUpgrade.startupCutoverVerifiedOperationId'], opId);
     assert.equal(state['ownerUpgrade.startupCutoverVerifiedRunId'], receipt.runId);
     assert.equal(state['ownerUpgrade.startupCutoverVerifiedBudgets'], '100->100');
-    assert.equal(state['ownerUpgrade.startupCutoverPlannedReadyBudgets'], '30->60');
-    assert.equal(state['ownerUpgrade.startupCutoverVerifiedReadyBudgets'], '30->60');
-    assert.equal(receipt.ownerUpgrade.startupCutoverCheck.oldReadySeconds, 30);
-    assert.equal(receipt.ownerUpgrade.startupCutoverCheck.newReadySeconds, 60);
+    assert.equal(state['ownerUpgrade.startupCutoverPlannedReadyBudgets'], undefined);
+    assert.equal(state['ownerUpgrade.startupCutoverVerifiedReadyBudgets'], undefined);
+    assert.equal(state['ownerUpgrade.startupCutoverPlannedTotalBudgets'], '180->600');
+    assert.equal(state['ownerUpgrade.startupCutoverVerifiedTotalBudgets'], '180->600');
+    assert.equal(receipt.ownerUpgrade.startupCutoverCheck.oldReadySeconds, undefined);
+    assert.equal(receipt.ownerUpgrade.startupCutoverCheck.newReadySeconds, undefined);
+    assert.equal(receipt.ownerUpgrade.startupCutoverCheck.oldTotalSeconds, 180);
+    assert.equal(receipt.ownerUpgrade.startupCutoverCheck.newTotalSeconds, 600);
   } finally {
     fake.done();
   }
@@ -6168,7 +6172,21 @@ test('same-original final handoff passes dry-run and execute with CAS takeover, 
         oldReadySeconds: 30,
         newReadySeconds: 30,
       },
-      /required must match a scheduling or Ready budget change/,
+      /required must match a scheduling, Ready, or Total budget change/,
+    ],
+    [
+      { required: true, oldScheduledSeconds: 100, newScheduledSeconds: 100, oldTotalSeconds: 180 },
+      /requires both oldTotalSeconds and newTotalSeconds/,
+    ],
+    [
+      {
+        required: true,
+        oldScheduledSeconds: 100,
+        newScheduledSeconds: 100,
+        oldTotalSeconds: 180,
+        newTotalSeconds: 0,
+      },
+      /requires positive oldTotalSeconds and newTotalSeconds/,
     ],
   ];
   for (const [startupCutoverCheck, pattern] of invalidReadyMetadata) {

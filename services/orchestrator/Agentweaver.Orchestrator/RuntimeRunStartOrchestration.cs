@@ -17,8 +17,12 @@ namespace Agentweaver.Orchestrator;
 
 internal sealed record RuntimeRunStartOptions(Uri EnvironmentOwnerAddress, Uri BrokerOwnerAddress)
 {
-    internal TimeSpan ContinuationTimeout { get; init; } = TimeSpan.FromSeconds(180);
-    internal TimeSpan PlacementTimeout { get; init; } = TimeSpan.FromSeconds(180);
+    internal const string PlacementHttpClientName = "runtime-run-start-placement";
+    internal static readonly TimeSpan PlacementRequestTimeout =
+        TimeSpan.FromSeconds(600 + 300 + 90 + 30 + 10);
+    internal TimeSpan ContinuationTimeout { get; init; } = TimeSpan.FromSeconds(600);
+    internal TimeSpan PlacementTimeout { get; init; } = PlacementRequestTimeout;
+    internal TimeSpan ReplayTimeout { get; init; } = TimeSpan.FromSeconds(180);
     internal TimeProvider StartupDeadlineTimeProvider { get; init; } = TimeProvider.System;
 }
 
@@ -50,6 +54,9 @@ internal static class RuntimeRunStartComposition
         services.AddScoped<RuntimeRunStartCleanupContinuation>();
         services.AddHttpClient("runtime-run-start-environment", client =>
             client.Timeout = TimeSpan.FromMinutes(10))
+            .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
+        services.AddHttpClient(RuntimeRunStartOptions.PlacementHttpClientName, client =>
+            client.Timeout = RuntimeRunStartOptions.PlacementRequestTimeout)
             .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
         services.AddHttpClient("runtime-run-start-broker", client => client.Timeout = TimeSpan.FromMinutes(2))
             .ConfigurePrimaryHttpMessageHandler(RuntimeOwnerHttpTransport.CreateTrustedOwnerHandler);
@@ -912,7 +919,7 @@ internal sealed partial class RuntimeRunStartContinuation(
             if (!isChild && intent.CurrentStep == "retirement")
             {
                 using var retirementDeadline =
-                    CreateStartupDeadline(callerToken, options.ContinuationTimeout);
+                    CreateStartupDeadline(callerToken, options.ReplayTimeout);
                 var replacement = await RetireFailedBootstrapAsync(
                     intent, owner, actor, retirementDeadline.Token).ConfigureAwait(false);
                 if (replacement is null)
@@ -922,7 +929,7 @@ internal sealed partial class RuntimeRunStartContinuation(
             if (intent.State == "ready")
             {
                 using var readyReplayDeadline =
-                    CreateStartupDeadline(callerToken, options.ContinuationTimeout);
+                    CreateStartupDeadline(callerToken, options.ReplayTimeout);
                 _ = await RevalidateReadyAsync(
                     intent, actor, readyReplayDeadline.Token).ConfigureAwait(false);
                 return;
@@ -937,7 +944,7 @@ internal sealed partial class RuntimeRunStartContinuation(
             if (!isChild)
                 placementForbiddenFailureCodes.UnionWith(RootPlacementBlockedFailureCodes);
             var placement = await RuntimeOwnerHttpTransport.SendRuntimeRunStartAsync<RuntimeRunStartPlacementReceipt>(
-                clients.CreateClient("runtime-run-start-environment"),
+                clients.CreateClient(RuntimeRunStartOptions.PlacementHttpClientName),
                 options.EnvironmentOwnerAddress,
                 isChild ? "/internal/runtime/run-start/child-placement" : "/internal/runtime/run-start/placement",
                 actor,
