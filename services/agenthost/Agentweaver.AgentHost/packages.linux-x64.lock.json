@@ -8,6 +8,12 @@
         "resolved": "0.4.0-beta.0",
         "contentHash": "vtILlhbuAJ2TSi9BZwZuGcXLxj5YwxudIwO0kRo91rowwmRWBme8RRdaxOc+i2fccRBk1C3nppVAo2P1N5nQ6Q=="
       },
+      "Microsoft.Bcl.Cryptography": {
+        "type": "Direct",
+        "requested": "[10.0.16, )",
+        "resolved": "10.0.16",
+        "contentHash": "RwBTKBhOWE9vu8iX9RQPoEooRSaBwGdQMK+fRRjzan21cmjstnitC5d31xmxzdtXnpxXSFVhw1GZFOIo7NTHkA=="
+      },
       "OpenIddict.Validation.AspNetCore": {
         "type": "Direct",
         "requested": "[7.7.1, )",
@@ -35,11 +41,6 @@
         "dependencies": {
           "Microsoft.Extensions.AI.Abstractions": "10.2.0"
         }
-      },
-      "Microsoft.Bcl.Cryptography": {
-        "type": "Transitive",
-        "resolved": "10.0.2",
-        "contentHash": "LG9Yll3B5aNpxv0+D47g6LiOiKBIlodhcHdQwcYzo8VeexFLGqx5ymetmA2aBRyo9cCcWsQWrFsdbsr8LvmWDw=="
       },
       "Microsoft.Extensions.AI.Abstractions": {
         "type": "Transitive",
