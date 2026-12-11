@@ -169,8 +169,8 @@
       },
       "Microsoft.Bcl.Cryptography": {
         "type": "Transitive",
-        "resolved": "10.0.2",
-        "contentHash": "LG9Yll3B5aNpxv0+D47g6LiOiKBIlodhcHdQwcYzo8VeexFLGqx5ymetmA2aBRyo9cCcWsQWrFsdbsr8LvmWDw=="
+        "resolved": "10.0.16",
+        "contentHash": "RwBTKBhOWE9vu8iX9RQPoEooRSaBwGdQMK+fRRjzan21cmjstnitC5d31xmxzdtXnpxXSFVhw1GZFOIo7NTHkA=="
       },
       "Microsoft.CodeCoverage": {
         "type": "Transitive",
@@ -743,14 +743,15 @@
       "agentweaver.eventsandsessions": {
         "type": "Project",
         "dependencies": {
-          "Agentweaver.Abstractions": "[1.6.0, )",
-          "Agentweaver.Identity": "[1.6.0, )",
+          "Agentweaver.Abstractions": "[1.7.0, )",
+          "Agentweaver.Identity": "[1.7.0, )",
           "Agentweaver.ObjectStore.AzureBlob": "[1.0.2, )",
-          "Agentweaver.Persistence.Postgres": "[1.2.2, )",
+          "Agentweaver.Persistence.Postgres": "[1.2.3, )",
           "Agentweaver.Providers": "[1.1.0, )",
           "Agentweaver.Telemetry": "[1.0.2, )",
           "Azure.Identity": "[1.17.1, )",
           "Microsoft.AspNetCore.Authentication.JwtBearer": "[10.0.0, )",
+          "Microsoft.Bcl.Cryptography": "[10.0.16, )",
           "OpenIddict.Validation.AspNetCore": "[7.7.1, )",
           "OpenIddict.Validation.SystemNetHttp": "[7.7.1, )"
         }
@@ -758,13 +759,13 @@
       "agentweaver.identity": {
         "type": "Project",
         "dependencies": {
-          "Agentweaver.Abstractions": "[1.6.0, )"
+          "Agentweaver.Abstractions": "[1.7.0, )"
         }
       },
       "agentweaver.objectstore.azureblob": {
         "type": "Project",
         "dependencies": {
-          "Agentweaver.Abstractions": "[1.6.0, )",
+          "Agentweaver.Abstractions": "[1.7.0, )",
           "Azure.Storage.Blobs": "[12.26.0, )"
         }
       },
@@ -777,7 +778,7 @@
       "agentweaver.providers": {
         "type": "Project",
         "dependencies": {
-          "Agentweaver.Abstractions": "[1.6.0, )",
+          "Agentweaver.Abstractions": "[1.7.0, )",
           "Microsoft.Extensions.Configuration.Abstractions": "[10.0.0, )",
           "Microsoft.Extensions.Configuration.Binder": "[10.0.0, )"
         }
