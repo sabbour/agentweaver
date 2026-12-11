@@ -207,9 +207,10 @@ and fresh Monitor evidence after the Probe Job completes.
 
 ### Understand Kubernetes workload boundaries
 
-The base contains namespace limits, default-deny networking, service accounts,
-and the Broker Deployment and private HTTPS Service. The Broker migration Job
-is separate from ordinary runtime startup.
+The rendered base contains a `LimitRange`, default-deny networking, service
+accounts, the Broker Deployment, and its private HTTPS Service. It renders no
+namespace `ResourceQuota`. Each Pod keeps its own requests and limits. The
+Broker migration Job is separate from ordinary runtime startup.
 
 Projects and Events runtime profiles require explicit reviewed inputs,
 existing TLS and configuration references, immutable product images, and

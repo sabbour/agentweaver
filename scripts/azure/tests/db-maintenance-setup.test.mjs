@@ -203,7 +203,7 @@ test('namespace Role grants only approved deploy and maintenance access and bind
     { apiGroups: ['batch'], resources: ['jobs'], verbs: ['create', 'delete', 'get', 'list', 'watch'] },
     { apiGroups: [''], resources: ['pods'], verbs: ['get', 'list', 'watch'] },
     { apiGroups: [''], resources: ['pods/log'], verbs: ['get'] },
-    { apiGroups: [''], resources: ['resourcequotas', 'limitranges'], verbs: ['create', 'get', 'patch'] },
+    { apiGroups: [''], resources: ['limitranges'], verbs: ['create', 'get', 'patch'] },
     { apiGroups: [''], resources: ['services', 'networkpolicies'], verbs: ['create', 'get', 'patch'] },
     { apiGroups: [''], resources: ['configmaps'], verbs: ['create', 'get', 'patch'] },
     { apiGroups: [''], resources: ['serviceaccounts'], verbs: ['create', 'get', 'patch'] },

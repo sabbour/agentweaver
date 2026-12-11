@@ -2,11 +2,11 @@
   "version": 2,
   "source": {
     "file": "v1-azure-foundation.json",
-    "sha256": "1a219398a5f3cc77c87d9af42621fe661b0803304d1a264bd4418adaf300df54"
+    "sha256": "2e64f66089bd0c88defc3d9c1ceec9a4210bc79ec98502d53c39a4c85a3642fa"
   },
   "drawio": {
     "file": "v1-azure-foundation.drawio",
-    "sha256": "de9ddd5c22516530d138c2c83499a12a58a03dfe8ad8f94b84f80ce6258a3d81"
+    "sha256": "5ff76b185e868a75ba1cfdc9438bc1e155c4067c86469f3a280ff7fb7dfd3563"
   },
   "renderer": {
     "renderer": "draw.io Desktop",
@@ -17,6 +17,6 @@
   },
   "png": {
     "file": "v1-azure-foundation.png",
-    "sha256": "651fe36fb07efe553e79dee69cf353cd88e90dc4506e56e1e5c8079036d0289a"
+    "sha256": "a910437783adb3cd6499ab87c40375bdca732db8f12ba5d7014a35ebcb7876e4"
   }
 }

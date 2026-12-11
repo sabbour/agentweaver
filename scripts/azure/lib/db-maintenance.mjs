@@ -420,7 +420,7 @@ function consumeGuardValueFingerprint(value) {
     .digest('hex');
 }
 
-export function projectFreshQuotaMaintenanceStateConfigMap(configMap) {
+export function projectOwnerUpgradeMaintenanceStateConfigMap(configMap) {
   if (!configMap || typeof configMap !== 'object' || Array.isArray(configMap)) {
     throw new TypeError('Expected a Kubernetes ConfigMap object.');
   }
@@ -467,8 +467,8 @@ export function projectFreshQuotaMaintenanceStateConfigMap(configMap) {
   };
 }
 
-export const FRESH_QUOTA_STATE_READ_OPTIONS = Object.freeze({
-  projectJson: projectFreshQuotaMaintenanceStateConfigMap,
+export const OWNER_UPGRADE_STATE_READ_OPTIONS = Object.freeze({
+  projectJson: projectOwnerUpgradeMaintenanceStateConfigMap,
   preserveProjectedJson: true,
 });
 
@@ -1790,9 +1790,9 @@ export function verifyNoActiveFreshProjectsConsumeGuardWork(kubectl) {
     strictValidation: true,
     jobPrefixes: PROJECTS_CONSUME_GUARD_FRESH_JOB_PREFIXES,
     formatJobError: name =>
-      `Cannot preserve test quota on a fresh core owner upgrade while Projects & Config Job ${name} is active or unsettled.`,
+      `Cannot start a fresh core owner upgrade while Projects & Config Job ${name} is active or unsettled.`,
     formatPodError: name =>
-      `Cannot preserve test quota on a fresh core owner upgrade while Projects & Config Pod ${name} is active or unsettled.`,
+      `Cannot start a fresh core owner upgrade while Projects & Config Pod ${name} is active or unsettled.`,
   });
 }
 
@@ -3285,7 +3285,7 @@ export async function runDbMaintenance(options, overrides = {}) {
     const liveStateRes = kubectl(
       ['get', 'configmap', STATE_NAME, '-o', 'json'],
       hasVerifyUnderLock && !useRawMaintenanceStateUnderLock
-        ? FRESH_QUOTA_STATE_READ_OPTIONS
+        ? OWNER_UPGRADE_STATE_READ_OPTIONS
         : MAINTENANCE_STATE_READ_OPTIONS,
     );
     let liveStateData = {};
@@ -3294,7 +3294,7 @@ export async function runDbMaintenance(options, overrides = {}) {
     if (liveStateRes.status === 0) {
       const parsedLiveState = JSON.parse(liveStateRes.stdout);
       const liveStateObj = hasVerifyUnderLock && !useRawMaintenanceStateUnderLock
-        ? projectFreshQuotaMaintenanceStateConfigMap(parsedLiveState)
+        ? projectOwnerUpgradeMaintenanceStateConfigMap(parsedLiveState)
         : parsedLiveState;
       liveStateData = liveStateObj.data ?? {};
       liveStateResourceVersion = liveStateObj.metadata?.resourceVersion;
