@@ -938,7 +938,7 @@ public sealed partial class RuntimeResumeBootstrapTests
             EnvironmentRuntimeBootstrapDelivery.HostReadinessHttpClientName);
 
         Assert.Equal(TimeSpan.FromSeconds(20), shared.Timeout);
-        Assert.Equal(TimeSpan.FromSeconds(180), firstActivation.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(600), firstActivation.Timeout);
         Assert.Equal(Timeout.InfiniteTimeSpan, hostReadiness.Timeout);
     }
 

@@ -799,7 +799,7 @@ public sealed class MafExecutionDispatchTests
                 {
                     RuntimeEndpoint = returnedEndpoint
                 },
-                new SandboxStartupTimeBudgets(100, 90, 30, 30, 180, 180),
+                new SandboxStartupTimeBudgets(300, 90, 30, 30, 180, 600),
                 "/workspace")
             {
                 HostRoute = returnedRoute

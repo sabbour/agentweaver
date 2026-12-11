@@ -26,7 +26,7 @@ public sealed partial class EnvironmentRuntimeBootstrapDelivery(
     public const string FirstActivationHttpClientName = "EnvironmentRuntimeFirstActivation";
     internal const string HostReadinessHttpClientName = "EnvironmentRuntimeHostReadiness";
     internal static readonly TimeSpan SharedTransportTimeout = TimeSpan.FromSeconds(20);
-    internal static readonly TimeSpan FirstActivationTransportTimeout = TimeSpan.FromSeconds(180);
+    internal static readonly TimeSpan FirstActivationTransportTimeout = TimeSpan.FromSeconds(600);
     internal static readonly TimeSpan HostReadinessRelayTimeout = TimeSpan.FromSeconds(30);
 
     private static readonly IReadOnlySet<string> HostNotReadyFailureCodes =

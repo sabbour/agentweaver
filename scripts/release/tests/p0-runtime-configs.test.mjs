@@ -337,7 +337,7 @@ test('P0 service addresses and source-backed provider defaults are exact', () =>
     ready: env.Environment__Sandbox__AgentSandbox__StartupBudgets__ReadySeconds,
     total: env.Environment__Sandbox__AgentSandbox__StartupBudgets__TotalSeconds,
   }, {
-    scheduled: '100', imageReady: '90', started: '30', configured: '30', ready: '180', total: '180',
+    scheduled: '300', imageReady: '90', started: '30', configured: '30', ready: '180', total: '600',
   });
   assert.equal(env.Environment__Storage__AzureFiles__OptionsSchemaVersion, '1');
   assert.equal(env.Environment__Storage__AzureFiles__Namespace, namespace);

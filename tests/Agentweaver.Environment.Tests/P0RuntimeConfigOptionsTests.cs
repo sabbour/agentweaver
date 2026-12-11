@@ -1,5 +1,7 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Text.Json;
+using Agentweaver.Abstractions;
 using Agentweaver.Providers.Sandbox.AgentSandbox;
 using Agentweaver.Providers.Storage.AzureFiles;
 using Xunit;
@@ -58,7 +60,67 @@ public sealed class P0RuntimeConfigOptionsTests
 
         Assert.Equal("1", sandbox.CpuRequest);
         Assert.Equal("2Gi", sandbox.MemoryRequest);
-        Assert.Equal(new AgentSandboxStartupBudgets(100, 90, 30, 30, 180, 180), sandbox.StartupBudgets);
+        Assert.Equal(new AgentSandboxStartupBudgets(300, 90, 30, 30, 180, 600), sandbox.StartupBudgets);
+        var budgets = sandbox.StartupBudgets.ToContract();
+        var leaseCreatedAt = DateTimeOffset.Parse("2026-12-11T10:40:11Z");
+        var coldPlacementPhases = new[]
+        {
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(103)),
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(131),
+                $"sha256:{new string('a', 64)}", 1),
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(133))
+        };
+
+        Assert.Null(budgets.EvaluatePlacement(
+            leaseCreatedAt, [.. coldPlacementPhases], leaseCreatedAt.AddSeconds(133)));
+        var coldReadyPhases = coldPlacementPhases
+            .Concat([
+                new SandboxStartupPhaseObservation(
+                    SandboxStartupPhase.Configured, 1, leaseCreatedAt.AddSeconds(133)),
+                new SandboxStartupPhaseObservation(
+                    SandboxStartupPhase.Ready, 1, leaseCreatedAt.AddSeconds(204))
+            ])
+            .ToImmutableArray();
+        Assert.Null(budgets.Evaluate(
+            leaseCreatedAt, coldReadyPhases, leaseCreatedAt.AddSeconds(204)));
+
+        var exactDeadlinePhases = new[]
+        {
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(300)),
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.ImageReady, 1, leaseCreatedAt.AddSeconds(390),
+                $"sha256:{new string('a', 64)}", 1),
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.Started, 1, leaseCreatedAt.AddSeconds(420)),
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.Configured, 1, leaseCreatedAt.AddSeconds(420)),
+            new SandboxStartupPhaseObservation(
+                SandboxStartupPhase.Ready, 1, leaseCreatedAt.AddSeconds(600))
+        }.ToImmutableArray();
+        Assert.Null(budgets.Evaluate(
+            leaseCreatedAt, exactDeadlinePhases, leaseCreatedAt.AddSeconds(600)));
+        Assert.Equal(SandboxStartupBudgetFailureKind.PhaseExceeded,
+            budgets.EvaluatePlacement(
+                leaseCreatedAt,
+                exactDeadlinePhases.SetItem(0,
+                    new SandboxStartupPhaseObservation(
+                        SandboxStartupPhase.Scheduled, 1, leaseCreatedAt.AddSeconds(301))),
+                leaseCreatedAt.AddSeconds(600))?.Kind);
+        Assert.Equal(SandboxStartupBudgetFailureKind.TotalExceeded,
+            budgets.Evaluate(
+                leaseCreatedAt,
+                exactDeadlinePhases
+                    .SetItem(3,
+                        new SandboxStartupPhaseObservation(
+                            SandboxStartupPhase.Configured, 1, leaseCreatedAt.AddSeconds(421)))
+                    .SetItem(4,
+                        new SandboxStartupPhaseObservation(
+                            SandboxStartupPhase.Ready, 1, leaseCreatedAt.AddSeconds(601))),
+                leaseCreatedAt.AddSeconds(601))?.Kind);
         Assert.Equal(100, storage.MaximumCapacityGiB);
     }
 }

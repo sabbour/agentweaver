@@ -7964,6 +7964,8 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                         typeof(OrchestratorHost::Agentweaver.Orchestrator.RuntimeEnvironmentContextClient).Name,
                         environmentHandler);
                     ConfigureTestHttpClient(services, "runtime-run-start-environment", environmentHandler);
+                    ConfigureTestHttpClient(
+                        services, RuntimeRunStartOptions.PlacementHttpClientName, environmentHandler);
                 }
                 if (runtimeUsageHandler is not null)
                 {
@@ -8000,6 +8002,7 @@ public sealed partial class ProjectsConfigBrokerAuthorizationTests
                     {
                         PlacementTimeout = runtimePlacementTimeout ?? defaults.PlacementTimeout,
                         ContinuationTimeout = runtimeContinuationTimeout ?? defaults.ContinuationTimeout,
+                        ReplayTimeout = defaults.ReplayTimeout,
                         StartupDeadlineTimeProvider =
                             runtimeTimeProvider ?? defaults.StartupDeadlineTimeProvider
                     });

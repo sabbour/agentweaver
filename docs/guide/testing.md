@@ -866,7 +866,8 @@ expire after 60 seconds; a valid transition into `Active` assigns a fixed
 600-second lifetime. Runtime registration uses the exact persisted active
 expiry, and credential grants retain their existing lifetime and authority caps.
 Only this isolated native test fixture uses a 60-second Configured phase budget
-and a 120-second total startup budget; production remains at 30/180 seconds.
+and a 120-second total startup budget; production uses a 30-second Configured
+budget and a 600-second total startup budget.
 Passing this test does not prove production-budget or live AKS acceptance.
 A local expiry failure is not a passing native receipt. Each Host starts `ConfigureAsync` as
 soon as its Host bootstrap receiver accepts delivery, without waiting for the
